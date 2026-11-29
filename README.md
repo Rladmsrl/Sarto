@@ -6,25 +6,25 @@
 
 **Code while you idle. The native multi-agent ADE for macOS.**
 
-Direct Claude Code, Codex, Gemini CLI and 43 more coding agents in parallel — with a built-in **Idle Expedition** game (_in development_) designed to turn real coding progress into runs, weapons and upgrades while you wait.
+Direct Claude Code, Codex, Gemini CLI and 43 more coding agents in parallel — with a built-in **Pixel Arcade** idle game that turns real coding turns and Todo milestones into live pixel battles, 5-slot chip combos and boss runs while you wait.
 
 Pure SwiftUI & Metal · Notch Dynamic Island · Remote Claude Code · Zero Electron · Zero Telemetry & E2EE
 
 [![ADE](https://img.shields.io/badge/ADE-Multi--Agent%20macOS-0F172A)](#the-dual-loop-ship-code-level-up)
-[![Idle Game](https://img.shields.io/badge/vibe%20coding-idle%20game%20%28in%20dev%29-D97706)](#idle-expedition-grind-while-you-code)
+[![Pixel Arcade](https://img.shields.io/badge/vibe%20coding-Pixel%20Arcade-D97706)](#pixel-arcade-grind-while-you-code)
 [![macOS 15+](https://img.shields.io/badge/macOS-15%2B%20Native-111111?logo=apple&logoColor=white)](#pure-mac-craft-prism-notch-and-quotas)
 [![iOS TestFlight](https://img.shields.io/badge/iOS-TestFlight%20Beta-0A84FF?logo=apple&logoColor=white)](https://testflight.apple.com/join/U477bmyH)
 [![Agents](https://img.shields.io/badge/agents-46-2F80ED)](#supported-agents)
 [![Telemetry](https://img.shields.io/badge/telemetry-none-2EA043)](./PRIVACY.md)
-[![Version](https://img.shields.io/badge/version-0.3.4-7C5CFF)](https://sarto.1o.ink/releases/latest)
+[![Version](https://img.shields.io/badge/version-0.3.5-7C5CFF)](https://sarto.1o.ink/releases/latest)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue)](./LICENSE)
 
-[Download](https://sarto.1o.ink/releases/latest) · [iOS TestFlight](https://testflight.apple.com/join/U477bmyH) · [How It Works](#the-dual-loop-ship-code-level-up) · [46 Agents](#main-stage-a-serious-multi-agent-ade) · [Idle Expedition](#idle-expedition-grind-while-you-code) · [Security](./SECURITY.md) · [Privacy](./PRIVACY.md) · [简体中文](./README.zh-CN.md)
+[Download](https://sarto.1o.ink/releases/latest) · [iOS TestFlight](https://testflight.apple.com/join/U477bmyH) · [How It Works](#the-dual-loop-ship-code-level-up) · [46 Agents](#main-stage-a-serious-multi-agent-ade) · [Pixel Arcade](#pixel-arcade-grind-while-you-code) · [Security](./SECURITY.md) · [Privacy](./PRIVACY.md) · [简体中文](./README.zh-CN.md)
 
 </div>
 
 > [!NOTE]
-> Sarto is in early, active development: v0.3.4 for macOS 15+ (Apple silicon), a standalone headless daemon for macOS & Linux (`x64` / `arm64`, glibc 2.28+), and **Sarto for iOS** (iOS 18+, now open in [public TestFlight beta](https://testflight.apple.com/join/U477bmyH)).
+> Sarto is in early, active development: v0.3.5 for macOS 15+ (Apple silicon), a standalone headless daemon for macOS & Linux (`x64` / `arm64`, glibc 2.28+), and **Sarto for iOS** (iOS 18+, now open in [public TestFlight beta](https://testflight.apple.com/join/U477bmyH)).
 
 ## The dual loop: ship code, level up
 
@@ -38,9 +38,9 @@ flowchart LR
         W3["Notch Dynamic Island<br/>Cross-Mac Approvals & Plan Quotas"]
         W1 --> W2 --> W3
     end
-    subgraph GAME["Idle Expedition · In Development"]
-        G1["Live Battlefield & Bosses<br/>Ship it! Ultimate · Hackathon Runs"]
-        G2["Agent Weapons & Loadout<br/>Workshop Cards · Nightly Reports"]
+    subgraph GAME["Pixel Arcade · Live in v0.3.5"]
+        G1["7-Chapter Pixel Battlefield & Bosses<br/>Custom Avatar · Todo Orbital Strikes"]
+        G2["5-Slot Chip Combos & Idle Vault<br/>3-Pick-1 Airdrops · Arcade Runs"]
         G1 --> G2
     end
     ADE -. "Opt-in sanitized work facts<br/>(zero code or prompts sent)" .-> GAME
@@ -54,16 +54,14 @@ flowchart LR
 - **Remote Claude Code**: run Claude Code's model turn on another signed-in Mac of your account while project files, shell commands and permissions stay on the Mac in front of you.
 - **Shared memory & MCP Hub**: one global and per-project memory across all agents (with inline approval for proposed global entries), OAuth-ready MCP Hub stored in macOS Keychain, and plugin management for Claude Code, Codex and Antigravity.
 
-## Idle Expedition: grind while you code
+## Pixel Arcade: grind while you code
 
-> [!NOTE]
-> **In development — locked off in v0.3.4.** While the game service and balance are still being finalized, the switch in **Settings** stays locked off, nothing loads in the background, and no game traffic leaves your Mac.
+Now live in **v0.3.5** (opt-in from **Settings → Idle Game**), Sarto pairs your running-sessions rail, Dynamic Island, and companion **Expedition** window with a live pixel-art idle RPG fueled by real shipping:
 
-When enabled in an upcoming release, Sarto pairs your collapsible running-sessions rail with an optional **Idle Expedition** companion window:
-
-- **Real coding powers the run**: completed agent turns, tool work and plan steps drive an automated battlefield, Boss challenges, a manual **Ship it!** ultimate and **Nightly Build** summaries.
-- **Agent weapons, cards & Hackathon runs**: every coding harness levels up its own weapon alongside Workshop card crafting, 3-to-1 synthesis and roguelike Hackathon runs — fueled by shipping real code rather than mindless clicking.
-- **Opt-in and strictly private**: off by default per Mac, gated by an explicit consent sheet before anything is sent, transmitting only minimal opaque work facts (timing, step counts, bucketed token counts and harness type — never source code, prompts, file names or repo paths), with a local upload log you can inspect and instant deletion of unsent facts when turned off.
+- **Custom pixel commander & multi-surface arena**: design a 16×22 modular pixel avatar with a unique `#xxxx` BattleTag and watch your agents fight as custom pixel sprites across the Expedition window, right running rail, and collapsed Dynamic Island (with thermal- and battery-aware frame pacing).
+- **7-chapter campaign & 5-slot chip combos**: push through 7 chapters (16 enemies and bosses) with left-to-right 5-slot chip synergies (Blueprint clone, Retrigger, Foil/Holo/Poly editions, 3-to-1 synthesis, salvage, and 3-slot chip shop), an **Idle Vault** that pays out accumulated progress, daily bounties, non-expiring midboss perk picks, and 3-round **Arcade Runs**.
+- **Todo-powered strikes & zero-stat cosmetics**: every completed Todo plan step fires an energy conduit orbital strike into the battlefield and builds toward 3-pick-1 **Todo Airdrops**; completing full plans unlocks cosmetic Attack VFX skins and titles without skewing combat balance.
+- **Opt-in and strictly private**: off by default per Mac, gated by an explicit consent sheet before anything is sent, transmitting only minimal sanitized work facts (timing, step counts, bucketed token counts and harness type — never source code, prompts, file names or repo paths), with a local upload log you can inspect and instant deletion of unsent facts when turned off.
 
 ## Pure Mac craft: Prism, notch and quotas
 
@@ -92,7 +90,7 @@ Liquid quota tubes, plan rings, live session banner, model rankings and 7/30/90-
 
 - **Zero Electron, zero third-party Swift packages**: pure Swift 6, SwiftUI, AppKit and Metal, with Ed25519 + Apple code-signed delta updates that keep the daemon and running sessions alive on app-only updates, plus a headless `sarto` CLI daemon.
 
-## Private by design, across Macs, Linux hosts and iPhone
+## Private by design, across Macs, Linux hosts and iOS
 
 Sarto runs agents with shell access, so **you never have to trust a server with your work**:
 

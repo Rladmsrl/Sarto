@@ -6,25 +6,25 @@
 
 **边 Coding 边挂机。生于 macOS 的原生多 Agent 智能体开发环境（ADE）。**
 
-同时调度 Claude Code、Codex、Gemini CLI 等 46 个编程 Agent 并行交付代码；配合研发中的内置 **挂机远征游戏**，让日常编码的等待间隙也能自然推图、养武器、攒构筑。
+同时调度 Claude Code、Codex、Gemini CLI 等 46 个编程 Agent 并行交付代码；内置正式上线的 **像素街机（Pixel Arcade）** 挂机游戏，让日常编码与 Todo 推进实时驱动像素战场、5 槽芯片构筑与 Boss 闯关。
 
 纯原生 SwiftUI + Metal · 刘海灵动岛 · 远程 Claude Code · 零 Electron · 零遥测端到端加密
 
 [![ADE](https://img.shields.io/badge/ADE-Multi--Agent%20macOS-0F172A)](#双循环左边硬核交付右边轻松挂机)
-[![Idle Game](https://img.shields.io/badge/vibe%20coding-挂机远征（研发中）-D97706)](#挂机远征边-coding-边挂机)
+[![Pixel Arcade](https://img.shields.io/badge/vibe%20coding-像素街机%20Pixel%20Arcade-D97706)](#像素街机边-coding-边挂机)
 [![macOS 15+](https://img.shields.io/badge/macOS-15%2B%20Native-111111?logo=apple&logoColor=white)](#纯血-mac-质感prism灵动岛与液态额度)
 [![iOS TestFlight](https://img.shields.io/badge/iOS-TestFlight%20公测-0A84FF?logo=apple&logoColor=white)](https://testflight.apple.com/join/U477bmyH)
 [![Agents](https://img.shields.io/badge/agents-46-2F80ED)](#支持的-agent)
 [![Telemetry](https://img.shields.io/badge/telemetry-none-2EA043)](./PRIVACY.zh-CN.md)
-[![Version](https://img.shields.io/badge/version-0.3.4-7C5CFF)](https://sarto.1o.ink/releases/latest)
+[![Version](https://img.shields.io/badge/version-0.3.5-7C5CFF)](https://sarto.1o.ink/releases/latest)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue)](./LICENSE)
 
-[下载](https://sarto.1o.ink/releases/latest) · [iOS TestFlight](https://testflight.apple.com/join/U477bmyH) · [双循环理念](#双循环左边硬核交付右边轻松挂机) · [46 个 Agent](#主舞台严肃硬核的多-agent-ade) · [挂机远征](#挂机远征边-coding-边挂机) · [安全](./SECURITY.zh-CN.md) · [隐私](./PRIVACY.zh-CN.md) · [English](./README.md)
+[下载](https://sarto.1o.ink/releases/latest) · [iOS TestFlight](https://testflight.apple.com/join/U477bmyH) · [双循环理念](#双循环左边硬核交付右边轻松挂机) · [46 个 Agent](#主舞台严肃硬核的多-agent-ade) · [像素街机](#像素街机边-coding-边挂机) · [安全](./SECURITY.zh-CN.md) · [隐私](./PRIVACY.zh-CN.md) · [English](./README.md)
 
 </div>
 
 > [!NOTE]
-> Sarto 处于早期快速开发阶段：当前版本 v0.3.4，支持 macOS 15+（Apple 芯片）、支持 macOS 与 Linux（`x64` / `arm64`，glibc 2.28+）的独立无头 daemon，以及现已开放 [TestFlight 公开测试](https://testflight.apple.com/join/U477bmyH) 的 **Sarto for iOS**（iOS 18+）。
+> Sarto 处于早期快速开发阶段：当前版本 v0.3.5，支持 macOS 15+（Apple 芯片）、支持 macOS 与 Linux（`x64` / `arm64`，glibc 2.28+）的独立无头 daemon，以及现已开放 [TestFlight 公开测试](https://testflight.apple.com/join/U477bmyH) 的 **Sarto for iOS**（iOS 18+）。
 
 ## 双循环：左边硬核交付，右边轻松挂机
 
@@ -38,9 +38,9 @@ flowchart LR
         W3["MacBook 刘海灵动岛<br/>跨机实时审批与套餐额度"]
         W1 --> W2 --> W3
     end
-    subgraph GAME["挂机远征 · 研发中"]
-        G1["实时战场与 Boss 挑战<br/>Ship it! 大招 · Hackathon 闯关"]
-        G2["Agent 专属武器与配装<br/>工坊卡牌合成 · 夜间构建战报"]
+    subgraph GAME["像素街机 · v0.3.5 正式上线"]
+        G1["7 章像素战场与 Boss 挑战<br/>自定义形象 · Todo 能量打击"]
+        G2["5 槽芯片构筑与挂机金库<br/>三选一空投 · 3 轮街机闯关"]
         G1 --> G2
     end
     ADE -. "可选脱敏工作事实驱动<br/>（绝不上传源码与 Prompt）" .-> GAME
@@ -54,16 +54,14 @@ flowchart LR
 - **远程 Claude Code**：让 Claude Code 的模型回合跑在你账号下另一台已登录的 Mac 上，而项目文件、Shell 命令与权限全部留在眼前这台 Mac。
 - **跨 Agent 记忆与 MCP Hub**：所有 Agent 共享全局与项目记忆（支持内联确认 Agent 提议的全局记忆）；MCP 密钥存入 macOS 钥匙串；集中管理 Claude Code、Codex 与 Antigravity 插件。
 
-## 挂机远征：边 Coding 边挂机
+## 像素街机：边 Coding 边挂机
 
-> [!NOTE]
-> **研发中：v0.3.4 中默认关闭并锁定。** 在服务端与数值平衡完成前，**设置**里的挂机游戏开关保持锁定，后台不会加载任何游戏模块，也不会产生任何游戏网络请求。
+**v0.3.5 现已正式上线**（可在 **设置 → 挂机游戏** 主动开启）：Sarto 将右侧运行栏、刘海灵动岛与独立的「远征」窗口打通，用真实交付驱动一套原生的像素挂机玩法：
 
-正式开放后，Sarto 将在右侧运行栏与独立的「远征」窗口中提供可选的 **挂机远征游戏**：
-
-- **真实编码驱动推图**：Agent 的编码回合、工具执行与计划推进直接驱动自动战场、Boss 挑战、手动释放的 **Ship it!** 终结大招，以及离线结算的 **夜间构建战报（Nightly Build）**。
-- **专属 Agent 武器、工坊卡牌与 Hackathon 闯关**：每个常用 Agent 都会随真实写代码升级专属武器，搭配工坊卡牌打造、三合一合成与 Roguelike 风格的 Hackathon 闯关——不靠无脑手点，全靠日常交付自然养成。
-- **主动开启，绝不泄密**：每台 Mac 默认关闭，开启前会先弹出完整告知页；只上传脱敏工作事实（耗时、步骤计数、Token 桶与 Agent 类型，源代码、Prompt、文件名与仓库路径永不离开本机），并在本机保留每批上传日志，关闭即清空未发队列。
+- **自定义像素指挥官与多端战场**：通过浏览器捏出专属 16×22 模块化像素形象并分配唯一 `#xxxx` 编号，各编程 Agent 化身专属像素战机，在远征窗口、右侧运行栏与空闲灵动岛同步参战（全程遵循低电量与发热降帧纪律）。
+- **7 章战役与 5 槽芯片构筑**：横跨 7 个章节（16 种敌人与 Boss），支持从左到右联动触发的 5 槽芯片构筑（蓝图复制、二次触发、闪卡/全息/多彩版本、三合一进阶、分解与 3 槽商店）、**挂机金库**累计收益一键收获、每日赏金、永久保留待选的中 Boss 三选一增益，以及 3 轮制的**街机模式**闯关。
+- **Todo 联动演出与零数值外观解锁**：每完成一个 Todo 节点都会向上方战场发射能量光束打击并累计三选一**Todo 空投**；全部完成整套计划还能解锁不影响战力平衡的专属攻击特效皮肤与称号。
+- **主动开启，绝不泄密**：每台 Mac 默认关闭，开启前先弹出完整告知页；仅上传脱敏工作事实（耗时、步骤计数、Token 桶与 Agent 类型，源代码、Prompt、文件名与仓库路径永不离开本机），本机保留可审计上传日志，关闭即清空未发队列。
 
 ## 纯血 Mac 质感：Prism、灵动岛与液态额度
 
@@ -92,7 +90,7 @@ flowchart LR
 
 - **零 Electron，零第三方 Swift 依赖**：纯 Swift 6、SwiftUI、AppKit 与 Metal 打造；支持 Ed25519 + Apple 代码签名增量热更新（仅更应用时不断 daemon 与会话），并提供无界面 `sarto` CLI。
 
-## 隐私为本，跨 Mac、Linux 主机与 iPhone 端到端加密
+## 隐私为本，跨 Mac、Linux 主机与 iOS 端到端加密
 
 Sarto 驱动拥有 Shell 权限的 Agent，因此**从设计上保证你无需信任任何服务器**：
 
