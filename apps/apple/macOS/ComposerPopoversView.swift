@@ -120,6 +120,7 @@ struct ProjectPickerPopoverView: View {
     let projects: [ProjectInfo]
     let selectedPath: String?
     let isScratch: Bool
+    var isRemote: Bool = false
     let onSelectProject: (String) -> Void
     let onSelectNoProject: () -> Void
     let onOpenFolderPicker: () -> Void
@@ -294,6 +295,7 @@ struct ProjectPickerPopoverView: View {
     }
 
     private func abbreviateHome(_ path: String) -> String {
+        guard !isRemote else { return path }
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         if path.hasPrefix(home) {
             return "~" + path.dropFirst(home.count)

@@ -1097,6 +1097,27 @@
 "importCli.importButton" = "导入";
 "importCli.importFork" = "分叉并导入";
 "importCli.loadMore" = "加载更多";
+"importCli.host" = "主机";
+"importCli.chooseFolder" = "选择文件夹…";
+"importCli.noProjectSelected" = "请选择要扫描的项目文件夹";
+"importCli.noProjectsHint" = "当前主机尚未添加项目，请选择一个目录以扫描 CLI 会话";
+"importCli.hostOffline" = "当前主机已离线";
+
+"remoteFolder.title" = "打开远程文件夹";
+"remoteFolder.subtitle" = "浏览或输入 %@ 上的目录路径";
+"remoteFolder.pathPlaceholder" = "~/projects 或 /path/to/project";
+"remoteFolder.upParent" = "上一级目录";
+"remoteFolder.home" = "主目录";
+"remoteFolder.loading" = "正在读取远程目录…";
+"remoteFolder.empty" = "此目录下没有子文件夹";
+"remoteFolder.openSubfolder" = "进入目录";
+"remoteFolder.gitRepo" = "Git";
+"remoteFolder.confirm" = "打开目录";
+"remoteFolder.cancel" = "取消";
+"remoteFolder.invalidPath" = "请输入绝对路径或以 ~/ 开头的路径";
+"remoteFolder.notAFolder" = "该路径不是文件夹";
+"remoteFolder.hostOffline" = "远程主机未连接";
+"remoteFolder.browseUnsupported" = "该远程守护进程版本暂不支持目录浏览，请直接输入绝对路径。";
 
 "settings.nav.extensions" = "MCP 与插件";
 "settings.nav.extensions.sub" = "内置 Sarto MCP 桥接、OAuth 代理服务与 Agent 插件管理";

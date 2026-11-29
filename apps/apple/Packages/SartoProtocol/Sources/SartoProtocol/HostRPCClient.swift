@@ -1643,6 +1643,12 @@ public actor SartoHostSession {
         ]), as: ProjectWorktreeSettingsInfo.self)
     }
 
+    public func completePath(path: String) async throws -> PathCompletionInfo {
+        try await request("paths.complete", params: .object([
+            "path": .string(path),
+        ]), as: PathCompletionInfo.self)
+    }
+
     /// What changed in the session index since `since`; the whole index without one.
     public func sessionChanges(since: SessionsCursorInfo?) async throws -> SessionChangesInfo {
         var params: [String: JSONValue] = [:]

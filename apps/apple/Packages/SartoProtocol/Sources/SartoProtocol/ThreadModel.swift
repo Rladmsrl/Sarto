@@ -3404,6 +3404,48 @@ public struct NoProjectInfo: Codable, Sendable, Equatable {
     }
 }
 
+public struct PathCompletionEntry: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { "\(kind):\(name)" }
+    public let name: String
+    public let kind: String
+    public let executable: Bool
+    public let repo: Bool?
+
+    public var isFolder: Bool { kind == "folder" }
+    public var isGitRepo: Bool { repo == true }
+
+    public init(name: String, kind: String, executable: Bool = false, repo: Bool? = nil) {
+        self.name = name
+        self.kind = kind
+        self.executable = executable
+        self.repo = repo
+    }
+}
+
+public struct PathCompletionExact: Codable, Sendable, Equatable {
+    public let kind: String
+    public let executable: Bool
+
+    public var isFolder: Bool { kind == "folder" }
+
+    public init(kind: String, executable: Bool = false) {
+        self.kind = kind
+        self.executable = executable
+    }
+}
+
+public struct PathCompletionInfo: Codable, Sendable, Equatable {
+    public let folder: String
+    public let entries: [PathCompletionEntry]
+    public let exact: PathCompletionExact?
+
+    public init(folder: String, entries: [PathCompletionEntry], exact: PathCompletionExact? = nil) {
+        self.folder = folder
+        self.entries = entries
+        self.exact = exact
+    }
+}
+
 public enum HostEvent: Sendable, Equatable {
     case sessionSummary(SessionSummary)
     case sessionPatches(PatchBatch)

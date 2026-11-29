@@ -23,6 +23,7 @@
 		38E975FA1D7E0C8D9B92E7A9 /* MacWorkbenchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A3A160385FD001F9CC82986D /* MacWorkbenchView.swift */; };
 		3E78179362D653E9D48FDC05 /* ThreadEntryCardsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E35E125D4E2D292D9452893D /* ThreadEntryCardsView.swift */; };
 		43A48D6EB849B755BF6940E6 /* IslandSignals.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3BC497E33D5236CDDE9FFDE8 /* IslandSignals.swift */; };
+		4A1DFCF5394B737C7214A375 /* RemoteFolderPickerSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = C80726773ECF841606606842 /* RemoteFolderPickerSheet.swift */; };
 		5453E816E88EB4552BFAE04C /* SettingsExtensionsSectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC8B1C288F030BC639CB1CFB /* SettingsExtensionsSectionView.swift */; };
 		54681CF48E18C0017AC97EB6 /* ThreadRichContentViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = C6A5916E183DA224F2D8574F /* ThreadRichContentViews.swift */; };
 		5915C1703CCD8B3E87B2082E /* SessionMarkdownExporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A13A053ABC104FF18DA711D /* SessionMarkdownExporter.swift */; };
@@ -144,6 +145,7 @@
 		BFC492F881F8815831132C89 /* PrismDesign */ = {isa = PBXFileReference; lastKnownFileType = folder; name = PrismDesign; path = Packages/PrismDesign; sourceTree = SOURCE_ROOT; };
 		C22F2123D08D4044AD5B3BA0 /* AgentInstallSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentInstallSheet.swift; sourceTree = "<group>"; };
 		C6A5916E183DA224F2D8574F /* ThreadRichContentViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThreadRichContentViews.swift; sourceTree = "<group>"; };
+		C80726773ECF841606606842 /* RemoteFolderPickerSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteFolderPickerSheet.swift; sourceTree = "<group>"; };
 		CA1C9A93192EC5719BA1C7B9 /* ComposerTextEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComposerTextEditor.swift; sourceTree = "<group>"; };
 		CA5B1D02F02DBCA8FEBCB232 /* GameSettingsSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GameSettingsSection.swift; sourceTree = "<group>"; };
 		CCB0CBD9D94ADC69A968A020 /* PrismBrowserEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrismBrowserEngine.swift; sourceTree = "<group>"; };
@@ -267,6 +269,7 @@
 				A3A160385FD001F9CC82986D /* MacWorkbenchView.swift */,
 				97EF65BB06EE0343203E4769 /* NewSessionStageView.swift */,
 				286F49D38195DD675CA2CAF4 /* QuitCountdown.swift */,
+				C80726773ECF841606606842 /* RemoteFolderPickerSheet.swift */,
 				FE1B1EFBFAAED74203FDE2C6 /* RunningSessionsRail.swift */,
 				70F21ACDBB51B4C78F02C882 /* SartoAppPaths.swift */,
 				AA1D753FDC726C09F4AB3CA9 /* SartoMacApp.swift */,
@@ -491,6 +494,7 @@
 				0297F6925F4EFC139718B504 /* ProblemReportSheetView.swift in Sources */,
 				E8E925A5A256B6B7B5D97B9D /* QuitCountdown.swift in Sources */,
 				7A268298CAF229BF198B9AD0 /* RailGameStrip.swift in Sources */,
+				4A1DFCF5394B737C7214A375 /* RemoteFolderPickerSheet.swift in Sources */,
 				D209E04550A00A942EEA3F01 /* RunningSessionsRail.swift in Sources */,
 				32BB0F3CE7E3A1607FD12EE5 /* SartoAppPaths.swift in Sources */,
 				B2FFF932DB8D22DF0BEBD940 /* SartoMacApp.swift in Sources */,

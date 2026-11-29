@@ -2919,8 +2919,8 @@ public final class SartoState {
         }
     }
 
-    /// Ordered, registered non-disabled agents detected by Sarto daemon.
-    public var selectableAgents: [AgentStatusInfo] {
+    /// Ordered, registered non-disabled agents detected by a host.
+    public static func orderedSelectableAgents(from agents: [AgentStatusInfo]) -> [AgentStatusInfo] {
         let priority: [String: Int] = [
             "antigravity": 0,
             "claude-code": 1,
@@ -2946,6 +2946,11 @@ public final class SartoState {
             if lPrio != rPrio { return lPrio < rPrio }
             return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
         }
+    }
+
+    /// Ordered, registered non-disabled agents detected by Sarto daemon.
+    public var selectableAgents: [AgentStatusInfo] {
+        Self.orderedSelectableAgents(from: agents)
     }
 
     public var activeModelDisplayName: String {
@@ -5313,8 +5318,9 @@ public final class SartoState {
         }
     }
 
-    public func addProject(path: String, onHost hostId: String? = nil) async {
-        guard let host = resolveHostSession(for: hostId) else { return }
+    @discardableResult
+    public func addProject(path: String, onHost hostId: String? = nil) async -> ProjectInfo? {
+        guard let host = resolveHostSession(for: hostId) else { return nil }
         let isBackground = hostId != nil && hostId != activeHostID
         do {
             let added = try await host.addProject(path: path)
@@ -5326,8 +5332,10 @@ public final class SartoState {
             } else if !projects.contains(where: { $0.path == added.path }) {
                 projects.insert(added, at: 0)
             }
+            return added
         } catch {
             reportConnectionError(error)
+            return nil
         }
     }
 

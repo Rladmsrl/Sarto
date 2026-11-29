@@ -83,6 +83,7 @@ struct MacSidebarView: View {
     @State private var inlineRenameDraft: String = ""
     @State private var pendingDeleteTarget: (hostId: String, session: SessionSummary)? = nil
     @State private var pendingRemoveTarget: (hostId: String, project: ProjectInfo)? = nil
+    @State private var remoteAddProjectTarget: RemoteFolderPickerTarget? = nil
     @State private var addProjectHovered = false
     @State private var indexCachePool = MultiHostSidebarIndexCache()
 
@@ -221,6 +222,21 @@ struct MacSidebarView: View {
         } message: {
             Text(l10n.tr("sidebar.projectRemoveMessage"))
         }
+        .sheet(item: $remoteAddProjectTarget) { target in
+            RemoteFolderPickerSheet(
+                state: state,
+                hostId: target.hostId,
+                initialPath: target.initialPath,
+                confirmLabel: l10n.tr("sidebar.addProject")
+            ) { path in
+                Task { _ = await state.addProject(path: path, onHost: target.hostId) }
+            }
+            .focusEffectDisabled()
+            .environment(\.prismTokens, tokens)
+            .environment(\.prismL10n, l10n)
+            .environment(\.locale, state.language.resolvedLocale)
+            .preferredColorScheme(state.palette.colorScheme)
+        }
     }
 
     // MARK: - Single-Host & Unified Multi-Host Tree Builders
@@ -320,7 +336,7 @@ struct MacSidebarView: View {
                 onClosePopovers()
                 onOpenNewSession(host.id, nil, false, nil)
             } : nil,
-            onAddProject: host.isLocal ? {
+            onAddProject: (host.isLocal || host.isOnline) ? {
                 presentAddProjectPanel(forHost: host.id)
             } : nil,
             onManageDevices: {
@@ -1113,6 +1129,11 @@ struct MacSidebarView: View {
     }
 
     private func presentAddProjectPanel(forHost hostId: String) {
+        if state.isRemoteHost(hostId) {
+            let initialPath = state.sidebarHostSnapshot(hostId)?.projects.first(where: { !$0.isMissing })?.path
+            remoteAddProjectTarget = RemoteFolderPickerTarget(hostId: hostId, initialPath: initialPath)
+            return
+        }
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
@@ -1121,7 +1142,7 @@ struct MacSidebarView: View {
         panel.resolvesAliases = true
         panel.prompt = l10n.tr("sidebar.addProject")
         if panel.runModal() == .OK, let url = panel.url {
-            Task { await state.addProject(path: url.path, onHost: hostId) }
+            Task { _ = await state.addProject(path: url.path, onHost: hostId) }
         }
     }
 }

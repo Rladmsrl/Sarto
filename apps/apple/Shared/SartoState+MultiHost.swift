@@ -374,6 +374,19 @@ public extension SartoState {
     }
 
     /// Returns the `SartoHostSession` for `hostId` (or the active host when `nil`).
+    func hostSession(for hostId: String?) -> SartoHostSession? {
+        resolveHostSession(for: hostId)
+    }
+
+    /// True when `hostId` (or the active host when `nil`) refers to a remote computer.
+    func isRemoteHost(_ hostId: String?) -> Bool {
+        if let hostId {
+            return hostId != Self.localHostID
+        }
+        return connectionMode.isRemote || isViewingRemoteHost
+    }
+
+    /// Returns the `SartoHostSession` for `hostId` (or the active host when `nil`).
     internal func resolveHostSession(for hostId: String?) -> SartoHostSession? {
         guard let hostId, hostId != activeHostID else { return hostSession }
         return hostPool[hostId]?.agent

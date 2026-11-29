@@ -40,6 +40,7 @@ struct MacWorkbenchView: View {
     @State private var workbenchWidth: CGFloat = 430
     @State private var splitterHovered = false
     @State private var renamingSession: SessionSummary? = nil
+    @State private var remoteFolderPickerTarget: RemoteFolderPickerTarget? = nil
     @AppStorage("prism.threadWideWidth") private var threadWideWidth: Bool = false
     @AppStorage("sarto.runningRail.enabled") private var runningRailEnabled: Bool = true
     @AppStorage("sarto.runningRail.collapsed") private var runningRailCollapsed: Bool = false
@@ -349,6 +350,28 @@ struct MacWorkbenchView: View {
                 .environment(\.prismL10n, l10n)
                 .environment(\.locale, state.language.resolvedLocale)
                 .preferredColorScheme(state.palette.colorScheme)
+        }
+        .sheet(item: $remoteFolderPickerTarget) { target in
+            RemoteFolderPickerSheet(
+                state: state,
+                hostId: target.hostId,
+                initialPath: target.initialPath,
+                confirmLabel: l10n.tr("remoteFolder.confirm")
+            ) { path in
+                Task {
+                    if let added = await state.addProject(path: path, onHost: target.hostId) {
+                        if target.hostId == state.activeHostID {
+                            state.setNewSessionProject(path: added.path, scratch: false)
+                        }
+                    }
+                    ui.requestComposerFocus()
+                }
+            }
+            .focusEffectDisabled()
+            .environment(\.prismTokens, tokens)
+            .environment(\.prismL10n, l10n)
+            .environment(\.locale, state.language.resolvedLocale)
+            .preferredColorScheme(state.palette.colorScheme)
         }
         .sheet(item: Bindable(problemReport).mainWindowRequest) { req in
             ProblemReportSheetView(
@@ -2265,6 +2288,7 @@ struct MacWorkbenchView: View {
                             projects: state.projects,
                             selectedPath: state.effectiveNewSessionProjectPath,
                             isScratch: state.effectiveNewSessionIsScratch,
+                            isRemote: state.isRemoteHost(state.activeHostID),
                             onSelectProject: { path in
                                 ui.activePopover = nil
                                 state.setNewSessionProject(path: path, scratch: false)
@@ -2987,6 +3011,14 @@ struct MacWorkbenchView: View {
     }
 
     private func presentAddProjectFolderPanel() {
+        let hostId = state.activeHostID
+        if state.isRemoteHost(hostId) {
+            remoteFolderPickerTarget = RemoteFolderPickerTarget(
+                hostId: hostId,
+                initialPath: state.effectiveNewSessionProjectPath
+            )
+            return
+        }
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
@@ -2995,8 +3027,9 @@ struct MacWorkbenchView: View {
         if panel.runModal() == .OK, let url = panel.url {
             let path = url.path
             Task {
-                await state.addProject(path: path)
-                state.setNewSessionProject(path: path, scratch: false)
+                if let added = await state.addProject(path: path) {
+                    state.setNewSessionProject(path: added.path, scratch: false)
+                }
                 ui.requestComposerFocus()
             }
         }

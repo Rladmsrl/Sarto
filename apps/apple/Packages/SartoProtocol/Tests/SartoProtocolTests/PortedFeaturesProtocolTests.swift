@@ -284,4 +284,56 @@ struct PortedFeaturesProtocolTests {
         let malformedSummary = try JSONDecoder().decode(SessionSummary.self, from: Data(malformedJSON.utf8))
         #expect(malformedSummary.stillRunning == nil)
     }
+
+    @Test("paths.complete sends path and decodes folder entries with repo flag and exact match")
+    func pathsCompleteRPC() async throws {
+        let transport = PortedFeaturesRecordingTransport { id, _ in
+            .object([
+                "type": .string("response"),
+                "id": .number(id),
+                "result": .object([
+                    "folder": .string("/home/alice"),
+                    "entries": .array([
+                        .object([
+                            "name": .string("sarto"),
+                            "kind": .string("folder"),
+                            "executable": .bool(false),
+                            "repo": .bool(true),
+                        ]),
+                        .object([
+                            "name": .string("notes"),
+                            "kind": .string("folder"),
+                            "executable": .bool(false),
+                        ]),
+                        .object([
+                            "name": .string("run.sh"),
+                            "kind": .string("file"),
+                            "executable": .bool(true),
+                        ]),
+                    ]),
+                    "exact": .object([
+                        "kind": .string("folder"),
+                        "executable": .bool(false),
+                    ]),
+                ]),
+            ])
+        }
+        let session = SartoHostSession(transport: transport)
+        let completion = try await session.completePath(path: "~/")
+        #expect(completion.folder == "/home/alice")
+        #expect(completion.entries.count == 3)
+        #expect(completion.entries[0].isFolder == true)
+        #expect(completion.entries[0].isGitRepo == true)
+        #expect(completion.entries[1].isFolder == true)
+        #expect(completion.entries[1].isGitRepo == false)
+        #expect(completion.entries[2].isFolder == false)
+        #expect(completion.entries[2].executable == true)
+        #expect(completion.exact?.isFolder == true)
+
+        let requests = await transport.requests
+        #expect(requests.count == 1)
+        #expect(requests[0]["method"] == .string("paths.complete"))
+        #expect(requests[0]["params"] == .object(["path": .string("~/")]))
+        await session.close()
+    }
 }
