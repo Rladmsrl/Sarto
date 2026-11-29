@@ -36,7 +36,6 @@ const ALLOWED = {
   'apps/apple/macOS/MacSidebarView.swift': 5,
   'apps/apple/macOS/MacWorkbenchView.swift': 10,
   'apps/apple/macOS/NewSessionStageView.swift': 8,
-  'apps/apple/macOS/RunningSessionsRail.swift': 4,
   'apps/apple/macOS/Settings/SettingsClientSectionsView.swift': 10,
 }
 

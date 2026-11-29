@@ -19,6 +19,15 @@ final class PrismMacAppDelegate: NSObject, NSApplicationDelegate {
 
     var onReopenMainWindow: (() -> Void)?
     var onWillTerminate: (() -> Void)?
+    private var pendingOpenURLs: [URL] = []
+    var onOpenURL: ((URL) -> Void)? {
+        didSet {
+            guard let handler = onOpenURL, !pendingOpenURLs.isEmpty else { return }
+            let queued = pendingOpenURLs
+            pendingOpenURLs.removeAll()
+            for url in queued { handler(url) }
+        }
+    }
     /// Runs last as the app quits for an update, which has been installed: schedules the relaunch.
     private var afterTermination: (() -> Void)?
     /// Set once a launch that an automatic update asked to stay in the menu bar has hidden its window.
@@ -217,6 +226,16 @@ final class PrismMacAppDelegate: NSObject, NSApplicationDelegate {
             onReopenMainWindow?()
         }
         return true
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls {
+            if let handler = onOpenURL {
+                handler(url)
+            } else {
+                pendingOpenURLs.append(url)
+            }
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -418,7 +437,7 @@ struct SartoMacApp: App {
         }
         .windowStyle(.titleBar)
         .windowToolbarStyle(.unifiedCompact)
-        .defaultSize(width: 820, height: 700)
+        .defaultSize(width: 860, height: 540)
     }
 
     private func wireAppLifecycle() {
@@ -586,16 +605,34 @@ struct SartoMacApp: App {
         islandCoordinator.gameStore.onWatchChanged = { [daemonManager] watching in
             daemonManager.setGameWatching(watching)
         }
-        islandCoordinator.gameStore.onSendCommand = { [daemonManager] type, args in
-            await daemonManager.sendGameCommand(type: type, args: args)
+        islandCoordinator.gameStore.onSendCommand = { [daemonManager] type, args, expectedRevision in
+            await daemonManager.sendGameCommand(type: type, args: args, expectedRevision: expectedRevision)
         }
         islandCoordinator.gameStore.onSetEnabled = { [daemonManager] enabled in
             await daemonManager.setGameEnabled(enabled)
+        }
+        islandCoordinator.gameStore.onRequestRegistrationURL = { [daemonManager] theme, lang in
+            await daemonManager.fetchGameRegistrationURL(theme: theme, lang: lang)
         }
         islandCoordinator.gameStore.onOpenExpedition = { [appDelegate, openWindow] in
             appDelegate.restoreRegularDockPresence()
             openWindow(id: "expedition")
             NSApp.activate(ignoringOtherApps: true)
+        }
+        appDelegate.onOpenURL = { [appDelegate, islandCoordinator, settingsRouter, openWindow] url in
+            guard url.scheme?.lowercased() == "sarto" else { return }
+            let host = url.host?.lowercased() ?? ""
+            var path = url.path.lowercased()
+            while path.count > 1 && path.hasSuffix("/") { path.removeLast() }
+            if host == "game" && (path == "/registered" || path == "/open") {
+                appDelegate.restoreRegularDockPresence()
+                if path == "/registered" || islandCoordinator.gameStore.isRegistered {
+                    openWindow(id: "expedition")
+                } else {
+                    settingsRouter.open(section: .expedition)
+                }
+                NSApp.activate(ignoringOtherApps: true)
+            }
         }
 
         daemonManager.onAccountStatusUpdated = { [appState, daemonManager, settingsRouter] status in

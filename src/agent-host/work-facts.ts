@@ -152,10 +152,26 @@ export class WorkFactTracker {
 
     // Steps that turned completed on the session's first plan, or within the same plan entry.
     if (planRef !== null && (prev.planRef === null || planRef === prev.planRef)) {
+      const newlyCompleted: number[] = []
       steps.forEach((status, stepIndex) => {
         if (status === 'completed' && prev.steps[stepIndex] !== 'completed') {
-          bodies.push({ kind: 'todo.step', planRef, stepIndex })
+          newlyCompleted.push(stepIndex)
         }
+      })
+      const wasAllDone =
+        prev.planRef === planRef &&
+        prev.steps.length >= 2 &&
+        prev.steps.every((s) => s === 'completed')
+      const nowAllDone = steps.length >= 2 && steps.every((s) => s === 'completed')
+      const markPlanCompleted = nowAllDone && !wasAllDone
+      newlyCompleted.forEach((stepIndex, idx) => {
+        const isLast = idx === newlyCompleted.length - 1
+        bodies.push({
+          kind: 'todo.step',
+          planRef,
+          stepIndex,
+          ...(markPlanCompleted && isLast ? { planCompleted: true } : {}),
+        })
       })
     }
 

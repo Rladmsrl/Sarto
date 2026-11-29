@@ -2974,30 +2974,53 @@ public actor SartoHostSession {
     /// The idle game's link and latest state; `gameStatus` and `gameFrame` events follow while the
     /// connection stays open.
     public func daemonGameSubscribe() async throws -> (GameLinkStatusInfo, GameStateInfo?) {
-        HostEvent.gameSubscription(try await request("game.subscribe", params: .null, as: JSONValue.self))
+        HostEvent.gameSubscription(try await request("game.subscribe", params: .null))
     }
 
     /// Tells the daemon whether a game surface is visible on screen, opening or closing the live stream.
     public func daemonGameWatch(_ watching: Bool) async throws {
-        _ = try await request("game.watch", params: .object(["watching": .bool(watching)]), as: JSONValue.self)
+        _ = try await request("game.watch", params: .object(["watching": .bool(watching)]))
     }
 
     /// Turns the idle game on or off for this Mac; the daemon answers with the link's new status.
     public func daemonGameSetEnabled(_ enabled: Bool) async throws -> GameLinkStatusInfo {
         let raw = try await request(
             "game.setEnabled",
-            params: .object(["enabled": .bool(enabled)]),
-            as: JSONValue.self
+            params: .object(["enabled": .bool(enabled)])
         )
-        return GameLinkStatusInfo(raw.objectValue ?? [:])
+        guard let obj = raw.objectValue else {
+            throw PortRPCError(code: "decode_error", message: "invalid game status payload")
+        }
+        return GameLinkStatusInfo(obj)
+    }
+
+    /// Requests a short-lived browser registration URL to create or edit the account's pixel hero.
+    public func daemonGameRegistrationURL(theme: String? = nil, lang: String? = nil) async throws -> String {
+        var obj: [String: JSONValue] = [:]
+        if let theme, !theme.isEmpty { obj["theme"] = .string(theme) }
+        if let lang, !lang.isEmpty { obj["lang"] = .string(lang) }
+        let raw = try await request("game.registrationUrl", params: .object(obj))
+        let res = raw.objectValue ?? [:]
+        if res["ok"]?.boolValue == true, let url = res["url"]?.stringValue, !url.isEmpty {
+            return url
+        }
+        let message = res["error"]?.stringValue ?? "registration unavailable"
+        throw PortRPCError(code: "game_registration_failed", message: message)
     }
 
     /// Sends a player command to the idle game service through the daemon.
-    public func daemonGameCommand(type: String, args: [String: JSONValue] = [:]) async throws -> GameCommandOutcome {
+    public func daemonGameCommand(
+        type: String,
+        args: [String: JSONValue] = [:],
+        expectedRevision: Int? = nil
+    ) async throws -> GameCommandOutcome {
+        var payload: [String: JSONValue] = ["type": .string(type), "args": .object(args)]
+        if let expectedRevision {
+            payload["expectedRevision"] = .number(Double(expectedRevision))
+        }
         let raw = try await request(
             "game.command",
-            params: .object(["type": .string(type), "args": .object(args)]),
-            as: JSONValue.self
+            params: .object(payload)
         )
         return GameCommandOutcome(raw)
     }

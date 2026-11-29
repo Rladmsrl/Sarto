@@ -61,6 +61,12 @@ function accepted(batch: Required<FactsFrame>['batch']): object {
   }
 }
 
+function bearerToken(req: http.IncomingMessage): string {
+  const header = req.headers.authorization
+  if (typeof header === 'string' && header.startsWith('Bearer ')) return header.slice(7).trim()
+  return new URL(req.url ?? '/', 'http://127.0.0.1').searchParams.get('token') ?? ''
+}
+
 describe('GameLink', () => {
   let dir: string
   let server: http.Server
@@ -166,7 +172,7 @@ describe('GameLink', () => {
   it('connects once opted in, and remembers the choice', async () => {
     const tokens: string[] = []
     wss.on('connection', (_ws, req) => {
-      tokens.push(new URL(req.url ?? '/', 'http://127.0.0.1').searchParams.get('token') ?? '')
+      tokens.push(bearerToken(req))
     })
     const first = makeLink()
     await first.link.start()
@@ -230,8 +236,7 @@ describe('GameLink', () => {
   it('reconnects the viewer socket when it drops while the daemon socket stays open', async () => {
     const viewerSockets: WebSocket[] = []
     wss.on('connection', (ws, req) => {
-      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
-      const token = url.searchParams.get('token') ?? ''
+      const token = bearerToken(req)
       if (token.endsWith('.app')) viewerSockets.push(ws)
     })
 
@@ -352,7 +357,7 @@ describe('GameLink', () => {
     const receivedByToken = new Map<string, number>()
     let answerBatches = false
     wss.on('connection', (ws, req) => {
-      const token = new URL(req.url ?? '/', 'http://127.0.0.1').searchParams.get('token') ?? ''
+      const token = bearerToken(req)
       ws.on('message', (raw) => {
         const msg = JSON.parse(String(raw)) as {
           type: string
@@ -407,6 +412,122 @@ describe('GameLink', () => {
     emitHost({ type: 'work.facts', facts: [sampleTurn('turn-b')] })
     await viWait(() => (receivedByToken.get('dev.acc-b.daemon') ?? 0) === 1)
     expect(receivedByToken.get('dev.acc-b.daemon')).toBe(1)
+    await link.stop()
+  })
+
+  it('refuses protocol-relative registration routes to prevent open redirect ticket leaks', async () => {
+    server.on('request', (req, res) => {
+      if (req.method === 'POST' && req.url === '/v1/registration/ticket') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ticket: 'tok_secret_123', path: '//evil.example/steal' }))
+        return
+      }
+      res.writeHead(404).end()
+    })
+    const { link } = makeLink()
+    await link.start()
+    // Refused before opting in.
+    expect(await link.registrationUrl()).toEqual({ ok: false, error: 'not enabled' })
+    await link.setEnabled(true)
+    const out = await link.registrationUrl()
+    expect(out.ok).toBe(true)
+    if (out.ok) {
+      const parsed = new URL(out.url)
+      expect(parsed.origin).toBe(`http://127.0.0.1:${port}`)
+      expect(parsed.pathname).toBe('/register')
+    }
+    await link.stop()
+  })
+
+  it('retains facts rejected with registration required until state reports registered, and stops reconnecting on 4001', async () => {
+    let clientSocket: WebSocket | null = null
+    let attempts = 0
+    wss.on('connection', (ws) => {
+      clientSocket = ws
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(String(raw)) as FactsFrame
+        if (msg.type === 'facts' && msg.batch) {
+          attempts += 1
+          if (attempts === 1) {
+            ws.send(
+              JSON.stringify({
+                type: 'factsResult',
+                batch: msg.batch.batch,
+                result: {
+                  accepted: 0,
+                  duplicates: 0,
+                  rejected: msg.batch.facts.map((f) => ({
+                    id: f.id,
+                    reason: 'registration required',
+                  })),
+                },
+              }),
+            )
+          } else {
+            ws.send(JSON.stringify(accepted(msg.batch)))
+          }
+        }
+      })
+    })
+
+    const { link, emit } = makeLink()
+    await link.start()
+    await link.setEnabled(true)
+    await viWait(() => link.status().connected)
+
+    emit([sampleTurn('turn-pre-reg')])
+    await viWait(() => attempts === 1)
+    // Fact must NOT be dropped while awaiting registration!
+    expect(link.status().queued).toBe(1)
+
+    // Once state confirms hero is registered, the queued fact flushes cleanly.
+    clientSocket!.send(
+      JSON.stringify({
+        type: 'state',
+        state: { hero: { name: 'Hero', registered: true } },
+      }),
+    )
+    await viWait(() => link.status().queued === 0)
+    expect(attempts).toBe(2)
+
+    // In-flight command immediately resolves with error when socket closes with 4001, and no reconnect happens.
+    let connectionsAfterDelete = 0
+    wss.on('connection', () => {
+      connectionsAfterDelete += 1
+    })
+    const pending = link.command({ type: 'claim', args: {} })
+    clientSocket!.close(4001, 'deleted')
+    const cmdRes = await pending
+    expect(cmdRes.ok).toBe(false)
+    // Neither watch(1) nor same-account accountChanged() may resurrect a 4001-deleted account.
+    link.watch(1)
+    link.accountChanged()
+    expect(await link.registrationUrl()).toEqual({ ok: false, error: 'account deleted' })
+    await new Promise((r) => setTimeout(r, 80))
+    expect(connectionsAfterDelete).toBe(0)
+    await link.stop()
+  })
+
+  it('survives malformed inbound WebSocket frames without throwing', async () => {
+    let clientSocket: WebSocket | null = null
+    wss.on('connection', (ws) => {
+      clientSocket = ws
+    })
+    const { link } = makeLink()
+    await link.start()
+    await link.setEnabled(true)
+    await viWait(() => link.status().connected && clientSocket !== null)
+
+    clientSocket!.send('null')
+    clientSocket!.send('[]')
+    clientSocket!.send(JSON.stringify({ type: 'state', state: null }))
+    clientSocket!.send(JSON.stringify({ type: 'state', state: { hero: null } }))
+    clientSocket!.send(
+      JSON.stringify({ type: 'factsResult', batch: 'x', result: { rejected: 'bad' } }),
+    )
+    clientSocket!.send(JSON.stringify({ type: 'commandResult', actionId: 'a', result: null }))
+    await new Promise((r) => setTimeout(r, 40))
+    expect(link.status().connected).toBe(true)
     await link.stop()
   })
 })

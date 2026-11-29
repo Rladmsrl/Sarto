@@ -126,6 +126,16 @@ struct PrismIslandRootView: View {
                     case .collapsed:
                         if model.collapsedQuiet {
                             Color.clear
+                        } else if model.showsCollapsedArcade, let gState = gameStore.state {
+                            IslandCollapsedArcadeStrip(
+                                model: model,
+                                store: gameStore,
+                                state: gState,
+                                runningFact: model.isRunningStrikeActive ? model.collapsed?.fact : nil,
+                                geometry: g,
+                                screenID: screenID
+                            )
+                            .transition(islandSwapTransition(model.reduceMotion || model.motionTier == .off))
                         } else if model.isIdleForUsage {
                             IslandCompactUsageStrip(
                                 model: model,
@@ -160,9 +170,10 @@ struct PrismIslandRootView: View {
             .frame(width: size.width, height: size.height)
             .opacity(mode == .hidden || (mode == .collapsed && model.collapsedQuiet && !g.hasNotch) ? 0 : 1)
             .contextMenu {
-                IslandContextMenuItems(model: model)
+                IslandContextMenuItems(model: model, gameStore: gameStore)
             }
             .animation(model.animation(to: .collapsed), value: model.isIdleForUsage)
+            .animation(model.animation(to: .collapsed), value: model.showsCollapsedArcade)
             .animation(model.animation(to: .collapsed), value: model.collapsedQuiet)
             .animation(model.animation(to: .open), value: model.panelHeight(for: screenID))
             .animation(model.animation(to: mode), value: mode)
@@ -179,6 +190,7 @@ struct PrismIslandRootView: View {
                     usageStore: usageStore,
                     settingsStore: settingsStore,
                     gameStore: gameStore,
+                    screenID: screenID,
                     isMeasuring: true
                 )
                 .padding(.horizontal, 10)
@@ -208,6 +220,7 @@ struct PrismIslandRootView: View {
 /// it; the display list comes prebuilt from the coordinator.
 private struct IslandContextMenuItems: View {
     var model: PrismIslandModel
+    var gameStore: GameStore
 
     var body: some View {
         Button(model.strings.text("openSarto")) {
@@ -216,8 +229,25 @@ private struct IslandContextMenuItems: View {
         Button(model.strings.text("menu.openUsagePanel")) {
             model.openMenuBarPanel(page: .main)
         }
+        if gameStore.visible {
+            Button(model.strings.l10n.tr("game.menu.open")) {
+                gameStore.openExpedition()
+            }
+        }
         Button(model.strings.text("newSession")) {
             model.newSession()
+        }
+        if gameStore.visible && gameStore.showInIsland {
+            Divider()
+            Button {
+                gameStore.showArcadeWhenIdle.toggle()
+            } label: {
+                if gameStore.showArcadeWhenIdle {
+                    Label(model.strings.text("menu.idleShowArcade"), systemImage: "checkmark")
+                } else {
+                    Text(model.strings.text("menu.idleShowArcade"))
+                }
+            }
         }
         Divider()
         Menu(model.strings.text("menu.displays")) {
@@ -415,60 +445,13 @@ private struct IslandCollapsedContent: View {
         let g = geometry
         let c = model.collapsed
 
-        Group {
-            if model.isRunningStrikeActive {
-                runningStrikeBar(geometry: g, collapsed: c)
-            } else {
-                standardCollapsedBar(geometry: g, collapsed: c)
-            }
-        }
-        .frame(height: g.notchHeight)
-        .contentShape(Rectangle())
-        .onTapGesture { model.expand(by: .click, onScreen: screenID) }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(model.islandAccessibilityLabel)
-        .accessibilityAddTraits(.isButton)
-    }
-
-    private func runningStrikeBar(
-        geometry g: IslandGeometry,
-        collapsed c: IslandCollapsedState?
-    ) -> some View {
-        let wing = model.collapsedWingWidth(for: g)
-        let paused = model.suspended || model.effectiveMode(for: screenID) != .collapsed
-
-        return HStack(spacing: 0) {
-            IslandLiveStrikeStage(
-                model: model,
-                agents: c?.agents ?? [],
-                sessionId: nil,
-                runningCount: max(1, model.summary.running),
-                notchGapWidth: g.hasNotch ? g.notchWidth : 0,
-                leftWingWidth: wing,
-                paused: paused
-            )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            if let fact = c?.fact {
-                Group {
-                    if g.hasNotch {
-                        ClampedWidthLayout(maxWidth: max(44, wing - 44)) {
-                            IslandFactView(fact: fact, strings: model.strings, animates: model.animatesStrikes, paused: paused)
-                                .monospacedDigit()
-                                .lineLimit(1)
-                        }
-                    } else {
-                        IslandFactView(fact: fact, strings: model.strings, animates: model.animatesStrikes, paused: paused)
-                            .monospacedDigit()
-                            .lineLimit(1)
-                            .fixedSize()
-                    }
-                }
-                .layoutPriority(1)
-                .padding(.leading, 2)
-                .padding(.trailing, 12)
-            }
-        }
+        standardCollapsedBar(geometry: g, collapsed: c)
+            .frame(height: g.notchHeight)
+            .contentShape(Rectangle())
+            .onTapGesture { model.expand(by: .click, onScreen: screenID) }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(model.islandAccessibilityLabel)
+            .accessibilityAddTraits(.isButton)
     }
 
     @ViewBuilder
@@ -627,7 +610,10 @@ private struct IslandGrownContent: View {
 
                 HStack(spacing: 0) {
                     Group {
-                        if let row {
+                        if pop.kind == "crate" {
+                            Text("🎁")
+                                .font(.system(size: g.hasNotch ? 15 : 14))
+                        } else if let row {
                             IslandMarkView(agent: row.agent, size: g.hasNotch ? 20 : 17)
                         } else if let agent = pop.agent {
                             IslandMarkView(agent: agent, size: g.hasNotch ? 20 : 17)
@@ -742,6 +728,21 @@ private struct IslandPanelContent: View {
                                     model.selectTab(.usage)
                                 }
                             }
+                            if model.arcadeAvailable {
+                                let arcadeAlert = (gameStore.state?.todoCrate.pending ?? 0) > 0
+                                    || gameStore.state?.bossReady == true
+                                    || (gameStore.state?.pendingOffers ?? 0) > 0
+                                IslandHeaderTabPill(
+                                    title: model.strings.text("tab.arcade"),
+                                    active: activeTab == .arcade,
+                                    accent: IslandTheme.prismAmber,
+                                    dotColor: arcadeAlert ? IslandTheme.prismAmber : nil
+                                ) {
+                                    withAnimation(model.animation(to: .open)) {
+                                        model.selectTab(.arcade)
+                                    }
+                                }
+                            }
                         }
                         .padding(2)
                         .background(Capsule().fill(model.prismTokens.island.washRaised))
@@ -801,7 +802,8 @@ private struct IslandPanelContent: View {
                     model: model,
                     usageStore: usageStore,
                     settingsStore: settingsStore,
-                    gameStore: gameStore
+                    gameStore: gameStore,
+                    screenID: screenID
                 )
                 .padding(.horizontal, 10)
                 .padding(.top, 2)
@@ -922,6 +924,7 @@ private struct IslandPanelBody: View {
     @ObservedObject var usageStore: PrismUsageStore
     @ObservedObject var settingsStore: UsageSettingsStore
     var gameStore: GameStore
+    let screenID: UInt32
     var isMeasuring: Bool = false
 
     var body: some View {
@@ -937,11 +940,15 @@ private struct IslandPanelBody: View {
                     settingsStore: settingsStore,
                     isMeasuring: isMeasuring
                 )
+            } else if model.effectiveExpandedTab == .arcade, gameStore.visible, let gState = gameStore.state {
+                IslandExpandedArcadeTab(
+                    model: model,
+                    store: gameStore,
+                    state: gState,
+                    screenID: screenID,
+                    isMeasuring: isMeasuring
+                )
             } else {
-                if gameStore.visible, let gState = gameStore.state {
-                    IslandExpeditionRow(model: model, store: gameStore, state: gState)
-                        .padding(.vertical, 4)
-                }
                 if model.rows.isEmpty {
                     IslandEmptyPanel(model: model)
                 } else {
@@ -981,53 +988,863 @@ private struct IslandPanelBody: View {
     }
 }
 
-// MARK: - Prism Telemetry Micro-Strip inside Expanded Panel
+// MARK: - Collapsed Mini Pixel Arcade Strip (60 FPS Battle Performance for Running & Idle States)
 
-private struct IslandExpeditionRow: View {
+private struct IslandCollapsedArcadeStrip: View {
     var model: PrismIslandModel
     var store: GameStore
     let state: GameStateInfo
-    @State private var hover = false
+    let runningFact: IslandCollapsedFact?
+    let geometry: IslandGeometry
+    let screenID: UInt32
+
+    @State private var onScreen = false
+
+    private var darkArenaTokens: PrismTokens {
+        PrismTokens.resolved(
+            palette: model.prismTokens.palette.darkCounterpart,
+            accent: model.prismTokens.accentMode
+        )
+    }
 
     var body: some View {
-        Button {
-            model.collapse()
-            store.openExpedition()
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "gamecontroller.fill")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(IslandTheme.prismIris)
-                Text(state.version)
-                    .font(IslandFonts.mono(10.5, .bold))
+        let g = geometry
+        let wing = model.collapsedWingWidth(for: g)
+        let isStill = model.effectiveMotion == .still || model.motionTier == .off
+        let requestedFPS = model.effectiveMotion == .lively ? 60 : 30
+        let paused = model.suspended || model.effectiveMode(for: screenID) != .collapsed || !onScreen
+        let arenaTokens = darkArenaTokens
+        let cratePending = state.todoCrate.pending
+        let isRunning = runningFact != nil
+
+        Group {
+            if g.hasNotch {
+                ZStack {
+                    GameLiveArenaContainer(
+                        store: store,
+                        surface: .widget,
+                        requestedFPS: requestedFPS,
+                        paused: paused,
+                        forceStill: isStill
+                    ) { display, _, still in
+                        IslandCollapsedArcadeCanvas(
+                            display: display,
+                            state: state,
+                            hasNotch: true,
+                            leftWingWidth: wing,
+                            notchWidth: g.notchWidth,
+                            isSessionRunning: isRunning,
+                            tokens: arenaTokens,
+                            still: still
+                        )
+                    }
+                    .allowsHitTesting(false)
+
+                    HStack(spacing: 0) {
+                        HStack(spacing: 0) {
+                            Spacer().frame(width: 30)
+                            Text(state.bossReady ? model.strings.l10n.tr("game.stage.boss") : "\(state.chapter)-\(state.stage)")
+                                .font(IslandFonts.mono(9.5, .bold))
+                                .foregroundStyle(state.bossReady ? IslandTheme.prismAmber : IslandTheme.secondary)
+                                .lineLimit(1)
+                            Spacer(minLength: 0)
+                        }
+                        .frame(width: wing, alignment: .leading)
+
+                        Color.clear.frame(width: g.notchWidth)
+
+                        HStack(spacing: 0) {
+                            Spacer(minLength: 0)
+                            trailingArea(cratePending: cratePending, compact: true, wing: wing, paused: paused)
+                                .padding(.trailing, 9)
+                        }
+                        .frame(width: wing, alignment: .trailing)
+                    }
+                }
+            } else {
+                HStack(spacing: 0) {
+                    GameLiveArenaContainer(
+                        store: store,
+                        surface: .widget,
+                        requestedFPS: requestedFPS,
+                        paused: paused,
+                        forceStill: isStill
+                    ) { display, _, still in
+                        IslandCollapsedArcadeCanvas(
+                            display: display,
+                            state: state,
+                            hasNotch: false,
+                            leftWingWidth: 0,
+                            notchWidth: 0,
+                            isSessionRunning: isRunning,
+                            tokens: arenaTokens,
+                            still: still
+                        )
+                    }
+                    .allowsHitTesting(false)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    trailingArea(cratePending: cratePending, compact: false, wing: 0, paused: paused)
+                        .layoutPriority(1)
+                        .padding(.leading, 2)
+                        .padding(.trailing, 10)
+                }
+            }
+        }
+        .frame(height: g.notchHeight)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            model.expand(by: .click, onScreen: screenID)
+        }
+        .background {
+            if !model.suspended && model.effectiveMode(for: screenID) == .collapsed {
+                GameSurfaceProbe(store: store, requiresActiveApp: false, onScreen: $onScreen)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(isRunning
+            ? model.islandAccessibilityLabel
+            : model.strings.l10n.tr(
+                "game.strip.accessibility",
+                "LV.\(state.level)",
+                "\(state.power)",
+                "\(state.chapter)-\(state.stage)"
+            ))
+        .accessibilityAddTraits(.isButton)
+    }
+
+    @ViewBuilder
+    private func trailingArea(cratePending: Int, compact: Bool, wing: CGFloat, paused: Bool) -> some View {
+        if let fact = runningFact {
+            HStack(spacing: 4) {
+                if cratePending > 0 && !compact {
+                    Button {
+                        store.openExpedition()
+                    } label: {
+                        Text("🎁")
+                            .font(.system(size: 10))
+                            .frame(width: 20, height: 20)
+                            .background(Circle().fill(IslandTheme.prismAmber.opacity(0.22)))
+                            .overlay(Circle().strokeBorder(IslandTheme.prismAmber.opacity(0.65), lineWidth: 0.75))
+                    }
+                    .buttonStyle(.plain)
+                    .help(model.strings.l10n.tr("game.crate.openBtn", "\(cratePending)"))
+                }
+                if compact {
+                    ClampedWidthLayout(maxWidth: max(44, wing - 46)) {
+                        IslandFactView(fact: fact, strings: model.strings, animates: model.animatesStrikes, paused: paused)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                    }
+                } else {
+                    IslandFactView(fact: fact, strings: model.strings, animates: model.animatesStrikes, paused: paused)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+            }
+        } else {
+            trailingStatusPill(cratePending: cratePending, compact: compact)
+        }
+    }
+
+    @ViewBuilder
+    private func trailingStatusPill(cratePending: Int, compact: Bool) -> some View {
+        if cratePending > 0 {
+            Button {
+                store.openExpedition()
+            } label: {
+                HStack(spacing: 3) {
+                    Text("🎁")
+                        .font(.system(size: compact ? 9.5 : 10))
+                    Text(compact ? "×\(cratePending)" : model.strings.l10n.tr("game.crate.compactBtn", "\(cratePending)"))
+                        .font(IslandFonts.mono(compact ? 9.5 : 10, .bold))
+                        .foregroundStyle(IslandTheme.prismAmber)
+                        .monospacedDigit()
+                }
+                .padding(.horizontal, compact ? 6 : 8)
+                .frame(height: 19)
+                .background(Capsule().fill(IslandTheme.prismAmber.opacity(0.20)))
+                .overlay(Capsule().strokeBorder(IslandTheme.prismAmber.opacity(0.65), lineWidth: 0.75))
+            }
+            .buttonStyle(.plain)
+            .help(model.strings.l10n.tr("game.crate.openBtn", "\(cratePending)"))
+        } else if state.bossReady {
+            HStack(spacing: 3) {
+                Text("👑")
+                    .font(.system(size: 9))
+                Text(model.strings.l10n.tr("game.stage.boss"))
+                    .font(IslandFonts.mono(9.5, .bold))
                     .foregroundStyle(IslandTheme.prismAmber)
-                Text(state.bossReady ? model.strings.l10n.tr("game.stage.boss") : "\(state.chapter)-\(state.stage) · \(state.kills)/\(state.killsNeeded)")
-                    .font(IslandFonts.mono(10.5, .medium))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 6)
+            .frame(height: 19)
+            .background(Capsule().fill(IslandTheme.prismAmber.opacity(0.18)))
+            .overlay(Capsule().strokeBorder(IslandTheme.prismAmber.opacity(0.55), lineWidth: 0.75))
+        } else {
+            let pwr = GameFormatting.formatCompact(state.power)
+            let label = compact ? "⚡\(pwr)" : "\(state.chapter)-\(state.stage) · ⚡\(pwr)"
+            Text(label)
+                .font(IslandFonts.mono(compact ? 9.5 : 10, .semibold))
+                .foregroundStyle(state.stuck ? IslandTheme.prismAmber : IslandTheme.quote)
+                .monospacedDigit()
+                .lineLimit(1)
+                .padding(.horizontal, compact ? 6 : 8)
+                .frame(height: 19)
+                .background(Capsule().fill(state.stuck ? IslandTheme.prismAmber.opacity(0.14) : IslandTheme.line))
+        }
+    }
+}
+
+private struct IslandCollapsedArcadeCanvas: View {
+    let display: GameStore.Display
+    let state: GameStateInfo
+    let hasNotch: Bool
+    let leftWingWidth: CGFloat
+    let notchWidth: CGFloat
+    let isSessionRunning: Bool
+    let tokens: PrismTokens
+    let still: Bool
+
+    var body: some View {
+        let _ = GameSpriteAtlas.Readiness.shared.isLoaded
+        Canvas(rendersAsynchronously: false) { context, size in
+            guard size.width > 40, size.height > 12 else { return }
+            guard let atlas = GameSpriteAtlas.loadedIfReady else { return }
+            let scene = display.scene
+            let midY = size.height * 0.5
+            let activeWeaponId = GameSpriteAtlas.canonicalHarness(state.mainWeapon) ?? scene.weaponId
+
+            // Subtle Ship It! full-bar color wash during ultimate bursts & Plan Clear prism sweep
+            if !still && scene.todoPlanFlash > 0 {
+                let p = max(0, min(1, 1.0 - scene.todoPlanFlash / 1.65))
+                let alpha = max(0, (1.0 - p) * 0.16)
+                context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(tokens.prismIris.opacity(alpha)))
+                let sweepX = CGFloat(p) * (size.width + 40) - 20
+                context.fill(Path(CGRect(x: sweepX, y: 0, width: 14, height: size.height)), with: .color(tokens.prismAmber.opacity(alpha * 1.5)))
+            } else if !still, let ult = scene.ult, ult.age < 1.35 {
+                let washAlpha = 0.08 + 0.04 * sin(ult.age * 28)
+                context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(tokens.prismAmber.opacity(washAlpha)))
+            }
+
+            let shakeX: CGFloat = (!still && scene.shake > 0)
+                ? CGFloat(sin(scene.t * 85)) * (scene.shake > 0.2 ? 1.4 : 0.8)
+                : 0
+
+            let target = (still || scene.dead <= 0) ? (scene.target ?? state.boss ?? state.monster) : nil
+            let isEliteOrBoss = target?.elite == true || state.boss != nil
+            let heroX: CGFloat = (hasNotch ? 11 : 12) + shakeX
+            let heroH: CGFloat = min(20, max(16, size.height - 10))
+            let heroW: CGFloat = (heroH * 16.0 / 22.0).rounded()
+            let heroBob: CGFloat = still ? 0 : CGFloat(sin(scene.t * 4.8)) * 0.85
+            let heroLunge: CGFloat = (!still && scene.lunge > 0) ? CGFloat(min(1.0, scene.lunge / 0.14)) * 2.2 : 0
+
+            let enemySize: CGFloat = isEliteOrBoss
+                ? min(17, max(13, size.height - 14))
+                : min(15, max(12, size.height - 16))
+            let notchStart = leftWingWidth
+            let notchEnd = leftWingWidth + notchWidth
+            let enemyX: CGFloat = (hasNotch
+                ? (notchEnd + 22)
+                : max(72, size.width - enemySize - 8)) + shakeX
+            let shotStartX: CGFloat = hasNotch ? 58 : (heroX + heroW + 20)
+            let enemyHitX = enemyX - 2
+            let runway = max(1, enemyHitX - shotStartX)
+            let stageSpan = max(1, GameArenaScene.dummyX - GameArenaScene.heroX)
+
+            func hiddenByNotch(_ x: CGFloat) -> Bool {
+                hasNotch && x > notchStart - 2 && x < notchEnd + 2
+            }
+
+            func mapStageX(_ stageX: CGFloat) -> CGFloat {
+                let p = (stageX - GameArenaScene.heroX) / stageSpan
+                return shotStartX + p * runway
+            }
+
+            func mapStageY(_ stageY: CGFloat) -> CGFloat {
+                let norm = (stageY - 12) / max(1, GameArenaScene.groundY - 12)
+                return 4 + max(0, min(1, norm)) * (size.height - 9)
+            }
+
+            // Side-scrolling pixel runway baseline + scrolling ground dashes on non-notch pills
+            if !hasNotch {
+                let groundY = (size.height - 4.0).rounded()
+                let trackEnd = min(size.width - 4, enemyX + enemySize + 2)
+                context.fill(
+                    Path(CGRect(x: 10, y: groundY, width: max(10, trackEnd - 10), height: 1)),
+                    with: .color(tokens.borderEtched)
+                )
+                let dashSpeed: Double = isSessionRunning ? 22.0 : 12.0
+                let offset = still ? 0 : CGFloat((scene.t * dashSpeed).truncatingRemainder(dividingBy: 8.0))
+                let dashPath = CGMutablePath()
+                var dx = 12.0 - offset
+                while dx < trackEnd - 4 {
+                    if dx >= 10 {
+                        dashPath.addRect(CGRect(x: dx, y: groundY + 1.5, width: 3.0, height: 1.0))
+                    }
+                    dx += 8.0
+                }
+                context.fill(Path(dashPath), with: .color(tokens.borderEtched.opacity(0.65)))
+            }
+
+            // Hero golden power-up aura + Todo bottom-up conduit pulse
+            if !still && scene.todoConduit > 0 {
+                let intensity = min(1.0, scene.todoConduit / 0.85)
+                context.fill(
+                    Path(CGRect(x: heroX - 1, y: 0, width: heroW + 4, height: size.height)),
+                    with: .color(tokens.prismCobalt.opacity(0.24 * intensity))
+                )
+                context.fill(
+                    Path(CGRect(x: 0, y: size.height - 1.5, width: size.width, height: 1.5)),
+                    with: .color(tokens.prismAmber.opacity(0.65 * intensity))
+                )
+            }
+            if !still && scene.powerAura > 0 {
+                let intensity = min(1.0, scene.powerAura / 0.85)
+                context.fill(
+                    Path(roundedRect: CGRect(x: heroX - 2, y: midY - heroH * 0.5 - 2, width: heroW + 4, height: heroH + 4), cornerRadius: 3),
+                    with: .color(tokens.prismAmber.opacity(0.28 * intensity))
+                )
+            }
+
+            // 1. Pixel Hero on the left
+            if let hero = atlas.heroSprite(for: state.heroAvatar) {
+                let rect = CGRect(
+                    x: heroX + heroLunge,
+                    y: midY - heroH * 0.5 + heroBob,
+                    width: heroW,
+                    height: heroH
+                )
+                context.draw(hero.swiftUIImage, in: rect)
+            }
+
+            // 2. Active Agent Wingman Companion beside Hero (non-notch)
+            if !hasNotch,
+               let wid = activeWeaponId,
+               let spec = GameSpriteAtlas.weaponSpecs[wid],
+               (still || scene.hidden <= 0)
+            {
+                var key = spec.id
+                if !still {
+                    if spec.kind == .clawd && Int(floor(scene.t * 4)) % 2 == 1 {
+                        key = "claude-code:step"
+                    } else if spec.kind == .laser && scene.lit > 0 {
+                        key = "cline:lit"
+                    } else if spec.kind == .spinner {
+                        let frames = ["qwen", "qwen:30", "qwen:60", "qwen:90"]
+                        key = frames[Int(floor(scene.t * 3.5)) % 4]
+                    }
+                }
+                if let wingman = atlas.sprite(key) ?? atlas.sprite(spec.id) {
+                    let wSize: CGFloat = 12
+                    let wBob: CGFloat = still ? 0 : CGFloat(sin(scene.t * 5.2 + 1.0)) * 0.85
+                    let wHop: CGFloat = (!still && scene.hop > 0)
+                        ? CGFloat(sin((1.0 - scene.hop / 0.28) * .pi)) * 3.5
+                        : 0
+                    let wx = heroX + heroW + 4 + heroLunge * 0.7
+                    let wy = midY - wSize * 0.5 + 1.0 + wBob - wHop
+                    context.draw(wingman.swiftUIImage, in: CGRect(x: wx, y: wy, width: wSize, height: wSize))
+                }
+            }
+
+            // 3. Parachuting 3-Todo Airdrop Supply Crates
+            if !still && !scene.fallingCrates.isEmpty {
+                for crate in scene.fallingCrates {
+                    let cx = heroX + heroW * 0.5 + 4
+                    let fallFrac = max(0, min(1, (crate.y + 8) / max(1, crate.targetY + 8)))
+                    let cy = 2 + fallFrac * (size.height - 10)
+                    context.fill(Path(CGRect(x: cx - 3, y: cy - 3, width: 6, height: 1.5)), with: .color(tokens.foreground.opacity(0.9)))
+                    context.fill(Path(CGRect(x: cx - 2, y: cy, width: 4, height: 3.5)), with: .color(crate.droppedCrate ? tokens.prismCoral : tokens.prismAmber))
+                }
+            }
+
+            // 4. Orbital Todo Laser Pillars (`scene.orbitalBeams`) + Sweeping Shockwave Arcs (`scene.barrageWaves`)
+            if !still && !scene.orbitalBeams.isEmpty {
+                for beam in scene.orbitalBeams where beam.delay <= 0 {
+                    let bx = mapStageX(beam.x)
+                    if hiddenByNotch(bx) { continue }
+                    let p = min(1.0, max(0.0, beam.age / max(0.01, beam.duration)))
+                    let alpha = p < 0.2 ? (p / 0.2) : max(0, (1.0 - p) / 0.8)
+                    let col = toneColor(beam.tone)
+                    context.fill(Path(CGRect(x: bx - 3, y: 0, width: 6, height: size.height)), with: .color(col.opacity(alpha * 0.42)))
+                    context.fill(Path(CGRect(x: bx - 1, y: 0, width: 2, height: size.height)), with: .color(tokens.foreground.opacity(alpha * 0.85)))
+                }
+            }
+            if !still && !scene.barrageWaves.isEmpty {
+                for wave in scene.barrageWaves {
+                    let p = CGFloat(min(1.0, max(0.0, wave.age / max(0.01, wave.duration))))
+                    let frontX = shotStartX + p * runway
+                    if hiddenByNotch(frontX) { continue }
+                    let fade = Double(1.0 - p) * 0.92
+                    let arcH: CGFloat = 4.0 + p * 4.0
+                    let waveColor = toneColor(wave.primary)
+                    let accentColor = toneColor(wave.accent)
+                    for step in -2...2 {
+                        let u = CGFloat(step) / 2.0
+                        let wx = frontX - u * u * 3.5
+                        let wy = midY + u * arcH
+                        context.fill(
+                            Path(CGRect(x: wx, y: wy - 1, width: 2.2, height: 2.2)),
+                            with: .color(waveColor.opacity(fade))
+                        )
+                        if abs(step) <= 1 {
+                            context.fill(
+                                Path(CGRect(x: wx - 2.2, y: wy - 0.8, width: 1.8, height: 1.6)),
+                                with: .color(accentColor.opacity(fade * 0.85))
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 5. Server-Triggered Signature Agent Projectiles (`scene.shots`)
+            var drewLiveShot = false
+            if !still {
+                for shot in scene.shots {
+                    guard shot.duration > 0 else { continue }
+                    let clampedP: Double
+                    if !shot.landed {
+                        guard shot.age >= 0 else { continue }
+                        let rawP = min(1.0, shot.age / shot.duration)
+                        clampedP = shot.accel ? rawP * rawP : rawP
+                    } else if shot.backDuration > 0 {
+                        let wait = shot.stay + shot.hold
+                        let backP = (shot.after - wait) / shot.backDuration
+                        guard backP <= 1.0 else { continue }
+                        clampedP = backP <= 0 ? 1.0 : (1.0 - backP)
+                    } else {
+                        continue
+                    }
+                    let sx = shotStartX + CGFloat(clampedP) * runway
+                    if hiddenByNotch(sx) { continue }
+                    let arcLift = sin(CGFloat(clampedP) * .pi) * min(6.0, abs(shot.arc) * 0.25)
+                    let sy = midY - arcLift
+                    if let spriteKey = shot.sprite, let spr = atlas.sprite(spriteKey) {
+                        let sSize: CGFloat = min(11, max(7, CGFloat(max(spr.width, spr.height)) * 0.65 * shot.scale))
+                        context.draw(spr.swiftUIImage, in: CGRect(x: sx - sSize * 0.5, y: sy - sSize * 0.5, width: sSize, height: sSize))
+                    } else {
+                        context.fill(Path(CGRect(x: sx - 3.5, y: sy - 1.5, width: 7, height: 3)), with: .color(tokens.prismIris))
+                        context.fill(Path(CGRect(x: sx + 1.5, y: sy - 1.0, width: 2, height: 2)), with: .color(tokens.foreground.opacity(0.9)))
+                    }
+                    drewLiveShot = true
+                }
+            }
+
+            // 6. Server-Synced 60 FPS Pixel Barrage Bolts with Tapered Glowing Tails
+            var drewAnyBolt = drewLiveShot
+            if !still {
+                for bolt in scene.barrageBolts where bolt.delay <= 0 {
+                    let progress = max(0, min(1, (bolt.x - GameArenaScene.heroX) / stageSpan))
+                    let bx = shotStartX + progress * runway
+                    if hiddenByNotch(bx) { continue }
+                    let laneJitter = CGFloat((abs(Int(bolt.y)) % 5) - 2) * 1.6
+                    let by = midY - 1.2 + laneJitter
+                    let w: CGFloat = bolt.thick ? 9.5 : 6.5
+                    let h: CGFloat = bolt.thick ? 2.5 : 2.0
+                    let color = toneColor(bolt.tone)
+                    // Faded pixel tail
+                    let tailW = CGFloat(max(3, min(8, bolt.tailLength + 2)))
+                    if !hiddenByNotch(bx - w * 0.5 - tailW * 0.5) {
+                        context.fill(
+                            Path(CGRect(x: bx - w * 0.5 - tailW, y: by + 0.35, width: tailW, height: max(1.2, h - 0.7))),
+                            with: .color(color.opacity(0.32))
+                        )
+                    }
+                    // Main pixel laser beam
+                    context.fill(Path(CGRect(x: bx - w * 0.5, y: by, width: w, height: h)), with: .color(color))
+                    // Bright hot leading tip
+                    context.fill(
+                        Path(CGRect(x: bx + w * 0.5 - 2.0, y: by + 0.25, width: 2.0, height: h - 0.5)),
+                        with: .color(tokens.foreground.opacity(0.90))
+                    )
+                    drewAnyBolt = true
+                }
+            }
+
+            // Continuous ambient tracers between server bursts (higher overdrive cadence while an AI session is running)
+            if !still && !drewAnyBolt {
+                let tracerCount = isSessionRunning ? 3 : 2
+                let tracerSpeed = isSessionRunning ? 1.35 : 0.95
+                let laneOffsets: [CGFloat] = [-2.6, 0.2, 2.8]
+                let tints: [Color] = [tokens.prismCobalt, tokens.prismIris, tokens.prismAmber]
+                for idx in 0..<tracerCount {
+                    let phase = (scene.t * tracerSpeed + Double(idx) / Double(tracerCount)).truncatingRemainder(dividingBy: 1.0)
+                    let bx = shotStartX + CGFloat(phase) * runway
+                    if hiddenByNotch(bx) { continue }
+                    let by = midY - 1.0 + laneOffsets[idx % laneOffsets.count]
+                    let tint = tints[idx % tints.count]
+                    if !hiddenByNotch(bx - 7.5) {
+                        context.fill(Path(CGRect(x: bx - 8.5, y: by + 0.35, width: 4.5, height: 1.3)), with: .color(tint.opacity(0.30)))
+                    }
+                    context.fill(Path(CGRect(x: bx - 4.0, y: by, width: 7.0, height: 2.0)), with: .color(tint.opacity(0.88)))
+                    context.fill(Path(CGRect(x: bx + 1.2, y: by + 0.25, width: 1.8, height: 1.5)), with: .color(tokens.foreground.opacity(0.86)))
+                }
+            }
+
+            // 7. Live Hit / Crit / Kill / Power Particles (`scene.particles`)
+            if !still && !scene.particles.isEmpty {
+                for p in scene.particles {
+                    let alpha = max(0, 1.0 - p.age / max(0.01, p.life))
+                    guard alpha > 0.05 else { continue }
+                    let px = mapStageX(p.x)
+                    guard px >= 4 && px <= size.width - 2 && !hiddenByNotch(px) else { continue }
+                    let py = mapStageY(p.y)
+                    let sz: CGFloat = max(1.6, min(2.6, p.size * 1.6))
+                    let pColor: Color = {
+                        if p.useAmberToken { return tokens.prismAmber }
+                        if p.useSuccessToken { return tokens.success }
+                        if let rgba = p.color { return rgba.swiftUIColor }
+                        return tokens.prismCobalt
+                    }()
+                    context.fill(Path(CGRect(x: px, y: py, width: sz, height: sz)), with: .color(pColor.opacity(alpha)))
+                }
+            }
+
+            // 8. Pixel Monster + Boss/Elite Aura + Smooth Knockback Recoil + Hit Flash + Steady 2px HP Bar
+            if let target {
+                let spec = GameSpriteAtlas.enemySpec(for: target.name)
+                let isBoss = spec?.isBoss ?? false
+                let isHovering = (spec?.hoverY ?? 0) > 0
+                let knockDx: CGFloat = (!still && scene.knock > 0) ? CGFloat(min(1.0, scene.knock / 0.14)) * 2.4 : 0
+                let squash: CGFloat = still ? 0 : CGFloat(sin(scene.t * (isHovering ? 4.4 : 3.6))) * (isHovering ? 1.1 : 0.65)
+                if let enemy = atlas.enemySprite(
+                    for: target.name,
+                    flash: !still && scene.flash > 0,
+                    animated: !still,
+                    time: scene.t
+                ) {
+                    let maxDim: CGFloat = isBoss ? min(18, max(14, size.height - 12)) : enemySize
+                    let aspect = CGFloat(enemy.width) / max(1, CGFloat(enemy.height))
+                    let drawW: CGFloat = aspect >= 1 ? maxDim : (maxDim * aspect).rounded()
+                    let drawH: CGFloat = aspect >= 1 ? (maxDim / aspect).rounded() : maxDim
+                    let ex = enemyX + (enemySize - drawW) * 0.5 + knockDx
+                    let hoverNudge: CGFloat = isHovering ? -1.0 : 0
+                    let ey = midY - drawH * 0.5 - 1.5 + hoverNudge + squash
+                    if isEliteOrBoss || isBoss {
+                        context.fill(
+                            Path(ellipseIn: CGRect(x: ex - 2, y: ey - 1.5, width: drawW + 4, height: drawH + 3)),
+                            with: .color((isBoss ? tokens.danger : tokens.prismAmber).opacity(0.20))
+                        )
+                    }
+                    context.draw(enemy.swiftUIImage, in: CGRect(x: ex, y: ey, width: drawW, height: drawH))
+
+                    if !still && scene.flash > 0 {
+                        let sparks: [(CGFloat, CGFloat)] = [(-3, -2), (drawW + 1, -3), (-2, drawH - 2), (drawW, drawH - 3)]
+                        for (i, pt) in sparks.enumerated() {
+                            context.fill(
+                                Path(CGRect(x: ex + pt.0, y: ey + pt.1, width: 2, height: 2)),
+                                with: .color(i % 2 == 0 ? tokens.prismAmber : tokens.prismCoral)
+                            )
+                        }
+                    }
+
+                    // 2px HP bar anchored cleanly under monster
+                    let barW = enemySize + 2
+                    let barX = (enemyX - 1).rounded()
+                    let barY = min(size.height - 4.5, midY + enemySize * 0.5 + 0.5).rounded()
+                    let hpFrac = max(0.05, min(1.0, CGFloat(target.hp) / CGFloat(max(1, target.maxHp))))
+                    context.fill(Path(CGRect(x: barX, y: barY, width: barW, height: 2)), with: .color(tokens.surface3))
+                    context.fill(
+                        Path(CGRect(x: barX, y: barY, width: max(2, barW * hpFrac), height: 2)),
+                        with: .color(isEliteOrBoss || isBoss ? tokens.prismAmber : tokens.success)
+                    )
+                }
+            }
+        }
+    }
+
+    private func toneColor(_ tone: GameArenaScene.BarrageTone) -> Color {
+        switch tone {
+        case .sprite(let rgba): rgba.swiftUIColor
+        case .cobalt: tokens.prismCobalt
+        case .iris: tokens.prismIris
+        case .amber: tokens.prismAmber
+        case .coral: tokens.prismCoral
+        case .success: tokens.success
+        }
+    }
+}
+
+// MARK: - Dedicated Expanded Arcade Tab (`Sessions | Usage | Arcade`)
+
+private struct IslandExpandedArcadeTab: View {
+    var model: PrismIslandModel
+    var store: GameStore
+    let state: GameStateInfo
+    let screenID: UInt32
+    var isMeasuring: Bool = false
+
+    @State private var onScreen = false
+
+    private var darkArenaTokens: PrismTokens {
+        PrismTokens.resolved(
+            palette: model.prismTokens.palette.darkCounterpart,
+            accent: model.prismTokens.accentMode
+        )
+    }
+
+    var body: some View {
+        let l10n = model.strings.l10n
+        let screenOpen = model.effectiveMode(for: screenID) == .open
+        let forceStill = isMeasuring || model.effectiveMotion == .still || model.motionTier == .off
+        let livePaused = isMeasuring || model.suspended || !screenOpen || !onScreen
+        let arenaTokens = darkArenaTokens
+        let crate = state.todoCrate
+        let showUltOrBoss = state.boss != nil || state.bossReady || state.monster?.elite == true || state.runStatus == "fighting"
+
+        VStack(alignment: .leading, spacing: 8) {
+            // Row 1: Hero identity + Coins + Stage
+            HStack(spacing: 6) {
+                GameHeroSpriteView(avatar: state.heroAvatar, boxSize: 20)
+                    .frame(width: 24, height: 24)
+                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(IslandTheme.card))
+                Text(state.heroName)
+                    .font(IslandFonts.ui(12, .bold))
                     .foregroundStyle(IslandTheme.text)
                     .lineLimit(1)
-                if state.pendingOffers > 0 {
-                    Text("★")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(IslandTheme.prismAmber)
+                    .truncationMode(.tail)
+                Text("LV.\(state.level)")
+                    .font(IslandFonts.mono(10, .bold))
+                    .foregroundStyle(IslandTheme.prismAmber)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(Capsule().fill(IslandTheme.prismAmber.opacity(0.16)))
+                Text("🪙 \(GameFormatting.formatCompact(state.compute))")
+                    .font(IslandFonts.mono(10.5, .semibold))
+                    .foregroundStyle(IslandTheme.prismAmber)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .fixedSize()
+                if state.vault.full || state.vault.compute >= 40 {
+                    Button {
+                        model.collapse()
+                        store.openExpedition()
+                    } label: {
+                        Text("📦 +\(GameFormatting.formatCompact(state.vault.compute))")
+                            .font(IslandFonts.mono(9.5, .bold))
+                            .foregroundStyle(IslandTheme.surface)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .fixedSize()
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(IslandTheme.prismAmber))
+                    }
+                    .buttonStyle(GamePressableButtonStyle())
                 }
                 Spacer(minLength: 4)
-                Text("⚡\(state.power)")
+                Text(state.bossReady
+                    ? l10n.tr("game.stage.boss")
+                    : (state.stuck
+                        ? l10n.tr("game.stage.farmingShort", "\(state.chapter)-\(state.stage)")
+                        : "\(state.chapter)-\(state.stage) · \(state.kills)/\(state.killsNeeded)"))
                     .font(IslandFonts.mono(10.5, .semibold))
-                    .foregroundStyle(IslandTheme.secondary)
-                Image(systemName: "arrow.up.right")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(IslandTheme.secondary)
+                    .foregroundStyle(state.stuck ? IslandTheme.prismAmber : IslandTheme.secondary)
+                    .lineLimit(1)
+                    .fixedSize()
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(hover ? IslandTheme.cardHover : IslandTheme.card)
-            )
-            .contentShape(Rectangle())
+
+            // Row 2: Live Pixel Battle Canvas + Todo Airdrop Progress Strip (bottom-left so top-right monster name never collides)
+            GameLiveArenaContainer(
+                store: store,
+                surface: .widget,
+                requestedFPS: model.effectiveMotion == .lively ? 60 : 30,
+                paused: livePaused,
+                forceStill: forceStill
+            ) { display, now, still in
+                let fallbackUlt = state.runStatus == "fighting" ? 0 : state.ult
+                let ult = display.ult ?? fallbackUlt
+                let ultFull = ult >= state.ultMax
+                let canCast = ultFull && store.fightingEliteOrBoss && !store.busy
+
+                VStack(alignment: .leading, spacing: 6) {
+                    ZStack(alignment: .bottomLeading) {
+                        GameArenaCanvasView(
+                            display: isMeasuring ? GameStore.Display() : display,
+                            weaponHarness: state.mainWeapon,
+                            heroAvatar: state.heroAvatar,
+                            tokens: arenaTokens,
+                            l10n: l10n,
+                            now: now,
+                            still: still,
+                            compact: true
+                        )
+                        .frame(height: 74)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(IslandTheme.line, lineWidth: 0.75)
+                        )
+
+                        // Bottom-left Todo Airdrop pip pill (clear of top-left KOs and top-right monster name)
+                        HStack(spacing: 4) {
+                            Text(l10n.tr("game.crate.skyLabel"))
+                                .font(IslandFonts.ui(9, .semibold))
+                                .foregroundStyle(IslandTheme.secondary)
+                            HStack(spacing: 2.5) {
+                                ForEach(0..<max(1, crate.target), id: \.self) { i in
+                                    Circle()
+                                        .fill(i < crate.progress ? IslandTheme.prismAmber : IslandTheme.track)
+                                        .frame(width: 5, height: 5)
+                                }
+                            }
+                            Text("\(crate.progress)/\(crate.target)")
+                                .font(IslandFonts.mono(9, .bold))
+                                .foregroundStyle(IslandTheme.text)
+                                .monospacedDigit()
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(Capsule().fill(IslandTheme.surface.opacity(0.86)))
+                        .overlay(Capsule().strokeBorder(IslandTheme.line, lineWidth: 0.7))
+                        .padding(.leading, 6)
+                        .padding(.bottom, 5)
+                    }
+
+                    if showUltOrBoss {
+                        HStack(spacing: 6) {
+                            IslandMicroBar(
+                                fraction: min(1, max(0, Double(ult) / Double(max(1, state.ultMax)))),
+                                fill: ultFull ? IslandTheme.prismAmber : IslandTheme.prismCobalt,
+                                height: 4,
+                                track: IslandTheme.track,
+                                animates: false
+                            )
+                            if canCast {
+                                let ultTitle = state.bossPhase == "shield"
+                                    ? l10n.tr("game.ult.breakShield")
+                                    : l10n.tr("game.ult.name")
+                                Button {
+                                    Task { await store.send("castUlt", args: ["lane": .string(store.lane)]) }
+                                } label: {
+                                    Text(ultTitle)
+                                        .font(IslandFonts.mono(10, .bold))
+                                        .foregroundStyle(IslandTheme.surface)
+                                        .lineLimit(1)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(Capsule().fill(IslandTheme.prismAmber))
+                                }
+                                .buttonStyle(GamePressableButtonStyle())
+                            } else if state.bossReady && state.boss == nil {
+                                Button {
+                                    Task { await store.send("challengeBoss") }
+                                } label: {
+                                    Text(l10n.tr("game.stage.boss"))
+                                        .font(IslandFonts.mono(10, .bold))
+                                        .foregroundStyle(IslandTheme.text)
+                                        .lineLimit(1)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(Capsule().fill(IslandTheme.prismAmber.opacity(0.24)))
+                                        .overlay(Capsule().strokeBorder(IslandTheme.prismAmber.opacity(0.65), lineWidth: 0.75))
+                                }
+                                .buttonStyle(GamePressableButtonStyle())
+                                .disabled(store.busy)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Row 3: Crate Alert or 1-Line Firepower Status
+            if crate.pending > 0 {
+                Button {
+                    model.collapse()
+                    store.openExpedition()
+                } label: {
+                    HStack(spacing: 6) {
+                        Text("🎁")
+                            .font(.system(size: 12))
+                        Text(l10n.tr("game.crate.islandReady", "\(crate.pending)"))
+                            .font(IslandFonts.ui(11.5, .bold))
+                            .foregroundStyle(IslandTheme.prismAmber)
+                        Spacer()
+                        Text(l10n.tr("game.crate.islandOpenCta"))
+                            .font(IslandFonts.ui(10.5, .bold))
+                            .foregroundStyle(IslandTheme.surface)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(IslandTheme.prismAmber))
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(IslandTheme.prismAmber.opacity(0.15)))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(IslandTheme.prismAmber.opacity(0.55), lineWidth: 0.8))
+                }
+                .buttonStyle(GamePressableButtonStyle())
+            } else {
+                let gap = max(0, state.stageRequired - state.power)
+                HStack(spacing: 6) {
+                    Text(state.stuck && gap > 0 ? "🎯" : "✅")
+                        .font(.system(size: 11))
+                    Text(state.stuck && gap > 0
+                        ? l10n.tr("game.guide.islandStuck", GameFormatting.formatCompact(gap), "\(state.chapter)-\(state.stage)")
+                        : l10n.tr("game.guide.clear", GameFormatting.formatCompact(state.power), GameFormatting.formatCompact(state.stageRequired), "\(state.chapter)-\(state.stage)"))
+                        .font(IslandFonts.ui(11, .medium))
+                        .foregroundStyle(state.stuck && gap > 0 ? IslandTheme.prismAmber : IslandTheme.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5.5)
+                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(IslandTheme.card))
+            }
+
+            // Row 4: Power Breakdown + Open Full Pixel Arcade Window Button
+            HStack(spacing: 6) {
+                HStack(spacing: 4) {
+                    Text("⚡\(GameFormatting.formatCompact(state.power))")
+                        .font(IslandFonts.mono(11.5, .bold))
+                        .foregroundStyle(IslandTheme.prismAmber)
+                        .lineLimit(1)
+                    Text("(\(GameFormatting.formatCompact(state.chips))×\(GameFormatting.formatMult(state.mult)))")
+                        .font(IslandFonts.mono(10, .medium))
+                        .foregroundStyle(IslandTheme.tertiary)
+                        .lineLimit(1)
+                }
+                .monospacedDigit()
+                .truncationMode(.tail)
+
+                Spacer(minLength: 6)
+
+                Button {
+                    model.collapse()
+                    store.openExpedition()
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(l10n.tr("game.reg.openExpedition"))
+                            .font(IslandFonts.ui(11, .semibold))
+                            .lineLimit(1)
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 9.5, weight: .bold))
+                    }
+                    .foregroundStyle(IslandTheme.text)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(IslandTheme.buttonHover))
+                    .overlay(Capsule().strokeBorder(IslandTheme.line, lineWidth: 0.75))
+                }
+                .buttonStyle(GamePressableButtonStyle())
+                .fixedSize()
+            }
         }
-        .buttonStyle(.plain)
-        .onHover { hover = $0 }
+        .padding(9)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(IslandTheme.focusCard)
+                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(IslandTheme.line, lineWidth: 0.75))
+        )
+        .padding(.top, 2)
+        .background {
+            if !isMeasuring && screenOpen {
+                GameSurfaceProbe(store: store, requiresActiveApp: false, onScreen: $onScreen)
+            }
+        }
     }
 }
 

@@ -136,11 +136,10 @@ describe('WorkFactTracker for the game', () => {
     const again = tracker.observe(
       summary({ plan: plan(['completed', 'completed', 'completed']) as never }),
     )
-    expect(
-      again
-        .filter((f) => f.kind === 'todo.step')
-        .map((f) => (f as { stepIndex: number }).stepIndex),
-    ).toEqual([1, 2])
+    expect(again.filter((f) => f.kind === 'todo.step')).toMatchObject([
+      { planRef: 'plan-1', stepIndex: 1 },
+      { planRef: 'plan-1', stepIndex: 2, planCompleted: true },
+    ])
     const replanned = tracker.observe(
       summary({ plan: { ...plan(['completed', 'pending']), ref: 'plan-2' } as never }),
     )

@@ -64,6 +64,7 @@ import type { GameLinkStatus } from './game/link'
 export interface GameCommandParams {
   type: string
   args: Record<string, unknown>
+  expectedRevision?: number
 }
 
 /** A host that takes ports; the remote host takes devices' connections instead. */
@@ -219,6 +220,11 @@ export interface ControlCalls {
    * the facts not sent yet. Only this socket's clients may: no device reaches it.
    */
   'game.setEnabled': { params: { enabled: boolean }; result: GameLinkStatus }
+  /** Requests a short-lived browser URL to register or edit the account's pixel hero. */
+  'game.registrationUrl': {
+    params: { theme?: string; lang?: string }
+    result: { ok: true; url: string } | { ok: false; error: string }
+  }
   /**
    * Starts browser sign-in at the server's sign-in page; the status follows once it comes back. A
    * `serverUrl` other than the current one is taken only while signed out. Pass `openBrowser: false`
@@ -469,17 +475,24 @@ const validators: { [M in ControlMethod]: (raw: unknown) => Params<M> } = {
     return { watching }
   },
   'game.command': (raw) => {
-    const { type, args } = record(raw)
+    const { type, args, expectedRevision } = record(raw)
     // The game service checks the command again; this keeps junk off its socket.
     const parsed = parseCommand({
       v: GAME_PROTOCOL_VERSION,
       actionId: 'check',
       actor: 'player',
+      ...(expectedRevision !== undefined ? { expectedRevision } : {}),
       type,
       args: args ?? {},
     })
     if (typeof parsed === 'string') throw new ControlError('invalid_params', parsed)
-    return { type: parsed.type, args: parsed.args as Record<string, unknown> }
+    return {
+      type: parsed.type,
+      args: parsed.args as Record<string, unknown>,
+      ...(parsed.expectedRevision !== undefined
+        ? { expectedRevision: parsed.expectedRevision }
+        : {}),
+    }
   },
   'game.setEnabled': (raw) => {
     const { enabled } = record(raw)
@@ -487,6 +500,19 @@ const validators: { [M in ControlMethod]: (raw: unknown) => Params<M> } = {
       throw new ControlError('invalid_params', 'enabled must be a boolean')
     }
     return { enabled }
+  },
+  'game.registrationUrl': (raw) => {
+    const { theme, lang } = raw === undefined || raw === null ? {} : record(raw)
+    if (theme !== undefined && (typeof theme !== 'string' || theme.length > 32)) {
+      throw new ControlError('invalid_params', 'theme must be a short string')
+    }
+    if (lang !== undefined && (typeof lang !== 'string' || lang.length > 16)) {
+      throw new ControlError('invalid_params', 'lang must be a short string')
+    }
+    return {
+      ...(theme !== undefined ? { theme } : {}),
+      ...(lang !== undefined ? { lang } : {}),
+    }
   },
   'account.signIn': (raw) => {
     const { serverUrl, openBrowser } = raw === undefined || raw === null ? {} : record(raw)

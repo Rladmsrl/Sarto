@@ -37,6 +37,10 @@ public final class LocalDaemonManager {
     /// The idle game's link status and the frames the game service sends, as the daemon relays them.
     @ObservationIgnored public var onGameEvent: ((HostEvent) -> Void)? = nil
     private var gameWatching = false
+    private var syncedGameWatching: Bool? = nil
+    private var gameWatchSyncTask: Task<Void, Never>? = nil
+    private var gameWatchSyncGeneration: UInt64 = 0
+    private var lastGameStatus: GameLinkStatusInfo? = nil
     /// Whether the user is actively at this Mac, sent to the daemon so `onlyAway` pushes pause.
     private var desktopPresent: Bool? = nil
     /// Last presence value confirmed accepted by the current `syncSession`.
@@ -220,7 +224,10 @@ public final class LocalDaemonManager {
                     self.onSyncUsageUpdated?(snap)
                 case .otherHostsUpdated(let hosts):
                     self.setOtherHosts(hosts)
-                case .gameStatus, .gameFrame:
+                case .gameStatus(let status):
+                    self.lastGameStatus = status
+                    self.onGameEvent?(event)
+                case .gameFrame:
                     self.onGameEvent?(event)
                 default:
                     break
@@ -231,6 +238,12 @@ public final class LocalDaemonManager {
             self.subscribeRetryTask?.cancel()
             self.subscribeRetryTask = nil
             self.resetPresenceSync()
+            self.resetGameWatchSync()
+            if var staleStatus = self.lastGameStatus, staleStatus.connected {
+                staleStatus.connected = false
+                self.lastGameStatus = staleStatus
+                self.onGameEvent?(.gameStatus(staleStatus))
+            }
             self.syncSession = nil
             self.syncTask = nil
             self.syncReconnectTask?.cancel()
@@ -307,7 +320,9 @@ public final class LocalDaemonManager {
         do {
             let (status, state) = try await session.daemonGameSubscribe()
             guard syncSession === session else { return true }
-            if gameWatching { try? await session.daemonGameWatch(true) }
+            syncedGameWatching = false
+            lastGameStatus = status
+            if gameWatching { triggerGameWatchSync() }
             onGameEvent?(.gameStatus(status))
             if let state { onGameEvent?(.gameFrame(.state(state))) }
             return true
@@ -320,8 +335,45 @@ public final class LocalDaemonManager {
 
     public func setGameWatching(_ watching: Bool) {
         gameWatching = watching
-        guard let session = syncSession else { return }
-        Task { try? await session.daemonGameWatch(watching) }
+        guard syncSession != nil else { return }
+        if syncedGameWatching == watching && gameWatchSyncTask == nil { return }
+        triggerGameWatchSync()
+    }
+
+    private func resetGameWatchSync() {
+        gameWatchSyncGeneration &+= 1
+        gameWatchSyncTask?.cancel()
+        gameWatchSyncTask = nil
+        syncedGameWatching = nil
+    }
+
+    /// Serializes `game.watch` RPCs on `syncSession` so rapid window/island transitions cannot race.
+    private func triggerGameWatchSync() {
+        guard gameWatchSyncTask == nil, let session = syncSession else { return }
+        guard syncedGameWatching != gameWatching else { return }
+        gameWatchSyncGeneration &+= 1
+        let gen = gameWatchSyncGeneration
+        gameWatchSyncTask = Task { @MainActor [weak self] in
+            var delay: Duration = .milliseconds(300)
+            while let self, !Task.isCancelled, self.syncSession === session, self.gameWatchSyncGeneration == gen {
+                let target = self.gameWatching
+                guard self.syncedGameWatching != target else { break }
+                do {
+                    try await session.daemonGameWatch(target)
+                    guard self.syncSession === session, self.gameWatchSyncGeneration == gen else { break }
+                    self.syncedGameWatching = target
+                    delay = .milliseconds(300)
+                } catch let error as PortRPCError where error.code == "unknown_method" || error.code == "invalid_params" {
+                    break
+                } catch {
+                    try? await Task.sleep(for: delay)
+                    delay = min(delay * 2, .seconds(10))
+                }
+            }
+            if let self, self.gameWatchSyncGeneration == gen {
+                self.gameWatchSyncTask = nil
+            }
+        }
     }
 
     /// Reports whether the user is actively at this Mac so `onlyAway` mobile pushes pause while present.
@@ -379,12 +431,27 @@ public final class LocalDaemonManager {
         return try? await session.daemonGameSetEnabled(enabled)
     }
 
-    public func sendGameCommand(type: String, args: [String: JSONValue] = [:]) async -> GameCommandOutcome {
+    public func fetchGameRegistrationURL(theme: String?, lang: String?) async -> Result<String, Error> {
+        guard let session = syncSession else {
+            return .failure(PortRPCError(code: "host_offline", message: "daemon disconnected"))
+        }
+        do {
+            return .success(try await session.daemonGameRegistrationURL(theme: theme, lang: lang))
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    public func sendGameCommand(
+        type: String,
+        args: [String: JSONValue] = [:],
+        expectedRevision: Int? = nil
+    ) async -> GameCommandOutcome {
         guard let session = syncSession else {
             return GameCommandOutcome(.object(["ok": .bool(false), "error": .string("daemon disconnected")]))
         }
         do {
-            return try await session.daemonGameCommand(type: type, args: args)
+            return try await session.daemonGameCommand(type: type, args: args, expectedRevision: expectedRevision)
         } catch {
             return GameCommandOutcome(.object(["ok": .bool(false), "error": .string(error.localizedDescription)]))
         }

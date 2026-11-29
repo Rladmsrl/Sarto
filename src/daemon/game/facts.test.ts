@@ -91,6 +91,26 @@ describe('game facts', () => {
     expect(facts).toEqual([])
   })
 
+  it('forwards planCompleted on finishing todo steps and passes wire validation', () => {
+    const [fact] = toGameFacts(
+      [
+        {
+          kind: 'todo.step',
+          id: 'boot:done:2',
+          sessionId: 'session-with-a-real-id',
+          agentId: 'codex',
+          at: 1000,
+          planRef: 'plan-done',
+          stepIndex: 2,
+          planCompleted: true,
+        },
+      ],
+      context(),
+    )
+    expect(fact).toMatchObject({ type: 'todo', stepIndex: 2, planCompleted: true })
+    expect(typeof parseFact(fact)).not.toBe('string')
+  })
+
   it('maps added agent ids back to their harness without leaking the profile slug', () => {
     const facts = toGameFacts([{ ...turn, agentId: 'claude-code~work-profile' }], context())
     expect(facts[0]?.harness).toBe('claude-code')

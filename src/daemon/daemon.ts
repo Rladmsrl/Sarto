@@ -480,6 +480,10 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       if (!gameLink) throw new ControlError('unavailable', 'The game has not started')
       return gameLink.setEnabled(enabled)
     },
+    'game.registrationUrl': async (params) => {
+      if (!gameLink) throw new ControlError('unavailable', 'The game has not started')
+      return gameLink.registrationUrl(params)
+    },
     'account.signIn': async ({ serverUrl, openBrowser }) => {
       try {
         return await requireCloud().signIn(

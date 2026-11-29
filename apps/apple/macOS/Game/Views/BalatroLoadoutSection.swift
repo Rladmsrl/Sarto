@@ -1,0 +1,1029 @@
+import PrismDesign
+import SartoProtocol
+import SwiftUI
+
+/// Tab 1 (v2.0): Dual-column Obsidian Prism Build Console.
+/// Left column: Active 3~4 slot chip rail (with in-place Upgrade Popover + live pulse feedback)
+///              + 3-slot visible Chip Shop right underneath.
+/// Right column: Bench chips sorted by live `+XX Power` gain, with `2/3` merge progress badges,
+///               per-chip Salvage buttons, and one-click Smart Bulk Clean.
+struct BalatroLoadoutSection: View {
+    @Environment(\.prismTokens) private var tokens
+    @Environment(\.prismL10n) private var l10n
+
+    var store: GameStore
+    let state: GameStateInfo
+    var animator: BalatroScoringAnimator
+
+    @State private var inspectedSlot: Int? = nil
+
+    private struct BenchEntry: Identifiable {
+        let card: GameCardInfo
+        let sim: GameFormatting.EquipDeltaSimulation
+        let mergeCount: Int
+        var id: String { card.id }
+    }
+
+    var body: some View {
+        let equippedIds = Set(state.slots.compactMap { $0?.id })
+        let benchEntries: [BenchEntry] = state.cards
+            .filter { !equippedIds.contains($0.id) }
+            .map {
+                BenchEntry(
+                    card: $0,
+                    sim: GameFormatting.simulateEquipDelta(in: state, card: $0),
+                    mergeCount: GameFormatting.mergeBucketCount(for: $0, in: state)
+                )
+            }
+            .sorted { lhs, rhs in
+                if lhs.sim.delta != rhs.sim.delta { return lhs.sim.delta > rhs.sim.delta }
+                if lhs.card.tier != rhs.card.tier { return lhs.card.tier > rhs.card.tier }
+                return lhs.card.id < rhs.card.id
+            }
+        let deltaMap = Dictionary(uniqueKeysWithValues: benchEntries.map { ($0.card.id, $0.sim.delta) })
+        let bulkSalvageable = GameFormatting.bulkSalvageableCards(in: state, precomputedDeltas: deltaMap)
+        let bulkRefund = bulkSalvageable.reduce(0) { $0 + $1.salvageValue }
+        let mergeGroup = GameFormatting.findMergeCandidate(in: state)
+        let optimalOrder = GameFormatting.bestOptimalMainOrder(in: state)
+        let visibleSlots = max(3, state.slotCount)
+        let compactRail = visibleSlots >= 4
+
+        HStack(alignment: .top, spacing: 12) {
+            // Left Column (~58%): Active Chip Rail + 3-Slot Chip Shop
+            VStack(alignment: .leading, spacing: 11) {
+                // Active Rail Tray
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .center, spacing: 6) {
+                        Text(l10n.tr("game.balatro.railTitle"))
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(tokens.foreground)
+                            .lineLimit(1)
+
+                        if let hand = state.buildHand {
+                            RailHandBadgeView(hand: hand, animator: animator)
+                        }
+
+                        Spacer(minLength: 4)
+
+                        if let opt = optimalOrder {
+                            Button {
+                                let orderJson = opt.order.map { id -> JSONValue in
+                                    id.map(JSONValue.string) ?? .null
+                                }
+                                Task { await store.send("reorderSlots", args: ["order": .array(orderJson)]) }
+                            } label: {
+                                Text(l10n.tr("game.rail.autoOrder", GameFormatting.formatCompact(opt.gain)))
+                                    .font(.system(size: 10.5, weight: .bold))
+                                    .foregroundStyle(GameInk.onSuccess(tokens))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3.5)
+                                    .background(Capsule().fill(tokens.success))
+                            }
+                            .buttonStyle(GamePressableButtonStyle())
+                            .disabled(store.busy)
+                        }
+                    }
+
+                    RailShakeContainer(animator: animator) {
+                        HStack(alignment: .center, spacing: compactRail ? 3 : 5) {
+                            ForEach(0..<visibleSlots, id: \.self) { idx in
+                                if idx > 0 {
+                                    Image(systemName: "arrow.right")
+                                        .font(.system(size: compactRail ? 8 : 9.5, weight: .bold))
+                                        .foregroundStyle(tokens.placeholder)
+                                }
+                                BalatroSlotView(
+                                    store: store,
+                                    state: state,
+                                    slot: idx,
+                                    compactRail: compactRail,
+                                    hasUnequipped: !benchEntries.isEmpty,
+                                    animator: animator,
+                                    inspectedSlot: $inspectedSlot
+                                )
+                            }
+                        }
+                    }
+
+                    if let candidate = mergeGroup {
+                        mergeBannerView(candidate)
+                    }
+                }
+                .padding(11)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+                .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(tokens.surface2))
+                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(tokens.borderEtched, lineWidth: 1))
+
+                // 3-Slot Visible Chip Shop (replaces exponentially escalating blind draw)
+                if !state.shop.items.isEmpty {
+                    chipShopTray
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+            .layoutPriority(1.38)
+
+            // Right Column (~42%): Bench List + Per-Chip Salvage + Smart Bulk Clean
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(spacing: 6) {
+                    Text(l10n.tr("game.balatro.collectionTitle", "\(benchEntries.count)"))
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(tokens.foreground)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if !bulkSalvageable.isEmpty {
+                        Button {
+                            let ids = bulkSalvageable.map(\.id)
+                            Task {
+                                await store.send("salvageBulk", args: [
+                                    "cardIds": .array(ids.map(JSONValue.string)),
+                                ])
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.3.trianglepath")
+                                    .font(.system(size: 9.5, weight: .bold))
+                                Text(l10n.tr(
+                                    "game.salvage.bulkBtn",
+                                    "\(bulkSalvageable.count)",
+                                    GameFormatting.formatCompact(bulkRefund)
+                                ))
+                                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                    .monospacedDigit()
+                            }
+                            .foregroundStyle(tokens.prismAmber)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(tokens.prismAmber.opacity(0.14)))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(tokens.prismAmber.opacity(0.45), lineWidth: 0.85)
+                            )
+                        }
+                        .buttonStyle(GamePressableButtonStyle())
+                        .disabled(store.busy)
+                        .help(l10n.tr("game.salvage.bulkHelp"))
+                    }
+                }
+
+                if benchEntries.isEmpty {
+                    Text(l10n.tr("game.loadout.noCards"))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(tokens.mutedForeground)
+                        .multilineTextAlignment(.center)
+                        .padding(14)
+                        .frame(maxWidth: .infinity, minHeight: 160, alignment: .center)
+                        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(tokens.surface1.opacity(0.7)))
+                        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(tokens.borderEtched, lineWidth: 0.8))
+                } else {
+                    VStack(spacing: 7) {
+                        ForEach(benchEntries) { entry in
+                            BenchChipRow(
+                                card: entry.card,
+                                delta: entry.sim.delta,
+                                mergeCount: entry.mergeCount,
+                                busy: store.busy,
+                                onEquip: {
+                                    Task {
+                                        await store.send("equipCard", args: [
+                                            "cardId": .string(entry.card.id),
+                                            "slot": .number(Double(entry.sim.targetSlot)),
+                                        ])
+                                    }
+                                },
+                                onSalvage: {
+                                    Task {
+                                        await store.send("salvageCard", args: [
+                                            "cardId": .string(entry.card.id),
+                                        ])
+                                    }
+                                }
+                            )
+                            .draggable(entry.card.id)
+                        }
+                    }
+                }
+            }
+            .padding(11)
+            .frame(width: visibleSlots >= 5 ? 276 : 292, alignment: .topLeading)
+            .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(tokens.surface2))
+            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(tokens.borderEtched, lineWidth: 1))
+        }
+        .onChange(of: state.slots) { _, nextSlots in
+            if let open = inspectedSlot {
+                let stillPresent = open < nextSlots.count && nextSlots[open] != nil
+                if !stillPresent { inspectedSlot = nil }
+            }
+        }
+    }
+
+    private var chipShopTray: some View {
+        let shop = state.shop
+        let hasFree = shop.freeRerolls > 0
+        let canReroll = hasFree || state.compute >= shop.rerollCost
+        let rerollTitle = hasFree
+            ? l10n.tr("game.shop.rerollFree", "\(shop.freeRerolls)")
+            : l10n.tr("game.shop.rerollCoins", GameFormatting.formatCompact(shop.rerollCost))
+
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 6) {
+                Text("🛒 \(l10n.tr("game.shop.title"))")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(tokens.foreground)
+                Spacer(minLength: 4)
+                Button {
+                    Task { await store.send("rerollShop") }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 9.5, weight: .bold))
+                        Text(rerollTitle)
+                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                            .monospacedDigit()
+                    }
+                    .foregroundStyle(hasFree ? GameInk.onSuccess(tokens) : (canReroll ? tokens.foreground : tokens.mutedForeground))
+                    .padding(.horizontal, 8.5)
+                    .padding(.vertical, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(hasFree ? tokens.success : tokens.surface1)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(hasFree ? tokens.success : tokens.border, lineWidth: 0.85)
+                    )
+                }
+                .buttonStyle(GamePressableButtonStyle())
+                .disabled(store.busy || !canReroll)
+                .opacity(canReroll ? 1 : 0.5)
+            }
+
+            HStack(alignment: .top, spacing: 8) {
+                ForEach(shop.items) { item in
+                    let afterCoins = max(0, state.compute - item.price)
+                    let rawDelta = GameFormatting.simulateEquipDelta(
+                        in: state,
+                        card: item.card,
+                        computeOverride: afterCoins
+                    ).delta
+                    let potential = rawDelta <= 0
+                        ? GameFormatting.simulatePotentialDelta(
+                            in: state,
+                            card: item.card,
+                            computeOverride: afterCoins
+                        )
+                        : 0
+                    let mergeHit = GameFormatting.wouldCompleteMerge(buying: item.card, in: state)
+                    ShopChipCard(
+                        item: item,
+                        delta: rawDelta,
+                        potentialDelta: potential,
+                        completesMerge: mergeHit,
+                        canAfford: state.compute >= item.price,
+                        busy: store.busy
+                    ) {
+                        let hasEmpty = state.slots.count < state.slotCount
+                            || state.slots.prefix(state.slotCount).contains(where: { $0 == nil })
+                        Task {
+                            await store.send("buyShopChip", args: [
+                                "index": .number(Double(item.index)),
+                                "autoEquip": .bool(hasEmpty),
+                            ])
+                        }
+                    }
+                }
+            }
+        }
+        .padding(11)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(tokens.surface2))
+        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(tokens.borderEtched, lineWidth: 1))
+    }
+
+    private func mergeBannerView(_ candidate: GameFormatting.MergeCandidate) -> some View {
+        let costLine: String = {
+            if candidate.needMaterial > 0 {
+                let matName = l10n.lookup("game.mat.\(candidate.materialKey)") ?? candidate.materialKey
+                return l10n.tr(
+                    "game.balatro.mergeCost",
+                    GameFormatting.formatCompact(candidate.needCompute),
+                    GameFormatting.formatCompact(candidate.needMaterial),
+                    matName
+                )
+            }
+            return l10n.tr("game.balatro.mergeCostCoins", GameFormatting.formatCompact(candidate.needCompute))
+        }()
+
+        return HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(l10n.tr(
+                    "game.balatro.mergeReady",
+                    GameFormatting.schoolName(candidate.school, l10n: l10n),
+                    "\(candidate.tier)",
+                    "\(candidate.tier + 1)"
+                ))
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(tokens.prismAmber)
+                Text(costLine)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(tokens.secondaryForeground)
+            }
+            Spacer()
+            GameActionButton(
+                title: l10n.tr("game.balatro.mergeOneClick"),
+                prominent: candidate.canAfford,
+                disabled: store.busy || !candidate.canAfford
+            ) {
+                Task {
+                    await store.send("merge", args: [
+                        "cardIds": .array(candidate.cardIds.map(JSONValue.string)),
+                    ])
+                }
+            }
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(tokens.prismAmber.opacity(0.13)))
+        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(tokens.prismAmber.opacity(0.55), lineWidth: 1))
+    }
+}
+
+/// Leaf view isolating `animator.handPop` observation from `BalatroLoadoutSection.body`.
+private struct RailHandBadgeView: View {
+    @Environment(\.prismTokens) private var tokens
+    @Environment(\.prismL10n) private var l10n
+    @Environment(\.prismMotionTier) private var motionTier
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    let hand: GameBuildHandInfo
+    var animator: BalatroScoringAnimator
+
+    var body: some View {
+        let bounce = PrismSpringSpec.bouncy.animation(tier: motionTier, reduceMotion: reduceMotion)
+        Text(GameFormatting.buildHandName(hand, l10n: l10n))
+            .font(.system(size: 10, weight: .bold))
+            .foregroundStyle(tokens.prismIris)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(Capsule().fill(tokens.prismIris.opacity(0.13)))
+            .scaleEffect(animator.handPop ? 1.10 : 1.0)
+            .animation(bounce, value: animator.handPop)
+            .help(GameFormatting.buildHandDesc(hand, l10n: l10n))
+    }
+}
+
+/// Leaf container isolating `animator.railShake` observation from `BalatroLoadoutSection.body`.
+private struct RailShakeContainer<Content: View>: View {
+    @Environment(\.prismMotionTier) private var motionTier
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var animator: BalatroScoringAnimator
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        content()
+            .offset(x: animator.railShake ? -3 : 0)
+            .animation(PrismSpringSpec.micro.animation(tier: motionTier, reduceMotion: reduceMotion), value: animator.railShake)
+    }
+}
+
+private struct BalatroSlotView: View {
+    @Environment(\.prismTokens) private var tokens
+    @Environment(\.prismL10n) private var l10n
+    @Environment(\.prismMotionTier) private var motionTier
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.locale) private var locale
+
+    var store: GameStore
+    let state: GameStateInfo
+    let slot: Int
+    let compactRail: Bool
+    let hasUnequipped: Bool
+    var animator: BalatroScoringAnimator
+    @Binding var inspectedSlot: Int?
+
+    @State private var isDropTargeted = false
+
+    var body: some View {
+        let locked = slot >= state.slotCount
+        let card: GameCardInfo? = slot < state.slots.count ? state.slots[slot] : nil
+        let isUpgraded = store.upgradedSlotPulse == slot
+        let isTriggering = animator.activeStepSlot == slot || animator.activeCopySlot == slot || isUpgraded
+        let bubble = animator.activeStepBubble?.slot == slot ? animator.activeStepBubble : nil
+        let bounce = PrismSpringSpec.bouncy.animation(tier: motionTier, reduceMotion: reduceMotion)
+
+        ZStack(alignment: .top) {
+            Group {
+                if locked {
+                    VStack(spacing: 6) {
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 16))
+                            .foregroundStyle(tokens.mutedForeground)
+                        Text(slot == 1 ? l10n.tr("game.slot.unlock2") : (slot == 2 ? l10n.tr("game.slot.unlock5") : (slot == 3 ? l10n.tr("game.slot.unlockBoss4") : l10n.tr("game.slot.unlockBoss5"))))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(tokens.mutedForeground)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 148)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(tokens.surface1.opacity(0.6)))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(tokens.borderEtched, style: StrokeStyle(lineWidth: 1.1, dash: [5, 4]))
+                    )
+                } else if let card {
+                    BalatroCardView(
+                        card: card,
+                        inRail: true,
+                        slotIndex: slot,
+                        slotCount: state.slotCount,
+                        isTriggering: isTriggering,
+                        compactRail: compactRail,
+                        busy: store.busy,
+                        onTap: { inspectedSlot = slot },
+                        onSwap: { from, to in
+                            Task {
+                                await store.send("swapSlots", args: [
+                                    "from": .number(Double(from)),
+                                    "to": .number(Double(to)),
+                                ])
+                            }
+                        },
+                        onInspect: { inspectedSlot = $0 }
+                    )
+                    .draggable(card.id)
+                    .popover(
+                        isPresented: Binding(
+                            get: { inspectedSlot == slot },
+                            set: { if !$0 && inspectedSlot == slot { inspectedSlot = nil } }
+                        ),
+                        arrowEdge: .bottom
+                    ) {
+                        InPlaceChipUpgradePopover(
+                            store: store,
+                            state: state,
+                            slotIndex: slot,
+                            card: card,
+                            onClose: { inspectedSlot = nil }
+                        )
+                        .environment(\.prismTokens, tokens)
+                        .environment(\.prismL10n, l10n)
+                        .environment(\.prismMotionTier, motionTier)
+                        .environment(\.locale, locale)
+                        .preferredColorScheme(tokens.palette.colorScheme)
+                    }
+                } else {
+                    VStack(spacing: 6) {
+                        Text(l10n.tr("game.balatro.slotEmpty", "\(slot + 1)"))
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(tokens.mutedForeground)
+                        Image(systemName: "plus.circle")
+                            .font(.system(size: 20, weight: .medium))
+                            .foregroundStyle(hasUnequipped ? tokens.primary : tokens.mutedForeground)
+                        Text(l10n.tr("game.balatro.slotEmptyGuide"))
+                            .font(.system(size: 10.5, weight: hasUnequipped ? .semibold : .regular))
+                            .foregroundStyle(hasUnequipped ? tokens.primary : tokens.mutedForeground)
+                            .multilineTextAlignment(.center)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, minHeight: 148)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(isDropTargeted ? tokens.primarySoft : tokens.surface1)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(
+                                (isDropTargeted || hasUnequipped) ? tokens.primary : tokens.border,
+                                style: StrokeStyle(lineWidth: isDropTargeted ? 2 : 1.2, dash: [5, 4])
+                            )
+                    )
+                }
+            }
+            .overlay {
+                if isDropTargeted && !locked && card != nil {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(tokens.primary, lineWidth: 2.2)
+                }
+            }
+            .dropDestination(for: String.self) { items, _ in
+                guard !locked, !store.busy, let draggedId = items.first else { return false }
+                if let fromIdx = state.slots.firstIndex(where: { $0?.id == draggedId }) {
+                    guard fromIdx != slot else { return true }
+                    Task {
+                        await store.send("swapSlots", args: [
+                            "from": .number(Double(fromIdx)),
+                            "to": .number(Double(slot)),
+                        ])
+                    }
+                    return true
+                }
+                if state.cards.contains(where: { $0.id == draggedId }) {
+                    Task {
+                        await store.send("equipCard", args: [
+                            "cardId": .string(draggedId),
+                            "slot": .number(Double(slot)),
+                        ])
+                    }
+                    return true
+                }
+                return false
+            } isTargeted: { targeted in
+                isDropTargeted = targeted && !locked && !store.busy
+            }
+
+            if isUpgraded, let delta = store.upgradedSlotDelta, delta > 0 {
+                Text("✨ +\(GameFormatting.formatCompact(delta))")
+                    .font(.system(size: 11.5, weight: .black, design: .monospaced))
+                    .foregroundStyle(GameInk.onSuccess(tokens))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(tokens.success))
+                    .offset(y: -14)
+                    .transition(.scale.combined(with: .opacity))
+            } else if let bubble {
+                Text(bubble.label)
+                    .font(.system(size: 11.5, weight: .black, design: .monospaced))
+                    .foregroundStyle(GameFormatting.stepBubbleInk(bubble.kind, tokens: tokens))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(GameFormatting.stepBubbleColor(bubble.kind, tokens: tokens)))
+                    .offset(y: -14)
+                    .transition(.scale.combined(with: .opacity))
+            }
+        }
+        .animation(bounce, value: isTriggering)
+        .animation(bounce, value: bubble)
+        .animation(bounce, value: isUpgraded)
+    }
+}
+
+/// In-Place Chip Upgrade Popover: stays open after upgrading Tier or Coating so the player watches
+/// the card bounce, flash, and roll up the top power formula in real time.
+private struct InPlaceChipUpgradePopover: View {
+    @Environment(\.prismTokens) private var tokens
+    @Environment(\.prismL10n) private var l10n
+    @Environment(\.prismMotionTier) private var motionTier
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var store: GameStore
+    let state: GameStateInfo
+    let slotIndex: Int
+    let card: GameCardInfo
+    let onClose: () -> Void
+
+    @State private var lastGainToast: Int? = nil
+
+    var body: some View {
+        let liveCard = (slotIndex < state.slots.count ? state.slots[slotIndex] : nil) ?? card
+        let maxPatch = GameFormatting.patchMaxTier(in: state)
+        let canTier = liveCard.tier < maxPatch
+        let tierGain = GameFormatting.simulateTierUpgradeDelta(
+            in: state,
+            slot: slotIndex,
+            computeOverride: max(0, state.compute - state.patchUpgradeCost)
+        )
+        let nextEd = GameFormatting.nextEdition(liveCard.edition)
+        let edGain = GameFormatting.simulateEditionUpgradeDelta(
+            in: state,
+            slot: slotIndex,
+            computeOverride: max(0, state.compute - state.patchEditionCost)
+        )
+        let bounce = PrismSpringSpec.bouncy.animation(tier: motionTier, reduceMotion: reduceMotion)
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Text("\(GameFormatting.cardName(liveCard, l10n: l10n)) · T\(liveCard.tier)")
+                    .font(.system(size: 13.5, weight: .bold))
+                    .foregroundStyle(tokens.foreground)
+                if liveCard.edition != "none" {
+                    Text(GameFormatting.editionLabel(liveCard.edition, l10n: l10n))
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(tokens.prismIris)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill(tokens.prismIris.opacity(0.14)))
+                }
+                Spacer()
+                Text("🪙 \(GameFormatting.formatCompact(state.compute))")
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .foregroundStyle(tokens.prismAmber)
+                    .contentTransition(.numericText(countsDown: false))
+                    .monospacedDigit()
+            }
+
+            if let gain = lastGainToast, gain > 0 {
+                Text("✨ \(l10n.tr("game.popover.upgradedToast", GameFormatting.formatCompact(gain)))")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(tokens.success)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(tokens.successSoft))
+                    .transition(.scale.combined(with: .opacity))
+            } else {
+                Text(l10n.tr("game.popover.keepUpgradingHint"))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(tokens.mutedForeground)
+            }
+
+            VStack(spacing: 7) {
+                popoverActionRow(
+                    title: canTier
+                        ? l10n.tr("game.inspector.tierTitle", "\(liveCard.tier)", "\(min(maxPatch, liveCard.tier + 1))")
+                        : l10n.tr("game.inspector.tierMaxTitle", "\(liveCard.tier)"),
+                    subtitle: canTier
+                        ? l10n.tr("game.inspector.tierSub")
+                        : l10n.tr("game.inspector.tierMax", "\(state.mergeMaxTier)"),
+                    gainText: canTier ? l10n.tr("game.inspector.expectedGain", GameFormatting.formatCompact(tierGain)) : nil,
+                    costText: canTier
+                        ? l10n.tr("game.inspector.coins", GameFormatting.formatCompact(state.patchUpgradeCost))
+                        : l10n.tr("game.inspector.maxed"),
+                    disabled: store.busy || !canTier || state.compute < state.patchUpgradeCost
+                ) {
+                    let prevPower = state.power
+                    Task {
+                        let ok = await store.send("applyPatch", args: [
+                            "patch": .string("upgrade"),
+                            "cardId": .string(liveCard.id),
+                        ])
+                        if ok {
+                            let actualGain = max(tierGain, (store.state?.power ?? prevPower) - prevPower)
+                            store.triggerSlotUpgradePulse(slot: slotIndex, powerDelta: actualGain)
+                            withAnimation(bounce) { lastGainToast = actualGain }
+                        }
+                    }
+                }
+
+                popoverActionRow(
+                    title: nextEd.map { l10n.tr("game.inspector.editionTitle", GameFormatting.editionLabel($0, l10n: l10n)) }
+                        ?? l10n.tr("game.inspector.editionMaxTitle"),
+                    subtitle: l10n.tr("game.inspector.editionSub"),
+                    gainText: nextEd != nil ? l10n.tr("game.inspector.expectedGain", GameFormatting.formatCompact(edGain)) : nil,
+                    costText: nextEd != nil
+                        ? l10n.tr("game.inspector.coins", GameFormatting.formatCompact(state.patchEditionCost))
+                        : l10n.tr("game.inspector.maxed"),
+                    disabled: store.busy || nextEd == nil || state.compute < state.patchEditionCost
+                ) {
+                    let prevPower = state.power
+                    Task {
+                        let ok = await store.send("applyPatch", args: [
+                            "patch": .string("edition"),
+                            "cardId": .string(liveCard.id),
+                        ])
+                        if ok {
+                            let actualGain = max(edGain, (store.state?.power ?? prevPower) - prevPower)
+                            store.triggerSlotUpgradePulse(slot: slotIndex, powerDelta: actualGain)
+                            withAnimation(bounce) { lastGainToast = actualGain }
+                        }
+                    }
+                }
+
+                popoverActionRow(
+                    title: l10n.tr("game.inspector.unequipTitle"),
+                    subtitle: l10n.tr("game.inspector.unequipSub"),
+                    gainText: nil,
+                    costText: nil,
+                    disabled: store.busy
+                ) {
+                    Task {
+                        let ok = await store.send("unequipCard", args: ["slot": .number(Double(slotIndex))])
+                        if ok { onClose() }
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .frame(width: 332)
+        .background(tokens.background)
+    }
+
+    private func popoverActionRow(
+        title: String,
+        subtitle: String,
+        gainText: String?,
+        costText: String?,
+        disabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(tokens.foreground)
+                    Text(subtitle)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(tokens.secondaryForeground)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                VStack(alignment: .trailing, spacing: 2) {
+                    if let gainText {
+                        Text(gainText)
+                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(tokens.success)
+                    }
+                    if let costText {
+                        Text(costText)
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(tokens.prismAmber)
+                    }
+                }
+            }
+            .padding(9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(tokens.surface2))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(tokens.border, lineWidth: 0.85))
+        }
+        .buttonStyle(GamePressableButtonStyle())
+        .disabled(disabled)
+        .opacity(disabled ? 0.45 : 1)
+    }
+}
+
+/// One visible shelf item inside the 3-slot Chip Shop.
+private struct ShopChipCard: View {
+    @Environment(\.prismTokens) private var tokens
+    @Environment(\.prismL10n) private var l10n
+
+    let item: GameMainShopItemInfo
+    let delta: Int
+    let potentialDelta: Int
+    let completesMerge: Bool
+    let canAfford: Bool
+    let busy: Bool
+    let onBuy: () -> Void
+
+    private var statColor: Color {
+        switch item.card.effectKind {
+        case "mult": tokens.danger
+        case "xmult": tokens.prismAmber
+        case "copyRight", "retrigger": tokens.prismIris
+        default: tokens.prismCobalt
+        }
+    }
+
+    private var editionAccent: Color {
+        switch item.card.edition {
+        case "foil": tokens.prismCobalt
+        case "holo": tokens.prismIris
+        case "poly": tokens.prismAmber
+        default: tokens.border
+        }
+    }
+
+    var body: some View {
+        let positive = delta > 0
+        let disabled = item.sold || !canAfford || busy
+
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 4) {
+                Text("T\(item.card.tier)")
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(item.card.tier >= 2 ? tokens.prismAmber : tokens.secondaryForeground)
+                    .padding(.horizontal, 4.5)
+                    .padding(.vertical, 1)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(item.card.tier >= 2 ? tokens.prismAmber.opacity(0.14) : tokens.surface2)
+                    )
+                if item.card.edition != "none" {
+                    Text(GameFormatting.editionShortName(item.card.edition, l10n: l10n))
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(editionAccent)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(editionAccent.opacity(0.13)))
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 2)
+                if !item.sold {
+                    if completesMerge {
+                        Text("🔥 \(l10n.tr("game.shop.mergeTrigger"))")
+                            .font(.system(size: 9, weight: .black))
+                            .foregroundStyle(GameInk.onAmber(tokens))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(tokens.prismAmber))
+                    } else if delta > 0 {
+                        Text("+\(GameFormatting.formatCompact(delta))")
+                            .font(.system(size: 10, weight: .black, design: .monospaced))
+                            .foregroundStyle(tokens.success)
+                            .monospacedDigit()
+                    } else if potentialDelta > 0 {
+                        Text(l10n.tr("game.shop.potentialGain", GameFormatting.formatCompact(potentialDelta)))
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundStyle(tokens.prismIris)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(tokens.prismIris.opacity(0.13)))
+                    } else if delta != 0 {
+                        Text(GameFormatting.formatCompact(delta))
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(tokens.mutedForeground)
+                            .monospacedDigit()
+                    }
+                }
+            }
+
+            Text(GameFormatting.cardName(item.card, l10n: l10n))
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(tokens.foreground)
+                .lineLimit(1)
+
+            Text(GameFormatting.effectPillText(item.card, l10n: l10n))
+                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                .foregroundStyle(statColor)
+                .lineLimit(1)
+
+            Text(GameFormatting.cardDesc(item.card, l10n: l10n))
+                .font(.system(size: 9.5))
+                .foregroundStyle(tokens.mutedForeground)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Spacer(minLength: 2)
+
+            Button(action: onBuy) {
+                Text(item.sold ? l10n.tr("game.shop.sold") : "🪙 \(l10n.tr("game.shop.buyPrice", GameFormatting.formatCompact(item.price)))")
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(
+                        item.sold
+                            ? tokens.mutedForeground
+                            : (canAfford ? (positive ? GameInk.onSuccess(tokens) : GameInk.onAmber(tokens)) : tokens.mutedForeground)
+                    )
+                    .monospacedDigit()
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 4.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(
+                                item.sold
+                                    ? tokens.surface2
+                                    : (canAfford ? (positive ? tokens.success : tokens.prismAmber) : tokens.surface2)
+                            )
+                    )
+            }
+            .buttonStyle(GamePressableButtonStyle())
+            .disabled(disabled)
+        }
+        .padding(9)
+        .frame(maxWidth: .infinity, minHeight: 124, alignment: .topLeading)
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(tokens.surface1))
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(
+                    item.sold
+                        ? tokens.borderEtched
+                        : (item.card.edition != "none" ? editionAccent.opacity(0.45) : (positive ? tokens.success.opacity(0.45) : tokens.border)),
+                    lineWidth: 0.95
+                )
+        )
+        .opacity(item.sold ? 0.5 : 1)
+    }
+}
+
+/// Compact bench chip row with live equip delta, `2/3` merge hint, and per-chip Salvage button.
+private struct BenchChipRow: View {
+    @Environment(\.prismTokens) private var tokens
+    @Environment(\.prismL10n) private var l10n
+    @Environment(\.prismMotionTier) private var motionTier
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    let card: GameCardInfo
+    let delta: Int
+    let mergeCount: Int
+    let busy: Bool
+    let onEquip: () -> Void
+    let onSalvage: () -> Void
+
+    @State private var hovered = false
+
+    private var statColor: Color {
+        switch card.effectKind {
+        case "mult": tokens.danger
+        case "xmult": tokens.prismAmber
+        case "copyRight", "retrigger": tokens.prismIris
+        default: tokens.prismCobalt
+        }
+    }
+
+    private var editionAccent: Color {
+        switch card.edition {
+        case "foil": tokens.prismCobalt
+        case "holo": tokens.prismIris
+        case "poly": tokens.prismAmber
+        default: tokens.prismIris
+        }
+    }
+
+    var body: some View {
+        let positive = delta > 0
+        let deltaText = delta > 0 ? "+\(GameFormatting.formatCompact(delta))" : (delta == 0 ? "±0" : GameFormatting.formatCompact(delta))
+        let salvageText = GameFormatting.formatCompact(card.salvageValue)
+
+        HStack(spacing: 6) {
+            // Left clickable area: equips into best slot
+            Button(action: onEquip) {
+                HStack(spacing: 6) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 4) {
+                            Text("T\(card.tier)")
+                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                .foregroundStyle(card.tier >= 2 ? tokens.prismAmber : tokens.secondaryForeground)
+                                .padding(.horizontal, 4.5)
+                                .padding(.vertical, 1)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                        .fill(card.tier >= 2 ? tokens.prismAmber.opacity(0.14) : tokens.surface2)
+                                )
+                            Text(GameFormatting.cardName(card, l10n: l10n))
+                                .font(.system(size: 11.5, weight: .bold))
+                                .foregroundStyle(tokens.foreground)
+                                .lineLimit(1)
+                            if card.edition != "none" {
+                                Text(GameFormatting.editionShortName(card.edition, l10n: l10n))
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(editionAccent)
+                                    .padding(.horizontal, 4.5)
+                                    .padding(.vertical, 1)
+                                    .background(Capsule().fill(editionAccent.opacity(0.12)))
+                                    .lineLimit(1)
+                            }
+                            if mergeCount >= 2 {
+                                Text(l10n.tr("game.merge.progressBadge", "\(min(3, mergeCount))"))
+                                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(tokens.prismAmber)
+                                    .padding(.horizontal, 4.5)
+                                    .padding(.vertical, 1)
+                                    .background(Capsule().fill(tokens.prismAmber.opacity(0.14)))
+                                    .lineLimit(1)
+                            }
+                        }
+                        Text(GameFormatting.effectPillText(card, l10n: l10n))
+                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(statColor)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 2)
+
+                    Text(deltaText)
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundStyle(positive ? GameInk.onSuccess(tokens) : tokens.mutedForeground)
+                        .monospacedDigit()
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 3.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(positive ? tokens.success : tokens.surface2)
+                        )
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(busy)
+
+            // Compact Salvage-for-Coins button
+            Button(action: onSalvage) {
+                HStack(spacing: 2.5) {
+                    Image(systemName: "arrow.3.trianglepath")
+                        .font(.system(size: 8.5, weight: .bold))
+                    Text(l10n.tr("game.salvage.btnShort", salvageText))
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .monospacedDigit()
+                }
+                .foregroundStyle(tokens.prismAmber)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(tokens.prismAmber.opacity(0.12))
+                )
+            }
+            .buttonStyle(GamePressableButtonStyle())
+            .disabled(busy)
+            .help(l10n.tr("game.salvage.help", salvageText))
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7.5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(positive ? tokens.successSoft : (hovered ? tokens.surface1 : tokens.surface1.opacity(0.95)))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(
+                    positive
+                        ? tokens.success.opacity(hovered ? 0.65 : 0.42)
+                        : (hovered ? tokens.borderStrong : tokens.borderEtched),
+                    lineWidth: 1
+                )
+        )
+        .opacity(busy ? 0.55 : 1)
+        .onHover { isHovering in
+            withAnimation(PrismSpringSpec.micro.animation(tier: motionTier, reduceMotion: reduceMotion)) {
+                hovered = isHovering && !busy
+            }
+        }
+        .help(GameFormatting.cardDesc(card, l10n: l10n))
+    }
+}

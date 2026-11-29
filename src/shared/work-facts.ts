@@ -35,7 +35,7 @@ export type WorkFactBody =
       models: { model: string; tokens: WorkFactTokens }[]
     }
   /** One step of a plan was done; `planRef` names the plan entry, opaque outside the session. */
-  | { kind: 'todo.step'; planRef: string; stepIndex: number }
+  | { kind: 'todo.step'; planRef: string; stepIndex: number; planCompleted?: boolean }
 
 export type WorkFact = WorkFactBody & {
   /** Unique to this fact; a receiver that sees it twice counts it once. */

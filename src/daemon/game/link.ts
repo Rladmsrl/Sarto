@@ -13,13 +13,14 @@
 // yet; the upload log, the owner's record of what was sent, stays.
 
 import { randomBytes, randomUUID } from 'node:crypto'
-import { appendFile, mkdir, open, readFile, rename, stat, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, open, readFile, rename, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { WebSocket } from 'ws'
 import {
   GAME_PROTOCOL_VERSION,
   type Command,
   type CommandResult,
+  type FactBatchResult,
   type GameFact,
   type GameStateView,
   type ServerFrame,
@@ -42,11 +43,17 @@ const MAX_REJECTIONS = 5
 const SAVE_DELAY_MS = 1_000
 const PING_MS = 30_000
 const COMMAND_TIMEOUT_MS = 15_000
+const MAX_PENDING_COMMANDS = 32
+const MAX_WS_PAYLOAD = 4 * 1024 * 1024
 const UPLOAD_LOG_MAX_BYTES = 1024 * 1024
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]', '::1'])
 const QUEUE_FILE = 'game-queue.json'
 const CONSENT_FILE = 'game-consent.json'
 const UPLOAD_LOG = 'game-uploads.jsonl'
+
+function isObj(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
 
 /** Why the link last failed, for the app to say in its own words. */
 export type GameLinkErrorCode = 'needs_tokens' | 'unreachable' | 'rejected'
@@ -150,12 +157,18 @@ export class GameLink {
   private lastError: string | null = null
   private lastErrorCode: GameLinkErrorCode | null = null
   private retry: ReturnType<typeof setTimeout> | null = null
+  private retryAttempts = 0
+  private awaitingRegistration = false
+  private accountDeleted = false
   private saveTimer: ReturnType<typeof setTimeout> | null = null
   private dirty = false
   private saving: Promise<void> = Promise.resolve()
   private uploads: Promise<void> = Promise.resolve()
   private knownModels: ReadonlySet<string> = new Set()
-  private readonly commands = new Map<string, (result: CommandResult) => void>()
+  private readonly commands = new Map<
+    string,
+    { socket: Socket; done: (result: CommandResult) => void }
+  >()
   private unsubscribe: (() => void) | null = null
   private stopped = false
   private optedIn = false
@@ -212,6 +225,9 @@ export class GameLink {
     this.close(this.viewer)
     this.daemon = this.viewer = null
     this.state = null
+    this.awaitingRegistration = false
+    this.accountDeleted = false
+    this.retryAttempts = 0
     this.setError(null)
     await this.dropQueues()
     this.accounts = {}
@@ -229,6 +245,7 @@ export class GameLink {
   }
 
   private async switchTo(enabled: boolean): Promise<GameLinkStatus> {
+    if (!this.starting) void this.start().catch(() => {})
     await this.starting?.catch(() => {})
     if (this.stopped || enabled === this.optedIn) return this.status()
     const at = Date.now()
@@ -270,7 +287,12 @@ export class GameLink {
       this.saveTimer = null
     }
     if (this.dirty) this.persist()
-    await Promise.all([this.saving, this.uploads])
+    await Promise.all([
+      this.starting?.catch(() => {}),
+      this.switching.catch(() => {}),
+      this.saving,
+      this.uploads,
+    ])
   }
 
   status(): GameLinkStatus {
@@ -296,9 +318,17 @@ export class GameLink {
   /** The signed-in account changed: start again as it. */
   accountChanged(): void {
     const nextId = this.options.account()?.id ?? null
-    if (nextId === this.activeAccountId && this.daemon) return
+    if (nextId === this.activeAccountId) {
+      if (nextId && !this.accountDeleted && !this.daemon && !this.retry) {
+        this.connect()
+      }
+      return
+    }
     this.activeAccountId = nextId
     this.state = null
+    this.awaitingRegistration = false
+    this.accountDeleted = false
+    this.retryAttempts = 0
     this.setError(null)
     this.endFlight()
     this.failures = null
@@ -317,17 +347,75 @@ export class GameLink {
   /** An app began (+1) or stopped (-1) watching; the viewer socket is open while any does. */
   watch(delta: 1 | -1): void {
     this.viewers = Math.max(0, this.viewers + delta)
-    if (this.viewers > 0 && !this.viewer && this.optedIn) this.viewer = this.open('app')
+    if (this.viewers > 0 && !this.viewer && this.optedIn && !this.stopped && !this.accountDeleted) {
+      this.viewer = this.open('app')
+    }
     if (this.viewers === 0 && this.viewer) {
       this.close(this.viewer)
       this.viewer = null
     }
   }
 
+  /** Requests a short-lived registration ticket and returns the browser URL to create/edit a hero. */
+  async registrationUrl(options?: {
+    theme?: string
+    lang?: string
+  }): Promise<{ ok: true; url: string } | { ok: false; error: string }> {
+    if (!this.starting) void this.start().catch(() => {})
+    await this.starting?.catch(() => {})
+    if (this.stopped || !this.optedIn) return { ok: false, error: 'not enabled' }
+    if (this.accountDeleted) return { ok: false, error: 'account deleted' }
+    if (!this.server) return { ok: false, error: 'no server' }
+    const token = this.token('app')
+    if (!token) {
+      this.publishStatus()
+      return { ok: false, error: this.lastErrorCode ?? 'not signed in' }
+    }
+    try {
+      const res = await fetch(`${this.server}/v1/registration/ticket`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(10_000),
+      })
+      const body = (await res.json().catch(() => null)) as {
+        ticket?: unknown
+        path?: unknown
+        error?: unknown
+      } | null
+      if (!res.ok || !body || typeof body.ticket !== 'string' || !body.ticket) {
+        return {
+          ok: false,
+          error: typeof body?.error === 'string' ? body.error : `http ${res.status}`,
+        }
+      }
+      const rawPath = typeof body.path === 'string' ? body.path : '/register'
+      const route = rawPath.startsWith('/') && !rawPath.startsWith('//') ? rawPath : '/register'
+      const serverOrigin = new URL(this.server).origin
+      const target = new URL(route, serverOrigin)
+      if (target.origin !== serverOrigin) {
+        return { ok: false, error: 'invalid registration route' }
+      }
+      target.searchParams.set('ticket', body.ticket)
+      if (options?.theme) target.searchParams.set('theme', options.theme)
+      if (options?.lang) target.searchParams.set('lang', options.lang)
+      return { ok: true, url: target.toString() }
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : 'unreachable',
+      }
+    }
+  }
+
   // Errors are short codes, like the game service's own, which the app puts in its own words.
   async command(command: Omit<Command, 'v' | 'actionId' | 'actor'>): Promise<CommandResult> {
     const socket = this.viewer?.open ? this.viewer : this.daemon?.open ? this.daemon : null
-    if (!socket) return { ok: false, error: 'unreachable' }
+    if (!socket || socket.ws.readyState !== WebSocket.OPEN) {
+      return { ok: false, error: 'unreachable' }
+    }
+    if (this.commands.size >= MAX_PENDING_COMMANDS) {
+      return { ok: false, error: 'slow down' }
+    }
     const actionId = randomUUID()
     const full = { ...command, v: GAME_PROTOCOL_VERSION, actionId, actor: 'player' }
     return new Promise((resolve) => {
@@ -336,17 +424,37 @@ export class GameLink {
         resolve({ ok: false, error: 'no answer' })
       }, COMMAND_TIMEOUT_MS)
       timer.unref()
-      this.commands.set(actionId, (result) => {
+      const finish = (result: CommandResult) => {
         clearTimeout(timer)
         resolve(result)
-      })
-      socket.ws.send(JSON.stringify({ type: 'command', command: full }))
+      }
+      this.commands.set(actionId, { socket, done: finish })
+      try {
+        socket.ws.send(JSON.stringify({ type: 'command', command: full }), (err) => {
+          if (!err) return
+          const pending = this.commands.get(actionId)
+          if (!pending) return
+          this.commands.delete(actionId)
+          pending.done({ ok: false, error: 'unreachable' })
+        })
+      } catch {
+        this.commands.delete(actionId)
+        finish({ ok: false, error: 'unreachable' })
+      }
     })
   }
 
   private clearPendingCommands(error: string): void {
-    for (const resolve of this.commands.values()) resolve({ ok: false, error })
+    for (const entry of this.commands.values()) entry.done({ ok: false, error })
     this.commands.clear()
+  }
+
+  private failCommandsFor(socket: Socket, error: string): void {
+    for (const [id, entry] of [...this.commands.entries()]) {
+      if (entry.socket !== socket) continue
+      this.commands.delete(id)
+      entry.done({ ok: false, error })
+    }
   }
 
   private bucket(accountId: string): AccountQueue {
@@ -411,7 +519,7 @@ export class GameLink {
       // Made below.
     }
     const secret = randomBytes(32).toString('hex')
-    await writeFile(file, secret, { mode: 0o600 })
+    await writeAtomically(file, secret)
     return secret
   }
 
@@ -443,9 +551,13 @@ export class GameLink {
         for (const [accountId, item] of Object.entries(raw.accounts)) {
           if (!item || typeof item !== 'object') continue
           const queue = Array.isArray(item.queue) ? item.queue : []
-          const kept = queue.filter((f) => f.at >= floor)
+          const kept = queue.filter(
+            (f): f is GameFact =>
+              isObj(f) && typeof f.at === 'number' && Number.isFinite(f.at) && f.at >= floor,
+          )
           dropped ||= kept.length < queue.length
-          out[accountId] = { seq: Number.isSafeInteger(item.seq) ? item.seq : 0, queue: kept }
+          const seq = Number.isSafeInteger(item.seq) && item.seq >= 0 ? item.seq : 0
+          out[accountId] = { seq, queue: kept }
         }
       }
       return { accounts: out, dropped }
@@ -520,6 +632,7 @@ export class GameLink {
   private received(facts: WorkFact[]): void {
     const account = this.options.account()
     if (!account || !this.optedIn) return
+    if (this.state && this.state.hero.registered === false) return
     const bucket = this.bucket(account.id)
     const game = toGameFacts(facts, {
       secret: this.secret,
@@ -538,13 +651,30 @@ export class GameLink {
   private flush(): void {
     const account = this.options.account()
     const socket = this.daemon
-    if (!account || !socket?.open || this.inFlight || this.backoff) return
+    if (
+      !account ||
+      !socket?.open ||
+      socket.ws.readyState !== WebSocket.OPEN ||
+      this.inFlight ||
+      this.backoff ||
+      this.awaitingRegistration ||
+      (this.state && this.state.hero.registered === false)
+    ) {
+      return
+    }
     const bucket = this.accounts[account.id]
     if (!bucket || bucket.queue.length === 0) return
     const floor = Date.now() - FACT_MAX_AGE_MS
+    const beforeLen = bucket.queue.length
     bucket.queue = bucket.queue.filter((f) => f.at >= floor)
     const facts = bucket.queue.slice(0, BATCH)
-    if (facts.length === 0) return
+    if (facts.length === 0) {
+      if (bucket.queue.length < beforeLen) {
+        this.save()
+        this.publishStatus()
+      }
+      return
+    }
     const batch = randomUUID()
     const flight: Flight = {
       accountId: account.id,
@@ -557,13 +687,21 @@ export class GameLink {
     }
     flight.timer.unref()
     this.inFlight = flight
-    socket.ws.send(
-      JSON.stringify({
-        type: 'facts',
-        batch: { v: GAME_PROTOCOL_VERSION, batch, daemonVersion: this.daemonVersion(), facts },
-      }),
-    )
-    this.logUpload(batch, facts)
+    try {
+      socket.ws.send(
+        JSON.stringify({
+          type: 'facts',
+          batch: { v: GAME_PROTOCOL_VERSION, batch, daemonVersion: this.daemonVersion(), facts },
+        }),
+        (err) => {
+          if (!err) return
+          if (this.inFlight === flight) this.endFlight()
+        },
+      )
+      this.logUpload(batch, facts)
+    } catch {
+      if (this.inFlight === flight) this.endFlight()
+    }
   }
 
   private endFlight(): Flight | null {
@@ -573,11 +711,29 @@ export class GameLink {
     return flight
   }
 
-  private acknowledged(): void {
+  private acknowledged(result?: FactBatchResult): void {
     const flight = this.endFlight()
     if (!flight) return
+    const rejectedList = Array.isArray(result?.rejected) ? result.rejected : []
+    const keepForReg = new Set(
+      rejectedList
+        .filter(
+          (r): r is { id: string; reason: string } =>
+            isObj(r) && typeof r.id === 'string' && r.reason === 'registration required',
+        )
+        .map((r) => r.id),
+    )
     const bucket = this.accounts[flight.accountId]
-    if (bucket) bucket.queue = bucket.queue.filter((f) => !flight.ids.has(f.id))
+    if (bucket) {
+      bucket.queue = bucket.queue.filter((f) => !flight.ids.has(f.id) || keepForReg.has(f.id))
+    }
+    if (keepForReg.size > 0) {
+      this.awaitingRegistration = true
+      this.failures = null
+      this.save()
+      this.publishStatus()
+      return
+    }
     this.failures = null
     this.save()
     this.publishStatus()
@@ -585,14 +741,17 @@ export class GameLink {
   }
 
   /**
-   * The service refused the batch in flight. Its error frames name no batch, so the one in flight
-   * takes the blame; a batch refused for something else is sent again after the backoff, and the
-   * service drops the facts it already has.
+   * The service refused the batch in flight. Transient rate-limit frames back off without
+   * burning the rejection budget; other errors drop the batch after repeated rejections.
    */
   private rejected(error: string): void {
     const flight = this.endFlight()
     if (!flight) return
     const failures = this.failed(flight)
+    if (error === 'slow down') {
+      this.holdBack(failures.attempts)
+      return
+    }
     failures.rejections += 1
     if (failures.rejections < MAX_REJECTIONS) {
       this.holdBack(failures.attempts)
@@ -652,7 +811,7 @@ export class GameLink {
   // ---- sockets ----
 
   private connect(): void {
-    if (this.stopped) return
+    if (this.stopped || this.accountDeleted) return
     if (this.optedIn) {
       if (!this.daemon) this.daemon = this.open('daemon')
       if (this.viewers > 0 && !this.viewer) this.viewer = this.open('app')
@@ -666,12 +825,27 @@ export class GameLink {
       this.publishStatus()
       return null
     }
-    const url = `${this.server.replace(/^http/, 'ws')}/v1/stream?token=${encodeURIComponent(token)}`
-    const socket: Socket = { ws: new WebSocket(url), open: false, ping: null }
+    const url = `${this.server.replace(/^http/, 'ws')}/v1/stream`
+    const socket: Socket = {
+      ws: new WebSocket(url, {
+        headers: { authorization: `Bearer ${token}` },
+        maxPayload: MAX_WS_PAYLOAD,
+      }),
+      open: false,
+      ping: null,
+    }
     socket.ws.on('open', () => {
       socket.open = true
       this.setError(null)
-      socket.ping = setInterval(() => socket.ws.send(JSON.stringify({ type: 'ping' })), PING_MS)
+      socket.ping = setInterval(() => {
+        if (socket.ws.readyState === WebSocket.OPEN) {
+          try {
+            socket.ws.send(JSON.stringify({ type: 'ping' }), () => {})
+          } catch {
+            // Close handler will reconnect.
+          }
+        }
+      }, PING_MS)
       socket.ping.unref()
       if (kind === 'daemon') this.flush()
       this.publishStatus()
@@ -680,9 +854,34 @@ export class GameLink {
     socket.ws.on('error', (error) => {
       this.setError('unreachable', error.message)
     })
-    socket.ws.on('close', () => {
+    socket.ws.on('close', (code) => {
       socket.open = false
       if (socket.ping) clearInterval(socket.ping)
+      this.failCommandsFor(socket, 'connection closed')
+      if (code === 4001) {
+        // Server confirmed account deletion: stop reconnecting so it is never resurrected.
+        this.accountDeleted = true
+        this.state = null
+        this.endFlight()
+        this.clearBackoff()
+        if (this.retry) {
+          clearTimeout(this.retry)
+          this.retry = null
+        }
+        if (this.daemon === socket) this.daemon = null
+        if (this.viewer === socket) this.viewer = null
+        if (this.daemon) {
+          this.close(this.daemon)
+          this.daemon = null
+        }
+        if (this.viewer) {
+          this.close(this.viewer)
+          this.viewer = null
+        }
+        this.setError('rejected', 'account deleted')
+        this.publishStatus()
+        return
+      }
       if (kind === 'daemon' && this.daemon === socket) {
         this.daemon = null
         this.endFlight()
@@ -699,57 +898,95 @@ export class GameLink {
 
   private close(socket: Socket | null): void {
     if (!socket) return
+    socket.open = false
     if (socket.ping) clearInterval(socket.ping)
+    socket.ws.removeAllListeners('open')
     socket.ws.removeAllListeners('close')
     socket.ws.removeAllListeners('message')
+    socket.ws.removeAllListeners('error')
+    socket.ws.on('error', () => {})
     socket.ws.close()
   }
 
   private scheduleRetry(): void {
-    if (this.stopped || this.retry) return
+    if (this.stopped || this.accountDeleted || this.retry) return
+    const base = this.options.retryMs ?? RETRY_MS
+    const exp = Math.min(MAX_BACKOFF_MS, base * 2 ** Math.min(6, this.retryAttempts))
+    this.retryAttempts += 1
+    const delay =
+      this.options.retryMs !== undefined ? base : Math.round(exp * (0.85 + Math.random() * 0.3))
     this.retry = setTimeout(() => {
       this.retry = null
       this.connect()
-    }, this.options.retryMs ?? RETRY_MS)
+    }, delay)
     this.retry.unref()
   }
 
   private frame(kind: 'daemon' | 'app', text: string): void {
-    let frame: ServerFrame
+    let parsed: unknown
     try {
-      frame = JSON.parse(text) as ServerFrame
+      parsed = JSON.parse(text)
     } catch {
       return
     }
+    if (!isObj(parsed) || typeof parsed.type !== 'string') return
+    const frame = parsed as ServerFrame
     switch (frame.type) {
       case 'factsResult':
-        if (kind === 'daemon' && this.inFlight?.batch === frame.batch) this.acknowledged()
+        if (
+          kind === 'daemon' &&
+          typeof parsed.batch === 'string' &&
+          this.inFlight?.batch === parsed.batch
+        ) {
+          this.acknowledged(
+            isObj(parsed.result) ? (parsed.result as unknown as FactBatchResult) : undefined,
+          )
+        }
         return
       case 'commandResult': {
-        const done = this.commands.get(frame.actionId)
-        this.commands.delete(frame.actionId)
-        done?.(frame.result)
+        if (typeof parsed.actionId !== 'string') return
+        const pending = this.commands.get(parsed.actionId)
+        this.commands.delete(parsed.actionId)
+        if (!pending) return
+        const res = parsed.result
+        if (isObj(res) && typeof res.ok === 'boolean') {
+          pending.done(res as unknown as CommandResult)
+        } else {
+          pending.done({ ok: false, error: 'bad response' })
+        }
         return
       }
       case 'error': {
-        const error = typeof frame.error === 'string' ? frame.error.slice(0, 200) : 'error'
+        const error = typeof parsed.error === 'string' ? parsed.error.slice(0, 200) : 'error'
         this.setError('rejected', error)
-        if (kind === 'daemon') this.rejected(error)
+        if (kind === 'daemon' && this.inFlight && this.commands.size === 0) {
+          this.rejected(error)
+        }
         this.publishStatus()
         return
       }
       case 'hello':
-      case 'state':
-        this.state = frame.state
+      case 'state': {
+        if (!isObj(parsed.state) || !isObj(parsed.state.hero)) return
+        if (frame.type === 'hello') this.retryAttempts = 0
+        const nextState = parsed.state as unknown as GameStateView
+        this.state = nextState
+        if (nextState.hero.registered === false) {
+          this.awaitingRegistration = true
+        } else if (this.awaitingRegistration) {
+          this.awaitingRegistration = false
+          this.flush()
+        }
         // Both sockets get every state; while a viewer is open, its copy goes on, in order with
         // its battle events.
-        if (kind === 'app' || !this.viewer) {
-          this.options.onFrame({ type: 'state', state: frame.state })
+        if (kind === 'app' || !this.viewer?.open) {
+          this.options.onFrame({ type: 'state', state: nextState })
         }
         return
+      }
       default:
         // Battle events and notices reach the app from the viewer socket alone, once each.
-        if (kind === 'app' || !this.viewer) this.options.onFrame(frame)
+        if (kind === 'app' || !this.viewer?.open) this.options.onFrame(frame)
     }
   }
 

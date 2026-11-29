@@ -25,7 +25,7 @@ enum PrismSettingsGroup: String, CaseIterable, Identifiable {
     var sections: [PrismSettingsSection] {
         switch self {
         case .appAndExperience:
-            return [.general, .appearance, .islandAndMenuBar, .notifications]
+            return [.general, .appearance, .islandAndMenuBar, .expedition, .notifications]
         case .hostAndAgents:
             return [.agents, .extensions, .memory, .gitAndTerminal]
         case .networkAndSystem:
@@ -38,6 +38,7 @@ enum PrismSettingsSection: String, CaseIterable, Identifiable, Hashable, Sendabl
     case general
     case appearance
     case islandAndMenuBar
+    case expedition
     case notifications
     case agents
     case extensions
@@ -54,7 +55,7 @@ enum PrismSettingsSection: String, CaseIterable, Identifiable, Hashable, Sendabl
         switch self {
         case .general, .islandAndMenuBar, .agents, .extensions, .memory, .gitAndTerminal, .advanced:
             return true
-        case .appearance, .notifications, .remoteAndCloud, .updatesAndAbout:
+        case .appearance, .expedition, .notifications, .remoteAndCloud, .updatesAndAbout:
             return false
         }
     }
@@ -64,6 +65,7 @@ enum PrismSettingsSection: String, CaseIterable, Identifiable, Hashable, Sendabl
         case .general: return "gearshape.fill"
         case .appearance: return "paintbrush.fill"
         case .islandAndMenuBar: return "menubar.dock.rectangle"
+        case .expedition: return "gamecontroller.fill"
         case .notifications: return "bell.badge.fill"
         case .agents: return "cpu.fill"
         case .extensions: return "puzzlepiece.extension.fill"
@@ -80,6 +82,7 @@ enum PrismSettingsSection: String, CaseIterable, Identifiable, Hashable, Sendabl
         case .general: return tokens.prismCobalt
         case .appearance: return tokens.prismIris
         case .islandAndMenuBar: return tokens.prismAmber
+        case .expedition: return tokens.prismIris
         case .notifications: return tokens.prismCoral
         case .agents: return tokens.prismCobalt
         case .extensions: return tokens.prismIris
@@ -188,7 +191,11 @@ enum PrismSettingsSearchCatalog {
         .init(id: "use.privacy", section: .islandAndMenuBar, rowID: "usage.privacy", titleKey: "settings.usage.privacy", subtitleKey: "settings.usage.privacySub", keywords: "privacy money hide amounts screen share 隐藏金额 隐私 录屏"),
         .init(id: "use.hostlogs", section: .islandAndMenuBar, rowID: "usage.fromComputer", titleKey: "settings.usage.fromComputer", subtitleKey: "settings.usage.fromComputerSub", keywords: "host local logs usage summary daemon 读取 本地 日志 汇总"),
         .init(id: "use.sync", section: .islandAndMenuBar, rowID: "usage.syncScope", titleKey: "settings.usage.syncScope", subtitleKey: "settings.usage.syncSub", keywords: "usage scope all macs this mac sync multi mac 统计范围 多机 多设备 同步 用量 额度"),
-        .init(id: "isl.game", section: .islandAndMenuBar, rowID: "game.enabled", titleKey: "game.settings.toggle", subtitleKey: "game.settings.inDesignSubtitle", keywords: "idle game expedition design preview 挂机游戏 小游戏 设计中"),
+        // Idle Game / Expedition
+        .init(id: "game.enabled", section: .expedition, rowID: "game.enabled", titleKey: "game.settings.toggle", subtitleKey: "game.settings.description", keywords: "idle game expedition character avatar battletag 挂机游戏 远征 小游戏 角色 注册 捏脸"),
+        .init(id: "game.profile", section: .expedition, rowID: "game.profile", titleKey: "game.settings.sectionProfile", subtitleKey: "game.reg.requiredSubtitle", keywords: "hero nickname pixel avatar battletag 角色 昵称 像素形象 捏脸"),
+        .init(id: "game.rail", section: .expedition, rowID: "game.showInRail", titleKey: "game.settings.showInRail", subtitleKey: "game.settings.showInRailSub", keywords: "rail battle strip 侧栏 战斗"),
+        .init(id: "game.island", section: .expedition, rowID: "game.showInIsland", titleKey: "game.settings.showInIsland", subtitleKey: "game.settings.showInIslandSub", keywords: "dynamic island battle 灵动岛 战斗"),
 
         // Notifications
         .init(id: "not.perm", section: .notifications, rowID: "notifications.permission", titleKey: "settings.notifications.permission", subtitleKey: "settings.notifications.permissionSub", keywords: "notification permission approval alert 通知 权限 审批"),
@@ -298,6 +305,7 @@ final class PrismSettingsRouter {
             case "general", "archived": return .general
             case "appearance": return .appearance
             case "island", "menubar", "usage": return .islandAndMenuBar
+            case "game", "expedition": return .expedition
             case "notifications": return .notifications
             case "agents", "harnesses": return .agents
             case "marketplace", "mcp", "plugins", "extensions": return .extensions

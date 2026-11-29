@@ -45,47 +45,107 @@ export function intervalsOf(
   return out
 }
 
+const MAX_INTERVALS = 500
+const MAX_MODELS = 32
+const MAX_STEP_INDEX = 10_000
+
+/** Coalesces adjacent intervals of the same state and trims excess entries to stay wire-valid. */
+function capIntervals(intervals: WorkInterval[]): WorkInterval[] {
+  if (intervals.length <= MAX_INTERVALS) return intervals
+  const kept = intervals.slice(0, MAX_INTERVALS - 1)
+  const tail = intervals.slice(MAX_INTERVALS - 1)
+  const last = tail[tail.length - 1]!
+  kept.push({ start: tail[0]!.start, end: last.end, state: 'work' })
+  return kept
+}
+
+function safeInt(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) return 0
+  return Math.min(Number.MAX_SAFE_INTEGER, Math.round(value))
+}
+
 export function toGameFacts(facts: WorkFact[], context: FactContext): GameFact[] {
   const out: GameFact[] = []
   for (const fact of facts) {
     if (fact.kind !== 'turn.completed' && fact.kind !== 'todo.step') continue
     const harness = harnessOf(fact.agentId)
     if (!isHarnessId(harness)) continue
-    const base = {
-      id: ref(context.secret, 'fact', fact.id),
-      at: fact.at,
-      seq: context.nextSeq(),
-      sessionRef: ref(context.secret, 'session', fact.sessionId),
-      harness,
-      nightLocal: (() => {
-        const hour = context.localHour(fact.at)
-        return hour >= 1 && hour < 5
-      })(),
-    }
     if (fact.kind === 'todo.step') {
+      const at = safeInt(fact.at)
+      const stepIndex = safeInt(fact.stepIndex)
+      if (at <= 0 || stepIndex > MAX_STEP_INDEX) continue
+      const hour = context.localHour(at)
       const todo: TodoFact = {
-        ...base,
+        id: ref(context.secret, 'fact', fact.id),
+        at,
+        seq: context.nextSeq(),
+        sessionRef: ref(context.secret, 'session', fact.sessionId),
+        harness,
+        nightLocal: hour >= 1 && hour < 5,
         type: 'todo',
         planRef: ref(context.secret, 'plan', `${fact.sessionId}\0${fact.planRef}`),
         planVersion: 1,
-        stepIndex: fact.stepIndex,
+        stepIndex,
+        ...(fact.planCompleted ? { planCompleted: true } : {}),
       }
       out.push(todo)
       continue
     }
-    const intervals = intervalsOf(fact.start, fact.end, fact.waits)
+    const start = safeInt(fact.start)
+    const end = safeInt(fact.end)
+    if (start <= 0 || end <= start) continue
+    const intervals = capIntervals(
+      intervalsOf(
+        start,
+        end,
+        fact.waits
+          .map((w) => ({ start: safeInt(w.start), end: safeInt(w.end) }))
+          .filter((w) => w.start > 0 && w.end > w.start),
+      ),
+    )
     if (intervals.length === 0) continue
+    const mergedModels = new Map<
+      string,
+      { input: number; output: number; thought: number; cacheRead: number; cacheWrite: number }
+    >()
+    for (const m of fact.models) {
+      const key = priceKey(m.model)
+      const modelName = key && context.knownModels.has(key) ? key : 'custom'
+      const prev = mergedModels.get(modelName) ?? {
+        input: 0,
+        output: 0,
+        thought: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+      }
+      prev.input = safeInt(prev.input + safeInt(m.tokens.input))
+      prev.output = safeInt(prev.output + safeInt(m.tokens.output))
+      prev.thought = safeInt(prev.thought + safeInt(m.tokens.thought))
+      prev.cacheRead = safeInt(prev.cacheRead + safeInt(m.tokens.cacheRead))
+      prev.cacheWrite = safeInt(prev.cacheWrite + safeInt(m.tokens.cacheWrite))
+      mergedModels.set(modelName, prev)
+    }
+    const models = [...mergedModels.entries()]
+      .slice(0, MAX_MODELS)
+      .map(([model, tokens]) => ({ model, tokens }))
+    const hour = context.localHour(end)
     const turn: TurnFact = {
-      ...base,
-      at: fact.end,
+      id: ref(context.secret, 'fact', fact.id),
+      at: end,
+      seq: context.nextSeq(),
+      sessionRef: ref(context.secret, 'session', fact.sessionId),
+      harness,
+      nightLocal: hour >= 1 && hour < 5,
       type: 'turn',
       ok: fact.ok,
       intervals,
-      workSeconds: fact.workSeconds,
-      models: fact.models.map((m) => {
-        const key = priceKey(m.model)
-        return { model: key && context.knownModels.has(key) ? key : 'custom', tokens: m.tokens }
-      }),
+      workSeconds: {
+        think: safeInt(fact.workSeconds.think),
+        scan: safeInt(fact.workSeconds.scan),
+        command: safeInt(fact.workSeconds.command),
+        edit: safeInt(fact.workSeconds.edit),
+      },
+      models,
     }
     out.push(turn)
   }

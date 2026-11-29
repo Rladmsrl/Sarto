@@ -583,4 +583,428 @@ struct ProtocolReviewFixTests {
         #expect(later?.serverNow == 1_200)
         #expect(later != changed)
     }
+
+    @Test("Game state decodes character registration flag, #xxxx BattleTag and 16x22 pixel hero avatar")
+    func gameStateDecodesHeroRegistrationAndAvatar() {
+        let pixels = String(repeating: "0", count: 40) + String(repeating: ".", count: 312)
+        let event = HostEvent.decode(from: .object([
+            "type": .string("game.frame"),
+            "frame": .object([
+                "type": .string("state"),
+                "state": .object([
+                    "revision": .number(7),
+                    "serverNow": .number(9_000),
+                    "hero": .object([
+                        "name": .string("PixelHero"),
+                        "tag": .string("4821"),
+                        "registered": .bool(true),
+                        "avatar": .object([
+                            "v": .number(1),
+                            "w": .number(16),
+                            "h": .number(22),
+                            "palette": .array([.string("#1b1726"), .string("#34508c")]),
+                            "pixels": .string(pixels),
+                        ]),
+                    ]),
+                ]),
+            ]),
+        ]))
+        guard case .gameFrame(.state(let decoded)) = event else {
+            Issue.record("expected game state frame")
+            return
+        }
+        #expect(decoded.heroRegistered == true)
+        #expect(decoded.heroName == "PixelHero")
+        #expect(decoded.heroTag == "4821")
+        #expect(decoded.heroDisplayTag == "PixelHero#4821")
+        #expect(decoded.heroAvatar?.w == 16)
+        #expect(decoded.heroAvatar?.h == 22)
+        #expect(decoded.heroAvatar?.palette == ["#1b1726", "#34508c"])
+        #expect(decoded.heroAvatar?.pixels == pixels)
+    }
+
+    @Test("Game state decodes Balatro scoring chain, card editions, build hand and patch costs")
+    func gameStateDecodesBalatroScoringAndEditions() {
+        let event = HostEvent.decode(from: .object([
+            "type": .string("game.frame"),
+            "frame": .object([
+                "type": .string("state"),
+                "state": .object([
+                    "revision": .number(11),
+                    "serverNow": .number(12_000),
+                    "hero": .object(["name": .string("Zhengru"), "tag": .string("9966")]),
+                    "power": .object([
+                        "base": .number(100),
+                        "total": .number(182),
+                        "effective": .number(182),
+                        "startChips": .number(27),
+                        "startMult": .number(4.4),
+                        "chips": .number(30),
+                        "mult": .number(6.05),
+                        "hand": .object([
+                            "id": .string("pair"),
+                            "name": .string("结对编程 · Pair"),
+                            "desc": .string("2 张同流派"),
+                            "chips": .number(2),
+                            "mult": .number(0.4),
+                        ]),
+                        "steps": .array([
+                            .object([
+                                "slot": .number(0),
+                                "cardId": .string("c1"),
+                                "kind": .string("chips"),
+                                "label": .string("+3"),
+                                "chips": .number(30),
+                                "mult": .number(4.4),
+                                "source": .string("card"),
+                                "value": .number(3),
+                            ]),
+                            .object([
+                                "slot": .number(1),
+                                "copySlot": .number(2),
+                                "cardId": .string("c3"),
+                                "kind": .string("xmult"),
+                                "label": .string("Blueprint ×1.18"),
+                                "chips": .number(30),
+                                "mult": .number(6.05),
+                                "big": .bool(true),
+                                "source": .string("blueprint"),
+                                "value": .number(1.18),
+                            ]),
+                            .object([
+                                "slot": .number(0),
+                                "cardId": .string("c1"),
+                                "kind": .string("xmult"),
+                                "label": .string("Poly ×1.18"),
+                                "chips": .number(30),
+                                "mult": .number(7.14),
+                                "big": .bool(true),
+                                "source": .string("edition"),
+                                "edition": .string("poly"),
+                                "value": .number(1.18),
+                            ]),
+                        ]),
+                    ]),
+                    "stage": .object([
+                        "chapter": .number(1),
+                        "stage": .number(5),
+                        "bossRequired": .number(2700),
+                    ]),
+                    "cards": .array([
+                        .object([
+                            "id": .string("c1"),
+                            "school": .string("orchestrate"),
+                            "tier": .number(2),
+                            "def": .string("orch-pair"),
+                            "edition": .string("poly"),
+                            "name": .string("Parallel Core"),
+                            "desc": .string("Multiplies Mult"),
+                            "effectKind": .string("xmult"),
+                            "effectValue": .number(1.24),
+                            "rightmostBonus": .number(0.08),
+                        ]),
+                    ]),
+                    "patchCost": .object([
+                        "edition": .number(108),
+                        "rebase": .number(55),
+                        "upgrade": .number(216),
+                    ]),
+                    "mergeCost": .object([
+                        "computePerTier": .number(20),
+                        "materialPerTier": .number(3),
+                        "maxTier": .number(4),
+                    ]),
+                ]),
+            ]),
+        ]))
+        guard case .gameFrame(.state(let decoded)) = event else {
+            Issue.record("expected game state frame")
+            return
+        }
+        #expect(decoded.startChips == 27)
+        #expect(decoded.chips == 30)
+        #expect(decoded.mult == 6.05)
+        #expect(decoded.buildHand?.id == "pair")
+        #expect(decoded.scoringSteps.count == 3)
+        #expect(decoded.scoringSteps[0].source == "card")
+        #expect(decoded.scoringSteps[0].value == 3)
+        #expect(decoded.scoringSteps[1].copySlot == 2)
+        #expect(decoded.scoringSteps[1].source == "blueprint")
+        #expect(decoded.scoringSteps[1].big == true)
+        #expect(decoded.scoringSteps[2].source == "edition")
+        #expect(decoded.scoringSteps[2].edition == "poly")
+        #expect(decoded.scoringSteps[2].value == 1.18)
+        #expect(decoded.bossRequired == 2700)
+        #expect(decoded.cards.first?.edition == "poly")
+        #expect(decoded.cards.first?.effectKind == "xmult")
+        #expect(decoded.cards.first?.effectValue == 1.24)
+        #expect(decoded.patchEditionCost == 108)
+        #expect(decoded.patchRebaseCost == 55)
+        #expect(decoded.patchUpgradeCost == 216)
+        #expect(decoded.mergeComputePerTier == 20)
+        #expect(decoded.mergeMaterialPerTier == 3)
+        #expect(decoded.mergeMaxTier == 4)
+    }
+
+    @Test("Game state decodes v4 Todo Airdrop Crates and 5-slot Arcade Challenge runs")
+    func gameStateDecodesTodoCrateAndArcadeRun() {
+        let event = HostEvent.decode(from: .object([
+            "type": .string("game.frame"),
+            "frame": .object([
+                "type": .string("state"),
+                "state": .object([
+                    "revision": .number(15),
+                    "serverNow": .number(20_000),
+                    "hero": .object(["name": .string("Zhengru"), "tag": .string("9966")]),
+                    "todoCrate": .object([
+                        "progress": .number(2),
+                        "target": .number(3),
+                        "pending": .number(1),
+                        "lastOpen": .object([
+                            "id": .string("crate:1"),
+                            "openedAt": .number(19_500),
+                            "compute": .number(85),
+                            "card": .object([
+                                "id": .string("c9"),
+                                "school": .string("rewrite"),
+                                "tier": .number(1),
+                                "def": .string("rewrite-turbo"),
+                                "edition": .string("holo"),
+                            ]),
+                            "editionUpgrade": .object([
+                                "cardId": .string("c1"),
+                                "cardDef": .string("orch-pipe"),
+                                "from": .string("none"),
+                                "to": .string("foil"),
+                            ]),
+                        ]),
+                    ]),
+                    "hackathon": .object([
+                        "envs": .array([.object(["name": .string("localhost"), "unlocked": .bool(true)])]),
+                        "memoryCard": .object([
+                            "id": .string("mem:a-clone"),
+                            "school": .string("orchestrate"),
+                            "tier": .number(1),
+                            "def": .string("a-clone"),
+                            "edition": .string("none"),
+                        ]),
+                        "run": .object([
+                            "env": .number(0),
+                            "envName": .string("localhost"),
+                            "status": .string("payday"),
+                            "mode": .string("arcade"),
+                            "starter": .string("clone"),
+                            "round": .number(1),
+                            "roundsTotal": .number(3),
+                            "credits": .number(95),
+                            "power": .number(240),
+                            "chips": .number(32),
+                            "mult": .number(7.5),
+                            "kills": .number(3),
+                            "interestNext": .number(15),
+                            "rerollCost": .number(15),
+                            "hasDebt": .bool(true),
+                            "peakPower": .number(280),
+                            "payday": .object([
+                                "round": .number(1),
+                                "bounty": .number(40),
+                                "speedBonus": .number(18),
+                                "interest": .number(10),
+                                "total": .number(68),
+                            ]),
+                            "slots": .array([
+                                .object([
+                                    "id": .string("ac1"),
+                                    "school": .string("orchestrate"),
+                                    "tier": .number(1),
+                                    "def": .string("a-clone"),
+                                    "edition": .string("none"),
+                                    "effectKind": .string("copyRight"),
+                                    "sellValue": .number(22),
+                                ]),
+                                .null,
+                            ]),
+                            "shopChips": .array([
+                                .object([
+                                    "price": .number(55),
+                                    "sold": .bool(false),
+                                    "synergy": .string("retrigger_xmult"),
+                                    "card": .object([
+                                        "id": .string("ac5"),
+                                        "school": .string("orchestrate"),
+                                        "tier": .number(1),
+                                        "def": .string("a-retrigger"),
+                                        "effectKind": .string("retrigger"),
+                                    ]),
+                                ]),
+                            ]),
+                        ]),
+                    ]),
+                    "mergeCost": .object([
+                        "computePerTier": .number(20),
+                        "materialPerTier": .number(0),
+                        "maxTier": .number(4),
+                    ]),
+                ]),
+            ]),
+        ]))
+        guard case .gameFrame(.state(let decoded)) = event else {
+            Issue.record("expected game state frame")
+            return
+        }
+        #expect(decoded.mergeMaterialPerTier == 0)
+        #expect(decoded.todoCrate.progress == 2)
+        #expect(decoded.todoCrate.target == 3)
+        #expect(decoded.todoCrate.pending == 1)
+        #expect(decoded.todoCrate.lastOpen?.compute == 85)
+        #expect(decoded.todoCrate.lastOpen?.card?.def == "rewrite-turbo")
+        #expect(decoded.todoCrate.lastOpen?.editionUpgrade?.to == "foil")
+        #expect(decoded.hackathon.memoryCard?.def == "a-clone")
+        #expect(decoded.hackathon.run?.mode == "arcade")
+        #expect(decoded.hackathon.run?.starter == "clone")
+        #expect(decoded.hackathon.run?.payday?.total == 68)
+        #expect(decoded.hackathon.run?.slots.count == 2)
+        #expect(decoded.hackathon.run?.shopChips.first?.synergy == "retrigger_xmult")
+        #expect(decoded.hackathon.run?.hasDebt == true)
+    }
+
+    @Test("GameStateInfo saturates huge JSON numbers, clamps slotCount, and decodes Vault/Shop/Bounties/TodoOffer")
+    func gameStateOverflowAndCampaignDecoding() {
+        let vaultObj: JSONValue = .object([
+            "compute": .number(1240),
+            "xp": .number(680),
+            "bonusChips": .number(2),
+            "minutes": .number(185),
+            "capMinutes": .number(720),
+            "full": .bool(false),
+            "overdrive": .bool(true),
+            "coinsPerHour": .number(312),
+        ])
+        let shopObj: JSONValue = .object([
+            "rerollCost": .number(35),
+            "freeRerolls": .number(2),
+            "items": .array([
+                .object([
+                    "index": .number(0),
+                    "price": .number(680),
+                    "sold": .bool(false),
+                    "card": .object([
+                        "id": .string("s0"),
+                        "school": .string("orchestrate"),
+                        "tier": .number(5),
+                        "def": .string("orch-nexus"),
+                        "edition": .string("poly"),
+                        "salvageValue": .number(0),
+                    ]),
+                ]),
+            ]),
+        ])
+        let todoObj: JSONValue = .object([
+            "progress": .number(1),
+            "target": .number(3),
+            "pending": .number(2),
+            "offer": .object([
+                "id": .string("supply:7"),
+                "choices": .array([
+                    .object([
+                        "index": .number(1),
+                        "kind": .string("empower"),
+                        "empower": .object([
+                            "cardId": .string("c1"),
+                            "cardDef": .string("orch-nexus"),
+                            "mode": .string("tier"),
+                            "fromTier": .number(4),
+                            "toTier": .number(5),
+                            "savedCoins": .number(216),
+                        ]),
+                    ]),
+                ]),
+            ]),
+        ])
+        let stateObj: JSONValue = .object([
+            "revision": .number(42),
+            "serverNow": .number(1_795_900_000_000),
+            "hero": .object([
+                "name": .string("OverflowHero"),
+                "level": .number(70),
+                "xp": .number(1e30),
+                "xpNext": .number(1e30),
+                "compute": .number(1e25),
+            ]),
+            "power": .object([
+                "base": .number(1e24),
+                "total": .number(50_000),
+            ]),
+            "slotCount": .number(9999),
+            "stage": .object([
+                "chapter": .number(7),
+                "stage": .number(10),
+                "required": .number(1e25),
+                "bossRequired": .number(1e25),
+            ]),
+            "battle": .object([
+                "boss": .object([
+                    "name": .string("singularity-architect"),
+                    "hp": .number(1e25),
+                    "maxHp": .number(1e25),
+                    "phase": .string("shield"),
+                    "startedAt": .number(1_795_899_990_000),
+                    "enrageAt": .number(1_795_900_080_000),
+                ]),
+            ]),
+            "vault": vaultObj,
+            "shop": shopObj,
+            "bounties": .array([
+                .object([
+                    "id": .string("todo-3"),
+                    "progress": .number(3),
+                    "target": .number(3),
+                    "rewardCoins": .number(100),
+                    "rewardRerolls": .number(1),
+                    "claimed": .bool(false),
+                ]),
+            ]),
+            "todoCrate": todoObj,
+            "mergeCost": .object([
+                "computePerTier": .number(0),
+                "materialPerTier": .number(0),
+                "maxTier": .number(8),
+            ]),
+            "pendingReport": .object([
+                "from": .number(1000),
+                "to": .number(2000),
+                "vaultCompute": .number(800),
+                "vaultXp": .number(400),
+                "vaultMinutes": .number(120),
+                "leveledUpFrom": .number(18),
+                "leveledUpTo": .number(20),
+            ]),
+        ])
+        let event = HostEvent.decode(from: .object([
+            "type": .string("game.frame"),
+            "frame": .object([
+                "type": .string("state"),
+                "state": stateObj,
+            ]),
+        ]))
+        guard case .gameFrame(.state(let s)) = event else {
+            Issue.record("expected game state frame")
+            return
+        }
+        #expect(s.slotCount == 8)
+        #expect(s.power == 50_000)
+        #expect(s.boss?.name == "singularity-architect")
+        #expect(s.bossStartedAt == 1_795_899_990_000)
+        #expect(s.vault.compute == 1240)
+        #expect(s.vault.overdrive == true)
+        #expect(s.vault.coinsPerHour == 312)
+        #expect(s.shop.items.first?.card.salvageValue == 0)
+        #expect(s.shop.freeRerolls == 2)
+        #expect(s.bounties.first?.ready == true)
+        #expect(s.todoCrate.offer?.choices.first?.empower?.toTier == 5)
+        #expect(s.mergeComputePerTier == 0)
+        #expect(s.mergeMaxTier == 8)
+        #expect(s.pendingReport.leveledUpFrom == 18)
+        #expect(s.pendingReport.leveledUpTo == 20)
+    }
 }

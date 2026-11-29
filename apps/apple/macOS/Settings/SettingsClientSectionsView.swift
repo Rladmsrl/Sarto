@@ -946,11 +946,6 @@ struct IslandMenuBarSettingsSectionView: View {
                 router: router,
                 highlightedID: router.highlightedRowID
             )
-            GameSettingsSection(
-                state: state,
-                store: island.gameStore,
-                highlightedID: router.highlightedRowID
-            )
         }
         .onAppear { island.setUsageViewerVisible(true) }
         .onDisappear { island.setUsageViewerVisible(false) }

@@ -136,7 +136,7 @@ struct PrismSettingsWindowView: View {
             await store.loadDaemonAndRemote(state: state, daemon: daemon)
         case .updatesAndAbout:
             await store.loadUpdatesAccountStatus(state: state, daemon: daemon)
-        case .appearance, .notifications:
+        case .appearance, .notifications, .expedition:
             break
         }
     }
@@ -466,6 +466,8 @@ struct PrismSettingsWindowView: View {
             AppearanceSettingsSectionView(state: state, router: router)
         case .islandAndMenuBar:
             IslandMenuBarSettingsSectionView(state: state, daemon: daemon, island: island, store: store, router: router)
+        case .expedition:
+            GameSettingsSection(state: state, store: island.gameStore, highlightedID: router.highlightedRowID)
         case .notifications:
             NotificationsSettingsSectionView(state: state, island: island, router: router)
         case .agents:

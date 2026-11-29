@@ -42,6 +42,7 @@ enum IslandAuraState: Equatable, Sendable {
 enum IslandExpandedTab: String, CaseIterable, Equatable, Sendable {
     case sessions
     case usage
+    case arcade
 }
 
 // MARK: - Projected Domain Models (clean pluggable boundary for future island integrations)
@@ -290,6 +291,7 @@ struct IslandViewSnapshot: Equatable, Sendable {
 @MainActor
 protocol IslandActionSink: AnyObject {
     func islandOpenApp(sessionId: String?)
+    func islandOpenArcade()
     func islandStartNewSession()
     func islandAnswerRequest(_ request: IslandPendingRequest, option: IslandRequestOption) async -> IslandAnswerNote
     func islandExpandedDidAppear()
@@ -353,7 +355,7 @@ enum IslandMetrics {
     static let grownBody: CGFloat = 46
     static let grownRadius: CGFloat = 20
     static let openWidth: CGFloat = 468
-    static let openWings: CGFloat = 264
+    static let openWings: CGFloat = 304
     static let openRadius: CGFloat = 26
     static let wingMark: CGFloat = 18
     static let markOverlap: CGFloat = 5

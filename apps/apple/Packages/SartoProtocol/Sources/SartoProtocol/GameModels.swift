@@ -3,6 +3,40 @@ import Foundation
 // The idle game as the daemon relays it (packages/sarto-wire/src/game.ts). The app only shows what
 // the game service computed and sends player commands back through the daemon.
 
+/// Saturating Double->Int conversion for untrusted JSON numbers so huge or non-finite values never trap.
+private func safeGameInt(
+    _ value: Double?,
+    default fallback: Int = 0,
+    min minValue: Int = .min,
+    max maxValue: Int = .max,
+    rounded: Bool = false
+) -> Int {
+    guard let raw = value, raw.isFinite else {
+        return Swift.min(maxValue, Swift.max(minValue, fallback))
+    }
+    let adjusted = rounded ? raw.rounded() : raw
+    let clampedDouble = Swift.min(Double(Int.max) - 1024.0, Swift.max(Double(Int.min), adjusted))
+    let converted = Int(clampedDouble)
+    return Swift.min(maxValue, Swift.max(minValue, converted))
+}
+
+private func safeGameOptionalInt(
+    _ value: Double?,
+    min minValue: Int = .min,
+    max maxValue: Int = .max,
+    rounded: Bool = false
+) -> Int? {
+    guard let raw = value, raw.isFinite else { return nil }
+    return safeGameInt(raw, min: minValue, max: maxValue, rounded: rounded)
+}
+
+private func fallbackGameSalvageValue(tier: Int, edition: String) -> Int {
+    let table = [35, 80, 145, 230, 340, 480, 650, 860]
+    let base = table[min(table.count - 1, max(0, tier - 1))]
+    let edBonus = edition == "poly" ? 65 : edition == "holo" ? 32 : edition == "foil" ? 15 : 0
+    return base + edBonus
+}
+
 /// The daemon's link to the game service.
 public struct GameLinkStatusInfo: Sendable, Equatable {
     /// A game service is configured for this Mac.
@@ -50,7 +84,7 @@ public struct GameLinkStatusInfo: Sendable, Equatable {
         enabled = obj["enabled"]?.boolValue ?? false
         server = obj["server"]?.stringValue
         connected = obj["connected"]?.boolValue ?? false
-        queued = Int(obj["queued"]?.doubleValue ?? 0)
+        queued = safeGameInt(obj["queued"]?.doubleValue, min: 0)
         lastError = obj["lastError"]?.stringValue
         lastErrorCode = obj["lastErrorCode"]?.stringValue
         uploadLog = obj["uploadLog"]?.stringValue
@@ -61,12 +95,324 @@ public struct GameCardInfo: Sendable, Equatable, Identifiable {
     public var id: String
     public var school: String
     public var tier: Int
+    public var def: String?
+    /// `none`, `foil`, `holo` or `poly`.
+    public var edition: String
+    public var name: String?
+    public var desc: String?
+    /// `chips`, `mult`, `xmult`, `copyRight` or `retrigger`.
+    public var effectKind: String?
+    public var effectValue: Double?
+    public var rightmostBonus: Double?
+    public var leftmostBonus: Double?
+    public var synergyScale: Double?
+    public var bountyCoins: Int?
+    public var hasteBonus: Double?
+    public var bossBonus: Double?
+    public var salvageValue: Int
+    /// Arcade Challenge run-only metadata.
+    public var engineType: String?
+    public var sellValue: Int?
+    public var cursed: Bool
+    public var liveStacks: Int?
 
     init?(_ obj: [String: JSONValue]) {
         guard let id = obj["id"]?.stringValue, let school = obj["school"]?.stringValue else { return nil }
         self.id = id
         self.school = school
-        tier = max(1, Int(obj["tier"]?.doubleValue ?? 1))
+        tier = safeGameInt(obj["tier"]?.doubleValue, default: 1, min: 1, max: 99)
+        def = obj["def"]?.stringValue
+        edition = obj["edition"]?.stringValue ?? "none"
+        name = obj["name"]?.stringValue
+        desc = obj["desc"]?.stringValue
+        effectKind = obj["effectKind"]?.stringValue
+        effectValue = obj["effectValue"]?.doubleValue
+        rightmostBonus = obj["rightmostBonus"]?.doubleValue
+        leftmostBonus = obj["leftmostBonus"]?.doubleValue
+        synergyScale = obj["synergyScale"]?.doubleValue
+        bountyCoins = safeGameOptionalInt(obj["bountyCoins"]?.doubleValue, min: 0)
+        hasteBonus = obj["hasteBonus"]?.doubleValue
+        bossBonus = obj["bossBonus"]?.doubleValue
+        let fallbackSalvage = fallbackGameSalvageValue(tier: tier, edition: edition)
+        salvageValue = safeGameOptionalInt(obj["salvageValue"]?.doubleValue, min: 0) ?? fallbackSalvage
+        engineType = obj["engineType"]?.stringValue
+        sellValue = safeGameOptionalInt(obj["sellValue"]?.doubleValue, min: 0)
+        cursed = obj["cursed"]?.boolValue ?? false
+        liveStacks = safeGameOptionalInt(obj["liveStacks"]?.doubleValue, min: 0)
+    }
+}
+
+public struct GameTodoCrateEmpowerPreview: Sendable, Equatable {
+    public var cardId: String
+    public var cardDef: String?
+    /// `tier` or `edition`.
+    public var mode: String
+    public var fromTier: Int?
+    public var toTier: Int?
+    public var fromEdition: String?
+    public var toEdition: String?
+    public var savedCoins: Int
+
+    init?(_ obj: [String: JSONValue]) {
+        guard let cardId = obj["cardId"]?.stringValue,
+              let mode = obj["mode"]?.stringValue
+        else { return nil }
+        self.cardId = cardId
+        cardDef = obj["cardDef"]?.stringValue
+        self.mode = mode
+        fromTier = safeGameOptionalInt(obj["fromTier"]?.doubleValue, min: 1)
+        toTier = safeGameOptionalInt(obj["toTier"]?.doubleValue, min: 1)
+        fromEdition = obj["fromEdition"]?.stringValue
+        toEdition = obj["toEdition"]?.stringValue
+        savedCoins = safeGameInt(obj["savedCoins"]?.doubleValue, min: 0)
+    }
+}
+
+public struct GameTodoCrateChoice: Sendable, Equatable, Identifiable {
+    public var id: Int { index }
+    public var index: Int
+    /// `card`, `empower`, or `jackpot`.
+    public var kind: String
+    public var card: GameCardInfo?
+    public var empower: GameTodoCrateEmpowerPreview?
+    public var coins: Int
+    public var freeRerolls: Int
+
+    init?(_ obj: [String: JSONValue]) {
+        guard let kind = obj["kind"]?.stringValue else { return nil }
+        index = safeGameInt(obj["index"]?.doubleValue, min: 0)
+        self.kind = kind
+        card = obj["card"]?.objectValue.flatMap(GameCardInfo.init)
+        empower = obj["empower"]?.objectValue.flatMap(GameTodoCrateEmpowerPreview.init)
+        coins = safeGameInt(obj["coins"]?.doubleValue, min: 0)
+        freeRerolls = safeGameInt(obj["freeRerolls"]?.doubleValue, min: 0)
+    }
+}
+
+public struct GameTodoCrateOffer: Sendable, Equatable, Identifiable {
+    public var id: String
+    public var choices: [GameTodoCrateChoice]
+
+    init?(_ obj: [String: JSONValue]) {
+        guard let id = obj["id"]?.stringValue else { return nil }
+        self.id = id
+        choices = obj["choices"]?.arrayValue?.compactMap { $0.objectValue.flatMap(GameTodoCrateChoice.init) } ?? []
+        if choices.isEmpty { return nil }
+    }
+}
+
+public struct GameIdleVaultInfo: Sendable, Equatable {
+    public var compute: Int
+    public var xp: Int
+    public var bonusChips: Int
+    public var minutes: Int
+    public var capMinutes: Int
+    public var full: Bool
+    public var overdrive: Bool
+    public var coinsPerHour: Int
+
+    public init(
+        compute: Int = 0,
+        xp: Int = 0,
+        bonusChips: Int = 0,
+        minutes: Int = 0,
+        capMinutes: Int = 720,
+        full: Bool = false,
+        overdrive: Bool = false,
+        coinsPerHour: Int = 72
+    ) {
+        self.compute = compute
+        self.xp = xp
+        self.bonusChips = bonusChips
+        self.minutes = minutes
+        self.capMinutes = max(1, capMinutes)
+        self.full = full
+        self.overdrive = overdrive
+        self.coinsPerHour = coinsPerHour
+    }
+
+    init(_ obj: [String: JSONValue]) {
+        compute = safeGameInt(obj["compute"]?.doubleValue, min: 0)
+        xp = safeGameInt(obj["xp"]?.doubleValue, min: 0)
+        bonusChips = safeGameInt(obj["bonusChips"]?.doubleValue, min: 0)
+        minutes = safeGameInt(obj["minutes"]?.doubleValue, min: 0)
+        capMinutes = safeGameInt(obj["capMinutes"]?.doubleValue, default: 720, min: 1)
+        full = obj["full"]?.boolValue ?? (minutes >= capMinutes)
+        overdrive = obj["overdrive"]?.boolValue ?? false
+        coinsPerHour = safeGameInt(obj["coinsPerHour"]?.doubleValue, default: 72, min: 0, rounded: true)
+    }
+}
+
+public struct GameMainShopItemInfo: Sendable, Equatable, Identifiable {
+    public var id: Int { index }
+    public var index: Int
+    public var card: GameCardInfo
+    public var price: Int
+    public var sold: Bool
+
+    init?(_ obj: [String: JSONValue]) {
+        guard let card = obj["card"]?.objectValue.flatMap(GameCardInfo.init) else { return nil }
+        index = safeGameInt(obj["index"]?.doubleValue, min: 0)
+        self.card = card
+        price = safeGameInt(obj["price"]?.doubleValue, default: 75, min: 0)
+        sold = obj["sold"]?.boolValue ?? false
+    }
+}
+
+public struct GameMainShopInfo: Sendable, Equatable {
+    public var items: [GameMainShopItemInfo]
+    public var rerollCost: Int
+    public var freeRerolls: Int
+
+    public init(items: [GameMainShopItemInfo] = [], rerollCost: Int = 25, freeRerolls: Int = 0) {
+        self.items = items
+        self.rerollCost = rerollCost
+        self.freeRerolls = freeRerolls
+    }
+
+    init(_ obj: [String: JSONValue]) {
+        items = obj["items"]?.arrayValue?.compactMap { $0.objectValue.flatMap(GameMainShopItemInfo.init) } ?? []
+        rerollCost = safeGameInt(obj["rerollCost"]?.doubleValue, default: 25, min: 0)
+        freeRerolls = safeGameInt(obj["freeRerolls"]?.doubleValue, min: 0)
+    }
+}
+
+public struct GameDailyBountyInfo: Sendable, Equatable, Identifiable {
+    public var id: String
+    public var progress: Int
+    public var target: Int
+    public var rewardCoins: Int
+    public var rewardRerolls: Int
+    public var claimed: Bool
+
+    public var ready: Bool { !claimed && progress >= target }
+
+    init?(_ obj: [String: JSONValue]) {
+        guard let id = obj["id"]?.stringValue else { return nil }
+        self.id = id
+        progress = safeGameInt(obj["progress"]?.doubleValue, min: 0)
+        target = safeGameInt(obj["target"]?.doubleValue, default: 1, min: 1)
+        rewardCoins = safeGameInt(obj["rewardCoins"]?.doubleValue, min: 0)
+        rewardRerolls = safeGameInt(obj["rewardRerolls"]?.doubleValue, min: 0)
+        claimed = obj["claimed"]?.boolValue ?? false
+    }
+}
+
+public struct GameTodoCrateEditionUpgrade: Sendable, Equatable {
+    public var cardId: String
+    public var cardDef: String?
+    public var from: String
+    public var to: String
+
+    init?(_ obj: [String: JSONValue]) {
+        guard let cardId = obj["cardId"]?.stringValue,
+              let from = obj["from"]?.stringValue,
+              let to = obj["to"]?.stringValue
+        else { return nil }
+        self.cardId = cardId
+        cardDef = obj["cardDef"]?.stringValue
+        self.from = from
+        self.to = to
+    }
+}
+
+public struct GameTodoCrateOpenResult: Sendable, Equatable, Identifiable {
+    public var id: String
+    public var openedAt: Double
+    public var compute: Int
+    public var card: GameCardInfo?
+    public var editionUpgrade: GameTodoCrateEditionUpgrade?
+
+    init?(_ obj: [String: JSONValue]) {
+        guard let id = obj["id"]?.stringValue else { return nil }
+        self.id = id
+        openedAt = obj["openedAt"]?.doubleValue ?? 0
+        compute = safeGameInt(obj["compute"]?.doubleValue, min: 0)
+        card = obj["card"]?.objectValue.flatMap(GameCardInfo.init)
+        editionUpgrade = obj["editionUpgrade"]?.objectValue.flatMap(GameTodoCrateEditionUpgrade.init)
+    }
+}
+
+public struct GameTodoCrateInfo: Sendable, Equatable {
+    public var progress: Int
+    public var target: Int
+    public var pending: Int
+    public var lastOpen: GameTodoCrateOpenResult?
+    public var offer: GameTodoCrateOffer?
+
+    public init(
+        progress: Int = 0,
+        target: Int = 3,
+        pending: Int = 0,
+        lastOpen: GameTodoCrateOpenResult? = nil,
+        offer: GameTodoCrateOffer? = nil
+    ) {
+        self.progress = progress
+        self.target = max(1, target)
+        self.pending = max(0, pending)
+        self.lastOpen = lastOpen
+        self.offer = offer
+    }
+
+    init(_ obj: [String: JSONValue]) {
+        progress = safeGameInt(obj["progress"]?.doubleValue, min: 0)
+        target = safeGameInt(obj["target"]?.doubleValue, default: 3, min: 1)
+        pending = safeGameInt(obj["pending"]?.doubleValue, min: 0)
+        lastOpen = obj["lastOpen"]?.objectValue.flatMap(GameTodoCrateOpenResult.init)
+        offer = obj["offer"]?.objectValue.flatMap(GameTodoCrateOffer.init)
+    }
+}
+
+public struct GameBuildHandInfo: Sendable, Equatable {
+    public var id: String
+    public var name: String
+    public var desc: String
+    public var chips: Int
+    public var mult: Double
+
+    init?(_ obj: [String: JSONValue]) {
+        guard let id = obj["id"]?.stringValue else { return nil }
+        self.id = id
+        name = obj["name"]?.stringValue ?? id
+        desc = obj["desc"]?.stringValue ?? ""
+        chips = safeGameInt(obj["chips"]?.doubleValue, rounded: true)
+        mult = obj["mult"]?.doubleValue ?? 0
+    }
+}
+
+public struct GameScoringStepInfo: Sendable, Equatable, Identifiable {
+    public var id: String { "\(slot):\(cardId):\(source ?? ""):\(edition ?? ""):\(label):\(chips):\(mult)" }
+    public var slot: Int
+    public var copySlot: Int?
+    public var cardId: String
+    /// `chips`, `mult` or `xmult`.
+    public var kind: String
+    /// `card`, `blueprint`, `retrigger`, `edition` or `empty`.
+    public var source: String?
+    /// `foil`, `holo` or `poly` when `source == "edition"`.
+    public var edition: String?
+    public var value: Double?
+    public var label: String
+    public var chips: Int
+    public var mult: Double
+    public var big: Bool
+
+    init?(_ obj: [String: JSONValue]) {
+        guard let cardId = obj["cardId"]?.stringValue,
+              let kind = obj["kind"]?.stringValue,
+              let label = obj["label"]?.stringValue
+        else { return nil }
+        slot = safeGameInt(obj["slot"]?.doubleValue, min: 0)
+        copySlot = safeGameOptionalInt(obj["copySlot"]?.doubleValue, min: 0)
+        self.cardId = cardId
+        self.kind = kind
+        source = obj["source"]?.stringValue
+        edition = obj["edition"]?.stringValue
+        value = obj["value"]?.doubleValue
+        self.label = label
+        chips = safeGameInt(obj["chips"]?.doubleValue, rounded: true)
+        mult = obj["mult"]?.doubleValue ?? 0
+        big = obj["big"]?.boolValue ?? false
     }
 }
 
@@ -82,11 +428,11 @@ public struct GameWeaponInfo: Sendable, Equatable, Identifiable {
     init?(_ obj: [String: JSONValue]) {
         guard let harness = obj["harness"]?.stringValue else { return nil }
         self.harness = harness
-        minutes = Int(obj["minutes"]?.doubleValue ?? 0)
-        todayMinutes = Int(obj["todayMinutes"]?.doubleValue ?? 0)
-        level = Int(obj["level"]?.doubleValue ?? 0)
-        levelMinutes = max(1, Int(obj["levelMinutes"]?.doubleValue ?? 30))
-        nextLevelMinutes = max(0, Int(obj["nextLevelMinutes"]?.doubleValue ?? 30))
+        minutes = safeGameInt(obj["minutes"]?.doubleValue, min: 0)
+        todayMinutes = safeGameInt(obj["todayMinutes"]?.doubleValue, min: 0)
+        level = safeGameInt(obj["level"]?.doubleValue, min: 0)
+        levelMinutes = safeGameInt(obj["levelMinutes"]?.doubleValue, default: 30, min: 1)
+        nextLevelMinutes = safeGameInt(obj["nextLevelMinutes"]?.doubleValue, default: 30, min: 0)
     }
 }
 
@@ -139,7 +485,7 @@ public struct GameSetInfo: Sendable, Equatable, Identifiable {
         self.axis = axis
         name = obj["name"]?.stringValue ?? key
         desc = obj["desc"]?.stringValue ?? ""
-        count = Int(obj["count"]?.doubleValue ?? 0)
+        count = safeGameInt(obj["count"]?.doubleValue, min: 0)
         active = obj["active"]?.boolValue ?? false
     }
 }
@@ -156,7 +502,7 @@ public struct GameOfferInfo: Sendable, Equatable, Identifiable {
         self.id = id
         at = obj["at"]?.doubleValue ?? 0
         options = obj["options"]?.arrayValue?.compactMap { $0.objectValue.flatMap(GamePerkInfo.init) } ?? []
-        recommended = Int(obj["recommended"]?.doubleValue ?? 0)
+        recommended = safeGameInt(obj["recommended"]?.doubleValue, min: 0)
         autoAt = obj["autoAt"]?.doubleValue ?? 0
     }
 }
@@ -173,17 +519,20 @@ public struct GameBossResultInfo: Sendable, Equatable {
 
     init(_ obj: [String: JSONValue]) {
         won = obj["won"]?.boolValue ?? false
-        power = Int(obj["power"]?.doubleValue ?? 0)
-        required = Int(obj["required"]?.doubleValue ?? 0)
-        durationMs = Int(obj["durationMs"]?.doubleValue ?? 0)
-        bossHp = max(1, Int(obj["bossHp"]?.doubleValue ?? 1))
-        damageDealt = Int(obj["damageDealt"]?.doubleValue ?? 0)
-        perfect = Int(obj["perfect"]?.doubleValue ?? 0)
+        power = safeGameInt(obj["power"]?.doubleValue, min: 0, rounded: true)
+        required = safeGameInt(obj["required"]?.doubleValue, min: 0, rounded: true)
+        durationMs = safeGameInt(obj["durationMs"]?.doubleValue, min: 0)
+        bossHp = safeGameInt(obj["bossHp"]?.doubleValue, default: 1, min: 1, rounded: true)
+        damageDealt = safeGameInt(obj["damageDealt"]?.doubleValue, min: 0, rounded: true)
+        perfect = safeGameInt(obj["perfect"]?.doubleValue, min: 0)
         advice = obj["advice"]?.arrayValue?.compactMap(\.stringValue) ?? []
     }
 }
 
-public struct GameReportInfo: Sendable, Equatable {
+public struct GameReportInfo: Sendable, Equatable, Identifiable {
+    public var id: String { "\(from):\(to):\(xp):\(compute):\(kills):\(vaultCompute):\(vaultMinutes):\(claimedCards.count)" }
+    public var from: Double
+    public var to: Double
     public var xp: Int
     public var bonusXp: Int
     public var compute: Int
@@ -194,19 +543,34 @@ public struct GameReportInfo: Sendable, Equatable {
     public var offlineMinutes: Int
     public var drops: [String]
     public var picks: [String]
+    /// Real banked Idle Vault payout credited on claim.
+    public var vaultCompute: Int
+    public var vaultXp: Int
+    public var vaultMinutes: Int
+    public var leveledUpFrom: Int
+    public var leveledUpTo: Int
+    public var claimedCards: [GameCardInfo]
 
     init(_ obj: [String: JSONValue]) {
-        xp = Int(obj["xp"]?.doubleValue ?? 0)
-        bonusXp = Int(obj["bonusXp"]?.doubleValue ?? 0)
-        compute = Int(obj["compute"]?.doubleValue ?? 0)
-        kills = Int(obj["kills"]?.doubleValue ?? 0)
-        stagesCleared = Int(obj["stagesCleared"]?.doubleValue ?? 0)
+        from = obj["from"]?.doubleValue ?? 0
+        to = obj["to"]?.doubleValue ?? 0
+        xp = safeGameInt(obj["xp"]?.doubleValue, min: 0)
+        bonusXp = safeGameInt(obj["bonusXp"]?.doubleValue, min: 0)
+        compute = safeGameInt(obj["compute"]?.doubleValue, min: 0)
+        kills = safeGameInt(obj["kills"]?.doubleValue, min: 0)
+        stagesCleared = safeGameInt(obj["stagesCleared"]?.doubleValue, min: 0)
         let mins = obj["minutesByState"]?.objectValue ?? [:]
-        activeMinutes = Int(mins["active"]?.doubleValue ?? 0)
-        inactiveMinutes = Int(mins["inactive"]?.doubleValue ?? 0)
-        offlineMinutes = Int(mins["offline"]?.doubleValue ?? 0)
+        activeMinutes = safeGameInt(mins["active"]?.doubleValue, min: 0)
+        inactiveMinutes = safeGameInt(mins["inactive"]?.doubleValue, min: 0)
+        offlineMinutes = safeGameInt(mins["offline"]?.doubleValue, min: 0)
         drops = obj["drops"]?.arrayValue?.compactMap(\.stringValue) ?? []
         picks = obj["picks"]?.arrayValue?.compactMap(\.stringValue) ?? []
+        vaultCompute = safeGameInt(obj["vaultCompute"]?.doubleValue, min: 0)
+        vaultXp = safeGameInt(obj["vaultXp"]?.doubleValue, min: 0)
+        vaultMinutes = safeGameInt(obj["vaultMinutes"]?.doubleValue, min: 0)
+        leveledUpFrom = safeGameInt(obj["leveledUpFrom"]?.doubleValue, default: 1, min: 1)
+        leveledUpTo = safeGameInt(obj["leveledUpTo"]?.doubleValue, default: leveledUpFrom, min: leveledUpFrom)
+        claimedCards = obj["claimedCards"]?.arrayValue?.compactMap { $0.objectValue.flatMap(GameCardInfo.init) } ?? []
     }
 }
 
@@ -221,8 +585,43 @@ public struct GameMarketItemInfo: Sendable, Equatable, Identifiable {
         id = index
         kind = obj["kind"]?.stringValue ?? "perk"
         perk = obj["perk"]?.objectValue.flatMap(GamePerkInfo.init)
-        price = Int(obj["price"]?.doubleValue ?? 0)
+        price = safeGameInt(obj["price"]?.doubleValue, min: 0)
         sold = obj["sold"]?.boolValue ?? false
+    }
+}
+
+public struct GameRunShopChipInfo: Sendable, Equatable, Identifiable {
+    public var id: Int
+    public var card: GameCardInfo
+    public var price: Int
+    public var sold: Bool
+    public var cursed: Bool
+    public var synergy: String?
+
+    init?(_ obj: [String: JSONValue], index: Int) {
+        guard let card = obj["card"]?.objectValue.flatMap(GameCardInfo.init) else { return nil }
+        id = index
+        self.card = card
+        price = safeGameInt(obj["price"]?.doubleValue, min: 0)
+        sold = obj["sold"]?.boolValue ?? false
+        cursed = obj["cursed"]?.boolValue ?? false
+        synergy = obj["synergy"]?.stringValue
+    }
+}
+
+public struct GameRunPaydayInfo: Sendable, Equatable {
+    public var round: Int
+    public var bounty: Int
+    public var speedBonus: Int
+    public var interest: Int
+    public var total: Int
+
+    init(_ obj: [String: JSONValue]) {
+        round = safeGameInt(obj["round"]?.doubleValue, default: 1, min: 1)
+        bounty = safeGameInt(obj["bounty"]?.doubleValue, min: 0)
+        speedBonus = safeGameInt(obj["speedBonus"]?.doubleValue, min: 0)
+        interest = safeGameInt(obj["interest"]?.doubleValue, min: 0)
+        total = safeGameInt(obj["total"]?.doubleValue, min: 0)
     }
 }
 
@@ -235,20 +634,28 @@ public struct GameRunResultInfo: Sendable, Equatable {
     public var dailyFactor: Double
     public var curseBonus: Double
     public var memoryChoices: [GamePerkInfo]
+    public var memoryCardChoices: [GameCardInfo]
+    public var peakPower: Int
+    public var kills: Int
+    public var vouchersLeft: Int
 
     init(_ obj: [String: JSONValue]) {
         won = obj["won"]?.boolValue ?? false
-        nodesCleared = Int(obj["nodesCleared"]?.doubleValue ?? 0)
-        compute = Int(obj["compute"]?.doubleValue ?? 0)
+        nodesCleared = safeGameInt(obj["nodesCleared"]?.doubleValue, min: 0)
+        compute = safeGameInt(obj["compute"]?.doubleValue, min: 0)
         var mats: [String: Int] = [:]
         for (k, v) in obj["materials"]?.objectValue ?? [:] {
-            mats[k] = Int(v.doubleValue ?? 0)
+            mats[k] = safeGameInt(v.doubleValue, min: 0)
         }
         materials = mats
         card = obj["card"]?.objectValue.flatMap(GameCardInfo.init)
         dailyFactor = obj["dailyFactor"]?.doubleValue ?? 1
         curseBonus = obj["curseBonus"]?.doubleValue ?? 0
         memoryChoices = obj["memoryChoices"]?.arrayValue?.compactMap { $0.objectValue.flatMap(GamePerkInfo.init) } ?? []
+        memoryCardChoices = obj["memoryCardChoices"]?.arrayValue?.compactMap { $0.objectValue.flatMap(GameCardInfo.init) } ?? []
+        peakPower = safeGameInt(obj["peakPower"]?.doubleValue, min: 0, rounded: true)
+        kills = safeGameInt(obj["kills"]?.doubleValue, min: 0)
+        vouchersLeft = safeGameInt(obj["vouchersLeft"]?.doubleValue, min: 0)
     }
 }
 
@@ -276,33 +683,53 @@ public struct GameRunInfo: Sendable, Equatable {
     public var fightDeadline: Double?
     public var boss: GameTarget?
     public var bossPhase: String?
+    public var bossEnrageAt: Double?
     public var result: GameRunResultInfo?
+    /// Arcade 5-slot Challenge mode fields.
+    public var mode: String
+    public var starter: String?
+    public var round: Int
+    public var roundsTotal: Int
+    public var slots: [GameCardInfo?]
+    public var startChips: Int
+    public var startMult: Double
+    public var chips: Int
+    public var mult: Double
+    public var hand: GameBuildHandInfo?
+    public var scoringSteps: [GameScoringStepInfo]
+    public var kills: Int
+    public var interestNext: Int
+    public var payday: GameRunPaydayInfo?
+    public var rerollCost: Int
+    public var shopChips: [GameRunShopChipInfo]
+    public var hasDebt: Bool
+    public var peakPower: Int
 
     init(_ obj: [String: JSONValue]) {
-        env = Int(obj["env"]?.doubleValue ?? 0)
+        env = safeGameInt(obj["env"]?.doubleValue, min: 0)
         envName = obj["envName"]?.stringValue ?? "localhost"
-        leg = Int(obj["leg"]?.doubleValue ?? 0)
-        legs = max(1, Int(obj["legs"]?.doubleValue ?? 3))
-        step = Int(obj["step"]?.doubleValue ?? 0)
-        steps = max(1, Int(obj["steps"]?.doubleValue ?? 4))
+        leg = safeGameInt(obj["leg"]?.doubleValue, min: 0)
+        legs = safeGameInt(obj["legs"]?.doubleValue, default: 3, min: 1)
+        step = safeGameInt(obj["step"]?.doubleValue, min: 0)
+        steps = safeGameInt(obj["steps"]?.doubleValue, default: 4, min: 1)
         status = obj["status"]?.stringValue ?? "choosing"
         node = obj["node"]?.stringValue
         paths = obj["paths"]?.arrayValue?.compactMap(\.stringValue) ?? []
-        credits = Int(obj["credits"]?.doubleValue ?? 0)
+        credits = safeGameInt(obj["credits"]?.doubleValue, min: 0)
         perks = obj["perks"]?.arrayValue?.compactMap { $0.objectValue.flatMap(GamePerkInfo.init) } ?? []
         curses = obj["curses"]?.arrayValue?.compactMap { $0.objectValue.flatMap(GameCurseInfo.init) } ?? []
         sets = obj["sets"]?.arrayValue?.compactMap { $0.objectValue.flatMap(GameSetInfo.init) } ?? []
-        power = Int(obj["power"]?.doubleValue ?? 0)
+        power = safeGameInt(obj["power"]?.doubleValue, min: 0, rounded: true)
         let reward = obj["reward"]?.objectValue
         rewardOptions = reward?["options"]?.arrayValue?.compactMap { $0.objectValue.flatMap(GamePerkInfo.init) } ?? []
-        skipCredits = Int(reward?["skipCredits"]?.doubleValue ?? 20)
+        skipCredits = safeGameInt(reward?["skipCredits"]?.doubleValue, default: 20, min: 0)
         market = (obj["market"]?.arrayValue ?? []).enumerated().compactMap { idx, val in
             val.objectValue.map { GameMarketItemInfo($0, index: idx) }
         }
         espresso = obj["espresso"]?.boolValue ?? false
         if let f = obj["fight"]?.objectValue {
-            fightRemaining = Int(f["remaining"]?.doubleValue ?? 0)
-            fightTotal = max(1, Int(f["total"]?.doubleValue ?? 1))
+            fightRemaining = safeGameInt(f["remaining"]?.doubleValue, min: 0)
+            fightTotal = safeGameInt(f["total"]?.doubleValue, default: 1, min: 1)
             fightDeadline = f["deadline"]?.doubleValue
         } else {
             fightRemaining = nil
@@ -312,11 +739,33 @@ public struct GameRunInfo: Sendable, Equatable {
         if let b = obj["boss"]?.objectValue {
             boss = GameTarget(b, name: b["name"]?.stringValue ?? "429-colossus")
             bossPhase = b["phase"]?.stringValue
+            bossEnrageAt = b["enrageAt"]?.doubleValue
         } else {
             boss = nil
             bossPhase = nil
+            bossEnrageAt = nil
         }
         result = obj["result"]?.objectValue.map(GameRunResultInfo.init)
+        mode = obj["mode"]?.stringValue ?? "classic"
+        starter = obj["starter"]?.stringValue
+        round = safeGameInt(obj["round"]?.doubleValue, default: leg + 1, min: 1)
+        roundsTotal = safeGameInt(obj["roundsTotal"]?.doubleValue, default: 3, min: 1)
+        slots = (obj["slots"]?.arrayValue ?? []).map { $0.objectValue.flatMap(GameCardInfo.init) }
+        startChips = safeGameInt(obj["startChips"]?.doubleValue, default: 26, rounded: true)
+        startMult = obj["startMult"]?.doubleValue ?? 3.0
+        chips = safeGameInt(obj["chips"]?.doubleValue, default: 26, rounded: true)
+        mult = obj["mult"]?.doubleValue ?? 3.0
+        hand = obj["hand"]?.objectValue.flatMap(GameBuildHandInfo.init)
+        scoringSteps = obj["scoringSteps"]?.arrayValue?.compactMap { $0.objectValue.flatMap(GameScoringStepInfo.init) } ?? []
+        kills = safeGameInt(obj["kills"]?.doubleValue, min: 0)
+        interestNext = safeGameInt(obj["interestNext"]?.doubleValue, min: 0)
+        payday = obj["payday"]?.objectValue.map(GameRunPaydayInfo.init)
+        rerollCost = safeGameInt(obj["rerollCost"]?.doubleValue, default: 15, min: 0)
+        shopChips = (obj["shopChips"]?.arrayValue ?? []).enumerated().compactMap { idx, val in
+            val.objectValue.flatMap { GameRunShopChipInfo($0, index: idx) }
+        }
+        hasDebt = obj["hasDebt"]?.boolValue ?? false
+        peakPower = safeGameInt(obj["peakPower"]?.doubleValue, default: power, min: 0, rounded: true)
     }
 }
 
@@ -330,6 +779,7 @@ public struct GameHackathonInfo: Sendable, Equatable {
     public var runsToday: Int
     public var fullRuns: Int
     public var memory: GamePerkInfo?
+    public var memoryCard: GameCardInfo?
     public var run: GameRunInfo?
 
     init(_ obj: [String: JSONValue]) {
@@ -337,9 +787,10 @@ public struct GameHackathonInfo: Sendable, Equatable {
             guard let o = item.objectValue, let name = o["name"]?.stringValue else { return nil }
             return EnvEntry(id: idx, name: name, unlocked: o["unlocked"]?.boolValue ?? false)
         }
-        runsToday = Int(obj["runsToday"]?.doubleValue ?? 0)
-        fullRuns = max(1, Int(obj["fullRuns"]?.doubleValue ?? 3))
+        runsToday = safeGameInt(obj["runsToday"]?.doubleValue, min: 0)
+        fullRuns = safeGameInt(obj["fullRuns"]?.doubleValue, default: 3, min: 1)
         memory = obj["memory"]?.objectValue.flatMap(GamePerkInfo.init)
+        memoryCard = obj["memoryCard"]?.objectValue.flatMap(GameCardInfo.init)
         run = obj["run"]?.objectValue.map(GameRunInfo.init)
     }
 }
@@ -357,11 +808,77 @@ public struct GameClockReading: Sendable, Equatable {
     public static func == (_: Self, _: Self) -> Bool { true }
 }
 
+/// Player-customized 16x22 pixel-art hero avatar received from the game service.
+public struct GameHeroAvatar: Sendable, Equatable, Hashable {
+    public var v: Int
+    public var w: Int
+    public var h: Int
+    public var palette: [String]
+    public var pixels: String
+
+    public init(v: Int = 1, w: Int = 16, h: Int = 22, palette: [String], pixels: String) {
+        self.v = v
+        self.w = w
+        self.h = h
+        self.palette = palette
+        self.pixels = pixels
+    }
+
+    init?(_ obj: [String: JSONValue]) {
+        let v = safeGameInt(obj["v"]?.doubleValue)
+        let w = safeGameInt(obj["w"]?.doubleValue)
+        let h = safeGameInt(obj["h"]?.doubleValue)
+        guard v == 1, w == 16, h == 22,
+              let rawPal = obj["palette"]?.arrayValue,
+              !rawPal.isEmpty, rawPal.count <= 16,
+              let pixels = obj["pixels"]?.stringValue,
+              pixels.count == w * h
+        else { return nil }
+        let palette = rawPal.compactMap(\.stringValue)
+        guard palette.count == rawPal.count else { return nil }
+        self.v = v
+        self.w = w
+        self.h = h
+        self.palette = palette
+        self.pixels = pixels
+    }
+}
+
 /// The game state the app draws and acts upon.
+/// Zero-stat cosmetic unlocks earned by completing full multi-step Todo plans.
+public struct GameCosmeticsInfo: Sendable, Equatable {
+    public var plansCompleted: Int
+    public var attackVfx: String
+    public var unlockedAttackVfx: [String]
+
+    public init(plansCompleted: Int = 0, attackVfx: String = "default", unlockedAttackVfx: [String] = ["default"]) {
+        self.plansCompleted = plansCompleted
+        self.attackVfx = attackVfx
+        self.unlockedAttackVfx = unlockedAttackVfx.isEmpty ? ["default"] : unlockedAttackVfx
+    }
+
+    init(_ obj: [String: JSONValue]) {
+        plansCompleted = safeGameInt(obj["plansCompleted"]?.doubleValue, min: 0)
+        attackVfx = obj["attackVfx"]?.stringValue ?? "default"
+        let list = obj["unlockedAttackVfx"]?.arrayValue?.compactMap(\.stringValue) ?? []
+        unlockedAttackVfx = list.isEmpty ? ["default"] : list
+    }
+}
+
 public struct GameStateInfo: Sendable, Equatable {
     public var revision: Int
     @GameClockReading public var serverNow: Double = 0
     public var heroName: String
+    /// 4-digit BattleTag discriminator (e.g. "4821").
+    public var heroTag: String?
+    /// True once character registration is complete; false blocks battle surfaces until registered.
+    public var heroRegistered: Bool
+    /// Player's custom 16x22 pixel hero sprite, or nil to use the default hero sprite.
+    public var heroAvatar: GameHeroAvatar?
+    public var heroDisplayTag: String {
+        if let tag = heroTag, !tag.isEmpty { return "\(heroName)#\(tag)" }
+        return heroName
+    }
     public var version: String
     public var level: Int
     public var xp: Int
@@ -375,8 +892,15 @@ public struct GameStateInfo: Sendable, Equatable {
     public var cardsBonus: Double
     public var synergyBonus: Double
     public var synergyMode: String
+    public var agentsBonus: Double
     public var totalPower: Int
     public var power: Int
+    public var startChips: Int
+    public var startMult: Double
+    public var chips: Int
+    public var mult: Double
+    public var buildHand: GameBuildHandInfo?
+    public var scoringSteps: [GameScoringStepInfo]
     public var mainWeapon: String?
     public var slotCount: Int
     public var slots: [GameCardInfo?]
@@ -388,6 +912,7 @@ public struct GameStateInfo: Sendable, Equatable {
     public var kills: Int
     public var killsNeeded: Int
     public var stageRequired: Int
+    public var bossRequired: Int
     public var stuck: Bool
     public var bossReady: Bool
     public var bossDefeated: Bool
@@ -401,6 +926,7 @@ public struct GameStateInfo: Sendable, Equatable {
     public var monster: GameTarget?
     public var boss: GameTarget?
     public var bossPhase: String?
+    public var bossStartedAt: Double?
     public var bossEnrageAt: Double?
     public var ult: Int
     public var ultMax: Int
@@ -413,51 +939,74 @@ public struct GameStateInfo: Sendable, Equatable {
     public var runTarget: GameTarget?
     public var todoRewardsToday: Int
     public var todoCap: Int
+    public var todoCrate: GameTodoCrateInfo
+    public var vault: GameIdleVaultInfo
+    public var shop: GameMainShopInfo
+    public var bounties: [GameDailyBountyInfo]
     public var craftRandomCost: Int
     public var craftTargetedCost: Int
+    public var patchEditionCost: Int
+    public var patchRebaseCost: Int
+    public var patchUpgradeCost: Int
+    public var mergeComputePerTier: Int
+    public var mergeMaterialPerTier: Int
+    public var mergeMaxTier: Int
     public var titles: [String]
+    public var cosmetics: GameCosmeticsInfo
     public var pendingReport: GameReportInfo
 
     init?(_ obj: [String: JSONValue]) {
         guard let hero = obj["hero"]?.objectValue else { return nil }
-        revision = Int(obj["revision"]?.doubleValue ?? 0)
+        revision = safeGameInt(obj["revision"]?.doubleValue, min: 0)
         serverNow = obj["serverNow"]?.doubleValue ?? 0
         heroName = hero["name"]?.stringValue ?? "Vibe Coder"
+        heroTag = hero["tag"]?.stringValue
+        heroRegistered = hero["registered"]?.boolValue ?? true
+        heroAvatar = hero["avatar"]?.objectValue.flatMap(GameHeroAvatar.init)
         version = hero["version"]?.stringValue ?? "v0.1"
-        level = Int(hero["level"]?.doubleValue ?? 1)
-        xp = Int(hero["xp"]?.doubleValue ?? 0)
-        xpNext = max(1, Int(hero["xpNext"]?.doubleValue ?? 1))
-        compute = Int(hero["compute"]?.doubleValue ?? 0)
+        level = safeGameInt(hero["level"]?.doubleValue, default: 1, min: 1)
+        xp = safeGameInt(hero["xp"]?.doubleValue, min: 0)
+        xpNext = safeGameInt(hero["xpNext"]?.doubleValue, default: 1, min: 1)
+        compute = safeGameInt(hero["compute"]?.doubleValue, min: 0)
         let acc = obj["account"]?.objectValue ?? [:]
         accountState = acc["state"]?.stringValue ?? "offline"
         online = acc["online"]?.boolValue ?? false
 
         let p = obj["power"]?.objectValue ?? [:]
-        basePower = Int(p["base"]?.doubleValue ?? 100)
+        basePower = safeGameInt(p["base"]?.doubleValue, default: 100, min: 1, rounded: true)
         proficiencyBonus = p["proficiency"]?.doubleValue ?? 0
         cardsBonus = p["cards"]?.doubleValue ?? 0
         synergyBonus = p["variety"]?.doubleValue ?? 0
         synergyMode = p["synergyMode"]?.stringValue ?? "none"
-        totalPower = Int(p["total"]?.doubleValue ?? 100)
-        power = Int(p["effective"]?.doubleValue ?? 0)
+        agentsBonus = p["agents"]?.doubleValue ?? 0
+        totalPower = safeGameInt(p["total"]?.doubleValue, default: 100, min: 1, rounded: true)
+        power = safeGameInt(p["effective"]?.doubleValue, default: totalPower, min: 0, rounded: true)
+        let defaultChips = max(1, totalPower / 4)
+        startChips = safeGameInt(p["startChips"]?.doubleValue, default: defaultChips, min: 0, rounded: true)
+        startMult = p["startMult"]?.doubleValue ?? 4.0
+        chips = safeGameInt(p["chips"]?.doubleValue, default: defaultChips, min: 0, rounded: true)
+        mult = p["mult"]?.doubleValue ?? 4.0
+        buildHand = p["hand"]?.objectValue.flatMap(GameBuildHandInfo.init)
+        scoringSteps = p["steps"]?.arrayValue?.compactMap { $0.objectValue.flatMap(GameScoringStepInfo.init) } ?? []
 
         mainWeapon = obj["main"]?.stringValue
-        slotCount = max(1, Int(obj["slotCount"]?.doubleValue ?? 1))
+        slotCount = safeGameInt(obj["slotCount"]?.doubleValue, default: 1, min: 1, max: 8)
         slots = (obj["slots"]?.arrayValue ?? []).map { $0.objectValue.flatMap(GameCardInfo.init) }
         cards = obj["cards"]?.arrayValue?.compactMap { $0.objectValue.flatMap(GameCardInfo.init) } ?? []
         var mats: [String: Int] = [:]
         for (k, v) in obj["materials"]?.objectValue ?? [:] {
-            mats[k] = Int(v.doubleValue ?? 0)
+            mats[k] = safeGameInt(v.doubleValue, min: 0)
         }
         materials = mats
         weapons = obj["weapons"]?.arrayValue?.compactMap { $0.objectValue.flatMap(GameWeaponInfo.init) } ?? []
 
         let stageObj = obj["stage"]?.objectValue ?? [:]
-        chapter = Int(stageObj["chapter"]?.doubleValue ?? 1)
-        stage = Int(stageObj["stage"]?.doubleValue ?? 1)
-        kills = Int(stageObj["kills"]?.doubleValue ?? 0)
-        killsNeeded = max(1, Int(stageObj["killsNeeded"]?.doubleValue ?? 20))
-        stageRequired = Int(stageObj["required"]?.doubleValue ?? 100)
+        chapter = safeGameInt(stageObj["chapter"]?.doubleValue, default: 1, min: 1)
+        stage = safeGameInt(stageObj["stage"]?.doubleValue, default: 1, min: 1)
+        kills = safeGameInt(stageObj["kills"]?.doubleValue, min: 0)
+        killsNeeded = safeGameInt(stageObj["killsNeeded"]?.doubleValue, default: 20, min: 1)
+        stageRequired = safeGameInt(stageObj["required"]?.doubleValue, default: 100, min: 1, rounded: true)
+        bossRequired = safeGameInt(stageObj["bossRequired"]?.doubleValue, default: stageRequired, min: 1, rounded: true)
         stuck = stageObj["stuck"]?.boolValue ?? false
         bossReady = stageObj["bossReady"]?.boolValue ?? false
         bossDefeated = stageObj["bossDefeated"]?.boolValue ?? false
@@ -472,16 +1021,18 @@ public struct GameStateInfo: Sendable, Equatable {
         let battle = obj["battle"]?.objectValue ?? [:]
         monster = battle["monster"]?.objectValue.map { GameTarget($0) }
         if let b = battle["boss"]?.objectValue {
-            boss = GameTarget(b, name: "merge-conflict-hydra")
+            boss = GameTarget(b, name: b["name"]?.stringValue ?? "merge-conflict-hydra")
             bossPhase = b["phase"]?.stringValue
+            bossStartedAt = b["startedAt"]?.doubleValue
             bossEnrageAt = b["enrageAt"]?.doubleValue
         } else {
             boss = nil
             bossPhase = nil
+            bossStartedAt = nil
             bossEnrageAt = nil
         }
-        ult = Int(battle["ult"]?.doubleValue ?? 0)
-        ultMax = max(1, Int(battle["ultMax"]?.doubleValue ?? 20))
+        ult = safeGameInt(battle["ult"]?.doubleValue, min: 0)
+        ultMax = safeGameInt(battle["ultMax"]?.doubleValue, default: 20, min: 1)
         ultManual = battle["ultManual"]?.boolValue ?? false
         lastBoss = obj["lastBoss"]?.objectValue.map(GameBossResultInfo.init)
 
@@ -500,12 +1051,25 @@ public struct GameStateInfo: Sendable, Equatable {
         }
 
         let today = obj["today"]?.objectValue ?? [:]
-        todoRewardsToday = Int(today["todoRewards"]?.doubleValue ?? 0)
-        todoCap = max(1, Int(today["todoCap"]?.doubleValue ?? 20))
+        todoRewardsToday = safeGameInt(today["todoRewards"]?.doubleValue, min: 0)
+        todoCap = safeGameInt(today["todoCap"]?.doubleValue, default: 20, min: 1)
+        todoCrate = obj["todoCrate"]?.objectValue.map(GameTodoCrateInfo.init) ?? GameTodoCrateInfo()
+        vault = obj["vault"]?.objectValue.map(GameIdleVaultInfo.init) ?? GameIdleVaultInfo()
+        shop = obj["shop"]?.objectValue.map(GameMainShopInfo.init) ?? GameMainShopInfo()
+        bounties = obj["bounties"]?.arrayValue?.compactMap { $0.objectValue.flatMap(GameDailyBountyInfo.init) } ?? []
         let craft = obj["craftCost"]?.objectValue ?? [:]
-        craftRandomCost = Int(craft["random"]?.doubleValue ?? 120)
-        craftTargetedCost = Int(craft["targeted"]?.doubleValue ?? 180)
+        craftRandomCost = safeGameInt(craft["random"]?.doubleValue, default: 120, min: 0)
+        craftTargetedCost = safeGameInt(craft["targeted"]?.doubleValue, default: 180, min: 0)
+        let patch = obj["patchCost"]?.objectValue ?? [:]
+        patchEditionCost = safeGameInt(patch["edition"]?.doubleValue, default: 80, min: 0)
+        patchRebaseCost = safeGameInt(patch["rebase"]?.doubleValue, default: 55, min: 0)
+        patchUpgradeCost = safeGameInt(patch["upgrade"]?.doubleValue, default: 160, min: 0)
+        let merge = obj["mergeCost"]?.objectValue ?? [:]
+        mergeComputePerTier = safeGameInt(merge["computePerTier"]?.doubleValue, default: 20, min: 0)
+        mergeMaterialPerTier = safeGameInt(merge["materialPerTier"]?.doubleValue, default: 0, min: 0)
+        mergeMaxTier = safeGameInt(merge["maxTier"]?.doubleValue, default: 4, min: 2, max: 99)
         titles = obj["titles"]?.arrayValue?.compactMap(\.stringValue) ?? []
+        cosmetics = obj["cosmetics"]?.objectValue.map(GameCosmeticsInfo.init) ?? GameCosmeticsInfo()
         pendingReport = GameReportInfo(obj["pendingReport"]?.objectValue ?? [:])
     }
 }
@@ -515,19 +1079,22 @@ public struct GameTarget: Sendable, Equatable {
     public var hp: Int
     public var maxHp: Int
     public var elite: Bool
+    public var push: Bool
 
-    public init(name: String, hp: Int, maxHp: Int, elite: Bool) {
+    public init(name: String, hp: Int, maxHp: Int, elite: Bool, push: Bool = true) {
         self.name = name
         self.hp = hp
         self.maxHp = max(1, maxHp)
         self.elite = elite
+        self.push = push
     }
 
     init(_ obj: [String: JSONValue], name: String? = nil) {
         self.name = obj["name"]?.stringValue ?? name ?? ""
-        hp = Int(obj["hp"]?.doubleValue ?? 0)
-        maxHp = max(1, Int(obj["maxHp"]?.doubleValue ?? 1))
+        hp = safeGameInt(obj["hp"]?.doubleValue, min: 0, rounded: true)
+        maxHp = safeGameInt(obj["maxHp"]?.doubleValue, default: 1, min: 1, rounded: true)
         elite = obj["elite"]?.boolValue ?? (name != nil)
+        push = obj["push"]?.boolValue ?? true
     }
 }
 
@@ -542,6 +1109,7 @@ public struct GameBattleEvent: Sendable, Equatable {
     public var maxHp: Int?
     public var monster: String?
     public var elite: Bool
+    public var push: Bool?
     /// `main` or `run` (a Hackathon run).
     public var lane: String
     public var ult: Int?
@@ -553,15 +1121,16 @@ public struct GameBattleEvent: Sendable, Equatable {
               let at = obj["at"]?.doubleValue else { return nil }
         self.at = at
         self.kind = kind
-        damage = obj["damage"]?.doubleValue.map { Int($0) }
+        damage = safeGameOptionalInt(obj["damage"]?.doubleValue, min: 0, rounded: true)
         crit = obj["crit"]?.boolValue ?? false
         perfect = obj["perfect"]?.boolValue ?? false
-        hp = obj["hp"]?.doubleValue.map { Int($0) }
-        maxHp = obj["maxHp"]?.doubleValue.map { Int($0) }
+        hp = safeGameOptionalInt(obj["hp"]?.doubleValue, min: 0, rounded: true)
+        maxHp = safeGameOptionalInt(obj["maxHp"]?.doubleValue, min: 1, rounded: true)
         monster = obj["monster"]?.stringValue
         elite = obj["elite"]?.boolValue ?? false
+        push = obj["push"]?.boolValue
         lane = obj["lane"]?.stringValue ?? "main"
-        ult = obj["ult"]?.doubleValue.map { Int($0) }
+        ult = safeGameOptionalInt(obj["ult"]?.doubleValue, min: 0)
         text = obj["text"]?.stringValue
         bossResult = obj["result"]?.objectValue.map(GameBossResultInfo.init)
     }
@@ -570,6 +1139,7 @@ public struct GameBattleEvent: Sendable, Equatable {
 public struct GameCommandOutcome: Sendable, Equatable {
     public var ok: Bool
     public var error: String?
+    public var note: String?
     public var state: GameStateInfo?
     public var report: GameReportInfo?
 
@@ -577,6 +1147,7 @@ public struct GameCommandOutcome: Sendable, Equatable {
         let obj = value.objectValue ?? [:]
         ok = obj["ok"]?.boolValue ?? false
         error = obj["error"]?.stringValue
+        note = obj["note"]?.stringValue
         state = obj["state"]?.objectValue.flatMap(GameStateInfo.init)
         report = obj["report"]?.objectValue.map(GameReportInfo.init)
     }

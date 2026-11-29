@@ -1,0 +1,549 @@
+import AppKit
+import Foundation
+import Observation
+import PrismDesign
+import SartoProtocol
+import SwiftUI
+
+/// The idle game as the daemon relays it. The game service computes every number and every hit;
+/// this keeps the latest state, plays battle events a little behind game time so they come out
+/// evenly, and dispatches player commands with immediate busy feedback.
+@MainActor
+@Observable
+final class GameStore {
+    private(set) var status: GameLinkStatusInfo?
+    private(set) var state: GameStateInfo?
+    private(set) var busy = false
+    /// The last command's error, as the daemon or the game service named it.
+    private(set) var lastCommandError: String?
+    private(set) var lastClaimedReport: GameReportInfo?
+    /// Floating coin-gain burst in the top hero bar (`+XX`) when coins jump from claim/salvage/bounty.
+    private(set) var coinBurstDelta: Int?
+    private(set) var coinBurstToken: Int = 0
+    /// In-place chip upgrade celebration pulse (`slot` + power delta).
+    private(set) var upgradedSlotPulse: Int?
+    private(set) var upgradedSlotDelta: Int?
+    /// The owner is turning the game on or off and the daemon has not answered yet.
+    private(set) var switching = false
+    /// Opening the browser character-registration page via a short-lived daemon ticket.
+    private(set) var openingRegistration = false
+    /// Localization key for the last registration failure, or nil.
+    private(set) var registrationErrorKey: String?
+    /// Monotonic counter bumped on every incoming state or battle batch so 0-FPS still canvases redraw discretely.
+    private(set) var frameRevision: UInt64 = 0
+    /// Latest server notice key/text surfaced from `.gameFrame(.notice)`.
+    private(set) var lastNoticeKey: String?
+    private(set) var lastNoticeText: String?
+    /// Short-lived HUD celebration badge when a Todo node or full plan completes.
+    private(set) var todoPulseDone: Int?
+    private(set) var todoPulseTotal: Int?
+    private(set) var todoPulsePlanClear: Bool = false
+    private(set) var todoPulseToken: Int = 0
+
+    var showInRail: Bool {
+        didSet { UserDefaults.standard.set(showInRail, forKey: Self.showInRailKey) }
+    }
+    var showInIsland: Bool {
+        didSet { UserDefaults.standard.set(showInIsland, forKey: Self.showInIslandKey) }
+    }
+    var showArcadeWhenIdle: Bool {
+        didSet { UserDefaults.standard.set(showArcadeWhenIdle, forKey: Self.showArcadeWhenIdleKey) }
+    }
+
+    @ObservationIgnored var onWatchChanged: ((Bool) -> Void)?
+    @ObservationIgnored var onSendCommand: ((String, [String: JSONValue], Int?) async -> GameCommandOutcome)?
+    @ObservationIgnored var onOpenExpedition: (() -> Void)?
+    @ObservationIgnored var onTodoCrateDropped: ((Int) -> Void)?
+    @ObservationIgnored var onTodoPlanCompleted: (() -> Void)?
+    /// Asks the daemon to turn the game on or off; its new status, or nil when it could not be asked.
+    @ObservationIgnored var onSetEnabled: ((Bool) async -> GameLinkStatusInfo?)?
+    /// Requests a short-lived browser registration URL from the daemon.
+    @ObservationIgnored var onRequestRegistrationURL: ((String?, String?) async -> Result<String, Error>)?
+
+    private static let showInRailKey = "sarto.game.showInRail"
+    private static let showInIslandKey = "sarto.game.showInIsland"
+    private static let showArcadeWhenIdleKey = "sarto.game.showArcadeWhenIdle"
+
+    /// Commands whose card/slot/choice inputs depend on the current server revision.
+    private static let revisionGuardedCommands: Set<String> = [
+        "equipCard", "unequipCard", "swapSlots", "reorderSlots", "openTodoCrate",
+        "pickTodoCrate", "salvageCard", "salvageBulk", "buyShopChip", "rerollShop", "claimBounty",
+        "applyPatch", "merge", "pick", "runChoose", "runPick", "runBuy", "runCoffee",
+        "runSwapSlots", "runSellSlot", "runReroll", "runAdvance", "runShopAction", "runMemory",
+    ]
+
+    init() {
+        let defaults = UserDefaults.standard
+        self.showInRail = defaults.object(forKey: Self.showInRailKey) as? Bool ?? true
+        self.showInIsland = defaults.object(forKey: Self.showInIslandKey) as? Bool ?? true
+        self.showArcadeWhenIdle = defaults.object(forKey: Self.showArcadeWhenIdleKey) as? Bool ?? true
+        GameSpriteAtlas.preloadIfNeeded()
+    }
+
+    /// The owner turned the game on for this Mac, and the daemon reaches a game service for a
+    /// signed-in account. Nothing of the game shows otherwise.
+    var isOn: Bool { status?.optedIn == true && status?.enabled == true }
+
+    /// True once the player has registered a nickname (#xxxx) and pixel hero avatar.
+    var isRegistered: Bool { state?.heroRegistered == true }
+
+    /// Connected and turned on, but still waiting for character registration.
+    var needsRegistration: Bool { isOn && state != nil && state?.heroRegistered == false }
+
+    /// Battle surfaces (Rail, Dynamic Island) show only after the game is on AND registered.
+    var visible: Bool { isOn && isRegistered }
+
+    struct Popup {
+        enum Label {
+            case damage(Int)
+            case tool(Int)
+            case miss
+        }
+
+        var label: Label
+        var crit: Bool
+        var big: Bool
+        var born: Date
+    }
+
+    struct Banner {
+        enum Kind {
+            /// A Boss phase's name, as the game service sends it.
+            case phase(String)
+            case ult(perfect: Bool)
+            case stageClear(String)
+            case todoNode(done: Int, total: Int)
+            case planClear
+        }
+
+        var kind: Kind
+        var born: Date
+    }
+
+    struct Display {
+        var scene = GameArenaScene()
+
+        var target: GameTarget? {
+            get { scene.target }
+            set { scene.target = newValue }
+        }
+        var kills: Int {
+            get { scene.kills }
+            set { scene.kills = newValue }
+        }
+        /// The ultimate's charge as of the events played so far.
+        var ult: Int? {
+            get { scene.ultCharge }
+            set { scene.ultCharge = newValue }
+        }
+    }
+
+    /// Game time minus local time, in ms, from the latest state.
+    @ObservationIgnored private var clockOffset: Double = 0
+    @ObservationIgnored private var pending: [GameBattleEvent] = []
+    @ObservationIgnored private var displays: [String: Display] = [:]
+    /// The surfaces on screen; the daemon follows the battle while there is any.
+    @ObservationIgnored private var shownSurfaces: Set<ObjectIdentifier> = []
+    /// Prevents macOS App Nap from throttling visible unfocused windows while a live battle surface is shown.
+    @ObservationIgnored private nonisolated(unsafe) var liveSurfaceActivity: NSObjectProtocol? = nil
+
+    deinit {
+        if let token = liveSurfaceActivity {
+            ProcessInfo.processInfo.endActivity(token)
+        }
+    }
+
+    /// The server steps every 200 ms and sends what a step computed at its end, so an event can be
+    /// a whole step old when it leaves. Playing the step plus the 150 ms jitter buffer behind game
+    /// time keeps every event evenly spaced.
+    private static let stepMs: Double = 200
+    private static let jitterMs: Double = 150
+    private static let delayMs: Double = stepMs + jitterMs
+    private static let staleMs: Double = 2500
+    private static let maxPending = 400
+
+    func openExpedition() {
+        onOpenExpedition?()
+    }
+
+    /// Turns the game on or off for this Mac; false when it did not change. Off deletes unsent facts.
+    @discardableResult
+    func setEnabled(_ enabled: Bool) async -> Bool {
+        if enabled && GameFeature.locked && status?.available != true { return false }
+        guard !switching, let onSetEnabled else { return false }
+        switching = true
+        let next = await onSetEnabled(enabled)
+        switching = false
+        guard let next else { return false }
+        apply(.gameStatus(next))
+        return next.optedIn == enabled
+    }
+
+    /// Requests a short-lived browser registration URL from the daemon and opens it (http/https only).
+    func openRegistration(theme: String, lang: String) async {
+        guard !openingRegistration, let onRequestRegistrationURL else { return }
+        openingRegistration = true
+        registrationErrorKey = nil
+        let result = await onRequestRegistrationURL(theme, lang)
+        openingRegistration = false
+        switch result {
+        case .success(let rawURL):
+            if let url = URL(string: rawURL),
+               let scheme = url.scheme?.lowercased(),
+               scheme == "http" || scheme == "https"
+            {
+                NSWorkspace.shared.open(url)
+            } else {
+                registrationErrorKey = "game.reg.error.invalidURL"
+            }
+        case .failure(let error):
+            registrationErrorKey = Self.mapRegistrationErrorKey(error)
+        }
+    }
+
+    func clearRegistrationError() {
+        registrationErrorKey = nil
+    }
+
+    func clearError() {
+        lastCommandError = nil
+    }
+
+    func clearNotice() {
+        lastNoticeKey = nil
+        lastNoticeText = nil
+    }
+
+    func dismissClaimedReport() {
+        lastClaimedReport = nil
+    }
+
+    @ObservationIgnored private var coinBurstTask: Task<Void, Never>?
+    @ObservationIgnored private var upgradePulseTask: Task<Void, Never>?
+    @ObservationIgnored private var todoPulseTask: Task<Void, Never>?
+    @ObservationIgnored private var sessionGeneration: UInt64 = 0
+
+    private func clearTransientAnimations() {
+        coinBurstTask?.cancel()
+        coinBurstTask = nil
+        upgradePulseTask?.cancel()
+        upgradePulseTask = nil
+        todoPulseTask?.cancel()
+        todoPulseTask = nil
+        coinBurstDelta = nil
+        upgradedSlotPulse = nil
+        upgradedSlotDelta = nil
+        todoPulseDone = nil
+        todoPulseTotal = nil
+        todoPulsePlanClear = false
+    }
+
+    /// Fires immediate top-arena visual feedback whenever a local agent finishes a Todo node
+    /// or clears an entire multi-step plan (zero combat stat modification).
+    func triggerTodoNodeFeedback(done: Int, total: Int, planCompleted: Bool) {
+        guard visible else { return }
+        let now = Date()
+        let activeLane = lane
+        var display = displays[activeLane] ?? Display()
+        display.scene.syncWeapon(state?.mainWeapon)
+        display.scene.syncAttackVfx(state?.cosmetics.attackVfx ?? "default")
+        display.scene.triggerTodoNodeSpectacle(
+            done: done,
+            total: total,
+            planCompleted: planCompleted,
+            rewardCoins: nil,
+            isCrate: false,
+            now: now,
+            fromClient: true
+        )
+        displays[activeLane] = display
+        frameRevision &+= 1
+
+        todoPulseTask?.cancel()
+        todoPulseDone = done
+        todoPulseTotal = total
+        todoPulsePlanClear = planCompleted
+        todoPulseToken &+= 1
+        let durationNs: UInt64 = planCompleted ? 3_200_000_000 : 2_000_000_000
+        todoPulseTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: durationNs)
+            guard !Task.isCancelled else { return }
+            self?.todoPulseDone = nil
+            self?.todoPulseTotal = nil
+            self?.todoPulsePlanClear = false
+        }
+        if planCompleted {
+            onTodoPlanCompleted?()
+        }
+    }
+
+    func triggerCoinBurst(_ delta: Int) {
+        guard delta > 0 else { return }
+        coinBurstTask?.cancel()
+        coinBurstDelta = delta
+        coinBurstToken &+= 1
+        coinBurstTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled else { return }
+            self?.coinBurstDelta = nil
+        }
+    }
+
+    func triggerSlotUpgradePulse(slot: Int, powerDelta: Int) {
+        upgradePulseTask?.cancel()
+        upgradedSlotPulse = slot
+        upgradedSlotDelta = powerDelta
+        upgradePulseTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_250_000_000)
+            guard !Task.isCancelled else { return }
+            self?.upgradedSlotPulse = nil
+            self?.upgradedSlotDelta = nil
+        }
+    }
+
+    @discardableResult
+    func send(_ type: String, args: [String: JSONValue] = [:]) async -> Bool {
+        guard !busy, let onSendCommand else { return false }
+        let generation = sessionGeneration
+        busy = true
+        lastCommandError = nil
+        let expectedRevision = Self.revisionGuardedCommands.contains(type) ? state?.revision : nil
+        let outcome = await onSendCommand(type, args, expectedRevision)
+        busy = false
+        // Discard stale responses if the user turned off the game or switched/deleted accounts while in flight.
+        guard isOn, generation == sessionGeneration else { return false }
+        if let next = outcome.state {
+            let allowUpdate = state == nil
+                || next.revision >= (state?.revision ?? 0)
+                || next.heroDisplayTag != state?.heroDisplayTag
+            if allowUpdate {
+                applyState(next)
+            }
+        }
+        if let rep = outcome.report {
+            lastClaimedReport = rep
+        }
+        if !outcome.ok {
+            lastCommandError = outcome.error ?? ""
+        }
+        return outcome.ok
+    }
+
+    /// A surface came on screen or left it; `id` tells the surfaces apart.
+    func setSurface(_ id: ObjectIdentifier, shown: Bool) {
+        let wasWatching = !shownSurfaces.isEmpty
+        if shown {
+            shownSurfaces.insert(id)
+        } else {
+            shownSurfaces.remove(id)
+        }
+        let isWatching = !shownSurfaces.isEmpty
+        guard isWatching != wasWatching else { return }
+        if isWatching {
+            if liveSurfaceActivity == nil {
+                liveSurfaceActivity = ProcessInfo.processInfo.beginActivity(
+                    options: .userInitiatedAllowingIdleSystemSleep,
+                    reason: "Animating visible Sarto pixel arcade surface"
+                )
+            }
+        } else {
+            if let token = liveSurfaceActivity {
+                ProcessInfo.processInfo.endActivity(token)
+                liveSurfaceActivity = nil
+            }
+            pending.removeAll()
+        }
+        onWatchChanged?(isWatching)
+    }
+
+    func apply(_ event: HostEvent) {
+        switch event {
+        case .gameStatus(let next):
+            if next != status { status = next }
+            let deletedAccount = next.lastErrorCode == "rejected" && next.lastError == "account deleted"
+            if !next.enabled || !next.optedIn || deletedAccount {
+                sessionGeneration &+= 1
+                clearTransientAnimations()
+                state = nil
+                pending.removeAll()
+                displays.removeAll()
+                lastCommandError = nil
+                lastClaimedReport = nil
+                lastNoticeKey = nil
+                lastNoticeText = nil
+                registrationErrorKey = nil
+                frameRevision &+= 1
+            }
+        case .gameFrame(.state(let next)):
+            guard isOn else { return }
+            applyState(next)
+        case .gameFrame(.battle(let events)):
+            guard !shownSurfaces.isEmpty else { return }
+            pending.append(contentsOf: events)
+            if pending.count > Self.maxPending { pending.removeFirst(pending.count - Self.maxPending) }
+            frameRevision &+= 1
+        case .gameFrame(.notice(let key, let text)):
+            guard isOn else { return }
+            lastNoticeKey = key
+            lastNoticeText = text
+        default:
+            break
+        }
+    }
+
+    private func applyState(_ next: GameStateInfo) {
+        let sameHero = state?.heroDisplayTag == next.heroDisplayTag
+        let previous = sameHero ? state : nil
+        if !sameHero {
+            sessionGeneration &+= 1
+            clearTransientAnimations()
+            pending.removeAll()
+            displays.removeAll()
+        }
+        if next.serverNow > 0 {
+            clockOffset = next.serverNow - Date().timeIntervalSince1970 * 1000
+        }
+        if next != state { state = next }
+        var main = displays["main"] ?? Display()
+        main.scene.syncWeapon(next.mainWeapon)
+        main.scene.syncAttackVfx(next.cosmetics.attackVfx)
+        if let prev = previous, next.heroRegistered, prev.heroRegistered {
+            if next.compute - prev.compute >= 15 {
+                triggerCoinBurst(next.compute - prev.compute)
+            }
+            if next.power > prev.power {
+                let delta = next.power - prev.power
+                let big = delta >= max(12, prev.power / 8)
+                    || (next.power >= next.stageRequired && prev.power < prev.stageRequired)
+                main.scene.triggerPowerUp(delta: delta, big: big)
+            }
+            if next.todoCrate.pending > prev.todoCrate.pending {
+                onTodoCrateDropped?(next.todoCrate.pending)
+            }
+        }
+        if !pending.contains(where: { $0.lane == "main" }) || main.target == nil {
+            main.target = next.boss ?? next.monster
+        }
+        if !pending.contains(where: { $0.lane == "main" && $0.ult != nil }) {
+            main.ult = next.ult
+        }
+        displays["main"] = main
+
+        var run = displays["run"] ?? Display()
+        run.scene.syncWeapon(next.mainWeapon)
+        run.scene.syncAttackVfx(next.cosmetics.attackVfx)
+        if !pending.contains(where: { $0.lane == "run" }) || run.target == nil {
+            run.target = next.runTarget
+        }
+        if next.runStatus != "fighting" {
+            run.ult = nil
+        } else if run.ult == nil && !pending.contains(where: { $0.lane == "run" && $0.ult != nil }) {
+            run.ult = 0
+        }
+        displays["run"] = run
+        frameRevision &+= 1
+    }
+
+    /// The lane to show: a Hackathon fight while one runs, else the mainline.
+    var lane: String { state?.runStatus == "fighting" ? "run" : "main" }
+
+    var fightingEliteOrBoss: Bool {
+        guard let state else { return false }
+        if state.runStatus == "fighting", let run = state.hackathon.run {
+            if run.mode == "arcade" {
+                return run.boss != nil || run.fightRemaining != nil
+            }
+            return run.boss != nil || run.node == "elite"
+        }
+        return state.boss != nil || state.monster?.elite == true
+    }
+
+    /// Approximate server game timestamp right now, in ms.
+    func estimatedServerNow(at date: Date = Date()) -> Double {
+        date.timeIntervalSince1970 * 1000 + clockOffset
+    }
+
+    /// Non-mutating read of the current lane display for paused/offscreen surfaces so they never
+    /// clear live projectiles or particles rendered by other active surfaces.
+    func peekDisplay() -> Display {
+        displays[lane] ?? Display()
+    }
+
+    /// Plays the events due by `date`, steps the pixel choreography, and returns what to draw.
+    /// It changes only state no view observes, so a surface calls it once per frame, before it draws.
+    func frame(at date: Date, still: Bool = false) -> Display {
+        let gameNow = date.timeIntervalSince1970 * 1000 + clockOffset - Self.delayMs
+        pending.removeAll { $0.at < gameNow - Self.staleMs }
+        pending.sort { $0.at < $1.at }
+        var index = 0
+        while index < pending.count, pending[index].at <= gameNow {
+            play(pending[index], now: date, still: still)
+            index += 1
+        }
+        if index > 0 { pending.removeFirst(index) }
+        let name = lane
+        var display = displays[name] ?? Display()
+        display.scene.syncWeapon(state?.mainWeapon)
+        display.scene.step(to: date, still: still)
+        displays[name] = display
+        return display
+    }
+
+    private func play(_ event: GameBattleEvent, now: Date, still: Bool) {
+        var display = displays[event.lane] ?? Display()
+        display.scene.play(event: event, weaponHarness: state?.mainWeapon, now: now, still: still)
+        displays[event.lane] = display
+    }
+
+    static func linkErrorKey(_ code: String?) -> String {
+        switch code {
+        case "needs_tokens": "game.error.needsTokens"
+        case "unreachable": "game.error.unreachable"
+        case "rejected": "game.error.rejected"
+        default: "game.error.generic"
+        }
+    }
+
+    private static func mapRegistrationErrorKey(_ error: Error) -> String {
+        let msg = error.localizedDescription.lowercased()
+        if msg.contains("needs_tokens") { return "game.error.needsTokens" }
+        if msg.contains("not signed in") { return "game.reg.error.notSignedIn" }
+        if msg.contains("disconnected") || msg.contains("unreachable") || msg.contains("offline") {
+            return "game.reg.error.unreachable"
+        }
+        if msg.contains("no server") { return "game.reg.error.noServer" }
+        return "game.reg.error.generic"
+    }
+
+    static func commandErrorKey(_ error: String) -> String {
+        switch error.lowercased() {
+        case "unreachable", "link stopped", "account changed", "daemon disconnected", "connection closed",
+             "disconnected", "the game has not started":
+            "game.command.unreachable"
+        case "no answer": "game.command.noAnswer"
+        case "not charged": "game.command.notCharged"
+        case "no elite or boss": "game.command.noEliteOrBoss"
+        case "not enough compute": "game.command.notEnoughCompute"
+        case "not enough material": "game.command.notEnoughMaterial"
+        case "stale revision": "game.command.stale"
+        case "slot locked": "game.command.slotLocked"
+        case "boss fight in progress": "game.command.bossInProgress"
+        case "boss not reached": "game.command.bossNotReached"
+        case "need three cards", "cards differ": "game.command.mergeInvalid"
+        case "max edition": "game.command.maxEdition"
+        case "max tier": "game.command.maxTier"
+        case "same school": "game.command.sameSchool"
+        case "no crate": "game.command.noCrate"
+        case "slots full": "game.command.slotsFull"
+        case "keep at least one chip": "game.command.keepOneChip"
+        case "card equipped": "game.command.cardEquipped"
+        case "already sold": "game.command.alreadySold"
+        case "already claimed": "game.command.alreadyClaimed"
+        case "not ready": "game.command.notReady"
+        case "vfx locked": "game.command.vfxLocked"
+        case "registration required": "game.reg.windowSubtitle"
+        case "account deleted": "game.error.rejected"
+        default: "game.command.failed"
+        }
+    }
+}

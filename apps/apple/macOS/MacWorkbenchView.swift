@@ -1177,6 +1177,13 @@ struct MacWorkbenchView: View {
                 }
             }
 
+            // Quick Pixel Arcade entry in top bar whenever the right running rail is not showing it
+            TopBarArcadeLeaf(
+                gameStore: island.gameStore,
+                islandModel: island.model,
+                drawerShown: drawerShown
+            )
+
             // Collapsible Multi-Pane Workbench triggers: Diff / Files / Terminal / Preview (Web · iOS · Android)
             HStack(spacing: 2) {
                 workbenchTogglePill(.git, tokens: tokens, l10n: l10n, shortcut: "1", drawerShown: drawerShown, drawerTab: drawerTab)
@@ -5075,6 +5082,51 @@ extension MacWorkbenchView {
                 drawerTab: drawerTab,
                 wideThread: wideThread
             )
+        }
+    }
+
+    fileprivate struct TopBarArcadeLeaf: View {
+        var gameStore: GameStore
+        var islandModel: PrismIslandModel
+        let drawerShown: Bool
+
+        @AppStorage("sarto.runningRail.enabled") private var runningRailEnabled: Bool = true
+        @AppStorage("sarto.runningRail.collapsed") private var runningRailCollapsed: Bool = false
+        @Environment(\.prismTokens) private var tokens
+        @Environment(\.prismL10n) private var l10n
+
+        var body: some View {
+            let railShowsGame = gameStore.showInRail
+                && runningRailEnabled
+                && !runningRailCollapsed
+                && !drawerShown
+                && !RunningSessionsRail.rows(of: islandModel).isEmpty
+            if gameStore.visible, !railShowsGame, let gState = gameStore.state {
+                let crateCount = gState.todoCrate.pending
+                Button {
+                    gameStore.openExpedition()
+                } label: {
+                    HStack(spacing: 5) {
+                        GameHeroSpriteView(avatar: gState.heroAvatar, boxSize: 15)
+                            .frame(width: 15, height: 18)
+                        if crateCount > 0 {
+                            Text("🎁×\(crateCount)")
+                                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                .foregroundStyle(tokens.prismAmber)
+                        } else {
+                            Text("\(gState.chapter)-\(gState.stage)")
+                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(gState.stuck ? tokens.prismAmber : tokens.secondaryForeground)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .frame(height: 26)
+                    .background(Capsule().fill(crateCount > 0 ? tokens.warningSoft : tokens.surface1.opacity(0.55)))
+                    .overlay(Capsule().strokeBorder(crateCount > 0 ? tokens.prismAmber.opacity(0.6) : tokens.borderEtched, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .prismHoverTooltip(l10n.tr("game.strip.openHelp"))
+            }
         }
     }
 

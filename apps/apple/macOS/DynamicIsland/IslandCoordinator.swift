@@ -92,6 +92,10 @@ final class PrismDynamicIslandCoordinator: IslandActionSink {
     private var snapshotRetry: [String: (due: TimeInterval, wait: TimeInterval)] = [:]
     /// Running sessions with an active plan whose full step list was asked for once.
     private var planSnapshotRequestedSessionIDs: Set<String> = []
+    /// Last seen Todo plan progress `(done, total)` per local session so each newly finished node
+    /// (and full plan completion) triggers immediate top-arena visual feedback.
+    private var previousPlanProgress: [String: (done: Int, total: Int)] = [:]
+    private var hasInitializedPlanProgress = false
     /// Turns that ended before their host marked them unread, by when; they pop once it does.
     private var endedAwaitingUnread: [String: TimeInterval] = [:]
     private var lastDockBadge: String?
@@ -156,6 +160,7 @@ final class PrismDynamicIslandCoordinator: IslandActionSink {
         applySettings(settingsStore.settings)
         installUsageSubscriptions()
         usageStore.start()
+        wireGameStoreCallbacks()
         startObserving(state)
         syncNow()
     }
@@ -568,6 +573,50 @@ final class PrismDynamicIslandCoordinator: IslandActionSink {
         isObserving = true
         observeNextChange(state)
         observeTelemetry(state)
+        observeGameAvailability()
+    }
+
+    private func wireGameStoreCallbacks() {
+        gameStore.onTodoCrateDropped = { [weak self] pending in
+            guard let self, self.isEnabled, self.gameStore.visible, self.gameStore.showInIsland else { return }
+            let l10n = self.currentStrings.l10n
+            self.model.pushPop(
+                rowKey: nil,
+                kind: "crate",
+                title: l10n.tr("game.crate.popTitle"),
+                body: l10n.tr("game.crate.popBody", "\(pending)")
+            )
+            if self.appState?.notificationPrefs.soundEnabled ?? true {
+                NSSound(named: NSSound.Name("Glass"))?.play()
+            }
+        }
+        gameStore.onTodoPlanCompleted = { [weak self] in
+            guard let self, self.isEnabled, self.gameStore.visible else { return }
+            if self.appState?.notificationPrefs.soundEnabled ?? true {
+                NSSound(named: NSSound.Name("Hero"))?.play()
+            }
+        }
+    }
+
+    private func observeGameAvailability() {
+        syncGameAvailability()
+        withObservationTracking {
+            _ = gameStore.visible
+            _ = gameStore.showInIsland
+            _ = gameStore.showArcadeWhenIdle
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.observeGameAvailability()
+            }
+        }
+    }
+
+    private func syncGameAvailability() {
+        let available = gameStore.visible && gameStore.showInIsland
+        let idleCollapsed = available && gameStore.showArcadeWhenIdle
+        if model.arcadeAvailable != available { model.arcadeAvailable = available }
+        if model.arcadeInCollapsedIdle != idleCollapsed { model.arcadeInCollapsedIdle = idleCollapsed }
     }
 
     /// Everything the rows, requests and pops are built from. `replicas` is followed through
@@ -709,6 +758,8 @@ final class PrismDynamicIslandCoordinator: IslandActionSink {
         var popsToEmit: [(rowKey: String, kind: String, title: String, body: String)] = []
         var nextStatuses: [String: SessionStatus] = [:]
         var nextEndings: [String: LastTurn] = [:]
+        var nextPlanProgress: [String: (done: Int, total: Int)] = [:]
+        var todoCelebration: (done: Int, total: Int, planCompleted: Bool)? = nil
         var awaitingKeys = Set<String>()
         var activePlanKeys = Set<String>()
         var badgeCount = 0
@@ -733,6 +784,23 @@ final class PrismDynamicIslandCoordinator: IslandActionSink {
                     activePlanKeys.insert(trackKey)
                     if !hasReplica, planSnapshotRequestedSessionIDs.insert(trackKey).inserted {
                         requestSnapshot(summary.id, onHost: source.hostId, state: state)
+                    }
+                }
+                if source.isLocal, summary.origin != "subagent", let plan = summary.plan, plan.total > 0 {
+                    nextPlanProgress[trackKey] = (plan.done, plan.total)
+                    if hasInitializedPlanProgress {
+                        let prevDone: Int = {
+                            if let prevPlan = previousPlanProgress[trackKey], prevPlan.total == plan.total {
+                                return prevPlan.done
+                            }
+                            return 0
+                        }()
+                        if plan.done > prevDone {
+                            let allDone = plan.total >= 2 && plan.done >= plan.total && prevDone < plan.total
+                            if todoCelebration == nil || (allDone && todoCelebration?.planCompleted == false) {
+                                todoCelebration = (plan.done, plan.total, allDone)
+                            }
+                        }
                     }
                 }
                 if shouldNotify && summary.attention == "unread" { badgeCount += 1 }
@@ -810,6 +878,15 @@ final class PrismDynamicIslandCoordinator: IslandActionSink {
         // host coming back does not pop for what changed while it was away.
         previousStatuses = nextStatuses
         previousEndings = nextEndings
+        previousPlanProgress = nextPlanProgress
+        hasInitializedPlanProgress = true
+        if let celebration = todoCelebration {
+            gameStore.triggerTodoNodeFeedback(
+                done: celebration.done,
+                total: celebration.total,
+                planCompleted: celebration.planCompleted
+            )
+        }
         endedAwaitingUnread = endedAwaitingUnread.filter { nextStatuses[$0.key] != nil }
         snapshotRetry = snapshotRetry.filter { awaitingKeys.contains($0.key) }
         planSnapshotRequestedSessionIDs.formIntersection(activePlanKeys)
@@ -977,6 +1054,10 @@ final class PrismDynamicIslandCoordinator: IslandActionSink {
             }
             await self?.appState?.selectSession(sessionId)
         }
+    }
+
+    func islandOpenArcade() {
+        gameStore.openExpedition()
     }
 
     func islandStartNewSession() {

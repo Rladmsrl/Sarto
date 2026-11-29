@@ -967,6 +967,10 @@ final class PrismIslandModel {
     var displaysAutomatic = true
     var suspended: Bool = false
     var hasLowUsageAlert: Bool = false
+    /// Idle game is on, registered and allowed in the Dynamic Island.
+    var arcadeAvailable: Bool = false
+    /// When idle with no low-quota alert, show the mini Pixel Arcade in the collapsed island.
+    var arcadeInCollapsedIdle: Bool = false
     var userPinnedTab: IslandExpandedTab? = nil
     var activeScreenID: UInt32? = nil
     var reduceMotion: Bool = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -1056,7 +1060,12 @@ final class PrismIslandModel {
     }
 
     var effectiveExpandedTab: IslandExpandedTab {
-        if let userPinnedTab { return userPinnedTab }
+        if let userPinnedTab {
+            if userPinnedTab == .arcade && !arcadeAvailable {
+                return .usage
+            }
+            return userPinnedTab
+        }
         if summary.running > 0
             || summary.waiting > 0
             || summary.failed > 0
@@ -1064,7 +1073,21 @@ final class PrismIslandModel {
         {
             return .sessions
         }
+        if arcadeAvailable && arcadeInCollapsedIdle && !hasLowUsageAlert {
+            return .arcade
+        }
         return .usage
+    }
+
+    /// Shows the mini Pixel Arcade performance in the collapsed island:
+    /// - Replaces the old App <-> Agent strike bar while sessions are actively running (when Arcade is enabled)
+    /// - Also shows when completely idle (unless disabled by user setting or a low-quota alert is active)
+    var showsCollapsedArcade: Bool {
+        guard arcadeAvailable else { return false }
+        if isRunningStrikeActive {
+            return true
+        }
+        return isIdleForUsage && arcadeInCollapsedIdle && !hasLowUsageAlert
     }
 
     func effectiveMode(for screenID: UInt32) -> IslandMode {
@@ -1128,7 +1151,7 @@ final class PrismIslandModel {
         if mode == .grown, let pop {
             switch pop.kind {
             case "error", "limit-reached": return .failed
-            case "permission", "limit-near": return .waiting
+            case "permission", "limit-near", "crate": return .waiting
             case "turn-ended": return .done
             default: break
             }
@@ -1578,7 +1601,7 @@ final class PrismIslandModel {
         pops.append(item)
         let rank: [String: Int] = [
             "permission": 0, "error": 1, "limit-reached": 1,
-            "limit-near": 2, "turn-ended": 3, "info": 4,
+            "limit-near": 2, "crate": 2, "turn-ended": 3, "info": 4,
         ]
         let showing = pops.first { $0.id == pop?.id }
         let rest = pops.filter { $0.id != pop?.id }.sorted { (rank[$0.kind] ?? 5) < (rank[$1.kind] ?? 5) }
@@ -1606,7 +1629,7 @@ final class PrismIslandModel {
         guard mode == .grown, let pop, !paused else { return }
         let seconds: Double =
             ["turn-ended", "limit-reset"].contains(pop.kind) ? 2.6 :
-            ["limit-near", "info"].contains(pop.kind) ? 4.0 : 6.0
+            ["limit-near", "info", "crate"].contains(pop.kind) ? 4.2 : 6.0
         popTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, !self.pops.isEmpty else { return }
@@ -1623,6 +1646,7 @@ final class PrismIslandModel {
         case "limit-near": return ("", IslandTheme.usageRed)
         case "limit-reached": return (strings.text("pop.limitReached"), IslandTheme.danger)
         case "limit-reset": return (strings.text("pop.limitReset"), IslandTheme.success)
+        case "crate": return (strings.text("pop.crateBadge"), IslandTheme.prismAmber)
         default: return (strings.text("status.unread"), IslandTheme.success)
         }
     }
@@ -1783,7 +1807,10 @@ final class PrismIslandModel {
 
     /// Opens on the display that was tapped only, not on every display.
     func tapPop(onScreen screenID: UInt32?) {
-        if let rowKey = pop?.rowKey, let sessionId = row(for: rowKey)?.sessionId {
+        if pop?.kind == "crate" {
+            actionSink?.islandOpenArcade()
+            collapse()
+        } else if let rowKey = pop?.rowKey, let sessionId = row(for: rowKey)?.sessionId {
             actionSink?.islandOpenApp(sessionId: sessionId)
             collapse()
         } else {

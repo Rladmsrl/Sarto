@@ -22,6 +22,49 @@ export const FAMILIES: readonly Family[] = ['package', 'prompt', 'tool']
 
 export type Rarity = 'common' | 'rare' | 'legendary'
 
+export type CardEdition = 'none' | 'foil' | 'holo' | 'poly'
+export const CARD_EDITIONS: readonly CardEdition[] = ['none', 'foil', 'holo', 'poly']
+
+export type CardEffectKind = 'chips' | 'mult' | 'xmult' | 'copyRight' | 'retrigger'
+
+export type ArcadeStarterId = 'clone' | 'streak' | 'bank'
+export const ARCADE_STARTERS: readonly ArcadeStarterId[] = ['clone', 'streak', 'bank']
+
+export type PatchKind = 'edition' | 'rebase' | 'upgrade'
+export const PATCH_KINDS: readonly PatchKind[] = ['edition', 'rebase', 'upgrade']
+
+export const HERO_AVATAR_WIDTH = 16
+export const HERO_AVATAR_HEIGHT = 22
+export const HERO_AVATAR_MAX_COLORS = 16
+export const HERO_AVATAR_MIN_PIXELS = 24
+export const HERO_NAME_MIN = 2
+export const HERO_NAME_MAX = 20
+
+/** Modular character-creator selections, kept so the registration page restores the player's choices. */
+export interface HeroAvatarPreset {
+  hair: string
+  hairColor: number
+  accessory: string
+  accessoryColor: number
+  skin: number
+  outfit: string
+  outfitColor: number
+  pants: string
+  shoeColor: number
+}
+
+/** Custom 16x22 pixel-art hero rendered identically across web, macOS and iOS clients. */
+export interface HeroAvatar {
+  v: 1
+  w: 16
+  h: 22
+  /** 1..16 #RRGGBB colors, indexed by hex characters 0..9a..f in `pixels`. */
+  palette: string[]
+  /** Fixed length 352 (16 * 22); '.' is transparent, hex char indexes `palette`. */
+  pixels: string
+  preset?: HeroAvatarPreset
+}
+
 export interface TokenCounts {
   input: number
   output: number
@@ -63,6 +106,8 @@ export interface TodoFact extends FactBase {
   planRef: string
   planVersion: number
   stepIndex: number
+  /** True only on the step that completes all steps of a multi-step plan (>= 2 steps). */
+  planCompleted?: boolean
 }
 
 export type GameFact = TurnFact | TodoFact
@@ -96,22 +141,41 @@ export interface CommandBase {
 export type Command = CommandBase &
   (
     | { type: 'equipMain'; args: { harness: string } }
+    | { type: 'equipAttackVfx'; args: { vfx: string } }
     | { type: 'equipCard'; args: { cardId: string; slot: number } }
     | { type: 'unequipCard'; args: { slot: number } }
+    | { type: 'swapSlots'; args: { from: number; to: number } }
+    | { type: 'reorderSlots'; args: { order: (string | null)[] } }
+    | { type: 'openTodoCrate'; args: Record<string, never> }
+    | { type: 'pickTodoCrate'; args: { option: number; autoEquip?: boolean } }
+    | { type: 'salvageCard'; args: { cardId: string } }
+    | { type: 'salvageBulk'; args: { cardIds: string[] } }
+    | { type: 'buyShopChip'; args: { index: number; autoEquip?: boolean } }
+    | { type: 'rerollShop'; args: Record<string, never> }
+    | { type: 'claimBounty'; args: { id: string } }
     | { type: 'merge'; args: { cardIds: string[] } }
     | { type: 'craftCard'; args: { school?: School } }
+    | { type: 'applyPatch'; args: { patch: PatchKind; cardId: string; school?: School } }
     | { type: 'challengeBoss'; args: Record<string, never> }
-    | { type: 'castUlt'; args: Record<string, never> }
+    | { type: 'castUlt'; args: { lane?: 'main' | 'run' } }
     | { type: 'setUltMode'; args: { manual: boolean } }
     | { type: 'pick'; args: { offerId: string; option: number } }
     | { type: 'setPolicy'; args: { policy: PickPolicy } }
-    | { type: 'runStart'; args: { env: number } }
+    | { type: 'runStart'; args: { env: number; starter?: ArcadeStarterId } }
     | { type: 'runChoose'; args: { option: number } }
     | { type: 'runPick'; args: { option: number } }
     | { type: 'runBuy'; args: { item: number; perkId?: string } }
     | { type: 'runCoffee'; args: { action: 'payDebt' | 'espresso' | 'leave' } }
     | { type: 'runSkipFight'; args: Record<string, never> }
-    | { type: 'runMemory'; args: { perkId: string | null } }
+    | { type: 'runSwapSlots'; args: { from: number; to: number } }
+    | { type: 'runSellSlot'; args: { slot: number } }
+    | { type: 'runReroll'; args: Record<string, never> }
+    | { type: 'runAdvance'; args: Record<string, never> }
+    | {
+        type: 'runShopAction'
+        args: { action: 'buyChip' | 'sprayEdition' | 'clearDebt'; index?: number }
+      }
+    | { type: 'runMemory'; args: { perkId: string | null; cardDef?: string | null } }
     | { type: 'runAbandon'; args: Record<string, never> }
     | { type: 'claim'; args: Record<string, never> }
     | { type: 'devAdvance'; args: { minutes: number } }
@@ -125,6 +189,142 @@ export interface Card {
   id: string
   school: School
   tier: number
+  /** Chip archetype id; legacy chips default from `school`. */
+  def?: string
+  /** Coating tier: none | foil (silver +chips) | holo (neon +mult) | poly (prism xMult). */
+  edition?: CardEdition
+  /** Server-resolved display & scoring fields included in GameStateView. */
+  name?: string
+  desc?: string
+  effectKind?: CardEffectKind
+  effectValue?: number
+  rightmostBonus?: number
+  leftmostBonus?: number
+  synergyScale?: number
+  bountyCoins?: number
+  hasteBonus?: number
+  bossBonus?: number
+  /** Game Coins returned when salvaging this chip from the bench. */
+  salvageValue?: number
+  /** Arcade Challenge run-only metadata. */
+  engineType?: 'compound' | 'bank' | 'crunch' | 'cluster'
+  sellValue?: number
+  cursed?: boolean
+  liveStacks?: number
+}
+
+export interface TodoCrateEmpowerPreview {
+  cardId: string
+  cardDef?: string
+  mode: 'tier' | 'edition'
+  fromTier?: number
+  toTier?: number
+  fromEdition?: CardEdition
+  toEdition?: CardEdition
+  savedCoins: number
+}
+
+export interface TodoCrateChoice {
+  index: number
+  kind: 'card' | 'empower' | 'jackpot'
+  card?: Card | null
+  empower?: TodoCrateEmpowerPreview | null
+  coins?: number
+  freeRerolls?: number
+}
+
+export interface TodoCrateOfferView {
+  id: string
+  choices: TodoCrateChoice[]
+}
+
+export interface TodoCrateOpenResult {
+  id: string
+  openedAt: number
+  compute: number
+  card: Card | null
+  editionUpgrade?: {
+    cardId: string
+    cardDef?: string
+    from: CardEdition
+    to: CardEdition
+  } | null
+}
+
+export interface TodoCrateView {
+  progress: number
+  target: number
+  pending: number
+  lastOpen?: TodoCrateOpenResult | null
+  offer?: TodoCrateOfferView | null
+}
+
+export interface IdleVaultView {
+  compute: number
+  xp: number
+  bonusChips: number
+  minutes: number
+  capMinutes: number
+  full: boolean
+  overdrive: boolean
+  coinsPerHour: number
+}
+
+export interface MainShopOfferView {
+  index: number
+  card: Card
+  price: number
+  sold: boolean
+}
+
+export interface MainShopView {
+  items: MainShopOfferView[]
+  rerollCost: number
+  freeRerolls: number
+}
+
+export interface DailyBountyView {
+  id: string
+  progress: number
+  target: number
+  rewardCoins: number
+  rewardRerolls?: number
+  claimed: boolean
+}
+
+export interface BuildHandView {
+  id:
+    | 'empty'
+    | 'high'
+    | 'pair'
+    | 'two-stack'
+    | 'two-pair'
+    | 'flush'
+    | 'straight'
+    | 'four-flush'
+    | 'full-house'
+    | 'grand-straight'
+    | 'five-flush'
+  name: string
+  desc: string
+  chips: number
+  mult: number
+}
+
+export interface ScoringStep {
+  slot: number
+  copySlot?: number | null
+  cardId: string
+  /** Structured source for client i18n formatting. */
+  source?: 'card' | 'blueprint' | 'retrigger' | 'edition' | 'empty'
+  edition?: CardEdition
+  kind: 'chips' | 'mult' | 'xmult'
+  /** Numeric delta or multiplier applied in this step. */
+  value?: number
+  label: string
+  chips: number
+  mult: number
+  big?: boolean
 }
 
 export interface PerkView {
@@ -175,6 +375,13 @@ export interface PowerBreakdown {
   total: number
   /** What the build is worth in battle, upgrades included; it decides which stages can be pushed. */
   effective: number
+  /** Balatro scoring engine: Chips x Mult = total (evaluated left-to-right across equipped slots). */
+  startChips?: number
+  startMult?: number
+  chips?: number
+  mult?: number
+  hand?: BuildHandView
+  steps?: ScoringStep[]
 }
 
 export interface StageView {
@@ -183,6 +390,8 @@ export interface StageView {
   kills: number
   killsNeeded: number
   required: number
+  /** Recommended effective power for this chapter's Boss (stage 10). */
+  bossRequired?: number
   stuck: boolean
   bossReady: boolean
   bossDefeated: boolean
@@ -199,11 +408,25 @@ export interface ReportView {
   drops: string[]
   picks: string[]
   minutesByState: Record<AccountState, number>
+  /** Real banked Idle Vault payout credited on claim. */
+  vaultCompute?: number
+  vaultXp?: number
+  vaultMinutes?: number
+  leveledUpFrom?: number
+  leveledUpTo?: number
+  claimedCards?: Card[]
 }
 
 export interface BattleView {
   monster: { name: string; hp: number; maxHp: number; elite: boolean; push: boolean } | null
-  boss: { hp: number; maxHp: number; phase: string; startedAt: number; enrageAt: number } | null
+  boss: {
+    name?: string
+    hp: number
+    maxHp: number
+    phase: string
+    startedAt: number
+    enrageAt: number
+  } | null
   ult: number
   ultMax: number
   ultManual: boolean
@@ -226,6 +449,12 @@ export interface GameStateView {
   serverNow: number
   hero: {
     name: string
+    /** 4-digit BattleTag discriminator (e.g. "4821") guaranteeing unique (name, tag) pairs. */
+    tag?: string
+    /** False until the player completes character registration (nickname + pixel avatar). */
+    registered?: boolean
+    /** Player-designed 16x22 pixel hero sprite; null/undefined falls back to the default hero. */
+    avatar?: HeroAvatar | null
     level: number
     version: string
     xp: number
@@ -256,8 +485,20 @@ export interface GameStateView {
   lastBoss: BossResult | null
   hackathon: HackathonView
   today: { todoRewards: number; todoCap: number }
+  todoCrate?: TodoCrateView
+  vault?: IdleVaultView
+  shop?: MainShopView
+  bounties?: DailyBountyView[]
   craftCost?: { random: number; targeted: number }
+  patchCost?: { edition: number; rebase: number; upgrade: number }
+  mergeCost?: { computePerTier: number; materialPerTier: number; maxTier: number }
   titles?: string[]
+  /** Zero-stat cosmetic unlocks earned from completing full Todo plans. */
+  cosmetics?: {
+    plansCompleted: number
+    attackVfx: string
+    unlockedAttackVfx: string[]
+  }
   watermark: number
   pendingReport: ReportView
   flagged: boolean
@@ -286,6 +527,22 @@ export interface MarketItemView {
   sold: boolean
 }
 
+export interface RunShopChipView {
+  card: Card
+  price: number
+  sold: boolean
+  cursed?: boolean
+  synergy?: string | null
+}
+
+export interface RunPaydayView {
+  round: number
+  bounty: number
+  speedBonus: number
+  interest: number
+  total: number
+}
+
 export interface RunResultView {
   won: boolean
   nodesCleared: number
@@ -295,6 +552,11 @@ export interface RunResultView {
   dailyFactor: number
   curseBonus: number
   memoryChoices: PerkView[]
+  /** Arcade Challenge mode extras. */
+  memoryCardChoices?: Card[]
+  peakPower?: number
+  kills?: number
+  vouchersLeft?: number
 }
 
 export interface RunView {
@@ -304,7 +566,7 @@ export interface RunView {
   legs: number
   step: number
   steps: number
-  status: 'choosing' | 'fighting' | 'reward' | 'market' | 'coffee' | 'ended'
+  status: 'choosing' | 'fighting' | 'reward' | 'market' | 'coffee' | 'payday' | 'ended'
   node: NodeKind | null
   paths: NodeKind[]
   credits: number
@@ -320,6 +582,25 @@ export interface RunView {
   result: RunResultView | null
   startedAt: number
   expiresAt: number
+  /** Arcade 5-slot Challenge mode fields (present when mode === 'arcade'). */
+  mode?: 'classic' | 'arcade'
+  starter?: ArcadeStarterId
+  round?: number
+  roundsTotal?: number
+  slots?: (Card | null)[]
+  startChips?: number
+  startMult?: number
+  chips?: number
+  mult?: number
+  hand?: BuildHandView
+  scoringSteps?: ScoringStep[]
+  kills?: number
+  interestNext?: number
+  payday?: RunPaydayView | null
+  rerollCost?: number
+  shopChips?: RunShopChipView[]
+  hasDebt?: boolean
+  peakPower?: number
 }
 
 export interface HackathonView {
@@ -327,6 +608,7 @@ export interface HackathonView {
   runsToday: number
   fullRuns: number
   memory: PerkView | null
+  memoryCard?: Card | null
   run: RunView | null
 }
 
@@ -348,6 +630,7 @@ export interface BattleEvent {
     | 'miss'
     | 'waveStart'
     | 'waveEnd'
+    | 'todoDrop'
   damage?: number
   crit?: boolean
   perfect?: boolean
@@ -417,11 +700,21 @@ export function parseFact(raw: unknown): GameFact | string {
   if (typeof nightLocal !== 'boolean') return 'bad nightLocal'
   const base = { id, at, seq, sessionRef, harness, nightLocal }
   if (type === 'todo') {
-    const { planRef, planVersion, stepIndex } = raw
+    const { planRef, planVersion, stepIndex, planCompleted } = raw
     if (!isId(planRef)) return 'bad planRef'
     if (!isCount(planVersion)) return 'bad planVersion'
     if (!isCount(stepIndex) || stepIndex > 10_000) return 'bad stepIndex'
-    return { ...base, type, planRef, planVersion, stepIndex }
+    if (planCompleted !== undefined && typeof planCompleted !== 'boolean') {
+      return 'bad planCompleted'
+    }
+    return {
+      ...base,
+      type,
+      planRef,
+      planVersion,
+      stepIndex,
+      ...(planCompleted ? { planCompleted: true } : {}),
+    }
   }
   if (type !== 'turn') return 'bad type'
   const { ok, intervals, workSeconds, models } = raw
@@ -501,6 +794,7 @@ export function parseCommand(raw: unknown): Command | string {
   if (raw.expectedRevision !== undefined && !isCount(raw.expectedRevision)) {
     return 'bad expectedRevision'
   }
+  if (raw.args !== undefined && !isObj(raw.args)) return 'bad args'
   const args = isObj(raw.args) ? raw.args : {}
   const base = {
     v: raw.v,
@@ -512,15 +806,94 @@ export function parseCommand(raw: unknown): Command | string {
     case 'equipMain':
       if (!isId(args.harness, MAX_HARNESS)) return 'bad harness'
       return { ...base, type: 'equipMain', args: { harness: args.harness } }
+    case 'equipAttackVfx':
+      if (!isId(args.vfx, MAX_HARNESS)) return 'bad vfx'
+      return { ...base, type: 'equipAttackVfx', args: { vfx: args.vfx } }
     case 'equipCard':
       if (!isId(args.cardId) || !isCount(args.slot) || args.slot > 8) return 'bad args'
       return { ...base, type: 'equipCard', args: { cardId: args.cardId, slot: args.slot } }
     case 'unequipCard':
       if (!isCount(args.slot) || args.slot > 8) return 'bad args'
       return { ...base, type: 'unequipCard', args: { slot: args.slot } }
+    case 'swapSlots':
+      if (!isCount(args.from) || args.from > 8 || !isCount(args.to) || args.to > 8) {
+        return 'bad args'
+      }
+      return { ...base, type: 'swapSlots', args: { from: args.from, to: args.to } }
+    case 'reorderSlots': {
+      const order = args.order
+      if (
+        !Array.isArray(order) ||
+        order.length === 0 ||
+        order.length > 8 ||
+        !order.every((id) => id === null || isId(id))
+      ) {
+        return 'bad order'
+      }
+      const seenIds = new Set<string>()
+      for (const id of order) {
+        if (id === null) continue
+        if (seenIds.has(id)) return 'bad order'
+        seenIds.add(id)
+      }
+      return { ...base, type: 'reorderSlots', args: { order: order as (string | null)[] } }
+    }
+    case 'openTodoCrate':
+      return { ...base, type: 'openTodoCrate', args: {} }
+    case 'pickTodoCrate': {
+      if (!isCount(args.option) || args.option > 2) return 'bad option'
+      if (args.autoEquip !== undefined && typeof args.autoEquip !== 'boolean')
+        return 'bad autoEquip'
+      return {
+        ...base,
+        type: 'pickTodoCrate',
+        args:
+          args.autoEquip === undefined
+            ? { option: args.option }
+            : { option: args.option, autoEquip: args.autoEquip },
+      }
+    }
+    case 'salvageCard':
+      if (!isId(args.cardId)) return 'bad cardId'
+      return { ...base, type: 'salvageCard', args: { cardId: args.cardId } }
+    case 'salvageBulk': {
+      const ids = args.cardIds
+      if (
+        !Array.isArray(ids) ||
+        ids.length === 0 ||
+        ids.length > 64 ||
+        !ids.every((id) => isId(id))
+      ) {
+        return 'bad cardIds'
+      }
+      return { ...base, type: 'salvageBulk', args: { cardIds: ids as string[] } }
+    }
+    case 'buyShopChip': {
+      if (!isCount(args.index) || args.index > 5) return 'bad index'
+      if (args.autoEquip !== undefined && typeof args.autoEquip !== 'boolean')
+        return 'bad autoEquip'
+      return {
+        ...base,
+        type: 'buyShopChip',
+        args:
+          args.autoEquip === undefined
+            ? { index: args.index }
+            : { index: args.index, autoEquip: args.autoEquip },
+      }
+    }
+    case 'rerollShop':
+      return { ...base, type: 'rerollShop', args: {} }
+    case 'claimBounty':
+      if (!isId(args.id, 64)) return 'bad id'
+      return { ...base, type: 'claimBounty', args: { id: args.id } }
     case 'merge': {
       const ids = args.cardIds
-      if (!Array.isArray(ids) || ids.length !== 3 || !ids.every((id) => isId(id))) {
+      if (
+        !Array.isArray(ids) ||
+        ids.length !== 3 ||
+        !ids.every((id) => isId(id)) ||
+        new Set(ids).size !== 3
+      ) {
         return 'bad cardIds'
       }
       return { ...base, type: 'merge', args: { cardIds: ids as string[] } }
@@ -535,19 +908,55 @@ export function parseCommand(raw: unknown): Command | string {
         args: args.school === undefined ? {} : { school: args.school as School },
       }
     }
+    case 'applyPatch': {
+      if (!PATCH_KINDS.includes(args.patch as PatchKind) || !isId(args.cardId)) return 'bad args'
+      if (args.school !== undefined && !SCHOOLS.includes(args.school as School)) {
+        return 'bad school'
+      }
+      return {
+        ...base,
+        type: 'applyPatch',
+        args: {
+          patch: args.patch as PatchKind,
+          cardId: args.cardId,
+          ...(args.school === undefined ? {} : { school: args.school as School }),
+        },
+      }
+    }
     case 'challengeBoss':
       return { ...base, type: 'challengeBoss', args: {} }
     case 'castUlt':
-      return { ...base, type: 'castUlt', args: {} }
+      if (args.lane !== undefined && args.lane !== 'main' && args.lane !== 'run') {
+        return 'bad lane'
+      }
+      return {
+        ...base,
+        type: 'castUlt',
+        args: args.lane === undefined ? {} : { lane: args.lane },
+      }
     case 'setUltMode':
       if (typeof args.manual !== 'boolean') return 'bad manual'
       return { ...base, type: 'setUltMode', args: { manual: args.manual } }
     case 'pick':
       if (!isId(args.offerId) || !isCount(args.option) || args.option > 8) return 'bad args'
       return { ...base, type: 'pick', args: { offerId: args.offerId, option: args.option } }
-    case 'runStart':
+    case 'runStart': {
       if (!isCount(args.env) || args.env > 8) return 'bad env'
-      return { ...base, type: 'runStart', args: { env: args.env } }
+      if (
+        args.starter !== undefined &&
+        !ARCADE_STARTERS.includes(args.starter as ArcadeStarterId)
+      ) {
+        return 'bad starter'
+      }
+      return {
+        ...base,
+        type: 'runStart',
+        args:
+          args.starter === undefined
+            ? { env: args.env }
+            : { env: args.env, starter: args.starter as ArcadeStarterId },
+      }
+    }
     case 'runChoose':
     case 'runPick':
       if (!isCount(args.option) || args.option > 8) return 'bad option'
@@ -570,9 +979,44 @@ export function parseCommand(raw: unknown): Command | string {
       return { ...base, type: 'runCoffee', args: { action: args.action } }
     case 'runSkipFight':
       return { ...base, type: 'runSkipFight', args: {} }
+    case 'runSwapSlots':
+      if (!isCount(args.from) || args.from > 8 || !isCount(args.to) || args.to > 8) {
+        return 'bad args'
+      }
+      return { ...base, type: 'runSwapSlots', args: { from: args.from, to: args.to } }
+    case 'runSellSlot':
+      if (!isCount(args.slot) || args.slot > 8) return 'bad slot'
+      return { ...base, type: 'runSellSlot', args: { slot: args.slot } }
+    case 'runReroll':
+      return { ...base, type: 'runReroll', args: {} }
+    case 'runAdvance':
+      return { ...base, type: 'runAdvance', args: {} }
+    case 'runShopAction': {
+      const act = args.action
+      if (act !== 'buyChip' && act !== 'sprayEdition' && act !== 'clearDebt') return 'bad action'
+      if (act === 'buyChip' && (!isCount(args.index) || args.index > 8)) return 'bad index'
+      if (args.index !== undefined && (!isCount(args.index) || args.index > 8)) return 'bad index'
+      return {
+        ...base,
+        type: 'runShopAction',
+        args: args.index === undefined ? { action: act } : { action: act, index: args.index },
+      }
+    }
     case 'runMemory':
-      if (args.perkId !== null && !isId(args.perkId, 64)) return 'bad perkId'
-      return { ...base, type: 'runMemory', args: { perkId: args.perkId } }
+      if (args.perkId !== null && args.perkId !== undefined && !isId(args.perkId, 64)) {
+        return 'bad perkId'
+      }
+      if (args.cardDef !== null && args.cardDef !== undefined && !isId(args.cardDef, 64)) {
+        return 'bad cardDef'
+      }
+      return {
+        ...base,
+        type: 'runMemory',
+        args: {
+          perkId: (args.perkId ?? null) as string | null,
+          ...(args.cardDef === undefined ? {} : { cardDef: args.cardDef as string | null }),
+        },
+      }
     case 'runAbandon':
       return { ...base, type: 'runAbandon', args: {} }
     case 'setPolicy': {
@@ -600,4 +1044,117 @@ function parsePolicy(raw: unknown): PickPolicy | null {
     return { kind: 'family', value: raw.value as Family }
   }
   return null
+}
+
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/
+const PRESET_KEY_RE = /^[a-zA-Z0-9_-]{1,24}$/
+const HERO_TAG_RE = /^\d{4}$/
+
+export function isHeroTag(value: unknown): value is string {
+  return typeof value === 'string' && HERO_TAG_RE.test(value)
+}
+
+/**
+ * Validates and normalizes a hero nickname (2..20 chars, no `#` so `Name#1234` stays unambiguous,
+ * no control characters or angle brackets). Returns the cleaned nickname or an error object.
+ */
+export function parseHeroNickname(raw: unknown): string | { error: string } {
+  if (typeof raw !== 'string') return { error: 'bad name' }
+  const normalized = raw.normalize('NFC')
+  for (const ch of normalized) {
+    const code = ch.codePointAt(0) ?? 0
+    const isInvisibleOrBidi =
+      (code >= 0x200b && code <= 0x200f) ||
+      (code >= 0x202a && code <= 0x202e) ||
+      (code >= 0x2060 && code <= 0x206f) ||
+      code === 0xfeff
+    if (code < 0x20 || code === 0x7f || isInvisibleOrBidi) return { error: 'bad name chars' }
+  }
+  const cleaned = normalized.trim().replace(/\s+/g, ' ')
+  const len = Array.from(cleaned).length
+  if (len < HERO_NAME_MIN || len > HERO_NAME_MAX) return { error: 'name length' }
+  if (cleaned.includes('#') || cleaned.includes('<') || cleaned.includes('>')) {
+    return { error: 'bad name chars' }
+  }
+  return cleaned
+}
+
+/** Validates a custom 16x22 pixel-art hero avatar payload. Returns the normalized object or an error string. */
+export function parseHeroAvatar(raw: unknown): HeroAvatar | string {
+  if (!isObj(raw)) return 'not an object'
+  if (raw.v !== 1) return 'bad avatar version'
+  if (raw.w !== HERO_AVATAR_WIDTH || raw.h !== HERO_AVATAR_HEIGHT) return 'bad avatar size'
+  if (
+    !Array.isArray(raw.palette) ||
+    raw.palette.length === 0 ||
+    raw.palette.length > HERO_AVATAR_MAX_COLORS
+  ) {
+    return 'bad palette'
+  }
+  const palette: string[] = []
+  for (const item of raw.palette) {
+    if (typeof item !== 'string' || !HEX_COLOR_RE.test(item)) return 'bad palette color'
+    palette.push(item.toLowerCase())
+  }
+  const expectedLen = HERO_AVATAR_WIDTH * HERO_AVATAR_HEIGHT
+  if (typeof raw.pixels !== 'string' || raw.pixels.length !== expectedLen) return 'bad pixels'
+  const pixels = raw.pixels.toLowerCase()
+  let filled = 0
+  for (let i = 0; i < pixels.length; i += 1) {
+    const ch = pixels[i]!
+    if (ch === '.') continue
+    const idx = Number.parseInt(ch, 16)
+    if (!Number.isInteger(idx) || idx < 0 || idx >= palette.length || ch.length !== 1) {
+      return 'bad pixel index'
+    }
+    filled += 1
+  }
+  if (filled < HERO_AVATAR_MIN_PIXELS) return 'avatar too empty'
+
+  let preset: HeroAvatarPreset | undefined
+  if (raw.preset !== undefined) {
+    if (!isObj(raw.preset)) return 'bad preset'
+    const p = raw.preset
+    if (
+      typeof p.hair !== 'string' ||
+      !PRESET_KEY_RE.test(p.hair) ||
+      typeof p.accessory !== 'string' ||
+      !PRESET_KEY_RE.test(p.accessory) ||
+      typeof p.outfit !== 'string' ||
+      !PRESET_KEY_RE.test(p.outfit) ||
+      typeof p.pants !== 'string' ||
+      !PRESET_KEY_RE.test(p.pants) ||
+      !isCount(p.hairColor) ||
+      p.hairColor > 32 ||
+      !isCount(p.accessoryColor) ||
+      p.accessoryColor > 32 ||
+      !isCount(p.skin) ||
+      p.skin > 32 ||
+      !isCount(p.outfitColor) ||
+      p.outfitColor > 32 ||
+      !isCount(p.shoeColor) ||
+      p.shoeColor > 32
+    ) {
+      return 'bad preset'
+    }
+    preset = {
+      hair: p.hair,
+      hairColor: p.hairColor,
+      accessory: p.accessory,
+      accessoryColor: p.accessoryColor,
+      skin: p.skin,
+      outfit: p.outfit,
+      outfitColor: p.outfitColor,
+      pants: p.pants,
+      shoeColor: p.shoeColor,
+    }
+  }
+  return {
+    v: 1,
+    w: HERO_AVATAR_WIDTH,
+    h: HERO_AVATAR_HEIGHT,
+    palette,
+    pixels,
+    ...(preset ? { preset } : {}),
+  }
 }
