@@ -41,6 +41,7 @@ struct MacWorkbenchView: View {
     @State private var splitterHovered = false
     @State private var renamingSession: SessionSummary? = nil
     @State private var remoteFolderPickerTarget: RemoteFolderPickerTarget? = nil
+    @State private var remoteFolderPickerTask: Task<Void, Never>? = nil
     @AppStorage("prism.threadWideWidth") private var threadWideWidth: Bool = false
     @AppStorage("sarto.runningRail.enabled") private var runningRailEnabled: Bool = true
     @AppStorage("sarto.runningRail.collapsed") private var runningRailCollapsed: Bool = false
@@ -158,6 +159,15 @@ struct MacWorkbenchView: View {
                                     }
                                     await state.workspace.ensureDefaultTerminal()
                                 }
+                            },
+                            onOpenRemoteFolderPicker: { hostId, initialPath in
+                                scheduleRemoteFolderPicker(
+                                    hostId: hostId,
+                                    initialPath: initialPath,
+                                    confirmLabel: l10n.tr("sidebar.addProject"),
+                                    setAsNewSessionProject: false,
+                                    afterPopoverDismiss: false
+                                )
                             },
                             onClosePopovers: { closeComposerPopovers() },
                             onHoverPreviewChanged: { preview in
@@ -351,27 +361,34 @@ struct MacWorkbenchView: View {
                 .environment(\.locale, state.language.resolvedLocale)
                 .preferredColorScheme(state.palette.colorScheme)
         }
-        .sheet(item: $remoteFolderPickerTarget) { target in
-            RemoteFolderPickerSheet(
-                state: state,
-                hostId: target.hostId,
-                initialPath: target.initialPath,
-                confirmLabel: l10n.tr("remoteFolder.confirm")
-            ) { path in
-                Task {
-                    if let added = await state.addProject(path: path, onHost: target.hostId) {
-                        if target.hostId == state.activeHostID {
-                            state.setNewSessionProject(path: added.path, scratch: false)
+        .background {
+            // Dedicated sheet host so presenting the remote folder picker never collides with
+            // sibling `.sheet` modifiers or an active popover/menu dismissal transaction on macOS.
+            Color.clear
+                .sheet(item: $remoteFolderPickerTarget) { target in
+                    RemoteFolderPickerSheet(
+                        state: state,
+                        hostId: target.hostId,
+                        initialPath: target.initialPath,
+                        confirmLabel: target.confirmLabel ?? l10n.tr("remoteFolder.confirm")
+                    ) { path in
+                        Task {
+                            if let added = await state.addProject(path: path, onHost: target.hostId) {
+                                if target.setAsNewSessionProject && target.hostId == state.activeHostID {
+                                    state.setNewSessionProject(path: added.path, scratch: false)
+                                }
+                            }
+                            if target.setAsNewSessionProject {
+                                ui.requestComposerFocus()
+                            }
                         }
                     }
-                    ui.requestComposerFocus()
+                    .focusEffectDisabled()
+                    .environment(\.prismTokens, tokens)
+                    .environment(\.prismL10n, l10n)
+                    .environment(\.locale, state.language.resolvedLocale)
+                    .preferredColorScheme(state.palette.colorScheme)
                 }
-            }
-            .focusEffectDisabled()
-            .environment(\.prismTokens, tokens)
-            .environment(\.prismL10n, l10n)
-            .environment(\.locale, state.language.resolvedLocale)
-            .preferredColorScheme(state.palette.colorScheme)
         }
         .sheet(item: Bindable(problemReport).mainWindowRequest) { req in
             ProblemReportSheetView(
@@ -1020,6 +1037,7 @@ struct MacWorkbenchView: View {
                     .padding(.vertical, 3)
                     .background(Capsule().fill(tokens.surface1.opacity(0.75)))
                     .overlay(Capsule().strokeBorder(tokens.borderEtched, lineWidth: 1))
+                    .allowsHitTesting(false)
 
                 let subtitle: String = {
                     if state.effectiveNewSessionIsScratch {
@@ -1037,6 +1055,7 @@ struct MacWorkbenchView: View {
                     .foregroundStyle(tokens.mutedForeground)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .allowsHitTesting(false)
             } else if let summary = selectedSummary {
                 if let parent = parentSummary {
                     Button {
@@ -1068,6 +1087,7 @@ struct MacWorkbenchView: View {
                     .padding(.vertical, 3)
                     .background(Capsule().fill(tokens.surface1.opacity(0.75)))
                     .overlay(Capsule().strokeBorder(tokens.borderEtched, lineWidth: 1))
+                    .allowsHitTesting(false)
 
                 if summary.agentId == "claude-code", let modelHost = summary.modelHost, !state.isViewingRemoteHost {
                     topBarRemoteModelPill(modelHost: modelHost, tokens: tokens, l10n: l10n)
@@ -1095,6 +1115,7 @@ struct MacWorkbenchView: View {
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
                         .background(Capsule().fill(tokens.hoverWash))
+                        .allowsHitTesting(false)
                 }
             }
 
@@ -1170,7 +1191,12 @@ struct MacWorkbenchView: View {
         .padding(.horizontal, 20)
         .padding(.top, 10)
         .frame(height: 44)
-        .background(tokens.background.opacity(0.62))
+        .background {
+            ZStack {
+                tokens.background.opacity(0.62)
+                WindowTitleBarDragArea()
+            }
+        }
         .overlay(alignment: .bottom) {
             Rectangle().fill(tokens.borderEtched).frame(height: 1)
         }
@@ -3010,6 +3036,32 @@ struct MacWorkbenchView: View {
         }
     }
 
+    private func scheduleRemoteFolderPicker(
+        hostId: String,
+        initialPath: String?,
+        confirmLabel: String,
+        setAsNewSessionProject: Bool,
+        afterPopoverDismiss: Bool
+    ) {
+        remoteFolderPickerTask?.cancel()
+        let target = RemoteFolderPickerTarget(
+            hostId: hostId,
+            initialPath: initialPath,
+            confirmLabel: confirmLabel,
+            setAsNewSessionProject: setAsNewSessionProject
+        )
+        // Defer past NSPopover / NSMenu dismissal so AppKit does not swallow the sheet presentation.
+        remoteFolderPickerTask = Task { @MainActor in
+            if afterPopoverDismiss {
+                try? await Task.sleep(for: .milliseconds(90))
+            } else {
+                await Task.yield()
+            }
+            guard !Task.isCancelled else { return }
+            remoteFolderPickerTarget = target
+        }
+    }
+
     private func presentAddProjectFolderPanel() {
         let hostId = state.activeHostID
         if state.isRemoteHost(hostId) {
@@ -3018,9 +3070,12 @@ struct MacWorkbenchView: View {
                 from: state.effectiveNewSessionProjectPath,
                 platform: platform
             )
-            remoteFolderPickerTarget = RemoteFolderPickerTarget(
+            scheduleRemoteFolderPicker(
                 hostId: hostId,
-                initialPath: initialPath
+                initialPath: initialPath,
+                confirmLabel: state.l10n.tr("remoteFolder.confirm"),
+                setAsNewSessionProject: true,
+                afterPopoverDismiss: true
             )
             return
         }

@@ -51,6 +51,9 @@
 "sidebar.delete" = "删除会话";
 "sidebar.showArchived" = "已归档 (%d)";
 "sidebar.hideArchived" = "隐藏已归档";
+"sidebar.activeSection" = "活跃";
+"sidebar.activeSummary.waiting" = "%d 审批";
+"sidebar.activeSummary.running" = "%d 运行";
 "sidebar.pinnedSection" = "置顶";
 "sidebar.projectsSection" = "项目";
 "sidebar.noProject" = "无项目";
@@ -1748,6 +1751,9 @@
 /* 通用动作 */
 
 "sidebar.host.thisMac" = "本机";
+"sidebar.hostFilter.all" = "全部";
+"sidebar.hostFilter.allTooltip" = "显示所有电脑的会话";
+"sidebar.hostFilter.hostTooltip" = "仅显示 %@";
 "sidebar.host.relay" = "中继";
 "sidebar.host.direct" = "直连";
 "sidebar.host.connecting" = "连接中…";

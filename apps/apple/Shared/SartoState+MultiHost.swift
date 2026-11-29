@@ -382,6 +382,18 @@ public extension SartoState {
         resolveHostSession(for: hostId)
     }
 
+    /// Returns the live `SartoHostSession` for `hostId`, opening an online remote host into the
+    /// multi-host pool on demand if its background slot is not open yet.
+    func ensureHostSession(for hostId: String) async -> SartoHostSession? {
+        if let existing = resolveHostSession(for: hostId) {
+            return existing
+        }
+        guard hostId != Self.localHostID,
+              let other = otherHosts.first(where: { $0.id == hostId && $0.connection.isOnline })
+        else { return nil }
+        return (await openRemoteHostIntoPool(other))?.agent
+    }
+
     /// True when `hostId` (or the active host when `nil`) refers to a remote computer.
     /// In single-host direct remote mode, `activeHostID` stays `localHostID` while
     /// `connectionMode.isRemote` is true, so checking the active host must inspect `connectionMode`.

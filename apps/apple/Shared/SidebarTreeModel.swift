@@ -107,6 +107,19 @@ public struct SidebarTurnEnding: Sendable, Equatable {
     }
 }
 
+/// Urgency tier for surfacing sessions in the top Active section and tinting host filter dots.
+public enum SidebarActivePriority: Int, Comparable, Sendable {
+    case waiting = 0
+    case running = 1
+    case background = 2
+    case unread = 3
+    case failed = 4
+
+    public static func < (lhs: SidebarActivePriority, rhs: SidebarActivePriority) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+}
+
 public struct SidebarSessionNode: Identifiable, Sendable, Equatable {
     public var id: String { summary.id }
     public let summary: SessionSummary
@@ -119,6 +132,10 @@ public struct SidebarSessionNode: Identifiable, Sendable, Equatable {
     public let totalWaiting: Int
     public let totalRunning: Bool
     public let ending: SidebarTurnEnding?
+    /// Non-nil when this session (or any user child) needs attention or is currently working.
+    public let activePriority: SidebarActivePriority?
+    /// Latest `updatedAt` across the root session and its user sub-sessions.
+    public let latestUpdatedAt: Double
 
     public init(
         summary: SessionSummary,
@@ -137,6 +154,50 @@ public struct SidebarSessionNode: Identifiable, Sendable, Equatable {
         self.totalWaiting = totalWaiting
         self.totalRunning = totalRunning
         self.ending = SidebarTurnEnding(summary: summary)
+        self.activePriority = Self.resolveActivePriority(
+            summary: summary,
+            children: children,
+            totalWaiting: totalWaiting,
+            totalRunning: totalRunning
+        )
+        self.latestUpdatedAt = children.reduce(summary.updatedAt) { max($0, $1.summary.updatedAt) }
+    }
+
+    private static func resolveActivePriority(
+        summary: SessionSummary,
+        children: [SidebarSessionNode],
+        totalWaiting: Int,
+        totalRunning: Bool
+    ) -> SidebarActivePriority? {
+        guard summary.archivedAt == nil, summary.prepared == nil else { return nil }
+
+        let isWaiting = totalWaiting > 0
+            || summary.status == .awaitingPermission
+            || summary.status == .authRequired
+            || children.contains {
+                $0.summary.status == .awaitingPermission || $0.summary.status == .authRequired
+            }
+        if isWaiting { return .waiting }
+
+        let isRunning = totalRunning
+            || summary.status == .starting
+            || children.contains { $0.summary.status == .starting }
+        if isRunning { return .running }
+
+        let hasBackground = (summary.stillRunning?.hasWork == true)
+            || children.contains { $0.summary.stillRunning?.hasWork == true }
+        if hasBackground { return .background }
+
+        let isUnread = summary.attention == "unread"
+            || children.contains { $0.summary.attention == "unread" }
+        if isUnread { return .unread }
+
+        let isFailed = summary.attention == "error"
+            || summary.status == .failed
+            || children.contains { $0.summary.attention == "error" || $0.summary.status == .failed }
+        if isFailed { return .failed }
+
+        return nil
     }
 
     public func rowStatus(rolledUp: Bool, nowMs: Double) -> SidebarRowStatus {
@@ -158,13 +219,14 @@ public struct SidebarSessionNode: Identifiable, Sendable, Equatable {
             )
         }
 
+        let anyChildStarting = children.contains { $0.summary.status == .starting }
         let anyChildFailed = children.contains { $0.summary.attention == "error" || $0.summary.status == .failed }
         let anyChildUnread = children.contains { $0.summary.attention == "unread" }
         return SidebarRowStatus(
             waiting: totalWaiting,
             failed: ownFailed || anyChildFailed,
             running: totalRunning,
-            starting: ownStarting,
+            starting: ownStarting || anyChildStarting,
             unread: ownUnread || anyChildUnread,
             cacheExpiringMinutes: expiringMin,
             cacheExpired: expired,
@@ -176,6 +238,9 @@ public struct SidebarSessionNode: Identifiable, Sendable, Equatable {
 /// Every sidebar tree grouped in one pass over the sessions, so a body pass reads prebuilt nodes
 /// instead of rescanning all sessions once per project.
 public struct SidebarSessionIndex: Sendable {
+    public let active: [SidebarSessionNode]
+    public let activeWaitingCount: Int
+    public let activeRunningCount: Int
     public let pinned: [SidebarSessionNode]
     public let scratch: [SidebarSessionNode]
     public let archived: [SessionSummary]
@@ -183,6 +248,10 @@ public struct SidebarSessionIndex: Sendable {
     private let byProject: [String: [SidebarSessionNode]]
     /// Latest `updatedAt` of the listed top-level sessions per project path, for orphan detection.
     private let latestByProjectPath: [String: Double]
+
+    public var activeHighestPriority: SidebarActivePriority? {
+        active.first?.activePriority
+    }
 
     public static let empty = SidebarSessionIndex(sessions: [])
 
@@ -251,12 +320,18 @@ public struct SidebarSessionIndex: Sendable {
             }
         }
 
+        func effectiveWaiting(_ summary: SessionSummary, subagents: [SessionSummary]) -> Int {
+            let counted = summary.permissionCount + subagents.reduce(0) { $0 + $1.permissionCount }
+            if counted > 0 { return counted }
+            return (summary.status == .awaitingPermission || summary.status == .authRequired) ? 1 : 0
+        }
+
         func node(for root: SessionSummary) -> SidebarSessionNode {
             let rootSubs = (subagentsByRoot[root.id] ?? []).sorted { $0.createdAt < $1.createdAt }
             let rawChildren = (userChildrenByRoot[root.id] ?? []).sorted { $0.createdAt < $1.createdAt }
             let childNodes: [SidebarSessionNode] = rawChildren.map { child in
                 let childSubs = (subagentsByRoot[child.id] ?? []).sorted { $0.createdAt < $1.createdAt }
-                let ownW = child.permissionCount + childSubs.reduce(0) { $0 + $1.permissionCount }
+                let ownW = effectiveWaiting(child, subagents: childSubs)
                 let ownR = child.status == .running
                 return SidebarSessionNode(
                     summary: child,
@@ -268,7 +343,7 @@ public struct SidebarSessionIndex: Sendable {
                     totalRunning: ownR
                 )
             }
-            let ownW = root.permissionCount + rootSubs.reduce(0) { $0 + $1.permissionCount }
+            let ownW = effectiveWaiting(root, subagents: rootSubs)
             let ownR = root.status == .running
             let totalW = ownW + childNodes.reduce(0) { $0 + $1.totalWaiting }
             let totalR = ownR || childNodes.contains(where: \.totalRunning)
@@ -283,15 +358,49 @@ public struct SidebarSessionIndex: Sendable {
             )
         }
 
-        self.pinned = pinnedRoots
+        let pinnedNodes = pinnedRoots
             .sorted { ($0.pinnedAt ?? 0) < ($1.pinnedAt ?? 0) }
             .map(node(for:))
-        self.scratch = scratchRoots
+        let scratchNodes = scratchRoots
             .sorted { $0.updatedAt > $1.updatedAt }
             .map(node(for:))
-        self.byProject = projectRoots.mapValues { roots in
+        let projectNodesMap = projectRoots.mapValues { roots in
             roots.sorted { $0.updatedAt > $1.updatedAt }.map(node(for:))
         }
+
+        var activeNodes: [SidebarSessionNode] = []
+        for n in pinnedNodes where n.activePriority != nil {
+            activeNodes.append(n)
+        }
+        for n in scratchNodes where n.activePriority != nil {
+            activeNodes.append(n)
+        }
+        for nodes in projectNodesMap.values {
+            for n in nodes where n.activePriority != nil {
+                activeNodes.append(n)
+            }
+        }
+        activeNodes.sort(by: SidebarTreeBuilder.isActiveBefore)
+
+        var waitingCount = 0
+        var runningCount = 0
+        for n in activeNodes {
+            switch n.activePriority {
+            case .waiting:
+                waitingCount += 1
+            case .running, .background:
+                runningCount += 1
+            case .unread, .failed, .none:
+                break
+            }
+        }
+
+        self.active = activeNodes
+        self.activeWaitingCount = waitingCount
+        self.activeRunningCount = runningCount
+        self.pinned = pinnedNodes
+        self.scratch = scratchNodes
+        self.byProject = projectNodesMap
         self.archived = archived.sorted { $0.updatedAt > $1.updatedAt }
         self.hasNoProject = hasNoProject
         self.latestByProjectPath = latest
@@ -355,6 +464,18 @@ public enum SidebarTreeBuilder {
 
     public static func isRunningStatus(_ summary: SessionSummary) -> Bool {
         summary.status == .running || summary.status == .awaitingPermission
+    }
+
+    /// Orders active sessions by urgency first (waiting, running, background, unread, failed),
+    /// then most recently updated.
+    public static func isActiveBefore(_ lhs: SidebarSessionNode, _ rhs: SidebarSessionNode) -> Bool {
+        let lp = lhs.activePriority?.rawValue ?? Int.max
+        let rp = rhs.activePriority?.rawValue ?? Int.max
+        if lp != rp { return lp < rp }
+        if lhs.latestUpdatedAt != rhs.latestUpdatedAt {
+            return lhs.latestUpdatedAt > rhs.latestUpdatedAt
+        }
+        return lhs.id < rhs.id
     }
 
     /// Top-level pinned sessions across all projects, ordered by `pinnedAt` ascending (oldest pin first).

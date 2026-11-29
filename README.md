@@ -13,17 +13,18 @@ Pure SwiftUI & Metal · Notch Dynamic Island · Remote Claude Code · Zero Elect
 [![ADE](https://img.shields.io/badge/ADE-Multi--Agent%20macOS-0F172A)](#the-dual-loop-ship-code-level-up)
 [![Idle Game](https://img.shields.io/badge/vibe%20coding-idle%20game%20%28in%20dev%29-D97706)](#idle-expedition-grind-while-you-code)
 [![macOS 15+](https://img.shields.io/badge/macOS-15%2B%20Native-111111?logo=apple&logoColor=white)](#pure-mac-craft-prism-notch-and-quotas)
+[![iOS TestFlight](https://img.shields.io/badge/iOS-TestFlight%20Beta-0A84FF?logo=apple&logoColor=white)](https://testflight.apple.com/join/U477bmyH)
 [![Agents](https://img.shields.io/badge/agents-46-2F80ED)](#supported-agents)
 [![Telemetry](https://img.shields.io/badge/telemetry-none-2EA043)](./PRIVACY.md)
 [![Version](https://img.shields.io/badge/version-0.3.4-7C5CFF)](https://sarto.1o.ink/releases/latest)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue)](./LICENSE)
 
-[Download](https://sarto.1o.ink/releases/latest) · [How It Works](#the-dual-loop-ship-code-level-up) · [46 Agents](#main-stage-a-serious-multi-agent-ade) · [Idle Expedition](#idle-expedition-grind-while-you-code) · [Security](./SECURITY.md) · [Privacy](./PRIVACY.md) · [简体中文](./README.zh-CN.md)
+[Download](https://sarto.1o.ink/releases/latest) · [iOS TestFlight](https://testflight.apple.com/join/U477bmyH) · [How It Works](#the-dual-loop-ship-code-level-up) · [46 Agents](#main-stage-a-serious-multi-agent-ade) · [Idle Expedition](#idle-expedition-grind-while-you-code) · [Security](./SECURITY.md) · [Privacy](./PRIVACY.md) · [简体中文](./README.zh-CN.md)
 
 </div>
 
 > [!NOTE]
-> Sarto is in early, active development: v0.3.4 for macOS 15+ (Apple silicon), with a standalone headless daemon for macOS & Linux (`x64` / `arm64`, glibc 2.28+).
+> Sarto is in early, active development: v0.3.4 for macOS 15+ (Apple silicon), a standalone headless daemon for macOS & Linux (`x64` / `arm64`, glibc 2.28+), and **Sarto for iOS** (iOS 18+, now open in [public TestFlight beta](https://testflight.apple.com/join/U477bmyH)).
 
 ## The dual loop: ship code, level up
 
@@ -96,7 +97,7 @@ Liquid quota tubes, plan rings, live session banner, model rankings and 7/30/90-
 Sarto runs agents with shell access, so **you never have to trust a server with your work**:
 
 - **Local-first**: source code, threads and agent sign-ins stay on your own machines. Zero telemetry, zero analytics, optional account.
-- **End-to-end encrypted (`Noise_IK` + `AES-256-GCM`)**: one sidebar connects all trusted Macs, headless Linux hosts (over SSH or relay, `sarto login` device code) and **Sarto for iPhone** (iPhone Duo foldable-ready, coming to the App Store soon) over padded ciphertext relays and sealed push notifications (auto-paused while your Mac is active).
+- **End-to-end encrypted (`Noise_IK` + `AES-256-GCM`)**: one sidebar connects all trusted Macs, headless Linux hosts (over SSH or relay, `sarto login` device code) and **Sarto for iOS** (iPhone & iPad, iPhone Duo foldable-ready, available now via [TestFlight public beta](https://testflight.apple.com/join/U477bmyH)) over padded ciphertext relays and sealed push notifications (decrypted on-device by the notification extension, auto-paused while your Mac is active).
 - **Verifiable to the wire**: AGPL-3.0 app and daemon, Apache-2.0 wire spec in [`packages/sarto-wire`](./packages/sarto-wire/PROTOCOL.md), and public [GitHub Actions](./.github/workflows/release-mac.yml) builds with SLSA provenance and `SHA256SUMS.txt`. See [SECURITY.md](./SECURITY.md) and [PRIVACY.md](./PRIVACY.md).
 
 ## Tailored from the best
@@ -114,6 +115,7 @@ Full notices live in [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).
 ## Install
 
 - **Mac app** (macOS 15+, Apple silicon, bundles daemon & Node.js): download `Sarto-<version>-arm64.dmg` from [`sarto.1o.ink/releases/latest`](https://sarto.1o.ink/releases/latest) and drag to Applications.
+- **iOS / iPadOS companion app** (iOS 18+, public TestFlight beta): join via [TestFlight](https://testflight.apple.com/join/U477bmyH) to monitor live agent threads, review diffs, approve tool permissions, track quota rings and receive E2EE push notifications from your paired Macs.
 - **Standalone headless daemon** (macOS Apple silicon & Linux x64/arm64, glibc 2.28+, zero root, bundles Node.js):
   ```sh
   curl -fsSL https://sarto.1o.ink/releases/latest/download/install.sh | sh
@@ -148,7 +150,7 @@ Full notices live in [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).
 
 ## Topics
 
-`ade` · `agentic-development-environment` · `vibe-coding` · `idle-game` · `gamified-coding` · `code-and-chill` · `multi-agent` · `coding-agents` · `macos` · `swiftui` · `metal` · `claude-code` · `codex` · `gemini-cli` · `cursor` · `opencode` · `cline` · `antigravity` · `acp` · `mcp` · `git-worktree` · `dynamic-island` · `end-to-end-encryption`
+`ade` · `agentic-development-environment` · `vibe-coding` · `idle-game` · `gamified-coding` · `code-and-chill` · `multi-agent` · `coding-agents` · `macos` · `ios` · `testflight` · `swiftui` · `metal` · `claude-code` · `codex` · `gemini-cli` · `cursor` · `opencode` · `cline` · `antigravity` · `acp` · `mcp` · `git-worktree` · `dynamic-island` · `end-to-end-encryption`
 
 ## Feedback & License
 

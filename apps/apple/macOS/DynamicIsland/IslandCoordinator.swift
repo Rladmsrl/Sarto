@@ -210,9 +210,6 @@ final class PrismDynamicIslandCoordinator: IslandActionSink {
                 self?.statusPanel?.close()
                 self?.onRequestOpenSettings?(section)
             },
-            toggleIsland: { [weak self] in
-                self?.toggleIslandExpansion()
-            },
             refresh: { [weak self] in
                 guard let self else { return }
                 self.snapshotRetry.removeAll()

@@ -46,11 +46,42 @@ private struct MacSidebarHostLeaf<Content: View>: View {
     }
 }
 
+/// Reads snapshots for a set of hosts inside its own leaf so cross-host header strips and global
+/// sections update without forcing `MacSidebarView.body` to observe every host's sessions.
+private struct MacSidebarMultiHostLeaf<Content: View>: View {
+    let state: SartoState
+    let hostIDs: [String]
+    @ViewBuilder let content: ([UnifiedHostSnapshot]) -> Content
+
+    var body: some View {
+        let hosts = hostIDs.compactMap { state.sidebarHostSnapshot($0) }
+        content(hosts)
+    }
+}
+
+private struct SidebarScopedSessionItem: Identifiable {
+    let host: UnifiedHostSnapshot
+    let node: SidebarSessionNode
+    var id: String { "\(host.id)::\(node.id)" }
+}
+
+private struct SidebarPinnedProjectItem: Identifiable {
+    let host: UnifiedHostSnapshot
+    /// `nil` represents a pinned "No project" scratch folder.
+    let project: ProjectInfo?
+    let hint: String?
+    let nodes: [SidebarSessionNode]
+    let pinnedAt: Double
+    var id: String { "\(host.id)::\(project?.path ?? "__no_project__")" }
+}
+
 // MARK: - Main macOS Sidebar
 
 /// Obsidian Prism left sidebar for macOS:
 /// - Collapsible Zen Rail (`56pt`) or resizable full sidebar (`200...360pt`)
-/// - Pinned group (pinned project folders + pinned sessions)
+/// - Multi-host filter strip (`All | This Mac | Remote...`) pinned above the scroll area
+/// - Cross-host Active section (waiting, running, background, unread, failed; auto-hides when idle)
+/// - Global Pinned group (pinned project folders + pinned sessions across scoped hosts)
 /// - Project folders with `+ Add Project`, hover `+ New Session` / `•••` / right-click menu,
 ///   disambiguated duplicate names, `No project` scratch group, and 5-row cap + "Show N more"
 ///   (while keeping running, waiting, and active sessions in sight)
@@ -62,6 +93,7 @@ struct MacSidebarView: View {
     @Environment(\.prismTokens) private var tokens
     @Environment(\.prismL10n) private var l10n
     @Environment(\.prismMotionTier) private var motionTier
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @Bindable var state: SartoState
     @Binding var isCollapsed: Bool
@@ -70,10 +102,12 @@ struct MacSidebarView: View {
     let onOpenAccountSettings: () -> Void
     let onOpenRemoteSettings: () -> Void
     let onOpenProjectTerminal: (String, String) -> Void
+    let onOpenRemoteFolderPicker: (String, String?) -> Void
     let onClosePopovers: () -> Void
     let onHoverPreviewChanged: (SidebarHoverPreview?) -> Void
 
-    @State private var collapsedHosts: Set<String> = []
+    @AppStorage("sarto.sidebar.hostFilter") private var hostFilterRaw: String = ""
+    @State private var collapsedHosts: Set<String> = MacSidebarView.loadCollapsedHosts()
     @State private var collapsedGroups: Set<String> = []
     @State private var expandedAllGroups: Set<String> = []
     @State private var expandedArchivedHosts: Set<String> = []
@@ -83,12 +117,22 @@ struct MacSidebarView: View {
     @State private var inlineRenameDraft: String = ""
     @State private var pendingDeleteTarget: (hostId: String, session: SessionSummary)? = nil
     @State private var pendingRemoveTarget: (hostId: String, project: ProjectInfo)? = nil
-    @State private var remoteAddProjectTarget: RemoteFolderPickerTarget? = nil
     @State private var addProjectHovered = false
+    @State private var activeHeaderHovered = false
     @State private var indexCachePool = MultiHostSidebarIndexCache()
 
+    private static let collapsedHostsDefaultsKey = "sarto.sidebar.collapsedHosts"
+    private static let activeGroupKey = "__active__"
     private static let pinnedGroupKey = "__pinned__"
     private static let noProjectGroupKey = "__no_project__"
+
+    private static func loadCollapsedHosts() -> Set<String> {
+        Set(UserDefaults.standard.stringArray(forKey: collapsedHostsDefaultsKey) ?? [])
+    }
+
+    private static func saveCollapsedHosts(_ set: Set<String>) {
+        UserDefaults.standard.set(Array(set), forKey: collapsedHostsDefaultsKey)
+    }
 
     private var shownSessionID: String? {
         state.showStudioHome ? nil : state.selectedSessionSummary?.id
@@ -98,9 +142,18 @@ struct MacSidebarView: View {
         state.hasMultipleHosts ? "\(hostId)::\(raw)" : raw
     }
 
+    private func resolvedHostFilter(in hostIDs: [String]) -> String? {
+        guard !hostFilterRaw.isEmpty, hostIDs.contains(hostFilterRaw) else { return nil }
+        return hostFilterRaw
+    }
+
     var body: some View {
         let nowMs = Date().timeIntervalSince1970 * 1000.0
         let multiHost = state.hasMultipleHosts
+        let allHostIDs = multiHost ? state.unifiedHostIDs : [state.activeHostID]
+        let effectiveFilter = multiHost ? resolvedHostFilter(in: allHostIDs) : nil
+        let visibleHostIDs = effectiveFilter.map { [$0] } ?? allHostIDs
+        let isFilteredSingleHost = multiHost && effectiveFilter != nil
 
         VStack(spacing: 0) {
             sidebarHeader()
@@ -113,9 +166,17 @@ struct MacSidebarView: View {
                     isActive: state.showStudioHome
                 ) {
                     onHoverPreviewChanged(nil)
-                    withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier)) {
+                    withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion)) {
                         onClosePopovers()
-                        onOpenNewSession(state.activeHostID, nil, false, nil)
+                        let targetHostID: String = {
+                            if let filtered = effectiveFilter,
+                               let snap = state.sidebarHostSnapshot(filtered),
+                               snap.isLocal || snap.isOnline {
+                                return filtered
+                            }
+                            return state.activeHostID
+                        }()
+                        onOpenNewSession(targetHostID, nil, false, nil)
                     }
                 }
 
@@ -146,18 +207,49 @@ struct MacSidebarView: View {
 
             Rectangle().fill(tokens.borderEtched).frame(height: 1).padding(.horizontal, 12)
 
+            if !isCollapsed && multiHost {
+                MacSidebarMultiHostLeaf(state: state, hostIDs: allHostIDs) { hosts in
+                    MacSidebarHostFilterBar(
+                        hosts: hosts,
+                        indexCachePool: indexCachePool,
+                        selectedHostID: effectiveFilter,
+                        onSelect: { next in
+                            onHoverPreviewChanged(nil)
+                            withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion)) {
+                                hostFilterRaw = next ?? ""
+                            }
+                        }
+                    )
+                }
+            }
+
             ScrollView {
                 if isCollapsed {
                     collapsedZenRailList(multiHost: multiHost, nowMs: nowMs)
                 } else if multiHost {
-                    // Each computer's part is a view of its own that reads only its host, so one
-                    // host's sessions changing redraws its part alone.
+                    // Top cross-host Active + Pinned leaves observe only scoped hosts; each host
+                    // tree leaf below reads only its own host, so untouched hosts stay quiet.
                     LazyVStack(alignment: .leading, spacing: 2) {
-                        ForEach(Array(state.unifiedHostIDs.enumerated()), id: \.element) { idx, hostId in
+                        MacSidebarMultiHostLeaf(state: state, hostIDs: visibleHostIDs) { scopedHosts in
+                            let leafNowMs = Date().timeIntervalSince1970 * 1000.0
+                            activeSectionView(
+                                hosts: scopedHosts,
+                                showHostBadges: !isFilteredSingleHost,
+                                nowMs: leafNowMs
+                            )
+                            globalPinnedSectionView(
+                                hosts: scopedHosts,
+                                showHostBadges: !isFilteredSingleHost,
+                                nowMs: leafNowMs
+                            )
+                        }
+
+                        ForEach(Array(visibleHostIDs.enumerated()), id: \.element) { idx, hostId in
                             MacSidebarHostLeaf(state: state, hostId: hostId) { host in
                                 hostSectionView(
                                     host: host,
                                     isFirst: idx == 0,
+                                    isFilteredSingleHost: isFilteredSingleHost,
                                     nowMs: Date().timeIntervalSince1970 * 1000.0
                                 )
                             }
@@ -222,21 +314,6 @@ struct MacSidebarView: View {
         } message: {
             Text(l10n.tr("sidebar.projectRemoveMessage"))
         }
-        .sheet(item: $remoteAddProjectTarget) { target in
-            RemoteFolderPickerSheet(
-                state: state,
-                hostId: target.hostId,
-                initialPath: target.initialPath,
-                confirmLabel: l10n.tr("sidebar.addProject")
-            ) { path in
-                Task { _ = await state.addProject(path: path, onHost: target.hostId) }
-            }
-            .focusEffectDisabled()
-            .environment(\.prismTokens, tokens)
-            .environment(\.prismL10n, l10n)
-            .environment(\.locale, state.language.resolvedLocale)
-            .preferredColorScheme(state.palette.colorScheme)
-        }
     }
 
     // MARK: - Single-Host & Unified Multi-Host Tree Builders
@@ -255,6 +332,12 @@ struct MacSidebarView: View {
         let archivedList = index.archived
 
         LazyVStack(alignment: .leading, spacing: 2) {
+            activeSectionView(
+                hosts: [host],
+                showHostBadges: false,
+                nowMs: nowMs
+            )
+
             if hasPinnedContent {
                 pinnedSectionView(
                     host: host,
@@ -266,7 +349,7 @@ struct MacSidebarView: View {
                 )
             }
 
-            projectsSectionHeader(host: host)
+            projectsSectionHeader()
 
             if regularProjects.isEmpty && (!hasNoProject || noProjectPinned) && !hasPinnedContent {
                 Text(l10n.tr("sidebar.emptyProjects"))
@@ -303,8 +386,13 @@ struct MacSidebarView: View {
     }
 
     @ViewBuilder
-    private func hostSectionView(host: UnifiedHostSnapshot, isFirst: Bool, nowMs: Double) -> some View {
-        let isOpen = !collapsedHosts.contains(host.id)
+    private func hostSectionView(
+        host: UnifiedHostSnapshot,
+        isFirst: Bool,
+        isFilteredSingleHost: Bool,
+        nowMs: Double
+    ) -> some View {
+        let isOpen = isFilteredSingleHost || !collapsedHosts.contains(host.id)
         let isActiveHost = state.activeHostID == host.id
         let index = indexCachePool.index(for: host.id, sessions: host.sessions)
         let allProjects = host.projects + index.orphanProjects(knownProjects: host.projects)
@@ -326,25 +414,33 @@ struct MacSidebarView: View {
                 .padding(.bottom, 5)
         }
 
-        MacSidebarHostHeaderRow(
-            host: host,
-            isOpen: isOpen,
-            isActiveHost: isActiveHost,
-            onToggle: { toggleHost(host.id) },
-            onNewSession: host.isOnline ? {
-                onHoverPreviewChanged(nil)
-                onClosePopovers()
-                onOpenNewSession(host.id, nil, false, nil)
-            } : nil,
-            onAddProject: (host.isLocal || host.isOnline) ? {
-                presentAddProjectPanel(forHost: host.id)
-            } : nil,
-            onManageDevices: {
-                onHoverPreviewChanged(nil)
-                onClosePopovers()
-                onOpenRemoteSettings()
-            }
-        )
+        if isFilteredSingleHost && host.isLocal {
+            projectsSectionHeader(forHost: host.id)
+        } else {
+            MacSidebarHostHeaderRow(
+                host: host,
+                isOpen: isOpen,
+                isActiveHost: isActiveHost,
+                isCollapsible: !isFilteredSingleHost,
+                onToggle: {
+                    guard !isFilteredSingleHost else { return }
+                    toggleHost(host.id)
+                },
+                onNewSession: host.isOnline ? {
+                    onHoverPreviewChanged(nil)
+                    onClosePopovers()
+                    onOpenNewSession(host.id, nil, false, nil)
+                } : nil,
+                onAddProject: (host.isLocal || host.isOnline) ? {
+                    presentAddProjectPanel(forHost: host.id)
+                } : nil,
+                onManageDevices: {
+                    onHoverPreviewChanged(nil)
+                    onClosePopovers()
+                    onOpenRemoteSettings()
+                }
+            )
+        }
 
         if isOpen {
             if !host.isOnline && host.sessions.isEmpty && host.projects.isEmpty {
@@ -375,17 +471,6 @@ struct MacSidebarView: View {
                 .padding(.horizontal, 14)
                 .frame(height: 26)
             } else {
-                if hasPinnedContent {
-                    pinnedSectionView(
-                        host: host,
-                        index: index,
-                        pinnedProjects: pinnedProjects,
-                        noProjectPinned: noProjectPinned && hasNoProject,
-                        nameHints: nameHints,
-                        nowMs: nowMs
-                    )
-                }
-
                 if regularProjects.isEmpty && (!hasNoProject || noProjectPinned) && !hasPinnedContent {
                     Text(l10n.tr("sidebar.emptyProjects"))
                         .font(.system(size: 11.5))
@@ -434,6 +519,7 @@ struct MacSidebarView: View {
                         .foregroundStyle(tokens.foreground)
                         .lineLimit(1)
                 }
+                .allowsHitTesting(false)
                 Spacer()
             } else {
                 Spacer()
@@ -464,6 +550,7 @@ struct MacSidebarView: View {
         .padding(.horizontal, isCollapsed ? 0 : 12)
         .padding(.top, 38)
         .padding(.bottom, 10)
+        .background(WindowTitleBarDragArea())
     }
 
     private func sidebarNavButton(
@@ -513,7 +600,228 @@ struct MacSidebarView: View {
         .help(title)
     }
 
-    // MARK: - Pinned & Projects Sections
+    // MARK: - Active, Pinned & Projects Sections
+
+    @ViewBuilder
+    private func activeSectionView(
+        hosts: [UnifiedHostSnapshot],
+        showHostBadges: Bool,
+        nowMs: Double
+    ) -> some View {
+        let collected: (items: [SidebarScopedSessionItem], waiting: Int, running: Int) = {
+            var list: [SidebarScopedSessionItem] = []
+            var waiting = 0
+            var running = 0
+            for host in hosts {
+                let idx = indexCachePool.index(for: host.id, sessions: host.sessions)
+                waiting += idx.activeWaitingCount
+                running += idx.activeRunningCount
+                for node in idx.active {
+                    list.append(SidebarScopedSessionItem(host: host, node: node))
+                }
+            }
+            if hosts.count > 1 {
+                list.sort { lhs, rhs in
+                    if SidebarTreeBuilder.isActiveBefore(lhs.node, rhs.node) { return true }
+                    if SidebarTreeBuilder.isActiveBefore(rhs.node, lhs.node) { return false }
+                    return lhs.id < rhs.id
+                }
+            }
+            return (list, waiting, running)
+        }()
+
+        if !collected.items.isEmpty {
+            let isOpen = !collapsedGroups.contains(Self.activeGroupKey)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Button {
+                    toggleGroup(Self.activeGroupKey)
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(l10n.tr("sidebar.activeSection"))
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .tracking(0.6)
+                            .foregroundStyle(tokens.placeholder)
+
+                        Text("\(collected.items.count)")
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(tokens.primary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(tokens.primarySoft))
+
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(tokens.placeholder.opacity(0.8))
+                            .rotationEffect(.degrees(isOpen ? 90 : 0))
+
+                        Spacer(minLength: 4)
+
+                        if collected.waiting > 0 || collected.running > 0 {
+                            HStack(spacing: 4) {
+                                if collected.waiting > 0 {
+                                    Text(l10n.tr("sidebar.activeSummary.waiting", collected.waiting))
+                                        .foregroundStyle(tokens.warning)
+                                }
+                                if collected.waiting > 0 && collected.running > 0 {
+                                    Text("·")
+                                        .foregroundStyle(tokens.placeholder)
+                                }
+                                if collected.running > 0 {
+                                    Text(l10n.tr("sidebar.activeSummary.running", collected.running))
+                                        .foregroundStyle(tokens.primary)
+                                }
+                            }
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .fixedSize()
+                        }
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: tokens.rSM, style: .continuous)
+                            .fill(activeHeaderHovered ? tokens.hoverWash : Color.clear)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onHover { activeHeaderHovered = $0 }
+
+                if isOpen {
+                    ForEach(collected.items) { item in
+                        sessionTreeNodeView(
+                            host: item.host,
+                            node: item.node,
+                            indent: false,
+                            sectionTag: "active",
+                            hostBadgeName: (showHostBadges && !item.host.isLocal) ? item.host.name : nil,
+                            nowMs: nowMs
+                        )
+                        .id("active::\(item.id)")
+                    }
+                }
+            }
+            .padding(.horizontal, 3)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: tokens.rMD + 1, style: .continuous)
+                    .fill(tokens.surface1.opacity(tokens.palette.isDark ? 0.62 : 0.72))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: tokens.rMD + 1, style: .continuous)
+                    .strokeBorder(tokens.borderEtched, lineWidth: 1)
+            )
+            .padding(.bottom, 6)
+        }
+    }
+
+    @ViewBuilder
+    private func globalPinnedSectionView(
+        hosts: [UnifiedHostSnapshot],
+        showHostBadges: Bool,
+        nowMs: Double
+    ) -> some View {
+        let collected: (projects: [SidebarPinnedProjectItem], sessions: [SidebarScopedSessionItem]) = {
+            var projects: [SidebarPinnedProjectItem] = []
+            var sessions: [SidebarScopedSessionItem] = []
+            for host in hosts {
+                let idx = indexCachePool.index(for: host.id, sessions: host.sessions)
+                let allProjects = host.projects + idx.orphanProjects(knownProjects: host.projects)
+                let nameHints = SidebarTreeBuilder.projectNameHints(for: allProjects)
+
+                if let scratchPin = host.noProjectInfo.pinnedAt, idx.hasNoProject {
+                    projects.append(
+                        SidebarPinnedProjectItem(
+                            host: host,
+                            project: nil,
+                            hint: nil,
+                            nodes: idx.scratch,
+                            pinnedAt: scratchPin
+                        )
+                    )
+                }
+                for project in allProjects where project.isPinned {
+                    projects.append(
+                        SidebarPinnedProjectItem(
+                            host: host,
+                            project: project,
+                            hint: nameHints[project.path],
+                            nodes: idx.nodes(forProject: project.path),
+                            pinnedAt: project.pinnedAt ?? 0
+                        )
+                    )
+                }
+                for node in idx.pinned {
+                    sessions.append(SidebarScopedSessionItem(host: host, node: node))
+                }
+            }
+            projects.sort { lhs, rhs in
+                if lhs.pinnedAt != rhs.pinnedAt { return lhs.pinnedAt < rhs.pinnedAt }
+                return lhs.id < rhs.id
+            }
+            sessions.sort { lhs, rhs in
+                let lp = lhs.node.summary.pinnedAt ?? 0
+                let rp = rhs.node.summary.pinnedAt ?? 0
+                if lp != rp { return lp < rp }
+                return lhs.id < rhs.id
+            }
+            return (projects, sessions)
+        }()
+
+        if !collected.projects.isEmpty || !collected.sessions.isEmpty {
+            let isOpen = !collapsedGroups.contains(Self.pinnedGroupKey)
+
+            Button {
+                toggleGroup(Self.pinnedGroupKey)
+            } label: {
+                HStack(spacing: 5) {
+                    Text(l10n.tr("sidebar.pinnedSection"))
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .tracking(0.6)
+                        .foregroundStyle(tokens.placeholder)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(tokens.placeholder.opacity(0.8))
+                        .rotationEffect(.degrees(isOpen ? 90 : 0))
+                    Spacer()
+                }
+                .padding(.horizontal, 9)
+                .padding(.top, 4)
+                .padding(.bottom, 3)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isOpen {
+                ForEach(collected.projects) { item in
+                    projectFolderSection(
+                        host: item.host,
+                        project: item.project,
+                        hint: item.hint,
+                        nodes: item.nodes,
+                        hostBadgeName: (showHostBadges && !item.host.isLocal) ? item.host.name : nil,
+                        nowMs: nowMs
+                    )
+                    .id("global-pinproj::\(item.id)")
+                }
+                ForEach(collected.sessions) { item in
+                    sessionTreeNodeView(
+                        host: item.host,
+                        node: item.node,
+                        indent: false,
+                        sectionTag: "pinned",
+                        hostBadgeName: (showHostBadges && !item.host.isLocal) ? item.host.name : nil,
+                        nowMs: nowMs
+                    )
+                    .id("global-pinsess::\(item.id)")
+                }
+                Spacer().frame(height: 6)
+            }
+        }
+    }
 
     @ViewBuilder
     private func pinnedSectionView(
@@ -563,15 +871,17 @@ struct MacSidebarView: View {
                 .id("\(host.id)::pinproj::\(project.path)")
             }
             ForEach(index.pinned) { node in
-                sessionTreeNodeView(host: host, node: node, indent: false, nowMs: nowMs)
+                sessionTreeNodeView(host: host, node: node, indent: false, sectionTag: "pinned", nowMs: nowMs)
                     .id("\(host.id)::pinsess::\(node.id)")
             }
             Spacer().frame(height: 6)
         }
     }
 
-    private func projectsSectionHeader(host: UnifiedHostSnapshot) -> some View {
-        let canAddProject = state.hostSession(for: host.id) != nil
+    private func projectsSectionHeader(forHost hostId: String? = nil) -> some View {
+        let targetHostId = hostId ?? state.activeHostID
+        let canAddProject = state.hostSession(for: targetHostId) != nil
+            || state.sidebarHostSnapshot(targetHostId)?.isOnline == true
         return HStack(spacing: 6) {
             Text(l10n.tr("sidebar.projectsSection"))
                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
@@ -579,7 +889,7 @@ struct MacSidebarView: View {
                 .foregroundStyle(tokens.placeholder)
             Spacer()
             Button {
-                presentAddProjectPanel(forHost: host.id)
+                presentAddProjectPanel(forHost: targetHostId)
             } label: {
                 Image(systemName: "folder.badge.plus")
                     .font(.system(size: 11.5, weight: .medium))
@@ -608,6 +918,7 @@ struct MacSidebarView: View {
         project: ProjectInfo?,
         hint: String?,
         nodes: [SidebarSessionNode],
+        hostBadgeName: String? = nil,
         nowMs: Double
     ) -> some View {
         let rawGroupKey = project?.path ?? Self.noProjectGroupKey
@@ -621,6 +932,7 @@ struct MacSidebarView: View {
         MacSidebarProjectHeaderRow(
             project: project,
             hint: hint,
+            hostBadgeName: hostBadgeName,
             isOpen: isOpen,
             isPinned: isPinned,
             sessionCount: nodes.count,
@@ -628,7 +940,7 @@ struct MacSidebarView: View {
             onNewSession: {
                 onHoverPreviewChanged(nil)
                 onClosePopovers()
-                withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier)) {
+                withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion)) {
                     onOpenNewSession(host.id, project?.path, project == nil, nil)
                 }
             },
@@ -654,13 +966,13 @@ struct MacSidebarView: View {
 
         if isOpen && !nodes.isEmpty {
             ForEach(limited.visible) { node in
-                sessionTreeNodeView(host: host, node: node, indent: true, nowMs: nowMs)
+                sessionTreeNodeView(host: host, node: node, indent: true, sectionTag: "proj", nowMs: nowMs)
                     .id("\(host.id)::sess::\(node.id)")
             }
 
             if limited.hiddenCount > 0 || (showAll && nodes.count > SidebarTreeBuilder.rowsShownPerProject) {
                 Button {
-                    withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier)) {
+                    withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion)) {
                         if showAll {
                             expandedAllGroups.remove(groupKey)
                         } else {
@@ -694,11 +1006,13 @@ struct MacSidebarView: View {
         host: UnifiedHostSnapshot,
         node: SidebarSessionNode,
         indent: Bool,
+        sectionTag: String = "proj",
+        hostBadgeName: String? = nil,
         nowMs: Double
     ) -> AnyView {
         let hasChildren = !node.children.isEmpty
-        let childActive = node.children.contains { $0.totalRunning || $0.totalWaiting > 0 }
-        let parentKey = scopedKey(hostId: host.id, node.id)
+        let childActive = node.children.contains { $0.activePriority != nil }
+        let parentKey = "\(sectionTag)::\(scopedKey(hostId: host.id, node.id))"
         let isExpanded = hasChildren && (expandedParents[parentKey] ?? childActive)
 
         return AnyView(
@@ -710,8 +1024,10 @@ struct MacSidebarView: View {
                     branch: nil,
                     hasChildren: hasChildren,
                     isExpanded: isExpanded,
+                    sectionTag: sectionTag,
+                    hostBadgeName: hostBadgeName,
                     onToggleExpand: hasChildren ? {
-                        withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier)) {
+                        withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion)) {
                             expandedParents[parentKey] = !isExpanded
                         }
                     } : nil,
@@ -728,6 +1044,8 @@ struct MacSidebarView: View {
                             branch: branch,
                             hasChildren: false,
                             isExpanded: false,
+                            sectionTag: sectionTag,
+                            hostBadgeName: nil,
                             onToggleExpand: nil,
                             nowMs: nowMs
                         )
@@ -744,6 +1062,8 @@ struct MacSidebarView: View {
         branch: SidebarTreeBranch?,
         hasChildren: Bool,
         isExpanded: Bool,
+        sectionTag: String = "proj",
+        hostBadgeName: String? = nil,
         onToggleExpand: (() -> Void)?,
         nowMs: Double
     ) -> some View {
@@ -755,13 +1075,14 @@ struct MacSidebarView: View {
         let canFork = summary.parentId == nil
             && summary.origin != "subagent"
             && host.agents.first(where: { $0.id == summary.agentId })?.capabilities?.forkSession == true
-        let renameKey = "\(host.id)::\(summary.id)"
+        let renameKey = "\(sectionTag)::\(host.id)::\(summary.id)"
         let isRenaming = inlineRenamingKey == renameKey
         let previewHostName: String? = (state.hasMultipleHosts && !host.isLocal) ? host.name : nil
 
         return MacSidebarCompactSessionRow(
             hostId: host.id,
             hostName: previewHostName,
+            hostBadgeName: hostBadgeName,
             node: node,
             status: status,
             isSelected: isSelected,
@@ -918,6 +1239,7 @@ struct MacSidebarView: View {
                     branch: nil,
                     hasChildren: false,
                     isExpanded: false,
+                    sectionTag: "arch",
                     onToggleExpand: nil,
                     nowMs: nowMs
                 )
@@ -961,8 +1283,14 @@ struct MacSidebarView: View {
         let allProjects = host.projects + index.orphanProjects(knownProjects: host.projects)
         let maxPerHost = multiHost ? 8 : 16
         let flatRecent: [SidebarSessionNode] = {
-            var list = index.pinned
-            var seen = Set(list.map(\.id))
+            var list: [SidebarSessionNode] = []
+            var seen = Set<String>()
+            for node in index.active where seen.insert(node.id).inserted {
+                list.append(node)
+            }
+            for node in index.pinned where seen.insert(node.id).inserted {
+                list.append(node)
+            }
             let projectNodes = allProjects.flatMap { index.nodes(forProject: $0.path) }
             let scratchNodes = index.hasNoProject ? index.scratch : []
             let rest = (projectNodes + scratchNodes)
@@ -1112,17 +1440,18 @@ struct MacSidebarView: View {
     // MARK: - Helpers
 
     private func toggleHost(_ hostId: String) {
-        withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier)) {
+        withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion)) {
             if collapsedHosts.contains(hostId) {
                 collapsedHosts.remove(hostId)
             } else {
                 collapsedHosts.insert(hostId)
             }
+            Self.saveCollapsedHosts(collapsedHosts)
         }
     }
 
     private func toggleGroup(_ key: String) {
-        withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier)) {
+        withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion)) {
             if collapsedGroups.contains(key) {
                 collapsedGroups.remove(key)
             } else {
@@ -1136,7 +1465,7 @@ struct MacSidebarView: View {
             let platform = state.hostDisplayInfo(for: hostId).platform
             let existingPath = state.sidebarHostSnapshot(hostId)?.projects.first(where: { !$0.isMissing })?.path
             let initialPath = RemotePathHelper.startingBrowsePath(from: existingPath, platform: platform)
-            remoteAddProjectTarget = RemoteFolderPickerTarget(hostId: hostId, initialPath: initialPath)
+            onOpenRemoteFolderPicker(hostId, initialPath)
             return
         }
         let panel = NSOpenPanel()
@@ -1424,6 +1753,310 @@ private struct MacSidebarFooterView: View {
     }
 }
 
+// MARK: - Multi-Host Filter Strip & Recessed Remote Host Badge
+
+private struct MacSidebarHostFilterBar: View {
+    @Environment(\.prismTokens) private var tokens
+    @Environment(\.prismL10n) private var l10n
+
+    let hosts: [UnifiedHostSnapshot]
+    let indexCachePool: MultiHostSidebarIndexCache
+    let selectedHostID: String?
+    let onSelect: (String?) -> Void
+
+    private struct HostChipModel: Identifiable {
+        let host: UnifiedHostSnapshot
+        let activeCount: Int
+        let highestPriority: SidebarActivePriority?
+        var id: String { host.id }
+    }
+
+    var body: some View {
+        let chipModels: [HostChipModel] = hosts.map { host in
+            let idx = indexCachePool.index(for: host.id, sessions: host.sessions)
+            return HostChipModel(
+                host: host,
+                activeCount: idx.active.count,
+                highestPriority: idx.activeHighestPriority
+            )
+        }
+        let totalActive = chipModels.reduce(0) { $0 + $1.activeCount }
+        let overallHighestPriority = chipModels.compactMap(\.highestPriority).min()
+        let singleRemoteMode = chipModels.count <= 2
+
+        Group {
+            if singleRemoteMode {
+                HStack(spacing: 2) {
+                    pillsContent(
+                        chipModels: chipModels,
+                        totalActive: totalActive,
+                        overallHighestPriority: overallHighestPriority,
+                        expandRemoteToFill: true
+                    )
+                }
+                .padding(2)
+                .background(
+                    RoundedRectangle(cornerRadius: tokens.rSM + 2, style: .continuous)
+                        .fill(tokens.hoverWash)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: tokens.rSM + 2, style: .continuous)
+                        .strokeBorder(tokens.borderEtched, lineWidth: 0.75)
+                )
+                .padding(.horizontal, 8)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 2) {
+                        pillsContent(
+                            chipModels: chipModels,
+                            totalActive: totalActive,
+                            overallHighestPriority: overallHighestPriority,
+                            expandRemoteToFill: false
+                        )
+                    }
+                    .padding(2)
+                    .background(
+                        RoundedRectangle(cornerRadius: tokens.rSM + 2, style: .continuous)
+                            .fill(tokens.hoverWash)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: tokens.rSM + 2, style: .continuous)
+                            .strokeBorder(tokens.borderEtched, lineWidth: 0.75)
+                    )
+                    .padding(.horizontal, 8)
+                }
+            }
+        }
+        .padding(.top, 7)
+        .padding(.bottom, 6)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(tokens.borderEtched).frame(height: 1)
+        }
+    }
+
+    @ViewBuilder
+    private func pillsContent(
+        chipModels: [HostChipModel],
+        totalActive: Int,
+        overallHighestPriority: SidebarActivePriority?,
+        expandRemoteToFill: Bool
+    ) -> some View {
+        MacSidebarHostFilterPill(
+            title: l10n.tr("sidebar.hostFilter.all"),
+            dotColor: nil,
+            count: totalActive,
+            countColor: countColor(for: overallHighestPriority, isSelected: selectedHostID == nil),
+            isSelected: selectedHostID == nil,
+            isDimmed: false,
+            widthMode: .compact,
+            tooltip: l10n.tr("sidebar.hostFilter.allTooltip"),
+            action: { onSelect(nil) }
+        )
+
+        ForEach(chipModels) { model in
+            let host = model.host
+            let isSelected = selectedHostID == host.id
+            let label = host.isLocal ? l10n.tr("sidebar.host.thisMac") : host.name
+            let widthMode: MacSidebarHostFilterPill.WidthMode = if host.isLocal {
+                .compact
+            } else if expandRemoteToFill {
+                .flexible
+            } else {
+                .capped(136)
+            }
+            MacSidebarHostFilterPill(
+                title: label,
+                dotColor: hostDotColor(for: host),
+                count: model.activeCount,
+                countColor: countColor(for: model.highestPriority, isSelected: isSelected),
+                isSelected: isSelected,
+                isDimmed: !host.isOnline && !host.isLocal,
+                widthMode: widthMode,
+                tooltip: l10n.tr("sidebar.hostFilter.hostTooltip", host.fullName),
+                action: { onSelect(host.id) }
+            )
+        }
+    }
+
+    /// Keeps host identity colors consistent with `MacSidebarHostHeaderRow` (green for this Mac,
+    /// cobalt for online remote hosts, amber while connecting, muted when offline).
+    private func hostDotColor(for host: UnifiedHostSnapshot) -> Color {
+        if host.isOnline {
+            return host.isLocal ? tokens.success : tokens.prismCobalt
+        }
+        return host.isConnecting ? tokens.warning : tokens.placeholder.opacity(0.55)
+    }
+
+    /// Tints the active counter by urgency while honoring the active palette's primary accent.
+    private func countColor(for priority: SidebarActivePriority?, isSelected: Bool) -> Color {
+        switch priority {
+        case .waiting:
+            return tokens.warning
+        case .failed:
+            return tokens.danger
+        case .running, .background, .unread:
+            return tokens.primary
+        case .none:
+            return isSelected ? tokens.mutedForeground : tokens.placeholder
+        }
+    }
+}
+
+private struct MacSidebarHostFilterPillStyle: ButtonStyle {
+    let tokens: PrismTokens
+    let isSelected: Bool
+    let isHovered: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        let selectedFill = tokens.palette.isDark ? tokens.surface2 : tokens.surface1
+        let fill: Color = if configuration.isPressed {
+            tokens.activeWash
+        } else if isSelected {
+            selectedFill
+        } else if isHovered {
+            tokens.hoverWash
+        } else {
+            Color.clear
+        }
+        configuration.label
+            .background(
+                RoundedRectangle(cornerRadius: tokens.rSM, style: .continuous)
+                    .fill(fill)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: tokens.rSM, style: .continuous)
+                    .strokeBorder(isSelected ? tokens.border : Color.clear, lineWidth: 0.75)
+            )
+            .shadow(
+                color: isSelected
+                    ? tokens.foreground.opacity(tokens.palette.isDark ? 0.24 : 0.08)
+                    : Color.clear,
+                radius: 1.5,
+                y: 0.5
+            )
+            .contentShape(Rectangle())
+    }
+}
+
+private struct MacSidebarHostFilterPill: View {
+    enum WidthMode {
+        case compact
+        case flexible
+        case capped(CGFloat)
+    }
+
+    @Environment(\.prismTokens) private var tokens
+
+    let title: String
+    let dotColor: Color?
+    let count: Int
+    let countColor: Color
+    let isSelected: Bool
+    let isDimmed: Bool
+    let widthMode: WidthMode
+    let tooltip: String
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    private var labelContent: some View {
+        HStack(spacing: 4) {
+            if let dotColor {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 5.5, height: 5.5)
+                    .fixedSize()
+            }
+            Text(title)
+                .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                .foregroundStyle(
+                    isSelected
+                        ? tokens.foreground
+                        : (isDimmed ? tokens.placeholder : (isHovered ? tokens.secondaryForeground : tokens.mutedForeground))
+                )
+                .lineLimit(1)
+                .truncationMode(.tail)
+            if count > 0 {
+                Text("\(count)")
+                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(countColor)
+                    .fixedSize()
+            }
+        }
+        .padding(.horizontal, 7)
+        .frame(height: 24)
+    }
+
+    var body: some View {
+        Button(action: action) {
+            switch widthMode {
+            case .compact:
+                labelContent
+                    .fixedSize(horizontal: true, vertical: false)
+            case .flexible:
+                labelContent
+                    .frame(maxWidth: .infinity)
+            case .capped(let maxWidth):
+                CappedHorizontalWidthLayout(maxWidth: maxWidth) {
+                    labelContent
+                }
+            }
+        }
+        .buttonStyle(MacSidebarHostFilterPillStyle(tokens: tokens, isSelected: isSelected, isHovered: isHovered))
+        .onHover { isHovered = $0 }
+        .help(tooltip)
+    }
+}
+
+/// Hugs its child's natural width while capping it at `maxWidth` so short host names stay tight
+/// and long host names truncate without squeezing session titles.
+private struct CappedHorizontalWidthLayout: Layout {
+    let maxWidth: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let child = subviews.first else { return .zero }
+        let cap = proposal.width.map { min($0, maxWidth) } ?? maxWidth
+        let size = child.sizeThatFits(ProposedViewSize(width: cap, height: proposal.height))
+        return CGSize(width: min(size.width, cap), height: size.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
+    }
+}
+
+private struct SidebarRemoteHostBadge: View {
+    @Environment(\.prismTokens) private var tokens
+    let name: String
+
+    var body: some View {
+        CappedHorizontalWidthLayout(maxWidth: 78) {
+            HStack(spacing: 3.5) {
+                Circle()
+                    .fill(tokens.prismCobalt)
+                    .frame(width: 4, height: 4)
+                    .fixedSize()
+                Text(name)
+                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                    .foregroundStyle(tokens.mutedForeground)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .padding(.horizontal, 4.5)
+            .padding(.vertical, 1.5)
+            .background(
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(tokens.hoverWash)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .strokeBorder(tokens.borderEtched, lineWidth: 0.75)
+            )
+        }
+    }
+}
+
 // MARK: - Unified Tree Computer Section Header Row
 
 private struct MacSidebarHostHeaderRow: View {
@@ -1433,6 +2066,7 @@ private struct MacSidebarHostHeaderRow: View {
     let host: UnifiedHostSnapshot
     let isOpen: Bool
     let isActiveHost: Bool
+    let isCollapsible: Bool
     let onToggle: () -> Void
     let onNewSession: (() -> Void)?
     let onAddProject: (() -> Void)?
@@ -1504,11 +2138,13 @@ private struct MacSidebarHostHeaderRow: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
 
-            Image(systemName: "chevron.right")
-                .font(.system(size: 8, weight: .semibold))
-                .foregroundStyle(tokens.placeholder)
-                .rotationEffect(.degrees(isOpen ? 90 : 0))
-                .opacity(isHovered ? 0.9 : 0.45)
+            if isCollapsible {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 8, weight: .semibold))
+                    .foregroundStyle(tokens.placeholder)
+                    .rotationEffect(.degrees(isOpen ? 90 : 0))
+                    .opacity(isHovered ? 0.9 : 0.45)
+            }
 
             Spacer(minLength: 4)
 
@@ -1619,6 +2255,7 @@ private struct MacSidebarProjectHeaderRow: View {
 
     let project: ProjectInfo?
     let hint: String?
+    let hostBadgeName: String?
     let isOpen: Bool
     let isPinned: Bool
     let sessionCount: Int
@@ -1777,6 +2414,16 @@ private struct MacSidebarProjectHeaderRow: View {
                         .help(l10n.tr("sidebar.projectNewSession"))
                     }
                 }
+            } else if let hostBadgeName, !hostBadgeName.isEmpty {
+                HStack(spacing: 5) {
+                    SidebarRemoteHostBadge(name: hostBadgeName)
+                    if !isOpen && sessionCount > 0 {
+                        Text("\(sessionCount)")
+                            .font(.system(size: 10, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(tokens.placeholder)
+                    }
+                }
             } else if !isOpen && sessionCount > 0 {
                 Text("\(sessionCount)")
                     .font(.system(size: 10, design: .monospaced))
@@ -1814,6 +2461,7 @@ private struct MacSidebarCompactSessionRow: View {
 
     let hostId: String
     let hostName: String?
+    let hostBadgeName: String?
     let node: SidebarSessionNode
     let status: SidebarRowStatus
     let isSelected: Bool
@@ -2056,8 +2704,13 @@ private struct MacSidebarCompactSessionRow: View {
                             ? SidebarStillRunning.effective(for: node, rolledUp: hasChildren && !isExpanded)
                             : nil
                         ZStack(alignment: .trailing) {
-                            SidebarPriorityStatusSlot(status: status, stillRunning: stillRunning)
-                                .opacity(isHovered ? 0 : 1)
+                            HStack(spacing: 5) {
+                                if let hostBadgeName, !hostBadgeName.isEmpty {
+                                    SidebarRemoteHostBadge(name: hostBadgeName)
+                                }
+                                SidebarPriorityStatusSlot(status: status, stillRunning: stillRunning)
+                            }
+                            .opacity(isHovered ? 0 : 1)
 
                             if isHovered {
                                 HStack(spacing: 2) {

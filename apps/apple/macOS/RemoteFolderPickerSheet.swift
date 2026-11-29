@@ -153,10 +153,19 @@ struct RemoteFolderPickerTarget: Identifiable, Equatable {
     let id = UUID()
     let hostId: String
     let initialPath: String?
+    let confirmLabel: String?
+    let setAsNewSessionProject: Bool
 
-    init(hostId: String, initialPath: String? = nil) {
+    init(
+        hostId: String,
+        initialPath: String? = nil,
+        confirmLabel: String? = nil,
+        setAsNewSessionProject: Bool = false
+    ) {
         self.hostId = hostId
         self.initialPath = initialPath
+        self.confirmLabel = confirmLabel
+        self.setAsNewSessionProject = setAsNewSessionProject
     }
 }
 
@@ -540,36 +549,40 @@ struct RemoteFolderPickerSheet: View {
         let isHovered = hoveredPath == fullPath
 
         return HStack(spacing: 8) {
-            HStack(spacing: 8) {
-                Image(systemName: entry.isGitRepo ? "folder.fill.badge.gearshape" : "folder.fill")
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(entry.isGitRepo ? tokens.prismCobalt : tokens.secondaryForeground)
-                    .frame(width: 18)
-
-                Text(entry.name)
-                    .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular))
-                    .foregroundStyle(tokens.foreground)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-
-                if entry.isGitRepo {
-                    Text(l10n.tr("remoteFolder.gitRepo"))
-                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(tokens.prismCobalt)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Capsule().fill(tokens.primarySoft))
-                }
-
-                Spacer(minLength: 4)
-            }
-            .contentShape(Rectangle())
-            .onTapGesture(count: 2) {
-                navigate(to: fullPath)
-            }
-            .onTapGesture(count: 1) {
+            Button {
                 highlightedPath = fullPath
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: entry.isGitRepo ? "folder.fill.badge.gearshape" : "folder.fill")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(entry.isGitRepo ? tokens.prismCobalt : tokens.secondaryForeground)
+                        .frame(width: 18)
+
+                    Text(entry.name)
+                        .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular))
+                        .foregroundStyle(tokens.foreground)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    if entry.isGitRepo {
+                        Text(l10n.tr("remoteFolder.gitRepo"))
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(tokens.prismCobalt)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(tokens.primarySoft))
+                    }
+
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .simultaneousGesture(
+                TapGesture(count: 2).onEnded {
+                    navigate(to: fullPath)
+                }
+            )
 
             Button {
                 navigate(to: fullPath)
@@ -657,13 +670,6 @@ struct RemoteFolderPickerSheet: View {
     }
 
     private func fetchCompletion() async {
-        guard let host = state.hostSession(for: hostId) else {
-            completion = nil
-            completedQuery = nil
-            errorMessage = l10n.tr("remoteFolder.hostOffline")
-            isLoading = false
-            return
-        }
         let query = currentNormalizedQuery
         guard !query.isEmpty, RemotePathHelper.isCompletablePath(query, platform: hostPlatform) else {
             completion = nil
@@ -677,6 +683,16 @@ struct RemoteFolderPickerSheet: View {
         let gen = requestGeneration
         isLoading = true
         errorMessage = nil
+
+        guard let host = await state.ensureHostSession(for: hostId) else {
+            guard gen == requestGeneration else { return }
+            completion = nil
+            completedQuery = nil
+            errorMessage = l10n.tr("remoteFolder.hostOffline")
+            isLoading = false
+            return
+        }
+        guard gen == requestGeneration else { return }
 
         do {
             let result = try await host.completePath(path: query)

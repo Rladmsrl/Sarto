@@ -51,6 +51,9 @@
 "sidebar.delete" = "Delete Session";
 "sidebar.showArchived" = "Archived (%d)";
 "sidebar.hideArchived" = "Hide Archived";
+"sidebar.activeSection" = "ACTIVE";
+"sidebar.activeSummary.waiting" = "%d waiting";
+"sidebar.activeSummary.running" = "%d running";
 "sidebar.pinnedSection" = "PINNED";
 "sidebar.projectsSection" = "PROJECTS";
 "sidebar.noProject" = "No project";
@@ -1748,6 +1751,9 @@
 /* Common actions */
 
 "sidebar.host.thisMac" = "This Mac";
+"sidebar.hostFilter.all" = "All";
+"sidebar.hostFilter.allTooltip" = "Show sessions from all computers";
+"sidebar.hostFilter.hostTooltip" = "Show only %@";
 "sidebar.host.relay" = "Relay";
 "sidebar.host.direct" = "LAN";
 "sidebar.host.connecting" = "Connecting…";

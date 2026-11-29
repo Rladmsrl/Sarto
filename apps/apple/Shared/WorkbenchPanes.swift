@@ -123,7 +123,14 @@ public struct WorkbenchDrawerView: View {
             }
             .padding(.horizontal, 14)
             .frame(height: 44)
-            .background(tokens.sidebar.opacity(0.88))
+            .background {
+                ZStack {
+                    tokens.sidebar.opacity(0.88)
+                    #if os(macOS)
+                    WindowTitleBarDragArea()
+                    #endif
+                }
+            }
 
             Rectangle().fill(tokens.borderEtched).frame(height: 1)
 

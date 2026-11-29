@@ -408,20 +408,23 @@ struct ImportCLISessionsSheet: View {
         .frame(width: 640, height: 490)
         .background(tokens.background)
         .preferredColorScheme(state.palette.colorScheme)
-        .sheet(item: $remoteFolderTarget) { target in
-            RemoteFolderPickerSheet(
-                state: state,
-                hostId: target.hostId,
-                initialPath: target.initialPath,
-                confirmLabel: l10n.tr("remoteFolder.confirm")
-            ) { path in
-                selectChosenFolder(path, onHost: target.hostId)
-            }
-            .focusEffectDisabled()
-            .environment(\.prismTokens, tokens)
-            .environment(\.prismL10n, l10n)
-            .environment(\.locale, state.language.resolvedLocale)
-            .preferredColorScheme(state.palette.colorScheme)
+        .background {
+            Color.clear
+                .sheet(item: $remoteFolderTarget) { target in
+                    RemoteFolderPickerSheet(
+                        state: state,
+                        hostId: target.hostId,
+                        initialPath: target.initialPath,
+                        confirmLabel: l10n.tr("remoteFolder.confirm")
+                    ) { path in
+                        selectChosenFolder(path, onHost: target.hostId)
+                    }
+                    .focusEffectDisabled()
+                    .environment(\.prismTokens, tokens)
+                    .environment(\.prismL10n, l10n)
+                    .environment(\.locale, state.language.resolvedLocale)
+                    .preferredColorScheme(state.palette.colorScheme)
+                }
         }
         .onAppear {
             guard !didInitialize else { return }

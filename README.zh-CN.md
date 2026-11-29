@@ -13,17 +13,18 @@
 [![ADE](https://img.shields.io/badge/ADE-Multi--Agent%20macOS-0F172A)](#双循环左边硬核交付右边轻松挂机)
 [![Idle Game](https://img.shields.io/badge/vibe%20coding-挂机远征（研发中）-D97706)](#挂机远征边-coding-边挂机)
 [![macOS 15+](https://img.shields.io/badge/macOS-15%2B%20Native-111111?logo=apple&logoColor=white)](#纯血-mac-质感prism灵动岛与液态额度)
+[![iOS TestFlight](https://img.shields.io/badge/iOS-TestFlight%20公测-0A84FF?logo=apple&logoColor=white)](https://testflight.apple.com/join/U477bmyH)
 [![Agents](https://img.shields.io/badge/agents-46-2F80ED)](#支持的-agent)
 [![Telemetry](https://img.shields.io/badge/telemetry-none-2EA043)](./PRIVACY.zh-CN.md)
 [![Version](https://img.shields.io/badge/version-0.3.4-7C5CFF)](https://sarto.1o.ink/releases/latest)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue)](./LICENSE)
 
-[下载](https://sarto.1o.ink/releases/latest) · [双循环理念](#双循环左边硬核交付右边轻松挂机) · [46 个 Agent](#主舞台严肃硬核的多-agent-ade) · [挂机远征](#挂机远征边-coding-边挂机) · [安全](./SECURITY.zh-CN.md) · [隐私](./PRIVACY.zh-CN.md) · [English](./README.md)
+[下载](https://sarto.1o.ink/releases/latest) · [iOS TestFlight](https://testflight.apple.com/join/U477bmyH) · [双循环理念](#双循环左边硬核交付右边轻松挂机) · [46 个 Agent](#主舞台严肃硬核的多-agent-ade) · [挂机远征](#挂机远征边-coding-边挂机) · [安全](./SECURITY.zh-CN.md) · [隐私](./PRIVACY.zh-CN.md) · [English](./README.md)
 
 </div>
 
 > [!NOTE]
-> Sarto 处于早期快速开发阶段：当前版本 v0.3.4，支持 macOS 15+（Apple 芯片），并提供支持 macOS 与 Linux（`x64` / `arm64`，glibc 2.28+）的独立无头 daemon。
+> Sarto 处于早期快速开发阶段：当前版本 v0.3.4，支持 macOS 15+（Apple 芯片）、支持 macOS 与 Linux（`x64` / `arm64`，glibc 2.28+）的独立无头 daemon，以及现已开放 [TestFlight 公开测试](https://testflight.apple.com/join/U477bmyH) 的 **Sarto for iOS**（iOS 18+）。
 
 ## 双循环：左边硬核交付，右边轻松挂机
 
@@ -96,7 +97,7 @@ flowchart LR
 Sarto 驱动拥有 Shell 权限的 Agent，因此**从设计上保证你无需信任任何服务器**：
 
 - **本地优先**：代码、对话与各 Agent 登录态只留在你自己的机器上；零遥测、零统计、账号可选。
-- **端到端加密（`Noise_IK` + `AES-256-GCM`）**：一个侧栏串起账号下全部受信任的 Mac、无头 Linux 主机（支持 SSH 直连或 `sarto login` 设备码接入中继）以及 **Sarto for iPhone**（适配 iPhone Duo 折叠屏，即将上架 App Store），中继只见填充密文，推送逐设备密封（电脑活跃时可自动暂停手机推送）。
+- **端到端加密（`Noise_IK` + `AES-256-GCM`）**：一个侧栏串起账号下全部受信任的 Mac、无头 Linux 主机（支持 SSH 直连或 `sarto login` 设备码接入中继）以及 **Sarto for iOS**（支持 iPhone / iPad 与 iPhone Duo 折叠屏，现已开放 [TestFlight 公开测试](https://testflight.apple.com/join/U477bmyH)），中继只见填充密文，推送逐设备密封并在手机本地解密（电脑活跃时可自动暂停手机推送）。
 - **协议与构建全程可验证**：应用与 daemon 采用 AGPL-3.0 开源，通信协议在 Apache-2.0 的 [`packages/sarto-wire`](./packages/sarto-wire/PROTOCOL.md) 完整公开，发布包由 [GitHub Actions](./.github/workflows/release-mac.yml) 构建并附 SLSA 溯源证明与 `SHA256SUMS.txt`。详见 [SECURITY.zh-CN.md](./SECURITY.zh-CN.md) 与 [PRIVACY.zh-CN.md](./PRIVACY.zh-CN.md)。
 
 ## 博采众长
@@ -114,6 +115,7 @@ Sarto 驱动拥有 Shell 权限的 Agent，因此**从设计上保证你无需�
 ## 安装
 
 - **Mac 应用**（macOS 15+、Apple 芯片，内置 daemon 与 Node.js）：前往 [`sarto.1o.ink/releases/latest`](https://sarto.1o.ink/releases/latest) 下载 `Sarto-<版本>-arm64.dmg`，拖入「应用程序」。
+- **iOS / iPadOS 伴侣端**（iOS 18+，TestFlight 公开测试中）：点击加入 [TestFlight](https://testflight.apple.com/join/U477bmyH)，即可在 iPhone / iPad 上经端到端加密连接你的 Mac，实时查看会话与 Diff、随时审批权限、查看额度面板并接收端到端加密 APNs 锁屏推送。
 - **独立无界面 daemon**（支持 macOS Apple 芯片与 Linux x64/arm64，glibc 2.28+，免 root，内置 Node.js）：
   ```sh
   curl -fsSL https://sarto.1o.ink/releases/latest/download/install.sh | sh
@@ -148,7 +150,7 @@ Sarto 驱动拥有 Shell 权限的 Agent，因此**从设计上保证你无需�
 
 ## 搜索标签
 
-`ade` · `agentic-development-environment` · `边 coding 边挂机` · `边写代码边挂机` · `编程挂机游戏` · `Vibe Coding` · `智能体开发环境` · `多 Agent 协同` · `原生 macOS` · `SwiftUI` · `Metal` · `Claude Code 客户端` · `Codex` · `Gemini CLI` · `Cursor` · `OpenCode` · `Cline` · `Antigravity` · `ACP` · `MCP` · `Git Worktree` · `Mac 灵动岛` · `端到端加密`
+`ade` · `agentic-development-environment` · `边 coding 边挂机` · `边写代码边挂机` · `编程挂机游戏` · `Vibe Coding` · `智能体开发环境` · `多 Agent 协同` · `原生 macOS` · `iOS TestFlight` · `SwiftUI` · `Metal` · `Claude Code 客户端` · `Codex` · `Gemini CLI` · `Cursor` · `OpenCode` · `Cline` · `Antigravity` · `ACP` · `MCP` · `Git Worktree` · `Mac 灵动岛` · `端到端加密`
 
 ## 反馈与许可证
 

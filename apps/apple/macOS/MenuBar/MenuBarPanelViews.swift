@@ -122,7 +122,6 @@ final class MenuBarPanelRouter: ObservableObject {
 struct MenuBarPanelActions {
     let openMainWindow: (String?) -> Void
     let openSettings: (PrismSettingsSection?) -> Void
-    let toggleIsland: () -> Void
     let refresh: () -> Void
     let close: () -> Void
     let quit: () -> Void
@@ -256,18 +255,6 @@ private struct MenuBarMainPage: View {
                     ) {
                         actions.openMainWindow(nil)
                     }
-                    Button {
-                        actions.toggleIsland()
-                    } label: {
-                        Text(islandButtonTitle)
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(Palette.ink2)
-                            .padding(.horizontal, 10)
-                            .frame(height: 30)
-                            .background(Capsule().fill(Palette.tile))
-                            .overlay(Capsule().strokeBorder(Palette.line, lineWidth: 0.5))
-                    }
-                    .buttonStyle(PressScaleStyle())
                     Spacer(minLength: 0)
                     IconButton(systemName: "gearshape", label: appState.l10n.tr("menuBar.settings"), help: appState.l10n.tr("menuBar.settingsHelp")) { actions.openSettings(.islandAndMenuBar) }
                     IconButton(systemName: "power", label: appState.l10n.tr("menuBar.quit"), help: appState.l10n.tr("menuBar.quitHelp")) { actions.quit() }
@@ -275,13 +262,6 @@ private struct MenuBarMainPage: View {
             }
             .padding(EdgeInsets(top: 8, leading: 12, bottom: 12, trailing: 10))
         }
-    }
-
-    private var islandButtonTitle: String {
-        guard settingsStore.settings.islandEnabled else {
-            return appState.l10n.tr("menuBar.island.show")
-        }
-        return appState.l10n.tr(islandModel.mode == .open ? "menuBar.island.collapse" : "menuBar.island.expand")
     }
 
     private func updatedText(now: Date) -> String {

@@ -129,6 +129,12 @@ async function sign(target, identity, entitlements) {
   await execFile('codesign', [...args, target])
 }
 
+/** @param {string} target */
+async function teamIdentifier(target) {
+  const { stderr } = await execFile('codesign', ['-dvv', target])
+  return /^TeamIdentifier=(.+)$/m.exec(stderr)?.[1]?.trim() ?? ''
+}
+
 async function main() {
   if (process.platform !== 'darwin' || process.arch !== 'arm64') {
     throw new Error('Sarto is packaged on macOS on Apple silicon, the only system it ships for')
@@ -316,13 +322,37 @@ async function main() {
     await rm(path.join(resources, 'daemon'), { recursive: true, force: true })
     await execFile('ditto', [runtime, path.join(resources, 'runtime')])
 
-    for (const file of await walk(path.join(resources, 'runtime'))) {
+    // Every Mach-O in the bundle, not only the runtime's: a Debug build's Sarto.debug.dylib and
+    // __preview.dylib are ad hoc signed by Xcode, and a main executable signed with a real identity
+    // and the hardened runtime refuses to map a library from another team (dyld fails at launch).
+    const mainExec = path.join(app, 'Contents', 'MacOS', 'Sarto')
+    const nodeBin = path.join(resources, 'runtime', 'node', 'bin', 'node')
+    /** @type {string[]} */
+    const machOs = []
+    for (const file of await walk(app)) {
       if (!(await isMachO(file))) continue
-      const isNode = file === path.join(resources, 'runtime', 'node', 'bin', 'node')
-      await sign(file, identity, isNode ? NODE_ENTITLEMENTS : undefined)
+      machOs.push(file)
+      if (file === mainExec) continue
+      await sign(file, identity, file === nodeBin ? NODE_ENTITLEMENTS : undefined)
     }
     await sign(app, identity)
     await execFile('codesign', ['--verify', '--deep', '--strict', app])
+    if (signed) {
+      // codesign --verify does not catch an ad-hoc or cross-team Mach-O inside a hardened-runtime
+      // bundle; verify every Mach-O shares the app's TeamIdentifier so dyld library validation passes.
+      const appTeam = await teamIdentifier(app)
+      if (!appTeam || appTeam === 'not set') {
+        throw new Error(`Signed ${app} is missing a TeamIdentifier`)
+      }
+      for (const file of machOs) {
+        const team = await teamIdentifier(file)
+        if (team !== appTeam) {
+          throw new Error(
+            `Library validation mismatch for ${path.relative(app, file)}: TeamIdentifier=${team || 'none'}, expected ${appTeam}`,
+          )
+        }
+      }
+    }
 
     const { stdout } = await execFile('du', ['-sh', app])
     const size = stdout.split('\t')[0]

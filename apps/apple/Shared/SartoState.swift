@@ -5320,7 +5320,13 @@ public final class SartoState {
 
     @discardableResult
     public func addProject(path: String, onHost hostId: String? = nil) async -> ProjectInfo? {
-        guard let host = resolveHostSession(for: hostId) else { return nil }
+        let host: SartoHostSession?
+        if let hostId {
+            host = await ensureHostSession(for: hostId)
+        } else {
+            host = resolveHostSession(for: nil)
+        }
+        guard let host else { return nil }
         let isBackground = hostId != nil && hostId != activeHostID
         do {
             let added = try await host.addProject(path: path)
