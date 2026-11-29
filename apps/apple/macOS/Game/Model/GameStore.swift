@@ -138,14 +138,75 @@ final class GameStore {
         }
     }
 
+    /// Cached loadout permutations/salvage/merge analysis keyed by revision to avoid recomputing in SwiftUI body.
+    struct LoadoutAnalysisCache {
+        struct BenchEntry: Identifiable {
+            let card: GameCardInfo
+            let sim: GameFormatting.EquipDeltaSimulation
+            let mergeCount: Int
+            var id: String { card.id }
+        }
+
+        let key: String
+        let benchEntries: [BenchEntry]
+        let bulkSalvageable: [GameCardInfo]
+        let bulkRefund: Int
+        let mergeGroup: GameFormatting.MergeCandidate?
+        let optimalOrder: GameFormatting.OptimalOrderResult?
+        var bestBench: BenchEntry? { benchEntries.first }
+    }
+
+    @ObservationIgnored private var cachedLoadoutAnalysis: LoadoutAnalysisCache? = nil
+
+    func loadoutAnalysis(for state: GameStateInfo) -> LoadoutAnalysisCache {
+        let key = "\(state.heroDisplayTag):\(state.revision):\(state.cards.count):\(state.slotCount)"
+        if let cached = cachedLoadoutAnalysis, cached.key == key {
+            return cached
+        }
+        let equippedIds = Set(state.slots.compactMap { $0?.id })
+        let benchEntries: [LoadoutAnalysisCache.BenchEntry] = state.cards
+            .filter { !equippedIds.contains($0.id) }
+            .map {
+                LoadoutAnalysisCache.BenchEntry(
+                    card: $0,
+                    sim: GameFormatting.simulateEquipDelta(in: state, card: $0),
+                    mergeCount: GameFormatting.mergeBucketCount(for: $0, in: state)
+                )
+            }
+            .sorted { lhs, rhs in
+                if lhs.sim.delta != rhs.sim.delta { return lhs.sim.delta > rhs.sim.delta }
+                if lhs.card.tier != rhs.card.tier { return lhs.card.tier > rhs.card.tier }
+                return lhs.card.id < rhs.card.id
+            }
+        let deltaMap = Dictionary(uniqueKeysWithValues: benchEntries.map { ($0.card.id, $0.sim.delta) })
+        let bulkSalvageable = GameFormatting.bulkSalvageableCards(in: state, precomputedDeltas: deltaMap)
+        let bulkRefund = bulkSalvageable.reduce(0) { $0 + $1.salvageValue }
+        let mergeGroup = GameFormatting.findMergeCandidate(in: state)
+        let optimalOrder = GameFormatting.bestOptimalMainOrder(in: state)
+        let result = LoadoutAnalysisCache(
+            key: key,
+            benchEntries: benchEntries,
+            bulkSalvageable: bulkSalvageable,
+            bulkRefund: bulkRefund,
+            mergeGroup: mergeGroup,
+            optimalOrder: optimalOrder
+        )
+        cachedLoadoutAnalysis = result
+        return result
+    }
+
     /// Game time minus local time, in ms, from the latest state.
     @ObservationIgnored private var clockOffset: Double = 0
     @ObservationIgnored private var pending: [GameBattleEvent] = []
     @ObservationIgnored private var displays: [String: Display] = [:]
     /// The surfaces on screen; the daemon follows the battle while there is any.
     @ObservationIgnored private var shownSurfaces: Set<ObjectIdentifier> = []
-    /// Prevents macOS App Nap from throttling visible unfocused windows while a live battle surface is shown.
+    /// Visible surfaces actively animating at fps > 0 (excludes still/0-FPS/Low Power Mode surfaces).
+    @ObservationIgnored private var animatingSurfaces: Set<ObjectIdentifier> = []
+    /// Prevents macOS App Nap from throttling visible unfocused windows while an animating surface runs.
     @ObservationIgnored private nonisolated(unsafe) var liveSurfaceActivity: NSObjectProtocol? = nil
+
+    var hasAnimatingSurface: Bool { !animatingSurfaces.isEmpty }
 
     deinit {
         if let token = liveSurfaceActivity {
@@ -339,21 +400,30 @@ final class GameStore {
         }
         let isWatching = !shownSurfaces.isEmpty
         guard isWatching != wasWatching else { return }
-        if isWatching {
+        if !isWatching {
+            pending.removeAll()
+        }
+        onWatchChanged?(isWatching)
+    }
+
+    /// Only hold an App Nap assertion while at least one visible surface is actively animating at fps > 0.
+    func setSurfaceAnimating(_ id: ObjectIdentifier, animating: Bool) {
+        if animating {
+            animatingSurfaces.insert(id)
+        } else {
+            animatingSurfaces.remove(id)
+        }
+        if !animatingSurfaces.isEmpty {
             if liveSurfaceActivity == nil {
                 liveSurfaceActivity = ProcessInfo.processInfo.beginActivity(
                     options: .userInitiatedAllowingIdleSystemSleep,
                     reason: "Animating visible Sarto pixel arcade surface"
                 )
             }
-        } else {
-            if let token = liveSurfaceActivity {
-                ProcessInfo.processInfo.endActivity(token)
-                liveSurfaceActivity = nil
-            }
-            pending.removeAll()
+        } else if let token = liveSurfaceActivity {
+            ProcessInfo.processInfo.endActivity(token)
+            liveSurfaceActivity = nil
         }
-        onWatchChanged?(isWatching)
     }
 
     func apply(_ event: HostEvent) {
@@ -365,6 +435,7 @@ final class GameStore {
                 sessionGeneration &+= 1
                 clearTransientAnimations()
                 state = nil
+                cachedLoadoutAnalysis = nil
                 pending.removeAll()
                 displays.removeAll()
                 lastCommandError = nil
@@ -376,7 +447,12 @@ final class GameStore {
             }
         case .gameFrame(.state(let next)):
             guard isOn else { return }
-            applyState(next)
+            let allowUpdate = state == nil
+                || next.revision >= (state?.revision ?? 0)
+                || next.heroDisplayTag != state?.heroDisplayTag
+            if allowUpdate {
+                applyState(next)
+            }
         case .gameFrame(.battle(let events)):
             guard !shownSurfaces.isEmpty else { return }
             pending.append(contentsOf: events)

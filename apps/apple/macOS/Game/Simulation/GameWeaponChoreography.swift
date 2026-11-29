@@ -45,8 +45,8 @@ extension GameArenaScene {
         payload: ImpactPayload,
         now: Date
     ) {
-        let atlas = GameSpriteAtlas.shared
-        guard let wid = weaponId,
+        guard let atlas = GameSpriteAtlas.loadedIfReady,
+              let wid = weaponId,
               let spec = GameSpriteAtlas.weaponSpecs[wid],
               atlas.isLoaded
         else {
@@ -270,7 +270,7 @@ extension GameArenaScene {
     }
 
     mutating func emitTrail(_ kind: TrailKind, at p: CGPoint) {
-        let atlas = GameSpriteAtlas.shared
+        guard let atlas = GameSpriteAtlas.loadedIfReady else { return }
         switch kind {
         case .none:
             break
@@ -299,7 +299,12 @@ extension GameArenaScene {
         at pos: CGPoint,
         now: Date
     ) {
-        let atlas = GameSpriteAtlas.shared
+        guard let atlas = GameSpriteAtlas.loadedIfReady else {
+            if let payload {
+                applyImpact(payload, now: now, still: false)
+            }
+            return
+        }
         let tx = Self.targetCenterX
         let ty = Self.targetCenterY
         let ground = Self.groundY
@@ -451,7 +456,13 @@ extension GameArenaScene {
     }
 
     mutating func finishAntigravityLand(_ land: PendingLand, now: Date) {
-        let p = GameSpriteAtlas.shared.palette("antigravity")
+        guard let atlas = GameSpriteAtlas.loadedIfReady else {
+            if let payload = land.payload {
+                applyImpact(payload, now: now, still: false)
+            }
+            return
+        }
+        let p = atlas.palette("antigravity")
         let tx = Self.targetCenterX
         let ground = Self.groundY
         if let pb = p["B"] {

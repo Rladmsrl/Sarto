@@ -77,6 +77,16 @@ export interface GameLinkStatus {
 export interface GameLinkOptions {
   dataPath: string
   env: NodeJS.ProcessEnv
+  /** Daemon version stamped into fact batches. */
+  version?: string
+  /** Fallback game service base URL (e.g. `${cloudOrigin}/game`) when no local override is set. */
+  defaultServer?(): string | null
+  /** Exchanges the signed-in account's access token for a short-lived game service token. */
+  gameToken?(
+    kind: 'daemon' | 'app',
+  ): Promise<{ token: string; expiresAt: number; url?: string } | null>
+  /** Proxy-aware fetch implementation for HTTP calls to the game service. */
+  fetch?: (url: string, init: RequestInit) => Promise<Response>
   /** The signed-in account, or null. */
   account(): { id: string } | null
   /** Follows the agent host's work facts, from the call until the returned function's. */
@@ -141,8 +151,28 @@ interface HeadFailures {
   rejections: number
 }
 
+interface CachedGameToken {
+  accountId: string
+  token: string
+  expiresAt: number
+}
+
+const TOKEN_REFRESH_MARGIN_MS = 60_000
+
+function normalizeGameBaseUrl(raw: string): string | null {
+  try {
+    const url = new URL(raw.trim())
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
+    const cleanPath = url.pathname.replace(/\/+$/, '')
+    return `${url.origin}${cleanPath}`
+  } catch {
+    return null
+  }
+}
+
 export class GameLink {
   private server: string | null = null
+  private explicitOverride = false
   private secret = ''
   private accounts: Record<string, AccountQueue> = {}
   private activeAccountId: string | null = null
@@ -152,6 +182,12 @@ export class GameLink {
   private backoff: ReturnType<typeof setTimeout> | null = null
   private daemon: Socket | null = null
   private viewer: Socket | null = null
+  private opening = { daemon: false, app: false }
+  private connectGen = 0
+  private tokens: { daemon: CachedGameToken | null; app: CachedGameToken | null } = {
+    daemon: null,
+    app: null,
+  }
   private viewers = 0
   private state: GameStateView | null = null
   private lastError: string | null = null
@@ -211,6 +247,9 @@ export class GameLink {
 
   /** Stops following this computer's work, closes the sockets and deletes the unsent facts. */
   private async sleep(): Promise<void> {
+    this.connectGen += 1
+    this.opening = { daemon: false, app: false }
+    this.tokens = { daemon: null, app: null }
     this.unsubscribe?.()
     this.unsubscribe = null
     if (this.retry) {
@@ -318,12 +357,25 @@ export class GameLink {
   /** The signed-in account changed: start again as it. */
   accountChanged(): void {
     const nextId = this.options.account()?.id ?? null
+    if (!this.explicitOverride && this.options.defaultServer) {
+      const nextDefault = this.options.defaultServer()
+      const normalized = nextDefault ? normalizeGameBaseUrl(nextDefault) : null
+      if (normalized) this.server = normalized
+    }
     if (nextId === this.activeAccountId) {
-      if (nextId && !this.accountDeleted && !this.daemon && !this.retry) {
+      if (nextId && !this.accountDeleted && !this.daemon) {
+        if (this.retry) {
+          clearTimeout(this.retry)
+          this.retry = null
+        }
+        this.retryAttempts = 0
         this.connect()
       }
       return
     }
+    this.connectGen += 1
+    this.opening = { daemon: false, app: false }
+    this.tokens = { daemon: null, app: null }
     this.activeAccountId = nextId
     this.state = null
     this.awaitingRegistration = false
@@ -347,8 +399,15 @@ export class GameLink {
   /** An app began (+1) or stopped (-1) watching; the viewer socket is open while any does. */
   watch(delta: 1 | -1): void {
     this.viewers = Math.max(0, this.viewers + delta)
-    if (this.viewers > 0 && !this.viewer && this.optedIn && !this.stopped && !this.accountDeleted) {
-      this.viewer = this.open('app')
+    if (
+      this.viewers > 0 &&
+      !this.viewer &&
+      !this.opening.app &&
+      this.optedIn &&
+      !this.stopped &&
+      !this.accountDeleted
+    ) {
+      this.open('app')
     }
     if (this.viewers === 0 && this.viewer) {
       this.close(this.viewer)
@@ -366,17 +425,22 @@ export class GameLink {
     if (this.stopped || !this.optedIn) return { ok: false, error: 'not enabled' }
     if (this.accountDeleted) return { ok: false, error: 'account deleted' }
     if (!this.server) return { ok: false, error: 'no server' }
-    const token = this.token('app')
+    const token = await this.resolveToken('app')
     if (!token) {
       this.publishStatus()
       return { ok: false, error: this.lastErrorCode ?? 'not signed in' }
     }
     try {
-      const res = await fetch(`${this.server}/v1/registration/ticket`, {
+      const fetchImpl = this.options.fetch ?? fetch
+      const res = await fetchImpl(`${this.server}/v1/registration/ticket`, {
         method: 'POST',
         headers: { authorization: `Bearer ${token}` },
+        redirect: 'error',
         signal: AbortSignal.timeout(10_000),
       })
+      if (res.status === 401) {
+        this.tokens.app = null
+      }
       const body = (await res.json().catch(() => null)) as {
         ticket?: unknown
         path?: unknown
@@ -390,14 +454,16 @@ export class GameLink {
       }
       const rawPath = typeof body.path === 'string' ? body.path : '/register'
       const route = rawPath.startsWith('/') && !rawPath.startsWith('//') ? rawPath : '/register'
-      const serverOrigin = new URL(this.server).origin
-      const target = new URL(route, serverOrigin)
-      if (target.origin !== serverOrigin) {
+      const base = new URL(this.server)
+      const basePath = base.pathname.replace(/\/+$/, '')
+      const target = new URL(`${basePath}${route}`, base.origin)
+      if (target.origin !== base.origin) {
         return { ok: false, error: 'invalid registration route' }
       }
-      target.searchParams.set('ticket', body.ticket)
       if (options?.theme) target.searchParams.set('theme', options.theme)
       if (options?.lang) target.searchParams.set('lang', options.lang)
+      // Carry the one-time ticket in the URL fragment so reverse proxies and logs never record it.
+      target.hash = `ticket=${encodeURIComponent(body.ticket)}`
       return { ok: true, url: target.toString() }
     } catch (error) {
       return {
@@ -481,33 +547,63 @@ export class GameLink {
         ) as { server?: unknown }
         if (typeof file.server === 'string' && file.server.trim()) server = file.server.trim()
       } catch {
-        // No game configured.
+        // No local override configured.
       }
     }
-    if (!server) return null
-    try {
-      const url = new URL(server)
-      if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('protocol')
-      return url.origin
-    } catch {
+    if (server) {
+      this.explicitOverride = true
+      const normalized = normalizeGameBaseUrl(server)
+      if (normalized) return normalized
       this.options.log.warn(`The game server ${server} is not an http(s) URL; the game stays off`)
       return null
     }
+    this.explicitOverride = false
+    const fallback = this.options.defaultServer?.()?.trim() || null
+    return fallback ? normalizeGameBaseUrl(fallback) : null
   }
 
-  private token(kind: 'daemon' | 'app'): string | null {
+  private async resolveToken(kind: 'daemon' | 'app'): Promise<string | null> {
     const account = this.options.account()
     if (!account || !this.server) return null
-    // Until the account service issues game tokens, only a development service on this computer
-    // takes development tokens.
-    if (!LOOPBACK.has(new URL(this.server).hostname)) {
+    const host = new URL(this.server).hostname
+    if (LOOPBACK.has(host)) {
+      return `dev.${account.id}.${kind}`
+    }
+    const cached = this.tokens[kind]
+    if (
+      cached &&
+      cached.accountId === account.id &&
+      cached.expiresAt > Date.now() + TOKEN_REFRESH_MARGIN_MS
+    ) {
+      return cached.token
+    }
+    if (!this.options.gameToken) {
       this.setError(
         'needs_tokens',
         'This game server needs game tokens, which the account service does not issue yet',
       )
       return null
     }
-    return `dev.${account.id}.${kind}`
+    try {
+      const issued = await this.options.gameToken(kind)
+      if (!issued?.token) {
+        this.setError('needs_tokens', 'Could not obtain a game token from the account service')
+        return null
+      }
+      if (!this.explicitOverride && issued.url) {
+        const normalized = normalizeGameBaseUrl(issued.url)
+        if (normalized) this.server = normalized
+      }
+      this.tokens[kind] = {
+        accountId: account.id,
+        token: issued.token,
+        expiresAt: issued.expiresAt,
+      }
+      return issued.token
+    } catch (error) {
+      this.setError('unreachable', error instanceof Error ? error.message : 'game token failed')
+      return null
+    }
   }
 
   private async loadSecret(): Promise<string> {
@@ -805,7 +901,7 @@ export class GameLink {
   }
 
   private daemonVersion(): string {
-    return (this.options.env.SARTO_DAEMON_VERSION ?? 'dev').slice(0, 64)
+    return (this.options.version ?? this.options.env.SARTO_DAEMON_VERSION ?? 'dev').slice(0, 64)
   }
 
   // ---- sockets ----
@@ -813,19 +909,49 @@ export class GameLink {
   private connect(): void {
     if (this.stopped || this.accountDeleted) return
     if (this.optedIn) {
-      if (!this.daemon) this.daemon = this.open('daemon')
-      if (this.viewers > 0 && !this.viewer) this.viewer = this.open('app')
+      if (!this.daemon && !this.opening.daemon) this.open('daemon')
+      if (this.viewers > 0 && !this.viewer && !this.opening.app) this.open('app')
     }
     this.publishStatus()
   }
 
-  private open(kind: 'daemon' | 'app'): Socket | null {
-    const token = this.token(kind)
-    if (!token || !this.server) {
-      this.publishStatus()
-      return null
-    }
-    const url = `${this.server.replace(/^http/, 'ws')}/v1/stream`
+  private open(kind: 'daemon' | 'app'): void {
+    if (this.opening[kind] || this.stopped || this.accountDeleted || !this.optedIn) return
+    const gen = this.connectGen
+    this.opening[kind] = true
+    void this.resolveToken(kind)
+      .then((token) => {
+        this.opening[kind] = false
+        if (
+          gen !== this.connectGen ||
+          this.stopped ||
+          this.accountDeleted ||
+          !this.optedIn ||
+          !this.server
+        ) {
+          return
+        }
+        if (kind === 'daemon' && this.daemon) return
+        if (kind === 'app' && (this.viewer || this.viewers <= 0)) return
+        if (!token) {
+          this.publishStatus()
+          if (this.lastErrorCode === 'unreachable') this.scheduleRetry()
+          return
+        }
+        const socket = this.openSocket(kind, token)
+        if (kind === 'daemon') this.daemon = socket
+        else this.viewer = socket
+      })
+      .catch(() => {
+        this.opening[kind] = false
+        if (gen === this.connectGen && !this.stopped && this.optedIn) {
+          this.scheduleRetry()
+        }
+      })
+  }
+
+  private openSocket(kind: 'daemon' | 'app', token: string): Socket {
+    const url = `${this.server!.replace(/^http/, 'ws')}/v1/stream`
     const socket: Socket = {
       ws: new WebSocket(url, {
         headers: { authorization: `Bearer ${token}` },
@@ -852,6 +978,7 @@ export class GameLink {
     })
     socket.ws.on('message', (data) => this.frame(kind, String(data)))
     socket.ws.on('error', (error) => {
+      if (error.message.includes('401')) this.tokens[kind] = null
       this.setError('unreachable', error.message)
     })
     socket.ws.on('close', (code) => {
@@ -959,7 +1086,14 @@ export class GameLink {
       case 'error': {
         const error = typeof parsed.error === 'string' ? parsed.error.slice(0, 200) : 'error'
         this.setError('rejected', error)
-        if (kind === 'daemon' && this.inFlight && this.commands.size === 0) {
+        let daemonHasPendingCommand = false
+        for (const pending of this.commands.values()) {
+          if (pending.socket === this.daemon) {
+            daemonHasPendingCommand = true
+            break
+          }
+        }
+        if (kind === 'daemon' && this.inFlight && !daemonHasPendingCommand) {
           this.rejected(error)
         }
         this.publishStatus()

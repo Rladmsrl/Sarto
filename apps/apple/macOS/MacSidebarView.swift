@@ -527,7 +527,7 @@ struct MacSidebarView: View {
 
             Button {
                 onHoverPreviewChanged(nil)
-                withAnimation(PrismSpringSpec.default.animation(tier: motionTier)) {
+                withAnimation(PrismSpringSpec.default.animation(tier: motionTier, reduceMotion: reduceMotion)) {
                     isCollapsed.toggle()
                 }
             } label: {
@@ -642,6 +642,8 @@ struct MacSidebarView: View {
                             .font(.system(size: 10, weight: .semibold, design: .monospaced))
                             .tracking(0.6)
                             .foregroundStyle(tokens.placeholder)
+                            .lineLimit(1)
+                            .fixedSize()
 
                         Text("\(collected.items.count)")
                             .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
@@ -676,7 +678,7 @@ struct MacSidebarView: View {
                             .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                             .monospacedDigit()
                             .lineLimit(1)
-                            .fixedSize()
+                            .truncationMode(.tail)
                         }
                     }
                     .padding(.horizontal, 6)
@@ -689,6 +691,7 @@ struct MacSidebarView: View {
                 }
                 .buttonStyle(.plain)
                 .onHover { activeHeaderHovered = $0 }
+                .onDisappear { activeHeaderHovered = false }
 
                 if isOpen {
                     ForEach(collected.items) { item in
@@ -1138,7 +1141,7 @@ struct MacSidebarView: View {
             onNewSubSession: {
                 onHoverPreviewChanged(nil)
                 onClosePopovers()
-                withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier)) {
+                withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion)) {
                     onOpenNewSession(
                         host.id,
                         summary.scratch == true ? nil : summary.projectPath,
@@ -1212,7 +1215,7 @@ struct MacSidebarView: View {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 8.5, weight: .semibold))
                     .rotationEffect(.degrees(isArchivedOpen ? 90 : 0))
-                    .animation(PrismSpringSpec.snappy.animation(tier: motionTier), value: isArchivedOpen)
+                    .animation(PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion), value: isArchivedOpen)
             }
             .foregroundStyle(tokens.placeholder)
             .padding(.horizontal, 10)
@@ -2018,7 +2021,7 @@ private struct CappedHorizontalWidthLayout: Layout {
         guard let child = subviews.first else { return .zero }
         let cap = proposal.width.map { min($0, maxWidth) } ?? maxWidth
         let size = child.sizeThatFits(ProposedViewSize(width: cap, height: proposal.height))
-        return CGSize(width: min(size.width, cap), height: size.height)
+        return CGSize(width: min(size.width, maxWidth), height: size.height)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {

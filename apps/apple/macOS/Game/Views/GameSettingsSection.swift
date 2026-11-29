@@ -7,7 +7,7 @@ import SwiftUI
 /// When a local/configured game service is available (`status.available == true`), the real switch,
 /// consent sheet and character registration flow are enabled.
 enum GameFeature {
-    static let locked = true
+    static let locked = false
 }
 
 /// Standalone Idle Game / Expedition settings tab: opt-in toggle, character registration &

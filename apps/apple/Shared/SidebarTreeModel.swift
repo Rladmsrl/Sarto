@@ -323,7 +323,8 @@ public struct SidebarSessionIndex: Sendable {
         func effectiveWaiting(_ summary: SessionSummary, subagents: [SessionSummary]) -> Int {
             let counted = summary.permissionCount + subagents.reduce(0) { $0 + $1.permissionCount }
             if counted > 0 { return counted }
-            return (summary.status == .awaitingPermission || summary.status == .authRequired) ? 1 : 0
+            if summary.status == .awaitingPermission || summary.status == .authRequired { return 1 }
+            return subagents.contains(where: { $0.status == .awaitingPermission || $0.status == .authRequired }) ? 1 : 0
         }
 
         func node(for root: SessionSummary) -> SidebarSessionNode {

@@ -168,6 +168,7 @@ public final class LocalDaemonManager {
         subscribeRetryTask?.cancel()
         subscribeRetryTask = nil
         resetPresenceSync()
+        resetGameWatchSync()
         syncTask?.cancel()
         syncTask = nil
         guard let existing = syncSession else { return }
@@ -190,6 +191,7 @@ public final class LocalDaemonManager {
             return
         }
         let session = SartoHostSession(transport: transport)
+        syncedGameWatching = false
         self.syncSession = session
         // The account and the sync service start apart in the daemon. One that is not ready yet
         // must not cost the other its events, or a browser sign-in that finishes goes unseen.
@@ -320,9 +322,8 @@ public final class LocalDaemonManager {
         do {
             let (status, state) = try await session.daemonGameSubscribe()
             guard syncSession === session else { return true }
-            syncedGameWatching = false
             lastGameStatus = status
-            if gameWatching { triggerGameWatchSync() }
+            if gameWatching && syncedGameWatching != true { triggerGameWatchSync() }
             onGameEvent?(.gameStatus(status))
             if let state { onGameEvent?(.gameFrame(.state(state))) }
             return true

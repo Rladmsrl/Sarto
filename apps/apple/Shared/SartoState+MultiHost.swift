@@ -389,6 +389,9 @@ public extension SartoState {
             return existing
         }
         guard hostId != Self.localHostID,
+              hostId != activeHostID,
+              cloudAccountStatus.account.isSignedIn,
+              !hiddenHostIDs.contains(hostId),
               let other = otherHosts.first(where: { $0.id == hostId && $0.connection.isOnline })
         else { return nil }
         return (await openRemoteHostIntoPool(other))?.agent

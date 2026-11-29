@@ -1494,6 +1494,8 @@ private struct IslandCollapsedArcadeCanvas: View {
                     let pColor: Color = {
                         if p.useAmberToken { return tokens.prismAmber }
                         if p.useSuccessToken { return tokens.success }
+                        if p.useCobaltToken { return tokens.prismCobalt }
+                        if p.useIrisToken { return tokens.prismIris }
                         if let rgba = p.color { return rgba.swiftUIColor }
                         return tokens.prismCobalt
                     }()

@@ -626,7 +626,8 @@ struct SartoMacApp: App {
             while path.count > 1 && path.hasSuffix("/") { path.removeLast() }
             if host == "game" && (path == "/registered" || path == "/open") {
                 appDelegate.restoreRegularDockPresence()
-                if path == "/registered" || islandCoordinator.gameStore.isRegistered {
+                let store = islandCoordinator.gameStore
+                if store.isOn && (path == "/registered" || store.isRegistered) {
                     openWindow(id: "expedition")
                 } else {
                     settingsRouter.open(section: .expedition)

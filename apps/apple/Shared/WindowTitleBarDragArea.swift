@@ -17,6 +17,7 @@ public struct WindowTitleBarDragArea: NSViewRepresentable {
 
 public final class WindowTitleBarInteractionView: NSView {
     private var pendingDragEvent: NSEvent?
+    private var didStartDrag = false
 
     // Returning false lets AppKit route mouseDown/mouseDragged here across both the upper
     // system titlebar strip and the lower custom bar, avoiding conflicting server-side drags
@@ -25,25 +26,26 @@ public final class WindowTitleBarInteractionView: NSView {
 
     public override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    public override func viewWillMove(toWindow newWindow: NSWindow?) {
+        pendingDragEvent = nil
+        didStartDrag = false
+        super.viewWillMove(toWindow: newWindow)
+    }
+
     public override func shouldDelayWindowOrdering(for event: NSEvent) -> Bool {
-        event.modifierFlags.contains(.command)
+        event.modifierFlags.intersection([.command, .option, .control, .shift]) == .command
     }
 
     public override func mouseDown(with event: NSEvent) {
         pendingDragEvent = nil
-        guard let window else {
+        didStartDrag = false
+        guard window != nil else {
             super.mouseDown(with: event)
             return
         }
 
         let activeModifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
-
-        if event.clickCount == 2, activeModifiers.isEmpty {
-            Self.performDoubleClickAction(on: window)
-            return
-        }
-
-        if event.clickCount == 1, activeModifiers.isEmpty || activeModifiers == .command {
+        if activeModifiers.isEmpty || activeModifiers == .command {
             if activeModifiers == .command {
                 NSApp.preventWindowOrdering()
             }
@@ -52,7 +54,11 @@ public final class WindowTitleBarInteractionView: NSView {
     }
 
     public override func mouseDragged(with event: NSEvent) {
-        guard let dragEvent = pendingDragEvent, let window, window.isMovable else {
+        guard let dragEvent = pendingDragEvent,
+              let window,
+              dragEvent.window === window,
+              window.isMovable
+        else {
             super.mouseDragged(with: event)
             return
         }
@@ -64,11 +70,23 @@ public final class WindowTitleBarInteractionView: NSView {
         guard hypot(dx, dy) >= 3 else { return }
 
         pendingDragEvent = nil
+        didStartDrag = true
         window.performDrag(with: dragEvent)
     }
 
     public override func mouseUp(with event: NSEvent) {
+        let dragged = didStartDrag
         pendingDragEvent = nil
+        didStartDrag = false
+        let activeModifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        if !dragged,
+           let window,
+           event.clickCount >= 2,
+           event.clickCount.isMultiple(of: 2),
+           activeModifiers.isEmpty {
+            Self.performDoubleClickAction(on: window)
+            return
+        }
         super.mouseUp(with: event)
     }
 

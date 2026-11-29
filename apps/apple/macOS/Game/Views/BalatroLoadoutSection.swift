@@ -17,34 +17,15 @@ struct BalatroLoadoutSection: View {
 
     @State private var inspectedSlot: Int? = nil
 
-    private struct BenchEntry: Identifiable {
-        let card: GameCardInfo
-        let sim: GameFormatting.EquipDeltaSimulation
-        let mergeCount: Int
-        var id: String { card.id }
-    }
+    private typealias BenchEntry = GameStore.LoadoutAnalysisCache.BenchEntry
 
     var body: some View {
-        let equippedIds = Set(state.slots.compactMap { $0?.id })
-        let benchEntries: [BenchEntry] = state.cards
-            .filter { !equippedIds.contains($0.id) }
-            .map {
-                BenchEntry(
-                    card: $0,
-                    sim: GameFormatting.simulateEquipDelta(in: state, card: $0),
-                    mergeCount: GameFormatting.mergeBucketCount(for: $0, in: state)
-                )
-            }
-            .sorted { lhs, rhs in
-                if lhs.sim.delta != rhs.sim.delta { return lhs.sim.delta > rhs.sim.delta }
-                if lhs.card.tier != rhs.card.tier { return lhs.card.tier > rhs.card.tier }
-                return lhs.card.id < rhs.card.id
-            }
-        let deltaMap = Dictionary(uniqueKeysWithValues: benchEntries.map { ($0.card.id, $0.sim.delta) })
-        let bulkSalvageable = GameFormatting.bulkSalvageableCards(in: state, precomputedDeltas: deltaMap)
-        let bulkRefund = bulkSalvageable.reduce(0) { $0 + $1.salvageValue }
-        let mergeGroup = GameFormatting.findMergeCandidate(in: state)
-        let optimalOrder = GameFormatting.bestOptimalMainOrder(in: state)
+        let analysis = store.loadoutAnalysis(for: state)
+        let benchEntries = analysis.benchEntries
+        let bulkSalvageable = analysis.bulkSalvageable
+        let bulkRefund = analysis.bulkRefund
+        let mergeGroup = analysis.mergeGroup
+        let optimalOrder = analysis.optimalOrder
         let visibleSlots = max(3, state.slotCount)
         let compactRail = visibleSlots >= 4
 

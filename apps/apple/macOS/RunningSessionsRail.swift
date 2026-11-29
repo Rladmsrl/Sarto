@@ -1154,14 +1154,23 @@ private struct RailElapsedLabel: View {
 
     var body: some View {
         if sinceMs != nil {
-            TimelineView(.periodic(from: .now, by: 1.0)) { context in
-                let date = paused ? model.now : context.date
-                if let elapsed = model.duration(since: sinceMs, at: date) {
+            if paused {
+                if let elapsed = model.duration(since: sinceMs, at: model.now) {
                     Text(elapsed)
                         .font(.system(size: fontSize, design: .monospaced))
                         .foregroundStyle(color)
                         .monospacedDigit()
                         .fixedSize()
+                }
+            } else {
+                TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                    if let elapsed = model.duration(since: sinceMs, at: context.date) {
+                        Text(elapsed)
+                            .font(.system(size: fontSize, design: .monospaced))
+                            .foregroundStyle(color)
+                            .monospacedDigit()
+                            .fixedSize()
+                    }
                 }
             }
         }

@@ -196,6 +196,7 @@ enum PrismSettingsSearchCatalog {
         .init(id: "game.profile", section: .expedition, rowID: "game.profile", titleKey: "game.settings.sectionProfile", subtitleKey: "game.reg.requiredSubtitle", keywords: "hero nickname pixel avatar battletag 角色 昵称 像素形象 捏脸"),
         .init(id: "game.rail", section: .expedition, rowID: "game.showInRail", titleKey: "game.settings.showInRail", subtitleKey: "game.settings.showInRailSub", keywords: "rail battle strip 侧栏 战斗"),
         .init(id: "game.island", section: .expedition, rowID: "game.showInIsland", titleKey: "game.settings.showInIsland", subtitleKey: "game.settings.showInIslandSub", keywords: "dynamic island battle 灵动岛 战斗"),
+        .init(id: "game.idleIsland", section: .expedition, rowID: "game.showArcadeWhenIdle", titleKey: "game.settings.showArcadeWhenIdle", subtitleKey: "game.settings.showArcadeWhenIdleSub", keywords: "idle island mini arcade 灵动岛 空闲 小游戏"),
 
         // Notifications
         .init(id: "not.perm", section: .notifications, rowID: "notifications.permission", titleKey: "settings.notifications.permission", subtitleKey: "settings.notifications.permissionSub", keywords: "notification permission approval alert 通知 权限 审批"),

@@ -941,6 +941,10 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
   gameLink = new GameLink({
     dataPath: options.dataPath,
     env: options.env,
+    version: options.version,
+    defaultServer: () => `${signedInCloud.origin()}/game`,
+    gameToken: (kind) => signedInCloud.gameToken(kind),
+    fetch: proxiedFetch(() => settings.get().proxy, options.env),
     account: () => signedInCloud.account().signedIn(),
     // The idle game reads this computer's work facts on a port of its own, which it opens only
     // while the owner has the game on, so the agent host sends them nowhere otherwise.

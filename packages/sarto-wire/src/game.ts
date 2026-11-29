@@ -1064,10 +1064,17 @@ export function parseHeroNickname(raw: unknown): string | { error: string } {
   for (const ch of normalized) {
     const code = ch.codePointAt(0) ?? 0
     const isInvisibleOrBidi =
+      (code >= 0x0080 && code <= 0x009f) ||
       (code >= 0x200b && code <= 0x200f) ||
       (code >= 0x202a && code <= 0x202e) ||
       (code >= 0x2060 && code <= 0x206f) ||
-      code === 0xfeff
+      (code >= 0xe0000 && code <= 0xe007f) ||
+      code === 0x115f ||
+      code === 0x1160 ||
+      code === 0x2800 ||
+      code === 0x3164 ||
+      code === 0xfeff ||
+      code === 0xffa0
     if (code < 0x20 || code === 0x7f || isInvisibleOrBidi) return { error: 'bad name chars' }
   }
   const cleaned = normalized.trim().replace(/\s+/g, ' ')

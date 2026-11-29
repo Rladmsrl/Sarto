@@ -36,7 +36,7 @@
 
 import { execFile as execFileCb, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -101,20 +101,25 @@ async function developerDir() {
  */
 async function walk(dir) {
   /** @type {string[]} */
-  const files = []
+  const subFiles = []
+  /** @type {string[]} */
+  const hereFiles = []
   for (const entry of await readdir(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name)
     if (entry.isSymbolicLink()) continue
-    if (entry.isDirectory()) files.push(...(await walk(full)))
-    else files.push(full)
+    if (entry.isDirectory()) subFiles.push(...(await walk(full)))
+    else hereFiles.push(full)
   }
-  return files
+  return [...subFiles, ...hereFiles]
 }
 
 /** @param {string} file */
 async function isMachO(file) {
   const { stdout } = await execFile('file', ['-b', file])
-  return stdout.startsWith('Mach-O')
+  if (!stdout.startsWith('Mach-O')) return false
+  // Exclude static archives and relocatable .o objects which codesign cannot sign.
+  if (stdout.includes('current ar archive') || /Mach-O .* object\b/.test(stdout)) return false
+  return true
 }
 
 /**
@@ -123,6 +128,15 @@ async function isMachO(file) {
  * @param {string} [entitlements]
  */
 async function sign(target, identity, entitlements) {
+  // Ensure owner write permission on read-only bundled binaries before codesign mutates them.
+  try {
+    const st = await stat(target)
+    if (st.isFile() && (st.mode & 0o200) === 0) {
+      await chmod(target, st.mode | 0o200)
+    }
+  } catch {
+    // Directories or bundles do not need file mode adjustment.
+  }
   const args = ['--force', '--sign', identity, identity === '-' ? '--timestamp=none' : '--timestamp']
   if (identity !== '-') args.push('--options', 'runtime')
   if (entitlements && identity !== '-') args.push('--entitlements', entitlements)
@@ -345,6 +359,9 @@ async function main() {
         throw new Error(`Signed ${app} is missing a TeamIdentifier`)
       }
       for (const file of machOs) {
+        if (file !== mainExec) {
+          await execFile('codesign', ['--verify', '--strict', file])
+        }
         const team = await teamIdentifier(file)
         if (team !== appTeam) {
           throw new Error(

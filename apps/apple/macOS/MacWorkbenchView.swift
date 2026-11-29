@@ -434,6 +434,8 @@ struct MacWorkbenchView: View {
             }
         }
         .onDisappear {
+            remoteFolderPickerTask?.cancel()
+            remoteFolderPickerTask = nil
             removeClipboardPasteMonitor()
         }
     }
@@ -3064,7 +3066,9 @@ struct MacWorkbenchView: View {
             } else {
                 await Task.yield()
             }
+            defer { remoteFolderPickerTask = nil }
             guard !Task.isCancelled else { return }
+            guard !state.showImportSessionsSheet, !state.showGlobalSearchSheet, renamingSession == nil else { return }
             remoteFolderPickerTarget = target
         }
     }

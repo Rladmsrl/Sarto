@@ -5320,6 +5320,7 @@ public final class SartoState {
 
     @discardableResult
     public func addProject(path: String, onHost hostId: String? = nil) async -> ProjectInfo? {
+        let targetHostId = hostId ?? activeHostID
         let host: SartoHostSession?
         if let hostId {
             host = await ensureHostSession(for: hostId)
@@ -5327,16 +5328,17 @@ public final class SartoState {
             host = resolveHostSession(for: nil)
         }
         guard let host else { return nil }
-        let isBackground = hostId != nil && hostId != activeHostID
         do {
             let added = try await host.addProject(path: path)
-            if isBackground, let hid = hostId, let slot = hostPool[hid] {
+            if targetHostId == activeHostID && hostSession === host {
+                if !projects.contains(where: { $0.path == added.path }) {
+                    projects.insert(added, at: 0)
+                }
+            } else if let slot = hostPool[targetHostId], slot.agent === host {
                 if !slot.projects.contains(where: { $0.path == added.path }) {
                     slot.projects.insert(added, at: 0)
-                    publishBackgroundSnapshot(for: hid)
+                    publishBackgroundSnapshot(for: targetHostId)
                 }
-            } else if !projects.contains(where: { $0.path == added.path }) {
-                projects.insert(added, at: 0)
             }
             return added
         } catch {

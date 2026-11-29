@@ -614,8 +614,8 @@ struct GameArenaScene {
 
         case "stageClear":
             banner = GameStore.Banner(kind: .stageClear(event.text ?? ""), born: now)
-            if !still {
-                let pal = GameSpriteAtlas.shared.palette("antigravity")
+            if !still, let atlas = GameSpriteAtlas.loadedIfReady {
+                let pal = atlas.palette("antigravity")
                 let colors = ["R", "Y", "G", "b"].compactMap { pal[$0] }
                 if !colors.isEmpty {
                     burst(at: CGPoint(x: Self.stageWidth * 0.5, y: 18), count: 16, colors: colors, speed: 46, up: 18, gravity: 75, life: 0.7)
@@ -698,16 +698,18 @@ struct GameArenaScene {
     }
 
     mutating func emitTargetDeathBurst(monsterName: String? = nil) {
-        let p = GameSpriteAtlas.shared.enemyPalette(for: monsterName ?? target?.name)
-        burst(
-            at: CGPoint(x: Self.targetCenterX + 7, y: Self.targetCenterY),
-            count: 22,
-            colors: ["3", "4", "2", "5"].compactMap { p[$0] },
-            speed: 44,
-            up: 20,
-            gravity: 60,
-            life: 0.6
-        )
+        if let atlas = GameSpriteAtlas.loadedIfReady {
+            let p = atlas.enemyPalette(for: monsterName ?? target?.name)
+            burst(
+                at: CGPoint(x: Self.targetCenterX + 7, y: Self.targetCenterY),
+                count: 22,
+                colors: ["3", "4", "2", "5"].compactMap { p[$0] },
+                speed: 44,
+                up: 20,
+                gravity: 60,
+                life: 0.6
+            )
+        }
         spawnBarrageWave(primary: .success, accent: .amber, duration: 0.34)
     }
 
@@ -717,7 +719,7 @@ struct GameArenaScene {
         let heroPos = CGPoint(x: Self.heroX + 15, y: Self.heroY + 9)
         if let wid = weaponId, let spec = GameSpriteAtlas.weaponSpecs[wid] {
             let home = weaponHome(for: spec)
-            let size = GameSpriteAtlas.shared.sprite(wid)?.size ?? CGSize(width: 16, height: 16)
+            let size = GameSpriteAtlas.loadedIfReady?.sprite(wid)?.size ?? CGSize(width: 16, height: 16)
             return (heroPos, CGPoint(x: home.x + size.width * 0.8, y: home.y + size.height * 0.5))
         }
         return (heroPos, CGPoint(x: Self.heroX + 20, y: Self.heroY + 8))
@@ -739,8 +741,8 @@ struct GameArenaScene {
             break
         }
         var tones: [BarrageTone] = []
-        if let wid = weaponId {
-            let pal = GameSpriteAtlas.shared.palette(wid)
+        if let wid = weaponId, let atlas = GameSpriteAtlas.loadedIfReady {
+            let pal = atlas.palette(wid)
             for key in pal.keys.sorted() {
                 guard let c = pal[key] else { continue }
                 let luma = 0.299 * Double(c.r) + 0.587 * Double(c.g) + 0.114 * Double(c.b)
@@ -749,6 +751,8 @@ struct GameArenaScene {
                     tones.append(.sprite(c))
                 }
             }
+        } else if weaponId != nil {
+            GameSpriteAtlas.preloadIfNeeded()
         }
         if tones.isEmpty {
             return [.cobalt, .iris, .amber]

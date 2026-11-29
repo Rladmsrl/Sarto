@@ -305,11 +305,7 @@ struct ExpeditionArenaSection: View {
     private var mainGuideRow: some View {
         let gap = state.stageRequired - state.power
         if state.stuck && gap > 0 {
-            let equippedIds = Set(state.slots.compactMap { $0?.id })
-            let bestBench = state.cards
-                .filter { !equippedIds.contains($0.id) }
-                .map { ($0, GameFormatting.simulateEquipDelta(in: state, card: $0)) }
-                .max(by: { $0.1.delta < $1.1.delta })
+            let bestBench = store.loadoutAnalysis(for: state).bestBench
 
             HStack(spacing: 7) {
                 Circle()
@@ -321,19 +317,19 @@ struct ExpeditionArenaSection: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Spacer(minLength: 6)
-                if let best = bestBench, best.1.delta > 0 {
+                if let best = bestBench, best.sim.delta > 0 {
                     Button {
                         Task {
                             await store.send("equipCard", args: [
-                                "cardId": .string(best.0.id),
-                                "slot": .number(Double(best.1.targetSlot)),
+                                "cardId": .string(best.card.id),
+                                "slot": .number(Double(best.sim.targetSlot)),
                             ])
                         }
                     } label: {
                         Text(l10n.tr(
                             "game.guide.quickEquipCta",
-                            GameFormatting.cardName(best.0, l10n: l10n),
-                            GameFormatting.formatCompact(best.1.delta)
+                            GameFormatting.cardName(best.card, l10n: l10n),
+                            GameFormatting.formatCompact(best.sim.delta)
                         ))
                         .font(.system(size: 11, weight: .bold))
                         .foregroundStyle(tokens.success)

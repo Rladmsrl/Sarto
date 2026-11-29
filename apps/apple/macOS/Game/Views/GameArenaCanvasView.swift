@@ -6,9 +6,12 @@ import SwiftUI
 /// Strictly honors `PrismEnergyPolicy`, `prismMotionTier == .off`, `accessibilityReduceMotion`,
 /// and `forceStill`: in still or paused mode it renders at true 0 FPS (no active `TimelineView`),
 /// updating discretely only when `store.frameRevision` advances.
+private final class SurfaceAnimToken {}
+
 struct GameLiveArenaContainer<Content: View>: View {
     @Environment(\.prismMotionTier) private var motionTier
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var animToken = SurfaceAnimToken()
 
     let store: GameStore
     let surface: PrismRenderSurface
@@ -32,22 +35,38 @@ struct GameLiveArenaContainer<Content: View>: View {
         )
         let globalStill = reduceMotion || motionTier == .off || fps <= 0
         let still = globalStill || forceStill
-        if paused {
-            // Surface is offscreen, occluded, or measuring: read passively without subscribing
-            // to 5 Hz battle ticks or wiping active projectiles of other live surfaces.
-            let now = Date()
-            content(store.peekDisplay(), now, true)
-        } else if still {
-            // Read `frameRevision` so incoming states/events trigger a single discrete redraw at 0 FPS.
-            let _ = store.frameRevision
-            let now = Date()
-            let display = globalStill ? store.frame(at: now, still: true) : store.peekDisplay()
-            content(display, now, true)
-        } else {
-            TimelineView(.animation(minimumInterval: 1.0 / Double(max(1, fps)), paused: false)) { timeline in
-                let display = store.frame(at: timeline.date, still: false)
-                content(display, timeline.date, false)
+        let activelyAnimating = !paused && !still
+        Group {
+            if paused {
+                // Surface is offscreen, occluded, or measuring: read passively without subscribing
+                // to 5 Hz battle ticks or wiping active projectiles of other live surfaces.
+                let now = Date()
+                content(store.peekDisplay(), now, true)
+            } else if still {
+                // Read `frameRevision` so incoming states/events trigger a single discrete redraw at 0 FPS.
+                let _ = store.frameRevision
+                let now = Date()
+                // Drain pending battle events when no other surface is actively animating so still-mode
+                // surfaces (e.g. Dynamic Island in Still motion style) never freeze on stale HP/targets.
+                let display = (globalStill || !store.hasAnimatingSurface)
+                    ? store.frame(at: now, still: true)
+                    : store.peekDisplay()
+                content(display, now, true)
+            } else {
+                TimelineView(.animation(minimumInterval: 1.0 / Double(max(1, fps)), paused: false)) { timeline in
+                    let display = store.frame(at: timeline.date, still: false)
+                    content(display, timeline.date, false)
+                }
             }
+        }
+        .onAppear {
+            store.setSurfaceAnimating(ObjectIdentifier(animToken), animating: activelyAnimating)
+        }
+        .onChange(of: activelyAnimating) { _, next in
+            store.setSurfaceAnimating(ObjectIdentifier(animToken), animating: next)
+        }
+        .onDisappear {
+            store.setSurfaceAnimating(ObjectIdentifier(animToken), animating: false)
         }
     }
 }

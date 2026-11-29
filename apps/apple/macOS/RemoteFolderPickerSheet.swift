@@ -541,7 +541,10 @@ struct RemoteFolderPickerSheet: View {
 
     private func normalizedQuery(for raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed == "~" ? "~/" : trimmed
+        if trimmed == "~" || trimmed == "~\\" {
+            return "~/"
+        }
+        return trimmed
     }
 
     private func folderRow(entry: PathCompletionEntry, fullPath: String) -> some View {
@@ -550,7 +553,13 @@ struct RemoteFolderPickerSheet: View {
 
         return HStack(spacing: 8) {
             Button {
-                highlightedPath = fullPath
+                // Dispatch single- vs double-click deterministically instead of racing a
+                // simultaneous TapGesture(count: 2) against Button's action.
+                if NSApp.currentEvent?.clickCount == 2 {
+                    navigate(to: fullPath)
+                } else {
+                    highlightedPath = fullPath
+                }
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: entry.isGitRepo ? "folder.fill.badge.gearshape" : "folder.fill")
@@ -578,11 +587,6 @@ struct RemoteFolderPickerSheet: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .simultaneousGesture(
-                TapGesture(count: 2).onEnded {
-                    navigate(to: fullPath)
-                }
-            )
 
             Button {
                 navigate(to: fullPath)
@@ -707,6 +711,7 @@ struct RemoteFolderPickerSheet: View {
             }
 
             browseUnsupported = false
+            highlightedPath = nil
             completion = result
             isLoading = false
 

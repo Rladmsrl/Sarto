@@ -232,6 +232,28 @@ export class CloudAccount {
   }
 
   /**
+   * Short-lived HMAC-signed g1.* token for the Sarto Cloud game service, minted via
+   * `POST /api/v1/game/token` using the signed-in account's access token.
+   */
+  async gameToken(
+    kind: 'daemon' | 'app' = 'daemon',
+  ): Promise<{ token: string; expiresAt: number; url?: string } | null> {
+    if (this.current.status().state !== 'signed-in') return null
+    const body = (await this.call('/api/v1/game/token', 'POST', { kind })) as {
+      token?: unknown
+      expiresAt?: unknown
+      url?: unknown
+    } | null
+    if (!body || typeof body.token !== 'string' || !body.token) return null
+    const expiresAt =
+      typeof body.expiresAt === 'number' && Number.isFinite(body.expiresAt)
+        ? body.expiresAt
+        : (this.options.now?.() ?? Date.now()) + 10 * 60_000
+    const url = typeof body.url === 'string' && body.url.trim() ? body.url.trim() : undefined
+    return { token: body.token, expiresAt, ...(url ? { url } : {}) }
+  }
+
+  /**
    * Submits a problem report to Sarto Cloud. Uses the signed-in account's Bearer token (refreshing
    * once on 401), or submits anonymously when signed out and `allowAnonymous` is not false.
    */
@@ -276,7 +298,7 @@ export class CloudAccount {
 
   private async call(
     pathname: string,
-    method: 'GET' | 'PUT' | 'DELETE',
+    method: 'GET' | 'POST' | 'PUT' | 'DELETE',
     body?: unknown,
   ): Promise<unknown> {
     return this.current.withAccessToken(

@@ -726,6 +726,8 @@ final class PrismDynamicIslandCoordinator: IslandActionSink {
             previousConnectionMode = state.connectionMode
             snapshotRetry.removeAll()
             planSnapshotRequestedSessionIDs.removeAll()
+            previousPlanProgress.removeAll()
+            hasInitializedPlanProgress = false
             hasInitializedWorkbenchFocus = false
             lastWorkbenchFocusKey = nil
             workbenchSelectedAt = nil
@@ -788,13 +790,10 @@ final class PrismDynamicIslandCoordinator: IslandActionSink {
                 }
                 if source.isLocal, summary.origin != "subagent", let plan = summary.plan, plan.total > 0 {
                     nextPlanProgress[trackKey] = (plan.done, plan.total)
-                    if hasInitializedPlanProgress {
-                        let prevDone: Int = {
-                            if let prevPlan = previousPlanProgress[trackKey], prevPlan.total == plan.total {
-                                return prevPlan.done
-                            }
-                            return 0
-                        }()
+                    if hasInitializedPlanProgress, let prevPlan = previousPlanProgress[trackKey] {
+                        // Never reset prevDone to 0 when plan.total grows (e.g. 3/4 -> 3/5),
+                        // and only celebrate true monotonic increments on an observed plan.
+                        let prevDone = plan.done >= prevPlan.done ? prevPlan.done : 0
                         if plan.done > prevDone {
                             let allDone = plan.total >= 2 && plan.done >= plan.total && prevDone < plan.total
                             if todoCelebration == nil || (allDone && todoCelebration?.planCompleted == false) {
@@ -879,7 +878,12 @@ final class PrismDynamicIslandCoordinator: IslandActionSink {
         previousStatuses = nextStatuses
         previousEndings = nextEndings
         previousPlanProgress = nextPlanProgress
-        hasInitializedPlanProgress = true
+        let hasLiveLocalSnapshot = !offline && hostSources.contains(where: { $0.isLocal && !$0.sessions.isEmpty })
+        if hasLiveLocalSnapshot {
+            hasInitializedPlanProgress = true
+        } else if offline {
+            hasInitializedPlanProgress = false
+        }
         if let celebration = todoCelebration {
             gameStore.triggerTodoNodeFeedback(
                 done: celebration.done,

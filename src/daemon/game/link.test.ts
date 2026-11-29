@@ -530,6 +530,54 @@ describe('GameLink', () => {
     expect(link.status().connected).toBe(true)
     await link.stop()
   })
+
+  it('uses defaultServer subpath, exchanges gameToken, and puts ticket in URL fragment', async () => {
+    let seenAuth = ''
+    let seenPath = ''
+    const link = new GameLink({
+      dataPath: dir,
+      env: {},
+      version: '0.3.5',
+      defaultServer: () => 'https://sarto.example.com/game/',
+      gameToken: async (kind) => ({
+        token: `g1.signed.${kind}`,
+        expiresAt: Date.now() + 600_000,
+        url: 'https://sarto.example.com/game',
+      }),
+      fetch: async (input: string, init: RequestInit) => {
+        const u = new URL(input)
+        seenPath = u.pathname
+        seenAuth = new Headers(init.headers).get('authorization') ?? ''
+        expect(init.redirect).toBe('error')
+        return new Response(JSON.stringify({ ticket: 'tk_abc', path: '/register' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      },
+      account: () => ({ id: 'acc-prod' }),
+      onHostEvent: () => () => {},
+      knownModels: async () => new Set(),
+      log: { info() {}, warn() {}, error() {}, debug() {} } as unknown as Logger,
+      onFrame: () => {},
+      onStatus: () => {},
+    })
+    await link.start()
+    expect(link.status().available).toBe(true)
+    expect(link.status().server).toBe('https://sarto.example.com/game')
+    await link.setEnabled(true)
+    const reg = await link.registrationUrl({ theme: 'obsidian', lang: 'zh-CN' })
+    expect(reg.ok).toBe(true)
+    if (reg.ok) {
+      const parsed = new URL(reg.url)
+      expect(parsed.origin).toBe('https://sarto.example.com')
+      expect(parsed.pathname).toBe('/game/register')
+      expect(parsed.searchParams.get('ticket')).toBeNull()
+      expect(parsed.hash).toBe('#ticket=tk_abc')
+    }
+    expect(seenPath).toBe('/game/v1/registration/ticket')
+    expect(seenAuth).toBe('Bearer g1.signed.app')
+    await link.stop()
+  })
 })
 
 async function viWait(check: () => boolean, timeoutMs = 2_000): Promise<void> {
