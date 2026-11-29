@@ -1102,6 +1102,7 @@
 "importCli.noProjectSelected" = "Select a project folder to scan for external CLI sessions";
 "importCli.noProjectsHint" = "No projects added on this computer yet. Choose a folder to scan its CLI sessions.";
 "importCli.hostOffline" = "This computer is currently offline";
+"importCli.noAgents" = "No importable agents available on this computer";
 
 "remoteFolder.title" = "Open Remote Folder";
 "remoteFolder.subtitle" = "Browse or enter a folder path on %@";
@@ -1110,11 +1111,14 @@
 "remoteFolder.home" = "Home Folder";
 "remoteFolder.loading" = "Loading remote folders…";
 "remoteFolder.empty" = "No subfolders in this directory";
+"remoteFolder.noMatch" = "No matching folders";
+"remoteFolder.notFound" = "Folder does not exist";
 "remoteFolder.openSubfolder" = "Open folder";
 "remoteFolder.gitRepo" = "Git";
 "remoteFolder.confirm" = "Open Folder";
 "remoteFolder.cancel" = "Cancel";
 "remoteFolder.invalidPath" = "Enter an absolute path or a path starting with ~/";
+"remoteFolder.absolutePathRequired" = "Enter an absolute path";
 "remoteFolder.notAFolder" = "This path is not a folder";
 "remoteFolder.hostOffline" = "Remote computer is not connected";
 "remoteFolder.browseUnsupported" = "This remote daemon does not support folder browsing. Enter an absolute path directly.";

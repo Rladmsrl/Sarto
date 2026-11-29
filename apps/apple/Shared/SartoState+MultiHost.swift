@@ -34,6 +34,10 @@ public struct UnifiedHostSnapshot: Identifiable, Equatable, Sendable {
 
     /// Native SF Symbol representing this computer's hardware form factor.
     public var deviceSymbolName: String {
+        Self.deviceSymbol(forPlatform: platform, fullName: fullName)
+    }
+
+    public static func deviceSymbol(forPlatform platform: String, fullName: String) -> String {
         let plat = platform.lowercased()
         if plat == "linux" { return "server.rack" }
         if plat == "win32" || plat == "windows" { return "pc" }
@@ -379,11 +383,53 @@ public extension SartoState {
     }
 
     /// True when `hostId` (or the active host when `nil`) refers to a remote computer.
+    /// In single-host direct remote mode, `activeHostID` stays `localHostID` while
+    /// `connectionMode.isRemote` is true, so checking the active host must inspect `connectionMode`.
     func isRemoteHost(_ hostId: String?) -> Bool {
-        if let hostId {
+        if let hostId, hostId != activeHostID {
             return hostId != Self.localHostID
         }
         return connectionMode.isRemote || isViewingRemoteHost
+    }
+
+    /// Display metadata for `hostId`, honoring direct-paired single-host remote connections.
+    func hostDisplayInfo(for hostId: String) -> (name: String, platform: String, symbolName: String) {
+        if hostId == activeHostID && hostId == Self.localHostID && connectionMode.isRemote {
+            let name: String = {
+                if case .remoteHost(let remoteName, _) = connectionMode {
+                    return Self.cleanHostDisplayName(remoteName)
+                }
+                if let paired = lastConnectedHost {
+                    return Self.cleanHostDisplayName(paired.name)
+                }
+                return hostId
+            }()
+            let platform = lastConnectedHost?.platform ?? "linux"
+            let symbol = UnifiedHostSnapshot.deviceSymbol(
+                forPlatform: platform,
+                fullName: lastConnectedHost?.name ?? name
+            )
+            return (name, platform, symbol)
+        }
+        if let snap = sidebarHostSnapshot(hostId) {
+            return (snap.name, snap.platform, snap.deviceSymbolName)
+        }
+        return (hostId, "linux", "server.rack")
+    }
+
+    /// Records a newly imported session in the owning host's session list before switching to it,
+    /// so cross-host `selectSession` immediately sees its project path and metadata.
+    func recordImportedSession(_ summary: SessionSummary, onHost hostId: String) {
+        if hostId == activeHostID {
+            if !sessions.contains(where: { $0.id == summary.id }) {
+                sessions.insert(summary, at: 0)
+            }
+        } else if let slot = hostPool[hostId] {
+            if !slot.sessions.contains(where: { $0.id == summary.id }) {
+                slot.sessions.insert(summary, at: 0)
+                publishBackgroundSnapshot(for: hostId)
+            }
+        }
     }
 
     /// Returns the `SartoHostSession` for `hostId` (or the active host when `nil`).

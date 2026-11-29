@@ -1102,6 +1102,7 @@
 "importCli.noProjectSelected" = "请选择要扫描的项目文件夹";
 "importCli.noProjectsHint" = "当前主机尚未添加项目，请选择一个目录以扫描 CLI 会话";
 "importCli.hostOffline" = "当前主机已离线";
+"importCli.noAgents" = "当前主机没有可用于导入会话的引擎";
 
 "remoteFolder.title" = "打开远程文件夹";
 "remoteFolder.subtitle" = "浏览或输入 %@ 上的目录路径";
@@ -1110,11 +1111,14 @@
 "remoteFolder.home" = "主目录";
 "remoteFolder.loading" = "正在读取远程目录…";
 "remoteFolder.empty" = "此目录下没有子文件夹";
+"remoteFolder.noMatch" = "没有匹配的文件夹";
+"remoteFolder.notFound" = "该目录不存在";
 "remoteFolder.openSubfolder" = "进入目录";
 "remoteFolder.gitRepo" = "Git";
 "remoteFolder.confirm" = "打开目录";
 "remoteFolder.cancel" = "取消";
 "remoteFolder.invalidPath" = "请输入绝对路径或以 ~/ 开头的路径";
+"remoteFolder.absolutePathRequired" = "请输入绝对路径";
 "remoteFolder.notAFolder" = "该路径不是文件夹";
 "remoteFolder.hostOffline" = "远程主机未连接";
 "remoteFolder.browseUnsupported" = "该远程守护进程版本暂不支持目录浏览，请直接输入绝对路径。";

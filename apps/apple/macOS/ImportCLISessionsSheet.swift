@@ -14,7 +14,7 @@ struct ImportCLISessionsSheet: View {
 
     @Bindable var state: SartoState
 
-    @State private var selectedHostId: String = ""
+    @State private var selectedHostId: String
     @State private var selectedProjectPath: String = ""
     @State private var selectedAgentId: String = ""
     @State private var customProjectsByHost: [String: [ProjectInfo]] = [:]
@@ -29,24 +29,40 @@ struct ImportCLISessionsSheet: View {
     @State private var hoveredID: String? = nil
     @State private var didInitialize: Bool = false
 
+    init(state: SartoState) {
+        self.state = state
+        _selectedHostId = State(initialValue: state.activeHostID)
+    }
+
     private struct ScanTrigger: Equatable {
         let hostId: String
+        let hasLiveSession: Bool
         let projectPath: String
         let agentId: String
         let refreshToken: Int
     }
 
+    private var effectiveHostId: String {
+        selectedHostId.isEmpty ? state.activeHostID : selectedHostId
+    }
+
+    private var hasLiveHostSession: Bool {
+        if effectiveHostId == state.activeHostID {
+            return state.connectionMode.isLive && state.hostSession(for: effectiveHostId) != nil
+        }
+        // Touch the host's observed snapshot cell so SwiftUI re-evaluates when a background slot connects.
+        _ = selectedHostSnapshot
+        return state.hostSession(for: effectiveHostId) != nil
+    }
+
     private var scanTrigger: ScanTrigger {
         ScanTrigger(
             hostId: effectiveHostId,
+            hasLiveSession: hasLiveHostSession,
             projectPath: selectedProjectPath,
             agentId: selectedAgentId,
             refreshToken: refreshToken
         )
-    }
-
-    private var effectiveHostId: String {
-        selectedHostId.isEmpty ? state.activeHostID : selectedHostId
     }
 
     private var selectableHosts: [UnifiedHostSnapshot] {
@@ -63,9 +79,14 @@ struct ImportCLISessionsSheet: View {
         state.sidebarHostSnapshot(effectiveHostId)
     }
 
+    private var isSelectedHostConnecting: Bool {
+        guard !hasLiveHostSession else { return false }
+        guard let snap = selectedHostSnapshot else { return false }
+        return snap.isConnecting || (snap.isOnline && !snap.isLoaded)
+    }
+
     private var isSelectedHostOnline: Bool {
-        guard let snap = selectedHostSnapshot else { return state.hostSession(for: effectiveHostId) != nil }
-        return snap.isLocal || snap.isOnline
+        hasLiveHostSession
     }
 
     private var importableAgents: [AgentStatusInfo] {
@@ -186,6 +207,7 @@ struct ImportCLISessionsSheet: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(!isSelectedHostOnline)
+                        .opacity(isSelectedHostOnline ? 1.0 : 0.5)
                     } else {
                         Picker(l10n.tr("importCli.project"), selection: $selectedProjectPath) {
                             ForEach(projects) { project in
@@ -213,16 +235,19 @@ struct ImportCLISessionsSheet: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(!isSelectedHostOnline)
+                        .opacity(isSelectedHostOnline ? 1.0 : 0.5)
                         .help(l10n.tr("importCli.chooseFolder"))
                     }
 
-                    Picker(l10n.tr("importCli.agent"), selection: $selectedAgentId) {
-                        ForEach(agents) { agent in
-                            Text(agent.name).tag(agent.id)
+                    if !agents.isEmpty {
+                        Picker(l10n.tr("importCli.agent"), selection: $selectedAgentId) {
+                            ForEach(agents) { agent in
+                                Text(agent.name).tag(agent.id)
+                            }
                         }
+                        .pickerStyle(.menu)
+                        .frame(maxWidth: 190)
                     }
-                    .pickerStyle(.menu)
-                    .frame(maxWidth: 190)
 
                     Spacer()
 
@@ -275,7 +300,16 @@ struct ImportCLISessionsSheet: View {
             // Session list
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 8) {
-                    if !isSelectedHostOnline {
+                    if isSelectedHostConnecting {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text(l10n.tr("sidebar.host.connecting"))
+                                .font(.system(size: 12))
+                                .foregroundStyle(tokens.mutedForeground)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 48)
+                    } else if !isSelectedHostOnline {
                         VStack(spacing: 8) {
                             Image(systemName: "wifi.slash")
                                 .font(.system(size: 24))
@@ -283,6 +317,19 @@ struct ImportCLISessionsSheet: View {
                             Text(l10n.tr("importCli.hostOffline"))
                                 .font(.system(size: 12.5, weight: .medium))
                                 .foregroundStyle(tokens.mutedForeground)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 48)
+                    } else if agents.isEmpty {
+                        VStack(spacing: 8) {
+                            Image(systemName: "cpu")
+                                .font(.system(size: 24))
+                                .foregroundStyle(tokens.placeholder)
+                            Text(l10n.tr("importCli.noAgents"))
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(tokens.mutedForeground)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 32)
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 48)
@@ -379,7 +426,6 @@ struct ImportCLISessionsSheet: View {
         .onAppear {
             guard !didInitialize else { return }
             didInitialize = true
-            selectedHostId = state.activeHostID
             syncSelectionsForCurrentHost()
         }
         .onChange(of: selectedHostId) { _, _ in
@@ -444,9 +490,14 @@ struct ImportCLISessionsSheet: View {
     private func presentFolderChooser() {
         let hostId = effectiveHostId
         if state.isRemoteHost(hostId) {
+            let platform = state.hostDisplayInfo(for: hostId).platform
+            let initialPath = RemotePathHelper.startingBrowsePath(
+                from: selectedProjectPath.isEmpty ? nil : selectedProjectPath,
+                platform: platform
+            )
             remoteFolderTarget = RemoteFolderPickerTarget(
                 hostId: hostId,
-                initialPath: selectedProjectPath.isEmpty ? nil : selectedProjectPath
+                initialPath: initialPath
             )
             return
         }
@@ -642,11 +693,7 @@ struct ImportCLISessionsSheet: View {
                 acpSessionId: item.acpSessionId,
                 fork: fork
             )
-            if hostId == state.activeHostID {
-                if !state.sessions.contains(where: { $0.id == summary.id }) {
-                    state.sessions.insert(summary, at: 0)
-                }
-            }
+            state.recordImportedSession(summary, onHost: hostId)
             dismiss()
             await state.selectSession(summary.id, onHost: hostId)
         } catch {

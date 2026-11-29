@@ -612,7 +612,7 @@ public final class SartoState {
     @ObservationIgnored var replicaAccessOrder: [String] = []
     @ObservationIgnored var isManualDisconnect: Bool = false
     @ObservationIgnored var reconnectTask: Task<Void, Never>? = nil
-    @ObservationIgnored private var lastConnectedHost: PairedHostRecord? = nil
+    @ObservationIgnored internal var lastConnectedHost: PairedHostRecord? = nil
     /// The daemon's host in front, by its id, for reconnecting to it.
     @ObservationIgnored var lastOtherHostID: String? = nil
     /// The daemon lost its session with the host in front and is trying again.

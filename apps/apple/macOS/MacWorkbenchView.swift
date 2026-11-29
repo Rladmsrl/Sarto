@@ -3013,9 +3013,14 @@ struct MacWorkbenchView: View {
     private func presentAddProjectFolderPanel() {
         let hostId = state.activeHostID
         if state.isRemoteHost(hostId) {
+            let platform = state.hostDisplayInfo(for: hostId).platform
+            let initialPath = RemotePathHelper.startingBrowsePath(
+                from: state.effectiveNewSessionProjectPath,
+                platform: platform
+            )
             remoteFolderPickerTarget = RemoteFolderPickerTarget(
                 hostId: hostId,
-                initialPath: state.effectiveNewSessionProjectPath
+                initialPath: initialPath
             )
             return
         }

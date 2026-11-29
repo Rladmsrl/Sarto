@@ -56,6 +56,9 @@ enum RemotePathHelper {
                     break
                 }
             }
+            if isWindows(platform), result.count == 2, (result == "\\\\" || result == "//") {
+                break
+            }
             result.removeLast()
         }
         return result
@@ -73,6 +76,13 @@ enum RemotePathHelper {
         let clean = strippingTrailingSeparators(folder, platform: platform)
         guard !clean.isEmpty else { return nil }
         if isWindows(platform) {
+            if clean.hasPrefix("\\\\") || clean.hasPrefix("//") {
+                let body = clean.dropFirst(2)
+                let parts = body.split(whereSeparator: { $0 == "\\" || $0 == "/" }).map(String.init)
+                // Do not climb above a UNC share root (`\\server\share`).
+                guard parts.count > 2 else { return nil }
+                return "\\\\" + parts.dropLast().joined(separator: "\\") + "\\"
+            }
             if clean.count <= 3 {
                 let chars = Array(clean)
                 if chars.count >= 2 && chars[0].isASCII && chars[0].isLetter && chars[1] == ":" {
@@ -93,6 +103,17 @@ enum RemotePathHelper {
         }
     }
 
+    /// Preferred starting browse folder for picking a sibling project directory.
+    static func startingBrowsePath(from referencePath: String?, platform: String) -> String? {
+        guard let referencePath else { return nil }
+        let trimmed = referencePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, isCompletablePath(trimmed, platform: platform) else { return nil }
+        if let parent = parentFolder(of: trimmed, platform: platform) {
+            return parent
+        }
+        return withTrailingSeparator(trimmed, platform: platform)
+    }
+
     /// Resolves the canonical absolute folder path when `paths.complete` reports `exact?.isFolder == true`.
     static func resolveExactFolder(typed: String, completionFolder: String, platform: String) -> String {
         let trimmed = typed.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -101,7 +122,13 @@ enum RemotePathHelper {
         }
         if let idx = trimmed.lastIndex(where: { isSeparator($0, platform: platform) }) {
             let tail = String(trimmed[trimmed.index(after: idx)...])
-            if tail.isEmpty {
+            if tail.isEmpty || tail == "." {
+                return strippingTrailingSeparators(completionFolder, platform: platform)
+            }
+            if tail == ".." {
+                if let parent = parentFolder(of: completionFolder, platform: platform) {
+                    return strippingTrailingSeparators(parent, platform: platform)
+                }
                 return strippingTrailingSeparators(completionFolder, platform: platform)
             }
             return join(folder: completionFolder, child: tail, platform: platform)
@@ -147,6 +174,7 @@ struct RemoteFolderPickerSheet: View {
 
     @State private var pathInput: String = "~/"
     @State private var completion: PathCompletionInfo? = nil
+    @State private var completedQuery: String? = nil
     @State private var highlightedPath: String? = nil
     @State private var hoveredPath: String? = nil
     @State private var isLoading: Bool = false
@@ -155,21 +183,27 @@ struct RemoteFolderPickerSheet: View {
     @State private var requestGeneration: Int = 0
     @State private var debounceTask: Task<Void, Never>? = nil
     @State private var suppressNextInputChange: Bool = false
+    @State private var shouldFallbackInitialToHome: Bool = false
 
-    private var hostSnapshot: UnifiedHostSnapshot? {
-        state.sidebarHostSnapshot(hostId)
+    private var hostDisplay: (name: String, platform: String, symbolName: String) {
+        state.hostDisplayInfo(for: hostId)
     }
 
-    private var hostName: String {
-        hostSnapshot?.name ?? hostId
+    private var hostName: String { hostDisplay.name }
+    private var hostPlatform: String { hostDisplay.platform }
+    private var hostSymbol: String { hostDisplay.symbolName }
+
+    private var currentNormalizedQuery: String {
+        normalizedQuery(for: pathInput)
     }
 
-    private var hostPlatform: String {
-        hostSnapshot?.platform ?? "linux"
+    private var hasFreshCompletion: Bool {
+        !isLoading && completion != nil && completedQuery == currentNormalizedQuery
     }
 
-    private var hostSymbol: String {
-        hostSnapshot?.deviceSymbolName ?? "server.rack"
+    private var isFilteringByPrefix: Bool {
+        let q = currentNormalizedQuery
+        return !q.isEmpty && !RemotePathHelper.endsWithSeparator(q, platform: hostPlatform)
     }
 
     private var folderEntries: [PathCompletionEntry] {
@@ -195,27 +229,51 @@ struct RemoteFolderPickerSheet: View {
             guard RemotePathHelper.isAbsolutePath(trimmed, platform: hostPlatform) else { return nil }
             return RemotePathHelper.strippingTrailingSeparators(trimmed, platform: hostPlatform)
         }
-        guard let completion else { return nil }
-        if completion.exact?.isFolder == true {
-            return RemotePathHelper.resolveExactFolder(
-                typed: trimmed,
-                completionFolder: completion.folder,
-                platform: hostPlatform
-            )
+        guard hasFreshCompletion, let completion, completion.exact?.isFolder == true else {
+            return nil
         }
-        return nil
+        return RemotePathHelper.resolveExactFolder(
+            typed: trimmed,
+            completionFolder: completion.folder,
+            platform: hostPlatform
+        )
     }
 
     private var footerHint: String? {
         let trimmed = pathInput.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return nil }
-        if !browseUnsupported && !RemotePathHelper.isCompletablePath(trimmed, platform: hostPlatform) {
+        if browseUnsupported {
+            return RemotePathHelper.isAbsolutePath(trimmed, platform: hostPlatform)
+                ? nil
+                : l10n.tr("remoteFolder.absolutePathRequired")
+        }
+        if !RemotePathHelper.isCompletablePath(trimmed, platform: hostPlatform) {
             return l10n.tr("remoteFolder.invalidPath")
         }
-        if let exact = completion?.exact, !exact.isFolder {
-            return l10n.tr("remoteFolder.notAFolder")
+        if hasFreshCompletion, let completion {
+            if let exact = completion.exact, !exact.isFolder {
+                return l10n.tr("remoteFolder.notAFolder")
+            }
+            if completion.exact == nil && RemotePathHelper.endsWithSeparator(currentNormalizedQuery, platform: hostPlatform) {
+                return l10n.tr("remoteFolder.notFound")
+            }
         }
         return nil
+    }
+
+    private var emptyListMessage: String {
+        if browseUnsupported {
+            return l10n.tr("remoteFolder.browseUnsupported")
+        }
+        if hasFreshCompletion, let completion {
+            if completion.exact == nil && RemotePathHelper.endsWithSeparator(currentNormalizedQuery, platform: hostPlatform) {
+                return l10n.tr("remoteFolder.notFound")
+            }
+            if isFilteringByPrefix {
+                return l10n.tr("remoteFolder.noMatch")
+            }
+        }
+        return l10n.tr("remoteFolder.empty")
     }
 
     var body: some View {
@@ -359,7 +417,7 @@ struct RemoteFolderPickerSheet: View {
                             Image(systemName: "folder")
                                 .font(.system(size: 24))
                                 .foregroundStyle(tokens.placeholder)
-                            Text(browseUnsupported ? l10n.tr("remoteFolder.browseUnsupported") : l10n.tr("remoteFolder.empty"))
+                            Text(emptyListMessage)
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(tokens.mutedForeground)
                                 .multilineTextAlignment(.center)
@@ -438,8 +496,10 @@ struct RemoteFolderPickerSheet: View {
             if let initialPath,
                !initialPath.isEmpty,
                RemotePathHelper.isCompletablePath(initialPath, platform: hostPlatform) {
+                shouldFallbackInitialToHome = true
                 setPathInputProgrammatically(RemotePathHelper.withTrailingSeparator(initialPath, platform: hostPlatform))
             } else {
+                shouldFallbackInitialToHome = false
                 setPathInputProgrammatically("~/")
             }
             scheduleCompletion(immediate: true)
@@ -450,12 +510,29 @@ struct RemoteFolderPickerSheet: View {
                 return
             }
             highlightedPath = nil
+            shouldFallbackInitialToHome = false
+            let query = currentNormalizedQuery
+            if !browseUnsupported && (query.isEmpty || !RemotePathHelper.isCompletablePath(query, platform: hostPlatform)) {
+                debounceTask?.cancel()
+                debounceTask = nil
+                requestGeneration &+= 1
+                completion = nil
+                completedQuery = nil
+                isLoading = false
+                errorMessage = nil
+                return
+            }
             scheduleCompletion(immediate: false)
         }
         .onDisappear {
             debounceTask?.cancel()
             debounceTask = nil
         }
+    }
+
+    private func normalizedQuery(for raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed == "~" ? "~/" : trimmed
     }
 
     private func folderRow(entry: PathCompletionEntry, fullPath: String) -> some View {
@@ -529,6 +606,7 @@ struct RemoteFolderPickerSheet: View {
 
     private func navigate(to folderPath: String) {
         highlightedPath = nil
+        shouldFallbackInitialToHome = false
         let target = folderPath == "~" || folderPath == "~/"
             ? "~/"
             : RemotePathHelper.withTrailingSeparator(folderPath, platform: hostPlatform)
@@ -580,17 +658,16 @@ struct RemoteFolderPickerSheet: View {
 
     private func fetchCompletion() async {
         guard let host = state.hostSession(for: hostId) else {
+            completion = nil
+            completedQuery = nil
             errorMessage = l10n.tr("remoteFolder.hostOffline")
             isLoading = false
             return
         }
-        let raw = pathInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else {
-            isLoading = false
-            return
-        }
-        let query = raw == "~" ? "~/" : raw
-        guard RemotePathHelper.isCompletablePath(query, platform: hostPlatform) else {
+        let query = currentNormalizedQuery
+        guard !query.isEmpty, RemotePathHelper.isCompletablePath(query, platform: hostPlatform) else {
+            completion = nil
+            completedQuery = nil
             errorMessage = nil
             isLoading = false
             return
@@ -604,22 +681,40 @@ struct RemoteFolderPickerSheet: View {
         do {
             let result = try await host.completePath(path: query)
             guard gen == requestGeneration else { return }
+
+            if shouldFallbackInitialToHome {
+                shouldFallbackInitialToHome = false
+                if result.exact == nil && result.entries.isEmpty && query != "~/" {
+                    navigate(to: "~/")
+                    return
+                }
+            }
+
             browseUnsupported = false
             completion = result
             isLoading = false
 
             // Expand `~/` into the resolved remote home path so users see and navigate absolute paths.
             if query == "~/" && !result.folder.isEmpty {
-                setPathInputProgrammatically(RemotePathHelper.withTrailingSeparator(result.folder, platform: hostPlatform))
+                let expanded = RemotePathHelper.withTrailingSeparator(result.folder, platform: hostPlatform)
+                completedQuery = expanded
+                setPathInputProgrammatically(expanded)
+            } else {
+                completedQuery = query
             }
         } catch let err as PortRPCError where err.code == "unknown_method" || err.code == "method_not_found" {
             guard gen == requestGeneration else { return }
+            shouldFallbackInitialToHome = false
             browseUnsupported = true
             completion = nil
+            completedQuery = nil
             isLoading = false
             errorMessage = nil
         } catch {
             guard gen == requestGeneration else { return }
+            shouldFallbackInitialToHome = false
+            completion = nil
+            completedQuery = nil
             isLoading = false
             errorMessage = error.localizedDescription
         }

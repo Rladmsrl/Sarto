@@ -266,7 +266,7 @@ struct MacSidebarView: View {
                 )
             }
 
-            projectsSectionHeader()
+            projectsSectionHeader(host: host)
 
             if regularProjects.isEmpty && (!hasNoProject || noProjectPinned) && !hasPinnedContent {
                 Text(l10n.tr("sidebar.emptyProjects"))
@@ -570,15 +570,16 @@ struct MacSidebarView: View {
         }
     }
 
-    private func projectsSectionHeader() -> some View {
-        HStack(spacing: 6) {
+    private func projectsSectionHeader(host: UnifiedHostSnapshot) -> some View {
+        let canAddProject = state.hostSession(for: host.id) != nil
+        return HStack(spacing: 6) {
             Text(l10n.tr("sidebar.projectsSection"))
                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
                 .tracking(0.6)
                 .foregroundStyle(tokens.placeholder)
             Spacer()
             Button {
-                presentAddProjectPanel(forHost: state.activeHostID)
+                presentAddProjectPanel(forHost: host.id)
             } label: {
                 Image(systemName: "folder.badge.plus")
                     .font(.system(size: 11.5, weight: .medium))
@@ -591,7 +592,9 @@ struct MacSidebarView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .onHover { addProjectHovered = $0 }
+            .disabled(!canAddProject)
+            .opacity(canAddProject ? 1.0 : 0.45)
+            .onHover { addProjectHovered = canAddProject && $0 }
             .help(l10n.tr("sidebar.addProject"))
         }
         .padding(.horizontal, 9)
@@ -1130,7 +1133,9 @@ struct MacSidebarView: View {
 
     private func presentAddProjectPanel(forHost hostId: String) {
         if state.isRemoteHost(hostId) {
-            let initialPath = state.sidebarHostSnapshot(hostId)?.projects.first(where: { !$0.isMissing })?.path
+            let platform = state.hostDisplayInfo(for: hostId).platform
+            let existingPath = state.sidebarHostSnapshot(hostId)?.projects.first(where: { !$0.isMissing })?.path
+            let initialPath = RemotePathHelper.startingBrowsePath(from: existingPath, platform: platform)
             remoteAddProjectTarget = RemoteFolderPickerTarget(hostId: hostId, initialPath: initialPath)
             return
         }
