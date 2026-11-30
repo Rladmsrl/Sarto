@@ -294,7 +294,9 @@ export interface SessionRecord {
   acpSessionId: string
   projectPath: string
   title: string | null
-  titleSource?: 'agent' | 'written' // absent: the cut first line (or none)
+  // absent: the cut first line (or none); 'given': set by an agent or a caller, which the titles
+  // an agent writes do not replace
+  titleSource?: 'agent' | 'written' | 'given'
   createdAt: number
   updatedAt: number
   lastViewedAt: number | null
@@ -901,7 +903,9 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
       acpSessionId: item.acpSessionId,
       projectPath: item.projectPath,
       title: item.title,
-      ...(item.titleSource === 'agent' || item.titleSource === 'written'
+      ...(item.titleSource === 'agent' ||
+      item.titleSource === 'written' ||
+      item.titleSource === 'given'
         ? { titleSource: item.titleSource }
         : {}),
       createdAt: item.createdAt,

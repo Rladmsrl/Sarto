@@ -3672,6 +3672,9 @@ export class SessionManager {
       ...(record.instructionsAhead ? { promptAhead: true } : {}),
       ...(append ? { systemPromptAppend: append } : {}),
       ...(this.deps.settings().promptSuggestions ? { suggestions: true } : {}),
+      ...(record.customTitle !== undefined || record.titleSource === 'given'
+        ? { titled: true }
+        : {}),
       ...(record.modelHost ? { modelHostKey: sessionId } : {}),
     }
   }
@@ -4045,6 +4048,9 @@ export class SessionManager {
 
   private applyOutput(live: Live, output: MapperOutput): void {
     if (live.closing) return
+    // A title given by an agent or a caller stays over the titles the agent writes.
+    if (live.record.titleSource === 'given')
+      output = { ...output, patches: keepTitle(output.patches) }
     if (output.patches.length > 0) this.emit(live, output.patches)
     // A compacted context lost what went ahead of a prompt, so the next prompt sends it again.
     if (
@@ -4088,6 +4094,7 @@ export class SessionManager {
         if (!live.record.modelHost) this.deps.agents.setExtraUsage(agentId, effect.inUse)
         break
       case 'title': {
+        if (live.record.titleSource === 'given') break
         if (effect.title === null) {
           delete live.record.titleSource
           const fallback = this.firstUserText(live)
@@ -4664,6 +4671,7 @@ export class SessionManager {
       newWorktree = true
     }
     const now = this.now()
+    const givenTitle = params.title?.trim() ? params.title : null
     const record: SessionRecord = {
       id: randomUUID(),
       agentId: params.agentId,
@@ -4678,8 +4686,8 @@ export class SessionManager {
             },
           }
         : {}),
-      title: params.title ?? null,
-      ...(params.title === undefined ? {} : { titleSource: 'agent' as const }),
+      title: givenTitle,
+      ...(givenTitle === null ? {} : { titleSource: 'given' as const }),
       createdAt: now,
       updatedAt: now,
       lastViewedAt: now,
@@ -10621,16 +10629,17 @@ export class SessionManager {
     )
   }
 
-  /** Sets a session's agent title, which a title the user gave still wins over. */
+  /** Sets an agent-given title, which stays over written ones while a user title still wins. */
   renameByAgent(sessionId: string, title: string): void {
     const record = this.recordOf(sessionId)
     if (record.customTitle !== undefined) return
-    record.titleSource = 'agent'
+    record.titleSource = 'given'
     const live = this.live.get(sessionId)
     if (live) {
       live.titlePrompt = null
       this.update(live, { title })
       this.persist(live)
+      this.touch(sessionId)
       return
     }
     record.title = title
@@ -11946,7 +11955,7 @@ export class SessionManager {
         out.push({
           sessionId: live.id,
           agentId: live.record.agentId,
-          title: live.thread.session.title,
+          title: live.record.customTitle ?? live.thread.session.title,
           turnStartedAt: turn ? live.thread.session.turnStartedAt : null,
           background,
         })
@@ -12002,6 +12011,16 @@ export class SessionManager {
     if (this.followTimer) clearInterval(this.followTimer)
     this.followTimer = null
   }
+}
+
+/** The patches without the title changes in them, dropping a session update left empty. */
+function keepTitle(patches: Patch[]): Patch[] {
+  return patches.flatMap((patch): Patch[] => {
+    if (patch.op !== 'session.update' || !('title' in patch.changes)) return [patch]
+    const changes = { ...patch.changes }
+    delete changes.title
+    return Object.keys(changes).length === 0 ? [] : [{ ...patch, changes }]
+  })
 }
 
 /** A new session or fork deleted, or its project removed, while it started. */

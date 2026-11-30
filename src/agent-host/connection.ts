@@ -365,6 +365,8 @@ export interface SessionOptions {
   fullAccess?: boolean
   /** Ask the agent for a guess at the user's next message after each turn, where it offers one. */
   suggestions?: boolean
+  /** The session has a fixed title already, so the agent writes none. */
+  titled?: boolean
   /**
    * Own-account remote Claude Code hosting: disables built-in local FS/shell tools and isolates
    * host user hooks/instructions while preserving host sign-in credentials.
