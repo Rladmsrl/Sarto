@@ -1654,7 +1654,7 @@ public enum ComposerWaitingCard {
             default: return false
             }
         }) else { return false }
-        if case .turnEnd(_, let reason, _) = last {
+        if case .turnEnd(_, let reason, _, _) = last {
             return reason == "rejected" || reason == "denied"
         }
         return false

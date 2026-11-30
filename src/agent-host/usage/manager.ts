@@ -9,7 +9,7 @@ import type {
   SyncedHostUsageSection,
   SyncedUsageSelf,
 } from '@shared/sync/protocol'
-import { sortAgentIds, type AgentId } from '@shared/thread'
+import { sortAgentIds, type AgentId, type TurnUsage } from '@shared/thread'
 import {
   partsTotal,
   type ClockRequest,
@@ -31,6 +31,7 @@ import type { LogReader, UsageRow } from './model'
 import { assembleOverview, hourStarts, localDayStarts, type UsageAgentInfo } from './overview'
 import bundledPrices from './prices.json'
 import type { QuotaAnswer, ScanResult } from './protocol'
+import type { TurnRow } from './record'
 import { limitsReading } from './quota'
 import type { UsageStore } from './store'
 import { mergeRemoteUsage, syncedQuotas } from './synced'
@@ -314,6 +315,33 @@ export class UsageManager {
       .catch((error: unknown) =>
         this.deps.log('warn', `Could not record a turn's usage: ${(error as Error).message}`),
       )
+  }
+
+  /** A turn's usage at the prices usage is valued at; null when the worker cannot answer. */
+  async priceTurn(rows: TurnRow[], subscription: boolean | undefined): Promise<TurnUsage | null> {
+    const { store } = this.deps
+    if (!store || rows.length === 0) return null
+    try {
+      return await store.priceTurn(rows, subscription)
+    } catch (error) {
+      this.deps.log('warn', `Could not price a turn's usage: ${(error as Error).message}`)
+      return null
+    }
+  }
+
+  /** The usage of each of a session's recorded turns, by `turn_end` entry id; empty on failure. */
+  async sessionTurnUsage(sessionId: string): Promise<Record<string, TurnUsage>> {
+    const { store } = this.deps
+    if (!store || this.unavailable) return {}
+    try {
+      return await store.sessionTurnUsage(sessionId)
+    } catch (error) {
+      this.deps.log(
+        'warn',
+        `Could not read the turns' usage of session ${sessionId}: ${(error as Error).message}`,
+      )
+      return {}
+    }
   }
 
   /** Reads what is new in the logs; one scan at a time, and nothing while the setting is off. */

@@ -12,6 +12,7 @@
 		0B75F77CDF798A622E1F92B3 /* NewSessionSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6712122435D26B2E54B63ED2 /* NewSessionSheet.swift */; };
 		115170A3CDDA9AE75F9E9C31 /* UpdateInstallFlow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 592032CA7B05DB2AF7078ADE /* UpdateInstallFlow.swift */; };
 		118BA9FA6630761D61570B6E /* GameStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 28E3331BD2B52035AE3A98E6 /* GameStore.swift */; };
+		12972DE2CD03F94124F5A2B1 /* TurnUsageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0048AE1B2D790452E42D6CB /* TurnUsageView.swift */; };
 		14BF985855CFB4246743C85C /* IdleVaultHarvestSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3AA27F13F2FB69F1DEEEC2C3 /* IdleVaultHarvestSheet.swift */; };
 		15B4859A228CCA9A5F04EBA5 /* BalatroScoringAnimator.swift in Sources */ = {isa = PBXBuildFile; fileRef = C261AF6E10B392AD5305E9FF /* BalatroScoringAnimator.swift */; };
 		16A692DB09F289AFAE7C0DB4 /* AgentAvailability.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8EBCBDA9DCE3B77AA00EC56A /* AgentAvailability.swift */; };
@@ -194,6 +195,7 @@
 		E86BA68646F5088BA716FD7E /* PrismSettingsWindowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrismSettingsWindowView.swift; sourceTree = "<group>"; };
 		E94215AF7808E5564055272C /* IslandLocalization.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IslandLocalization.swift; sourceTree = "<group>"; };
 		EB4D901F69E7E0C473DC1F71 /* GameArenaRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GameArenaRenderer.swift; sourceTree = "<group>"; };
+		F0048AE1B2D790452E42D6CB /* TurnUsageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TurnUsageView.swift; sourceTree = "<group>"; };
 		F1236BB960F29C2A5F5ECB43 /* DaemonManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DaemonManager.swift; sourceTree = "<group>"; };
 		F1ACFA79BAC6952E1BCA5AFD /* WindowTitleBarDragArea.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WindowTitleBarDragArea.swift; sourceTree = "<group>"; };
 		F36D967EF11E87BC3FCFBF6D /* SartoState+MultiHost.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SartoState+MultiHost.swift"; sourceTree = "<group>"; };
@@ -410,6 +412,7 @@
 				E35E125D4E2D292D9452893D /* ThreadEntryCardsView.swift */,
 				C6A5916E183DA224F2D8574F /* ThreadRichContentViews.swift */,
 				FE0AE72E3902044CF58D12FF /* ThreadTimelineModel.swift */,
+				F0048AE1B2D790452E42D6CB /* TurnUsageView.swift */,
 				F1ACFA79BAC6952E1BCA5AFD /* WindowTitleBarDragArea.swift */,
 				3C30A38C1EB0C1227F36F8CD /* WorkbenchPanes.swift */,
 				9B2780604B2CE595B3263410 /* WorkspaceController.swift */,
@@ -617,6 +620,7 @@
 				54681CF48E18C0017AC97EB6 /* ThreadRichContentViews.swift in Sources */,
 				1D6F9737EB949294ECD6127E /* ThreadTimelineModel.swift in Sources */,
 				6B1E3FD96C95543DA8758E36 /* TodoAirdropChoiceSheet.swift in Sources */,
+				12972DE2CD03F94124F5A2B1 /* TurnUsageView.swift in Sources */,
 				115170A3CDDA9AE75F9E9C31 /* UpdateInstallFlow.swift in Sources */,
 				6E48ABB1076EDF73F2D64DF4 /* UpdatesSettingsView.swift in Sources */,
 				6ACDBD5D8F4008CB8D6C2A7F /* UsageSettingsStore.swift in Sources */,

@@ -2144,7 +2144,7 @@ public enum ThreadEntry: Codable, Sendable, Equatable, Identifiable {
     case sessionMessage(id: String, senderId: String?, content: [UserContent])
     case plan(id: String, items: [PlanItem])
     case notice(id: String, severity: String, title: String, description: String?, cause: String? = nil, model: String? = nil)
-    case turnEnd(id: String, stopReason: String, durationMs: Double)
+    case turnEnd(id: String, stopReason: String, durationMs: Double, usage: TurnUsage? = nil)
     case compaction(id: String, status: String, summary: String)
     case takeover(id: String, agentId: String, turns: Int, omitted: Int, carried: String, summarize: Bool?)
     case git(GitEntryPayload)
@@ -2175,7 +2175,7 @@ public enum ThreadEntry: Codable, Sendable, Equatable, Identifiable {
         case .sessionMessage(let id, _, _): return id
         case .plan(let id, _): return id
         case .notice(let id, _, _, _, _, _): return id
-        case .turnEnd(let id, _, _): return id
+        case .turnEnd(let id, _, _, _): return id
         case .compaction(let id, _, _): return id
         case .takeover(let id, _, _, _, _, _): return id
         case .git(let p): return p.id
@@ -2208,7 +2208,7 @@ public enum ThreadEntry: Codable, Sendable, Equatable, Identifiable {
         case kind, id, content, at, approval, steered, markdown, attachments, streaming, durationMs
         case title, toolKind, status, locations, permission, permissionResult, rawInput, rawInputDigest
         case description, label, question, planVersion, elicitation
-        case items, severity, cause, model, stopReason, summary
+        case items, severity, cause, model, stopReason, summary, usage
         case sessionId, after, senderId, agentId, turns, omitted, carried, summarize
     }
 
@@ -2294,7 +2294,9 @@ public enum ThreadEntry: Codable, Sendable, Equatable, Identifiable {
             self = .turnEnd(
                 id: id,
                 stopReason: try c.decodeIfPresent(String.self, forKey: .stopReason) ?? "end_turn",
-                durationMs: try c.decodeIfPresent(Double.self, forKey: .durationMs) ?? 0
+                durationMs: try c.decodeIfPresent(Double.self, forKey: .durationMs) ?? 0,
+                // Optional and new: a daemon without it, or a malformed one, shows no usage.
+                usage: (try? c.decodeIfPresent(TurnUsage.self, forKey: .usage)) ?? nil
             )
         case "compaction":
             self = .compaction(
@@ -2416,11 +2418,12 @@ public enum ThreadEntry: Codable, Sendable, Equatable, Identifiable {
             try c.encodeIfPresent(description, forKey: .description)
             try c.encodeIfPresent(cause, forKey: .cause)
             try c.encodeIfPresent(model, forKey: .model)
-        case .turnEnd(let id, let stopReason, let durationMs):
+        case .turnEnd(let id, let stopReason, let durationMs, let usage):
             try c.encode("turn_end", forKey: .kind)
             try c.encode(id, forKey: .id)
             try c.encode(stopReason, forKey: .stopReason)
             try c.encode(durationMs, forKey: .durationMs)
+            try c.encodeIfPresent(usage, forKey: .usage)
         case .compaction(let id, let status, let summary):
             try c.encode("compaction", forKey: .kind)
             try c.encode(id, forKey: .id)

@@ -2,7 +2,7 @@
 
 import type { Worker } from 'node:worker_threads'
 import type { SyncedHostUsageSection, SyncedUsageBucket } from '@shared/sync/protocol'
-import type { AgentId } from '@shared/thread'
+import type { AgentId, TurnUsage } from '@shared/thread'
 import type { ClockRequest, QuotaReading, ScanProgress, TokenParts } from '@shared/usage'
 import { t } from '../i18n'
 import type { LogFn } from '../storage'
@@ -15,6 +15,7 @@ import type {
   UsageDbStatus,
 } from './db'
 import type { UsageRow } from './model'
+import type { TurnRow } from './record'
 import type { QuotaAnswer, ScanRequest, UsageReply, UsageRequest } from './protocol'
 import type { ScanOutcome } from './service'
 import { mergeRemoteUsage } from './synced'
@@ -193,6 +194,14 @@ export class UsageStore {
 
   stats(): Promise<SourceStats[]> {
     return this.request({ op: 'stats' })
+  }
+
+  sessionTurnUsage(sessionId: string): Promise<Record<string, TurnUsage>> {
+    return this.request({ op: 'sessionTurnUsage', sessionId })
+  }
+
+  priceTurn(rows: TurnRow[], subscription: boolean | undefined): Promise<TurnUsage | null> {
+    return this.request({ op: 'priceTurn', rows, subscription })
   }
 
   /** Each agent's quota and history, and the latest request of each agent `sources` counts. */

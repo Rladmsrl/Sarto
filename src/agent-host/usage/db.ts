@@ -4,7 +4,7 @@
 import { existsSync, mkdirSync, renameSync } from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync, type SQLOutputValue, type StatementSync } from 'node:sqlite'
-import type { AgentId } from '@shared/thread'
+import type { AgentId, TurnUsage } from '@shared/thread'
 import type { SyncedHostUsageSection, SyncedUsageBucket } from '@shared/sync/protocol'
 import type {
   AgentActivity,
@@ -36,6 +36,7 @@ import { ACTIVITY_ROWS, latestActivity } from './activity'
 import { forecastWindow, mergeSamples, windowLength, type LedgerBucket } from './forecast'
 import { ACCOUNT_LOGS, type FileCursor, type UsageRow } from './model'
 import { Pricing } from './pricing'
+import { buildTurnUsage, parseTurnEntryId, turnKeyPrefix, type TurnRow } from './record'
 import { syncedQuotas, type RemoteQuotas } from './synced'
 import {
   hasReset,
@@ -366,6 +367,11 @@ function prepareAll(db: DatabaseSync) {
     stats: sql(`
       SELECT agent_id, source, SUM(rows) AS rows, MIN(quarter) AS first, MAX(quarter) AS last
       FROM buckets GROUP BY agent_id, source`),
+    // A range over the primary key: every key of a session's rows starts the same.
+    sessionTurnRows: sql(`
+      SELECT key, model, input, output, reasoning, cache_read, cache_write, cache_write_1h
+      FROM usage
+      WHERE key >= ? AND key < ? AND source = 'sarto'`),
     exportBuckets: sql(`
       SELECT quarter, source, agent_id, model, project, rows, input, output, reasoning,
         cache_read, cache_write, cache_write_1h, turns
@@ -1031,6 +1037,43 @@ export class UsageDb {
         last: (num(row.last) + 1) * QUARTER_MS,
       }))
     }, [])
+  }
+
+  /**
+   * The usage of each of a session's turns Sarto recorded, by `turn_end` entry id, for the
+   * entries stored before they carried their usage.
+   */
+  sessionTurnUsage(sessionId: string): Record<string, TurnUsage> {
+    if (!sessionId) return {}
+    return this.guard((sql) => {
+      const prefix = turnKeyPrefix(sessionId)
+      // ';' follows ':', so the range ends just after the prefix's last key.
+      const end = prefix.slice(0, -1) + ';'
+      const byTurn = new Map<string, TurnRow[]>()
+      for (const row of sql.sessionTurnRows.all(prefix, end)) {
+        const model = String(row.model)
+        const turnEntryId = parseTurnEntryId(String(row.key), sessionId, model)
+        if (!turnEntryId) continue
+        const rows = byTurn.get(turnEntryId) ?? []
+        rows.push({
+          model,
+          input: num(row.input),
+          output: num(row.output),
+          reasoning: row.reasoning === null ? null : num(row.reasoning),
+          cacheRead: num(row.cache_read),
+          cacheWrite: num(row.cache_write),
+          cacheWrite1h: num(row.cache_write_1h),
+        })
+        byTurn.set(turnEntryId, rows)
+      }
+      const price = (model: string) => this.pricing.resolve(model)?.prices ?? null
+      const result: Record<string, TurnUsage> = {}
+      for (const [turnEntryId, rows] of byTurn) {
+        const usage = buildTurnUsage(rows, price, { pricesAsOf: this.pricing.asOf })
+        if (usage) result[turnEntryId] = usage
+      }
+      return result
+    }, {})
   }
 
   /** Forgets an agent's imported rows and cursors, so the next scan reads its logs afresh. */
