@@ -274,6 +274,11 @@ The idle game runs on its own service and origin. `game.ts` holds every type and
 - **Who talks to it.** A daemon connects over `WS /v1/stream` with a game token for its account
   and device. Apps and iOS connect the same way as viewers. `POST /v1/facts`, `POST /v1/actions`,
   `GET /v1/state`, `GET /v1/export` and `DELETE /v1/me` mirror the socket.
+- **Merge preview.** `POST /v1/merge/preview` with a game token and `{ cardIds }`, the three ids a
+  `merge` would take (`parseMergePreview`), answers `{ ok: true, before, after }`: the effective
+  power now and after the merge, with the forged card in the first slot the three held and the
+  other freed slots refilled from the bench as the merge does. It changes nothing; a merge the
+  service would refuse answers `409` with `{ ok: false, error }`.
 - **Naming the hero.** `POST /v1/registration/ticket` with a game token answers
   `{ ticket, expiresAt, path }`; the client opens `<url><path>#ticket=<ticket>` in a browser, so the
   ticket stays out of request lines and logs. That page, served by the game service, reads `GET /v1/registration/session?ticket=` (or `POST` with

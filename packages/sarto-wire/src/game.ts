@@ -651,6 +651,13 @@ export type CommandResult =
   | { ok: true; state: GameStateView; report?: ReportView; note?: string }
   | { ok: false; error: string; state?: GameStateView }
 
+/**
+ * `POST /v1/merge/preview` answers the effective power before and after merging three cards,
+ * refilled slots included, without changing the account.
+ */
+export type MergePreviewResult =
+  { ok: true; before: number; after: number } | { ok: false; error: string }
+
 /** Frames the server sends on the stream. */
 export type ServerFrame =
   | { type: 'hello'; v: number; role: 'daemon' | 'viewer'; state: GameStateView }
@@ -784,6 +791,21 @@ export function parseBatch(raw: unknown): FactBatch | string {
     daemonVersion: raw.daemonVersion,
     facts: raw.facts as GameFact[],
   }
+}
+
+/** The body of `POST /v1/merge/preview`: the three card ids `merge` would take. */
+export function parseMergePreview(raw: unknown): string[] | string {
+  if (typeof raw !== 'object' || raw === null) return 'bad body'
+  const ids = (raw as { cardIds?: unknown }).cardIds
+  if (
+    !Array.isArray(ids) ||
+    ids.length !== 3 ||
+    !ids.every((id) => isId(id)) ||
+    new Set(ids).size !== 3
+  ) {
+    return 'bad cardIds'
+  }
+  return ids as string[]
 }
 
 export function parseCommand(raw: unknown): Command | string {
