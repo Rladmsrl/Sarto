@@ -1129,10 +1129,20 @@ export class AgentManager {
       .map((h) => h.def.id)
   }
 
+  /**
+   * Detects `harnesses` again and waits for each binary program's `--version` answer, so callers
+   * that report versions or compare them against updates see what is on disk now.
+   */
+  private async refreshHarnesses(harnesses: readonly Harness[]): Promise<void> {
+    this.cliVersions.clear()
+    await Promise.all(harnesses.map((h) => this.detect(h)))
+    await Promise.all(harnesses.map((h) => h.binaryVersionAsked))
+  }
+
   async check(agentId?: AgentId): Promise<AgentStatus[]> {
     await this.detectAll()
     const harnesses = agentId ? [this.slot(agentId).h] : [...this.harnesses.values()]
-    await Promise.all(harnesses.map((h) => this.detect(h)))
+    await this.refreshHarnesses(harnesses)
     return this.statuses()
   }
 
@@ -1143,9 +1153,8 @@ export class AgentManager {
 
   /** Detects every harness again in the environment as it is now. */
   async redetect(): Promise<AgentStatus[]> {
-    this.cliVersions.clear()
     this.npmConfigs.clear()
-    await Promise.all([...this.harnesses.values()].map((h) => this.detect(h)))
+    await this.refreshHarnesses([...this.harnesses.values()])
     return this.statuses()
   }
 
@@ -2556,9 +2565,15 @@ export class AgentManager {
       await before
       await this.detectAll()
       if (this.stopped) return { checked: 0, failures: [] }
+      const now = Date.now()
+      // A CLI upgraded outside Sarto is compared as it is on disk now, not as it was at startup.
+      const due = all
+        ? [...this.harnesses.values()]
+        : this.checkable().filter((h) => this.checkDue(h) <= now)
+      if (due.length > 0) await this.refreshHarnesses(due)
+      if (this.stopped) return { checked: 0, failures: [] }
       const abort = new AbortController()
       this.updateAbort = abort
-      const now = Date.now()
       const harnesses = this.checkable().filter((h) => all || this.checkDue(h) <= now)
       const [listing, ...results] = await Promise.all([
         all ? this.readListing(abort.signal) : null,
@@ -3219,8 +3234,7 @@ export class AgentManager {
         const name = path.basename(run.program).replace(/\.(?:cmd|exe)$/i, '')
         const failure = programFailure(name, result, timeoutMs)
         if (failure) throw new Error(failure)
-        this.cliVersions.clear()
-        await this.detect(h)
+        await this.refreshHarnesses([h])
         h.cliSkipped = null
         const update = this.updateOf(h)
         if (update && h.def.cli && !this.stopped && !this.targeted(h)) {
@@ -5839,8 +5853,15 @@ export class AgentManager {
           ? { set: slot.apiKey, providers: slot.def.id === 'claude-code' }
           : null,
       state: slot.state,
-      // Sarto's own install names its release when the program reports no version of its own.
-      version: init?.version ?? h.binaryVersion ?? installed?.version ?? null,
+      // A running process reports the version it started on; once it stops, the binary's version
+      // on disk takes over, so an upgrade made outside Sarto shows without another start. Sarto's
+      // own install names its release when the program reports no version of its own.
+      version:
+        (this.running(slot) ? init?.version : null) ??
+        h.binaryVersion ??
+        init?.version ??
+        installed?.version ??
+        null,
       // None runs while the user's own program runs in its place.
       package:
         launch.kind === 'package' && !replaces
@@ -6117,9 +6138,15 @@ export class AgentManager {
    * looks up tools such as brew on PATH, which `status` does not wait for.
    */
   private async refreshCliCommand(h: Harness): Promise<void> {
+    const version = this.cliUpdateVersion(h)
+    if (!version) {
+      this.cliCommandKeys.delete(h)
+      this.cliCommands.delete(h)
+      return
+    }
     const mine = this.userProgram(h)
-    const key = [this.cliUpdateVersion(h), h.cliMethod, h.cliGlobal?.dir, mine?.path].join('\0')
-    if (!this.cliUpdateVersion(h) || this.cliCommandKeys.get(h) === key) return
+    const key = [version, h.cliMethod, h.cliGlobal?.dir, mine?.path].join('\0')
+    if (this.cliCommandKeys.get(h) === key) return
     this.cliCommandKeys.set(h, key)
     const plan = await this.cliUpdatePlan(h).catch(() => null)
     if (this.cliCommandKeys.get(h) !== key) return

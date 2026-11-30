@@ -281,7 +281,8 @@ export interface CliVersionsOptions {
  * A timeout, a start that failed or a signal is asked once more at once, since the first run of a
  * fresh binary can be slow while it is scanned. Failing the same way twice, it is kept like any
  * other answer, so a program that hangs costs one wait, not one per detection; failing another
- * way, it is not kept. `clear()` (Reload environment) asks again either way.
+ * way, it is not kept. `clear()` (a check, an update check or Reload environment) asks again
+ * either way, a wrapper or shim script whose own `stat` does not change included.
  */
 export class CliVersions {
   private readonly answers = new Map<string, Promise<CliVersion>>()
