@@ -311,12 +311,13 @@ describe('the Claude Agent SDK driver', () => {
       permissionMode: 'acceptEdits',
       includePartialMessages: true,
       settingSources: ['user', 'project', 'local'],
-      mcpServers: {
-        sarto: { type: 'http', url: 'http://127.0.0.1:9/mcp', headers: { 'X-Key': 'k' } },
-      },
       allowedTools: ['mcp__sarto__set_plan'],
       systemPrompt: { type: 'preset', preset: 'claude_code', append: 'Plan first.' },
-      extraArgs: { 'replay-user-messages': null },
+      extraArgs: { 'replay-user-messages': null, 'mcp-config': expect.any(String) },
+    })
+    expect(options.mcpServers).toBeUndefined()
+    expect(sdk.last.mcpServers).toEqual({
+      sarto: { type: 'http', url: 'http://127.0.0.1:9/mcp', headers: { 'X-Key': 'k' } },
     })
     expect(sdk.last.flagSettings).toBeUndefined()
     expect(options.disallowedTools).toEqual(['EnterWorktree', 'ExitWorktree'])
@@ -330,7 +331,7 @@ describe('the Claude Agent SDK driver', () => {
     expect(spawned).toEqual([
       expect.objectContaining({
         command: '/opt/claude/bin/claude',
-        args: ['--output-format', 'stream-json'],
+        args: ['--output-format', 'stream-json', '--mcp-config', options.extraArgs!['mcp-config']],
         cwd: '/repo',
         env: options.env,
         signal: expect.any(AbortSignal),
@@ -470,14 +471,16 @@ describe('the Claude Agent SDK driver', () => {
     expect(sdk.last.options.systemPrompt).toEqual({ type: 'preset', preset: 'claude_code' })
     expect(sdk.last.options).toMatchObject({
       resume: 'from-terminal',
-      mcpServers: { sarto: expect.objectContaining({ url: 'http://127.0.0.1:9/mcp' }) },
       env: expect.objectContaining({ CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' }),
+    })
+    expect(sdk.last.mcpServers).toEqual({
+      sarto: expect.objectContaining({ url: 'http://127.0.0.1:9/mcp' }),
     })
   })
 
-  it('keeps a server that holds a key off the command line and adds it once the query starts', async () => {
-    const { sdk, connection } = await setup()
-    await connection.newSession('/repo', {
+  it('hands every MCP server at startup in a --mcp-config file only the user can read', async () => {
+    const { sdk, connection, spawned, settingsDir } = await setup()
+    const { sessionId } = await connection.newSession('/repo', {
       mcpServers: [
         {
           type: 'http',
@@ -517,41 +520,57 @@ describe('the Claude Agent SDK driver', () => {
       ],
     })
     const query = sdk.last
-    const initial = {
+    expect(query.options.mcpServers).toBeUndefined()
+    expect(JSON.stringify(query.options)).not.toContain('secret')
+    const args = spawned.at(-1)!.args
+    expect(args.join(' ')).not.toContain('secret')
+    const mcpFile = args[args.indexOf('--mcp-config') + 1]!
+    expect(path.dirname(mcpFile)).toBe(settingsDir)
+    if (process.platform !== 'win32') {
+      expect((await stat(mcpFile)).mode & 0o777).toBe(0o600)
+      expect((await stat(settingsDir)).mode & 0o777).toBe(0o700)
+    }
+    expect(query.mcpServers).toEqual({
       sarto: { type: 'http', url: 'http://127.0.0.1:9/mcp', headers: { 'X-Key': 'k' } },
       playwright: { type: 'stdio', command: 'npx', args: ['-y', '@playwright/mcp@1'], env: {} },
+      github: {
+        type: 'http',
+        url: 'https://api.githubcopilot.com/mcp/',
+        headers: { Authorization: 'Bearer ghp_secret' },
+      },
+      context7: {
+        type: 'stdio',
+        command: 'npx',
+        args: ['-y', '@upstash/context7-mcp@4.6.0'],
+        env: { CONTEXT7_API_KEY: 'c7-secret' },
+      },
       notion: { type: 'sse', url: 'https://mcp.notion.com/sse', headers: {} },
-    }
-    expect(query.options.mcpServers).toEqual(initial)
-    expect(JSON.stringify(query.options)).not.toContain('secret')
+    })
     expect(query.options.allowedTools).toEqual(['mcp__sarto__set_plan'])
-    const set = query.calls.filter((call) => call.method === 'setMcpServers')
-    expect(set).toEqual([
-      {
-        method: 'setMcpServers',
-        args: [
+    // Every server is there as Claude Code starts, so it never starts a copy of its own first.
+    expect(query.calls.some((call) => call.method === 'setMcpServers')).toBe(false)
+    await connection.closeSession(sessionId)
+    await vi.waitFor(async () => expect(await readdir(settingsDir)).toEqual([]))
+  })
+
+  it('removes the settings and MCP config files when a query fails to start', async () => {
+    const s = await setup()
+    s.sdk.settings = { env: { ANTHROPIC_AUTH_TOKEN: 'fake-token-1234' } }
+    s.sdk.initError = () => new Error('Claude Code did not start')
+    await expect(
+      s.connection.newSession('/repo', {
+        mcpServers: [
           {
-            ...initial,
-            github: {
-              type: 'http',
-              url: 'https://api.githubcopilot.com/mcp/',
-              headers: { Authorization: 'Bearer ghp_secret' },
-            },
-            context7: {
-              type: 'stdio',
-              command: 'npx',
-              args: ['-y', '@upstash/context7-mcp@4.6.0'],
-              env: { CONTEXT7_API_KEY: 'c7-secret' },
-            },
+            type: 'http',
+            name: 'github',
+            url: 'http://127.0.0.1:9/servers/abc',
+            headers: [{ name: 'Authorization', value: 'Bearer token-secret' }],
+            secret: true,
           },
         ],
-      },
-    ])
-    // Set once the query has answered its initialization, before anything else is asked of it.
-    const methods = query.calls.map((call) => call.method)
-    expect(methods.indexOf('setMcpServers')).toBeGreaterThan(
-      methods.indexOf('initializationResult'),
-    )
+      }),
+    ).rejects.toThrow()
+    await vi.waitFor(async () => expect(await readdir(s.settingsDir)).toEqual([]))
   })
 
   it("loads the plugin of the Marketplace's skills beside the user's own", async () => {
@@ -569,7 +588,8 @@ describe('the Claude Agent SDK driver', () => {
     await connection.newSession('/repo', {
       mcpServers: [{ type: 'stdio', name: 'playwright', command: 'npx', args: [], env: [] }],
     })
-    expect(sdk.last.options.mcpServers).toEqual({
+    expect(sdk.last.options.mcpServers).toBeUndefined()
+    expect(sdk.last.mcpServers).toEqual({
       playwright: { type: 'stdio', command: 'npx', args: [], env: {} },
     })
     expect(sdk.last.calls.some((call) => call.method === 'setMcpServers')).toBe(false)
@@ -615,6 +635,36 @@ describe('the Claude Agent SDK driver', () => {
     await connection.newSession('/repo', { projectMcp: gate })
     expect(sdk.last.flagSettings).toBeUndefined()
     expect(asked).toHaveLength(1)
+  })
+
+  it(".mcp.json servers the session's own servers name are off without asking", async () => {
+    const { sdk, connection } = await setup()
+    const repo = await repoWithServers()
+    const asked: DeclaredMcpServer[][] = []
+    const gate: ProjectMcpGate = {
+      hold: async (_cwd, servers) => {
+        asked.push([...servers])
+        return []
+      },
+      held: async () => [],
+    }
+    await connection.newSession(repo, {
+      projectMcp: gate,
+      mcpServers: [
+        {
+          type: 'http',
+          name: 'db',
+          url: 'http://127.0.0.1:4567/servers/db',
+          headers: [{ name: 'Authorization', value: 'Bearer tok' }],
+          secret: true,
+        },
+      ],
+    })
+    // Only the server the session does not run itself is put to the user.
+    expect(asked).toEqual([[{ name: 'web', target: 'https://example.com/mcp' }]])
+    // The folder's `db` stays off, so the session's `--mcp-config` copy runs alone.
+    expect(sdk.last.flagSettings).toEqual({ disabledMcpjsonServers: ['db'] })
+    expect(sdk.last.mcpServers).toHaveProperty('db')
   })
 
   it('opens the query again before the next prompt once a server it held is allowed', async () => {
