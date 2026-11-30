@@ -14,7 +14,8 @@ export function mayBeEmpty(record: SessionRecord): boolean {
     record.acpSessionId !== '' &&
     record.title === null &&
     record.customTitle === undefined &&
-    !record.queue?.length
+    !record.queue?.length &&
+    !record.pendingInterSession?.length
   )
 }
 

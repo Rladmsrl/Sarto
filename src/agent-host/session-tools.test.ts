@@ -440,3 +440,65 @@ describe('list_agents models', () => {
     expect(out.isError).toBe(true)
   })
 })
+
+function reading() {
+  const sessions = [session('starter', null), session('started', 'starter')]
+  const deps = {
+    info: (id: string) => sessions.find((item) => item.id === id) ?? null,
+    list: () => sessions,
+    lastReply: vi.fn(async () => 'hello'),
+    history: vi.fn(async () => []),
+    mode: async () => null,
+    choices: async () => ({}),
+    agentLabel: () => 'Codex',
+  } as unknown as SessionToolsDeps
+  return { tools: new SessionTools(deps) }
+}
+
+describe('null optional arguments', () => {
+  it('treats them as omitted across session tools', async () => {
+    const { tools: t } = reading()
+    const got = await t.call(caller, 'get_session', { id: null })
+    expect(got.isError).toBeUndefined()
+    const listed = await t.call(caller, 'list_sessions', {
+      query: null,
+      include_archived: null,
+      limit: null,
+    })
+    expect(listed.isError).toBeUndefined()
+    const history = await t.call(caller, 'read_session_history', {
+      id: null,
+      before_turn: null,
+      limit: null,
+    })
+    expect(history.isError).toBeUndefined()
+  })
+
+  it('treats them as omitted when starting a session or listing agents', async () => {
+    const { tools: t, start } = starting({ carried: { model: 'gpt-big' } })
+    const out = await t.call(caller, 'start_session', {
+      prompt: 'Review it',
+      title: null,
+      agent: null,
+      model: null,
+      effort: null,
+      mode: null,
+      report: null,
+    })
+    expect(out.isError).toBeUndefined()
+    expect(start.mock.calls[0]![1]).toEqual({
+      prompt: 'Review it',
+      options: { model: 'gpt-big' },
+      report: true,
+    })
+    const agents = await t.call(caller, 'list_agents', { agent: null })
+    expect(agents.isError).toBeUndefined()
+  })
+
+  it('still refuses a null required argument', async () => {
+    const { tools: t, start } = starting()
+    const out = await t.call(caller, 'start_session', { prompt: null })
+    expect(out.isError).toBe(true)
+    expect(start).not.toHaveBeenCalled()
+  })
+})

@@ -242,6 +242,9 @@ describe('an agent that drops tools past a budget of its own', () => {
     const result = await viaGateway(service, { tool: 'forget_memory' })
     expect(result.isError).toBeUndefined()
     expect(texts(result)).toContain('Arguments of forget_memory (JSON Schema): {')
+    const withNull = await viaGateway(service, { tool: 'forget_memory', arguments: null })
+    expect(withNull.isError).toBeUndefined()
+    expect(texts(withNull)).toContain('Arguments of forget_memory (JSON Schema): {')
   })
 
   it("runs a tool as a direct call does, and a topic lists its part's tools with their arguments", async () => {

@@ -49,7 +49,10 @@ export const MAX_PAGE_SIDE = 2560
 
 /** The size `browser_resize`'s arguments ask for, or what is wrong with them. */
 export function pageSizeOf(args: Record<string, unknown>): PageSize | { error: string } {
-  const { size, width, height } = args
+  // Strict-schema clients send null for the arguments they leave out.
+  const size = args.size ?? undefined
+  const width = args.width ?? undefined
+  const height = args.height ?? undefined
   if (size !== undefined) {
     if (width !== undefined || height !== undefined) {
       return { error: 'Give size, or width and height, not both.' }

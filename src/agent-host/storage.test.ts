@@ -272,6 +272,17 @@ describe('the host files', () => {
     }
     expect(parseSessionsFile({ sessions: [retired] })).toEqual({ version: 1, sessions: [retired] })
     expect(parseSessionsFile({ sessions: [session] })).toEqual({ version: 1, sessions: [session] })
+    for (const titleSource of ['agent', 'written', 'given'] as const) {
+      const sourced = { ...session, titleSource }
+      expect(parseSessionsFile({ sessions: [sourced] })).toEqual({
+        version: 1,
+        sessions: [sourced],
+      })
+    }
+    expect(parseSessionsFile({ sessions: [{ ...session, titleSource: 'other' }] })).toEqual({
+      version: 1,
+      sessions: [session],
+    })
     expect(parseSessionsFile({ sessions: [{ ...session, agentId: 'other' }] })).toBe(
       'session 0 is malformed',
     )
@@ -393,6 +404,100 @@ describe('the host files', () => {
         sessions: [{ ...session, queue: [{ ...item, from: { ...from, report: 'no' } }] }],
       }),
     ).toEqual({ version: 1, sessions: [{ ...session, queue: [{ ...item, from }] }] })
+  })
+
+  it('keeps completion report metadata on queued prompts, including legacy and sanitized forms', () => {
+    const item = { id: 'q1', content: [{ type: 'text' as const, text: 'Sarto: report' }], at: 100 }
+    const withRound = {
+      ...item,
+      from: {
+        sessionId: 's-child',
+        title: 'Child task',
+        ended: {
+          agent: 'Codex',
+          stopReason: 'end_turn' as const,
+          round: 2,
+          completedAt: 1_764_200_000_000,
+          entryId: 'e5',
+          pos: 4,
+        },
+      },
+    }
+    const legacy = {
+      ...item,
+      id: 'q2',
+      from: {
+        sessionId: 's-legacy',
+        title: 'Legacy child',
+        ended: { agent: 'Claude Code', stopReason: null },
+      },
+    }
+    const malformed = {
+      ...item,
+      id: 'q3',
+      from: {
+        sessionId: 's-dirty',
+        title: 'Dirty child',
+        ended: {
+          agent: 'Codex',
+          stopReason: 'cancelled',
+          round: 0,
+          completedAt: -5,
+          entryId: '',
+          pos: -1,
+        },
+      },
+    }
+    expect(
+      parseSessionsFile({
+        sessions: [{ ...session, queue: [withRound, legacy, malformed as never] }],
+      }),
+    ).toEqual({
+      version: 1,
+      sessions: [
+        {
+          ...session,
+          queue: [
+            withRound,
+            legacy,
+            {
+              ...item,
+              id: 'q3',
+              from: {
+                sessionId: 's-dirty',
+                title: 'Dirty child',
+                ended: { agent: 'Codex', stopReason: 'cancelled' },
+              },
+            },
+          ],
+        },
+      ],
+    })
+  })
+
+  it("keeps other sessions' waiting messages apart from the queue, dropping malformed ones", () => {
+    const item = { id: 'p1', content: [{ type: 'text' as const, text: 'Sarto: report' }], at: 100 }
+    const report = {
+      ...item,
+      from: {
+        sessionId: 's-child',
+        title: 'Child task',
+        ended: { agent: 'Codex', stopReason: 'end_turn' as const, round: 1 },
+      },
+    }
+    expect(
+      parseSessionsFile({
+        sessions: [{ ...session, pendingInterSession: [report, { id: 'bad', at: 1 }] }],
+      }),
+    ).toEqual({ version: 1, sessions: [{ ...session, pendingInterSession: [report] }] })
+    expect(parseSessionsFile({ sessions: [{ ...session, pendingInterSession: [] }] })).toEqual({
+      version: 1,
+      sessions: [session],
+    })
+    expect(parseSessionsFile({ sessions: [{ ...session, pendingInterSession: 'x' }] })).toEqual({
+      version: 1,
+      sessions: [session],
+    })
   })
 
   it("keeps a queued message's comment summary, dropping one that does not read", () => {

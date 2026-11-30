@@ -79,6 +79,21 @@ export function usedAtEnd(thread: Thread): number | null {
   return 0
 }
 
+/**
+ * Whether `entries` hold anything the agent recorded. A turn that never reached the agent's history
+ * holds only prompts, notices and the end of a cancelled turn with no output; any other entry, such
+ * as a reply, a tool call or a completed turn's end, shows the agent recorded those turns, so a
+ * rewind point missing from its history is still an error.
+ */
+export function hasAgentOutput(entries: readonly ThreadEntry[]): boolean {
+  return entries.some(
+    (entry) =>
+      entry.kind !== 'user' &&
+      entry.kind !== 'notice' &&
+      !(entry.kind === 'turn_end' && entry.stopReason === 'cancelled'),
+  )
+}
+
 function userContent(entry: ThreadEntry | undefined): readonly UserContent[] {
   return entry?.kind === 'user' ? entry.content : []
 }

@@ -17,6 +17,7 @@ import type { LaunchSpec } from '../catalog'
 import { CLAUDE_CODE } from '../catalog'
 import {
   AgentRequestError,
+  RewindPointMissingError,
   type PermissionAnswer,
   type PermissionRequest,
   type SessionTarget,
@@ -3253,8 +3254,87 @@ describe('sessions', () => {
     expect(s.sdk.calls.filter((call) => call.method === 'forkSession')).toHaveLength(1)
     const missing = { ref: null, text: 'Three', occurrence: 1 }
     await expect(s.connection.rewindSession!('s1', '/repo', missing, null)).rejects.toBeInstanceOf(
-      AgentRequestError,
+      RewindPointMissingError,
     )
+    await expect(
+      s.connection.rewindSession!('no-transcript-yet', '/repo', missing, null),
+    ).rejects.toBeInstanceOf(RewindPointMissingError)
+
+    // A second fork chains earlier forkedFrom ids through so stale refs still remap cleanly.
+    await writeFile(
+      path.join(folder, 'fork-of-s1.jsonl'),
+      lines([
+        { ...said('f1', null, 'One'), forkedFrom: { sessionId: 's1', messageUuid: 'u1' } },
+        { ...done('f2', 'f1'), forkedFrom: { sessionId: 's1', messageUuid: 'a1' } },
+        said('f3', 'f2', 'Two v2'),
+      ]),
+    )
+    await writeFile(
+      path.join(folder, 'fork-of-fork-of-s1.jsonl'),
+      lines([
+        { ...said('g1', null, 'One'), forkedFrom: { sessionId: 'fork-of-s1', messageUuid: 'f1' } },
+        { ...done('g2', 'g1'), forkedFrom: { sessionId: 'fork-of-s1', messageUuid: 'f2' } },
+      ]),
+    )
+    expect(
+      await s.connection.rewindSession!(
+        'fork-of-s1',
+        '/repo',
+        { ref: 'f3', text: 'Two v2', occurrence: 1 },
+        null,
+      ),
+    ).toEqual({
+      sessionId: 'fork-of-fork-of-s1',
+      refs: { f1: 'g1', f2: 'g2', u1: 'g1', a1: 'g2' },
+    })
+  })
+
+  it('returns forked prompt ref mappings from forkSession when transcripts exist', async () => {
+    const config = await mkdtemp(path.join(os.tmpdir(), 'sarto-claude-fork-refs-'))
+    dirs.push(config)
+    const s = await setup({ CLAUDE_CONFIG_DIR: config })
+    const folder = path.join(config, 'projects', '-repo')
+    await mkdir(folder, { recursive: true })
+    const lines = (records: unknown[]) => records.map((r) => JSON.stringify(r)).join('\n')
+    await writeFile(
+      path.join(folder, 's1.jsonl'),
+      lines([
+        {
+          type: 'user',
+          uuid: 'u1',
+          parentUuid: null,
+          message: { role: 'user', content: [{ type: 'text', text: 'One' }] },
+        },
+        {
+          type: 'assistant',
+          uuid: 'a1',
+          parentUuid: 'u1',
+          message: { content: [{ type: 'text', text: 'Done.' }] },
+        },
+      ]),
+    )
+    await writeFile(
+      path.join(folder, 'fork-of-s1.jsonl'),
+      lines([
+        {
+          type: 'user',
+          uuid: 'f1',
+          parentUuid: null,
+          forkedFrom: { sessionId: 's1', messageUuid: 'u1' },
+          message: { role: 'user', content: [{ type: 'text', text: 'One' }] },
+        },
+        {
+          type: 'assistant',
+          uuid: 'f2',
+          parentUuid: 'f1',
+          forkedFrom: { sessionId: 's1', messageUuid: 'a1' },
+          message: { content: [{ type: 'text', text: 'Done.' }] },
+        },
+      ]),
+    )
+    const forked = await s.connection.forkSession('s1', '/repo')
+    expect(forked.sessionId).toBe('fork-of-s1')
+    expect(forked.refs).toEqual({ u1: 'f1', a1: 'f2' })
   })
 
   it('copies a session under a new id without opening it', async () => {
@@ -4345,6 +4425,51 @@ describe('prompt content', () => {
       { type: 'text', text: '[@a.ts](file:///repo/a.ts)' },
       { type: 'text', text: '\n<context ref="file:///repo/a.ts">\nx\n</context>' },
     ])
+  })
+})
+
+describe('session titles', () => {
+  it('generates and stores a title when the session does not already have a fixed one', async () => {
+    const s = await setup()
+    s.sdk.generatedTitle = 'Debug port isolation'
+    s.sdk.script = (query) => {
+      query.running()
+      query.finish()
+    }
+    const target = new Target()
+    const { sessionId } = await s.connection.newSession('/repo')
+    s.connection.register(sessionId, target)
+    await s.connection.prompt(sessionId, [
+      { type: 'text', text: 'Investigate SARTO_USER_DATA and debug port isolation' },
+    ])
+    await vi.waitFor(() => expect(target.thread.session.title).toBe('Debug port isolation'))
+    expect(target.effects).toContainEqual({ kind: 'title', title: 'Debug port isolation' })
+    expect(s.sdk.last.calls.some((call) => call.method === 'generateSessionTitle')).toBe(true)
+    expect(s.sdk.last.calls.some((call) => call.method === 'renameSession')).toBe(true)
+  })
+
+  it('skips title generation when opened with a fixed title', async () => {
+    const s = await setup()
+    s.sdk.generatedTitle = 'Generated replacement title'
+    s.sdk.script = (query) => {
+      query.running()
+      query.finish()
+    }
+    const target = new Target()
+    target.thread = {
+      ...target.thread,
+      session: { ...target.thread.session, title: 'Caller-given title' },
+    }
+    const { sessionId } = await s.connection.newSession('/repo', { titled: true })
+    s.connection.register(sessionId, target)
+    await s.connection.prompt(sessionId, [
+      { type: 'text', text: 'Investigate SARTO_USER_DATA and debug port isolation' },
+    ])
+    await settle()
+    expect(target.thread.session.title).toBe('Caller-given title')
+    expect(target.effects.filter((effect) => effect.kind === 'title')).toEqual([])
+    expect(s.sdk.last.calls.some((call) => call.method === 'generateSessionTitle')).toBe(false)
+    expect(s.sdk.last.calls.some((call) => call.method === 'renameSession')).toBe(false)
   })
 })
 

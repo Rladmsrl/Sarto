@@ -57,7 +57,7 @@ export function gatewayInput(input: unknown): GatewayInput {
   const extra = Object.keys(o).find((key) => key !== 'tool' && key !== 'arguments')
   if (extra !== undefined) return { error: `Unknown argument ${extra}.` }
   if (typeof o.tool !== 'string' || o.tool === '') return { error: 'tool must be a tool name.' }
-  if (o.arguments === undefined) return { tool: o.tool }
+  if (o.arguments === undefined || o.arguments === null) return { tool: o.tool }
   if (!isObject(o.arguments)) {
     return { error: 'arguments must be an object of the tool’s arguments, {} when it takes none.' }
   }

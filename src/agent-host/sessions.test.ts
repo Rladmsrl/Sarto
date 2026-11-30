@@ -1,28 +1,50 @@
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { ConfigOption, StopReason, ThreadEntry } from '@shared/thread'
 import { agentOptionsFile, AgentOptionsStore } from './agent-options'
 import type { AgentManager } from './agents'
-import { AgentRequestError } from './connection'
-import type { Diagnostics } from './diagnostics'
+import { CLAUDE_CODE } from './catalog'
+import { claudeSdkDriver } from './claude/driver'
+import type { SdkMessage } from './claude/sdk'
+import {
+  AgentRequestError,
+  type OwnTitles,
+  type SessionOptions,
+  type SessionTarget,
+} from './connection'
+import { Diagnostics } from './diagnostics'
 import type { LastRequest, OutsideReader } from './outside-sessions'
+import { preparedFile, PreparedRecords, type PreparedFile } from './prepared'
 import type { Projects } from './projects'
 import type { ScratchFolders } from './scratch'
 import { HostError } from './errors'
-import { SessionManager, type SessionEvents } from './sessions'
+import {
+  SessionManager,
+  type SessionEvents,
+  type SessionManagerDeps,
+  type SessionTimings,
+  turnRoundOf,
+} from './sessions'
 import { returnedFile, sessionsFile, type SessionRecord, type SessionsFile } from './storage'
+import { FakeChild, FakeClaudeSdk } from './testing/fake-claude-sdk'
 import { EMPTY_SESSION, type StoredThread } from './threads/model'
 import type { ThreadStore } from './threads/store'
+import type { ConfigOption, StopReason, ThreadEntry } from '@shared/thread'
+import type { WorktreeInspection } from './worktrees/api'
+import type { WorktreeManager } from './worktrees/manager'
 
 let dir: string
+const managers: SessionManager[] = []
 
 beforeEach(async () => {
   dir = await mkdtemp(path.join(tmpdir(), 'sarto-sessions-'))
 })
 
 afterEach(async () => {
+  const created = managers.splice(0)
+  for (const sessions of created) sessions.shutdown()
+  await Promise.all(created.map((sessions) => sessions.flush()))
   await rm(dir, { recursive: true, force: true })
 })
 
@@ -37,6 +59,11 @@ function manager(
     threads?: Partial<ThreadStore>
     settings?: Record<string, unknown>
     options?: AgentOptionsStore
+    prepared?: PreparedRecords
+    worktrees?: Partial<WorktreeManager>
+    timings?: Partial<SessionTimings>
+    settingsTargets?: SessionManagerDeps['settingsTargets']
+    events?: Partial<SessionEvents>
   } = {},
 ) {
   const added: string[] = []
@@ -50,6 +77,7 @@ function manager(
       restoreConfig: (_agentId: string, config: unknown[]) => config,
       status: () => ({ capabilities: null }),
       whileOpening: (_agentId: string, start: Promise<unknown>) => start,
+      runtime: () => null,
       ...extra.agents,
     } as unknown as AgentManager,
     projects: {
@@ -66,14 +94,22 @@ function manager(
     portOpen: () => false,
     threads: (extra.threads ?? null) as ThreadStore | null,
     reportsDir: path.join(dir, 'reports'),
-    diagnostics: { log: () => {}, event: () => {}, turnEnded: () => {} } as unknown as Diagnostics,
+    diagnostics: new Diagnostics(),
     git: () => null,
-    events: new Proxy({}, { get: () => () => {} }) as SessionEvents,
+    events: new Proxy(extra.events ?? {}, {
+      get: (target, prop) => Reflect.get(target, prop) ?? (() => {}),
+    }) as SessionEvents,
     settings: () => ({ startModes: {}, ...extra.settings }) as never,
-    ...(extra.outside ? { outside: extra.outside } : {}),
     ...(extra.options ? { options: extra.options } : {}),
+    ...(extra.outside ? { outside: extra.outside } : {}),
+    ...(extra.prepared ? { prepared: extra.prepared } : {}),
+    ...(extra.worktrees ? { worktrees: extra.worktrees as WorktreeManager } : {}),
+    ...(extra.timings ? { timings: extra.timings } : {}),
+    ...(extra.settingsTargets ? { settingsTargets: extra.settingsTargets } : {}),
   } satisfies ConstructorParameters<typeof SessionManager>[0]
-  return { sessions: new SessionManager(deps), added, agents: deps.agents }
+  const sessions = new SessionManager(deps)
+  managers.push(sessions)
+  return { sessions, added, agents: deps.agents }
 }
 
 /** An agent that lists `pages` of session ids for any folder, one page per call. */
@@ -516,6 +552,1667 @@ describe('starting a session without a prepared one', () => {
     await sessions.create({ agentId: 'antigravity', projectPath: '/repo' })
     await vi.waitFor(() => expect(setConfigOption).toHaveBeenCalledWith('acp-1', 'mode', 'auto'))
     await sessions.flush()
+  })
+})
+
+describe('preparing and adopting sub-sessions under a worktree parent', () => {
+  const BASE_OID = 'a'.repeat(40)
+
+  async function preparedIndex(): Promise<PreparedFile | null> {
+    try {
+      return JSON.parse(await readFile(path.join(dir, 'state', 'prepared-sessions.json'), 'utf8'))
+    } catch {
+      return null
+    }
+  }
+
+  function fakeAgent() {
+    let seq = 0
+    const newSession = vi.fn<(cwd: string) => Promise<{ sessionId: string; config: unknown[] }>>(
+      async () => ({
+        sessionId: `acp-${++seq}`,
+        config: [],
+      }),
+    )
+    const prompt = vi.fn(async () => ({ stopReason: 'end_turn', tokens: null, models: null }))
+    const deleteSession = vi.fn(async () => {})
+    const connection = {
+      newSession,
+      prompt,
+      cancel: async () => {},
+      deleteSession,
+      register: () => {},
+      unregister: () => {},
+      isClosed: false,
+    }
+    const runtime = {
+      agentId: 'claude-code' as const,
+      init: { capabilities: { deleteSession: true } },
+      connection,
+    }
+    return {
+      newSession,
+      prompt,
+      deleteSession,
+      agents: {
+        name: () => 'Claude Code',
+        signedIn: () => {},
+        authRequired: () => {},
+        status: () => ({
+          capabilities: { prompt: { image: false, audio: false, embeddedContext: false } },
+          limits: [],
+        }),
+        runtime: () => runtime,
+        ensureReady: async () => runtime,
+      },
+    }
+  }
+
+  const parentRecord = (
+    id: string,
+    projectPath: string,
+    worktree: NonNullable<SessionRecord['worktree']>,
+  ): SessionRecord => ({
+    id,
+    agentId: 'claude-code',
+    acpSessionId: `acp-${id}`,
+    projectPath,
+    worktree,
+    title: 'Parent',
+    createdAt: 1,
+    updatedAt: 2,
+    lastViewedAt: null,
+    parentId: null,
+    origin: 'user',
+    description: null,
+    branch: null,
+  })
+
+  it('opens the prepared session in the parent worktree and preserves it on adoption', async () => {
+    const repo = path.join(dir, 'repo')
+    const wtPath = path.join(dir, 'wt-0')
+    await mkdir(repo, { recursive: true })
+    await mkdir(wtPath, { recursive: true })
+    const worktree = { path: wtPath, branch: 'sarto/wt-0', base: 'main', baseOid: BASE_OID }
+
+    const store = sessionsFile(dir, log)
+    store.save({ version: 1, sessions: [parentRecord('parent', repo, worktree)] })
+    await store.flush()
+
+    const prepared = new PreparedRecords(preparedFile(dir, log))
+    await prepared.load()
+    const agent = fakeAgent()
+    const removeWorktree = vi.fn()
+    const { sessions } = manager(
+      {},
+      {
+        agents: agent.agents,
+        prepared,
+        worktrees: { remove: removeWorktree, settings: () => ({ waitForSetup: true }) as never },
+      },
+    )
+    await sessions.load()
+
+    const prep = await sessions.prepare(
+      { agentId: 'claude-code', projectPath: repo, parentId: 'parent' },
+      'win-1',
+    )
+    expect(agent.newSession).toHaveBeenCalledTimes(1)
+    expect(agent.newSession.mock.calls[0]?.[0]).toBe(wtPath)
+    expect(prep.parentId).toBe('parent')
+    expect(prep.worktree).toMatchObject({ path: wtPath, branch: 'sarto/wt-0', state: 'ready' })
+    await prepared.flush()
+    expect((await preparedIndex())?.sessions).toEqual([
+      { agentId: 'claude-code', acpSessionId: 'acp-1', cwd: wtPath },
+    ])
+
+    const child = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: repo,
+      parentId: 'parent',
+      preparedId: prep.id,
+      prompt: [{ type: 'text', text: 'Work in the worktree' }],
+    })
+    expect(child.id).toBe(prep.id)
+    expect(child.parentId).toBe('parent')
+    expect(child.worktree).toMatchObject({ path: wtPath, branch: 'sarto/wt-0', state: 'ready' })
+    expect(agent.newSession).toHaveBeenCalledTimes(1)
+    await vi.waitFor(() => expect(agent.prompt).toHaveBeenCalledTimes(1))
+
+    await sessions.flush()
+    await prepared.flush()
+    expect((await preparedIndex())?.sessions).toEqual([])
+    const persisted = (await index())?.sessions.find((item) => item.id === child.id)
+    expect(persisted?.worktree).toEqual(worktree)
+
+    // Deleting the child leaves the parent's worktree record and folder untouched.
+    await sessions.delete(child.id)
+    expect(removeWorktree).not.toHaveBeenCalled()
+    expect(sessions.summary('parent').worktree).toMatchObject({
+      path: wtPath,
+      branch: 'sarto/wt-0',
+      state: 'ready',
+    })
+  })
+
+  it('does not mix main-repository and worktree-child prepared sessions in cache or adoption', async () => {
+    const repo = path.join(dir, 'repo')
+    const wtPath = path.join(dir, 'wt-0')
+    await mkdir(repo, { recursive: true })
+    await mkdir(wtPath, { recursive: true })
+    const worktree = { path: wtPath, branch: 'sarto/wt-0', base: 'main', baseOid: BASE_OID }
+
+    const store = sessionsFile(dir, log)
+    store.save({ version: 1, sessions: [parentRecord('parent', repo, worktree)] })
+    await store.flush()
+
+    const agent = fakeAgent()
+    const { sessions } = manager({}, { agents: agent.agents })
+    await sessions.load()
+
+    const mainPrep = await sessions.prepare({ agentId: 'claude-code', projectPath: repo }, 'win-1')
+    const childPrep = await sessions.prepare(
+      { agentId: 'claude-code', projectPath: repo, parentId: 'parent' },
+      'win-1',
+    )
+    expect(childPrep.id).not.toBe(mainPrep.id)
+    expect(agent.newSession.mock.calls.map((call) => call[0])).toEqual([repo, wtPath])
+
+    // Adopting a main-repo prepared session when creating a worktree sub-session is refused.
+    const otherMain = await sessions.prepare({ agentId: 'claude-code', projectPath: repo }, 'win-2')
+    const child = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: repo,
+      parentId: 'parent',
+      preparedId: otherMain.id,
+    })
+    expect(child.id).not.toBe(otherMain.id)
+    expect(child.parentId).toBe('parent')
+    expect(child.worktree).toMatchObject({ path: wtPath, branch: 'sarto/wt-0', state: 'ready' })
+    expect(agent.newSession.mock.calls.at(-1)?.[0]).toBe(wtPath)
+    await sessions.flush()
+  })
+
+  it('recreates a missing parent worktree during prepare via cwdOf', async () => {
+    const repo = path.join(dir, 'repo')
+    const wtPath = path.join(dir, 'wt-missing')
+    await mkdir(repo, { recursive: true })
+    const worktree = {
+      path: wtPath,
+      branch: 'sarto/wt-missing',
+      base: 'main',
+      baseOid: BASE_OID,
+      removed: 'worktree' as const,
+    }
+
+    const store = sessionsFile(dir, log)
+    store.save({ version: 1, sessions: [parentRecord('parent', repo, worktree)] })
+    await store.flush()
+
+    const recreate = vi.fn(async (_project: string, record: { path: string }) => {
+      await mkdir(record.path, { recursive: true })
+    })
+    const agent = fakeAgent()
+    const { sessions } = manager({}, { agents: agent.agents, worktrees: { recreate } })
+    await sessions.load()
+
+    const prep = await sessions.prepare(
+      { agentId: 'claude-code', projectPath: repo, parentId: 'parent' },
+      'win-1',
+    )
+    expect(recreate).toHaveBeenCalledTimes(1)
+    expect(agent.newSession).toHaveBeenCalledTimes(1)
+    expect(agent.newSession.mock.calls[0]?.[0]).toBe(wtPath)
+    expect(prep.worktree?.state).toBe('ready')
+    expect(sessions.summary('parent').worktree?.state).toBe('ready')
+  })
+
+  it('rejects prepare cleanly without falling back to the project folder when the parent branch is gone', async () => {
+    const repo = path.join(dir, 'repo')
+    const wtPath = path.join(dir, 'wt-gone')
+    await mkdir(repo, { recursive: true })
+    const worktree = { path: wtPath, branch: 'sarto/wt-gone', base: 'main', baseOid: BASE_OID }
+
+    const store = sessionsFile(dir, log)
+    store.save({ version: 1, sessions: [parentRecord('parent', repo, worktree)] })
+    await store.flush()
+
+    const recreate = vi.fn(async () => {
+      throw new HostError('not_found', 'Branch not found')
+    })
+    const agent = fakeAgent()
+    const { sessions } = manager({}, { agents: agent.agents, worktrees: { recreate } })
+    await sessions.load()
+
+    await expect(
+      sessions.prepare({ agentId: 'claude-code', projectPath: repo, parentId: 'parent' }, 'win-1'),
+    ).rejects.toMatchObject({ code: 'restricted' })
+    expect(agent.newSession).not.toHaveBeenCalled()
+    expect(sessions.summary('parent').worktree?.state).toBe('gone')
+  })
+
+  it('hides prepared sub-sessions from inspectWorktree and drops them on removeWorktree', async () => {
+    const repo = path.join(dir, 'repo')
+    const wtPath = path.join(dir, 'wt-shared')
+    await mkdir(repo, { recursive: true })
+    await mkdir(wtPath, { recursive: true })
+    const worktree = { path: wtPath, branch: 'sarto/wt-shared', base: 'main', baseOid: BASE_OID }
+
+    const store = sessionsFile(dir, log)
+    store.save({
+      version: 1,
+      sessions: [
+        parentRecord('parent', repo, { ...worktree }),
+        parentRecord('other', repo, { ...worktree }),
+      ],
+    })
+    await store.flush()
+
+    const inspection: WorktreeInspection = {
+      exists: true,
+      branchExists: true,
+      head: BASE_OID,
+      uncommitted: 0,
+      unpushed: 0,
+      merged: false,
+    }
+    const prepared = new PreparedRecords(preparedFile(dir, log))
+    await prepared.load()
+    const agent = fakeAgent()
+    const remove = vi.fn(async () => {
+      await rm(wtPath, { recursive: true, force: true })
+      return { branchDeleted: false }
+    })
+    const recreate = vi.fn(async (_project: string, record: { path: string }) => {
+      await mkdir(record.path, { recursive: true })
+    })
+    const { sessions } = manager(
+      {},
+      {
+        agents: agent.agents,
+        prepared,
+        worktrees: {
+          inspect: async () => inspection,
+          stop: () => {},
+          remove,
+          recreate,
+        },
+      },
+    )
+    await sessions.load()
+
+    const prep = await sessions.prepare(
+      { agentId: 'claude-code', projectPath: repo, parentId: 'parent' },
+      'win-1',
+    )
+    const inspected = await sessions.inspectWorktree('other')
+    expect(inspected.others).toEqual(['parent'])
+
+    await sessions.removeWorktree('parent', 'keep', inspection)
+    await prepared.flush()
+    expect((await preparedIndex())?.sessions).toEqual([])
+
+    // Creating with the dropped preparedId falls back to a fresh session and recreates the worktree.
+    const child = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: repo,
+      parentId: 'parent',
+      preparedId: prep.id,
+    })
+    expect(child.id).not.toBe(prep.id)
+    expect(recreate).toHaveBeenCalledTimes(1)
+    expect(child.worktree?.state).toBe('ready')
+    expect(agent.newSession.mock.calls.at(-1)?.[0]).toBe(wtPath)
+    await sessions.flush()
+  })
+})
+
+describe('preserving prepared session options when creating a worktree session', () => {
+  const BASE_OID = 'b'.repeat(40)
+
+  const makeConfig = (mode = 'default', custom = 'off') => [
+    {
+      id: 'mode',
+      name: 'Mode',
+      category: 'mode' as const,
+      type: 'select' as const,
+      value: mode,
+      choices: [
+        { value: 'default', name: 'Ask' },
+        { value: 'acceptEdits', name: 'Accept edits' },
+        { value: 'plan', name: 'Plan' },
+        { value: 'bypassPermissions', name: 'Full access' },
+      ],
+    },
+    {
+      id: 'sandbox_net',
+      name: 'Network',
+      category: 'other' as const,
+      type: 'select' as const,
+      value: custom,
+      choices: [
+        { value: 'off', name: 'Off' },
+        { value: 'on', name: 'On' },
+      ],
+    },
+  ]
+
+  function configurableAgent() {
+    let seq = 0
+    const configs = new Map<string, ReturnType<typeof makeConfig>>()
+    const newSession = vi.fn<
+      (
+        cwd: string,
+        options?: { fullAccess?: boolean },
+      ) => Promise<{ sessionId: string; config: ReturnType<typeof makeConfig> }>
+    >(async () => {
+      const sessionId = `acp-${++seq}`
+      const config = makeConfig('default', 'off')
+      configs.set(sessionId, config)
+      return { sessionId, config }
+    })
+    const setConfigOption = vi.fn(async (sessionId: string, optionId: string, value: string) => {
+      const next = (configs.get(sessionId) ?? makeConfig()).map((option) =>
+        option.id === optionId ? { ...option, value } : option,
+      )
+      configs.set(sessionId, next)
+      return next
+    })
+    const deleteSession = vi.fn(async () => {})
+    const connection = {
+      newSession,
+      setConfigOption,
+      prompt: vi.fn(async () => ({ stopReason: 'end_turn', tokens: null, models: null })),
+      cancel: async () => {},
+      deleteSession,
+      register: () => {},
+      unregister: () => {},
+      isClosed: false,
+    }
+    const runtime = (agentId: 'claude-code' | 'codex') => ({
+      agentId,
+      init: { capabilities: { deleteSession: true } },
+      connection,
+    })
+    return {
+      newSession,
+      setConfigOption,
+      configs,
+      agents: {
+        name: (id: string) => (id === 'codex' ? 'Codex' : 'Claude Code'),
+        signedIn: () => {},
+        authRequired: () => {},
+        status: () => ({
+          capabilities: { prompt: { image: false, audio: false, embeddedContext: false } },
+          limits: [],
+        }),
+        runtime: (id: 'claude-code' | 'codex') => runtime(id),
+        ensureReady: async (id: 'claude-code' | 'codex') => runtime(id),
+      },
+    }
+  }
+
+  it('carries prepared mode and non-remembered options into a new worktree without remembering mode', async () => {
+    const repo = path.join(dir, 'repo')
+    const wt1 = path.join(dir, 'wt-1')
+    const wt2 = path.join(dir, 'wt-2')
+    await mkdir(repo, { recursive: true })
+    await mkdir(wt1, { recursive: true })
+    await mkdir(wt2, { recursive: true })
+
+    let wtCount = 0
+    const worktrees: Partial<WorktreeManager> = {
+      create: async () => {
+        const wtPath = ++wtCount === 1 ? wt1 : wt2
+        return {
+          path: wtPath,
+          branch: `sarto/wt-${wtCount}`,
+          base: 'main',
+          baseOid: BASE_OID,
+        }
+      },
+      settings: () => ({ waitForSetup: false }) as never,
+      prepare: async () => ({ state: 'ready' }),
+    }
+    const optionsStore = new AgentOptionsStore({
+      file: agentOptionsFile(dir, log),
+      changed: () => {},
+    })
+    await optionsStore.load()
+
+    const agent = configurableAgent()
+    const { sessions } = manager(
+      {},
+      {
+        agents: agent.agents,
+        options: optionsStore,
+        settings: { startModes: { 'claude-code': 'acceptEdits' } },
+        worktrees,
+      },
+    )
+    await sessions.load()
+
+    const prep = await sessions.prepare({ agentId: 'claude-code', projectPath: repo }, 'win-1')
+    await sessions.setConfigOption(prep.id, 'mode', 'bypassPermissions')
+    await sessions.setConfigOption(prep.id, 'sandbox_net', 'on')
+
+    const created = await sessions.create(
+      {
+        agentId: 'claude-code',
+        projectPath: repo,
+        preparedId: prep.id,
+        worktree: { base: 'main' },
+      },
+      'win-1',
+    )
+    expect(created.id).not.toBe(prep.id)
+    expect(agent.newSession.mock.calls[1]?.[0]).toBe(wt1)
+    expect(agent.newSession.mock.calls[1]?.[1]?.fullAccess).toBe(true)
+    expect(agent.configs.get('acp-2')?.find((o) => o.id === 'mode')?.value).toBe(
+      'bypassPermissions',
+    )
+    expect(agent.configs.get('acp-2')?.find((o) => o.id === 'sandbox_net')?.value).toBe('on')
+
+    // One-off mode and non-remembered options must not be remembered for subsequent sessions.
+    expect(optionsStore.rememberedOf('claude-code')).toEqual({})
+    await sessions.discard(prep.id)
+
+    const next = await sessions.create(
+      {
+        agentId: 'claude-code',
+        projectPath: repo,
+        worktree: { base: 'main' },
+      },
+      'win-1',
+    )
+    expect(next.id).not.toBe(created.id)
+    expect(agent.newSession.mock.calls[2]?.[1]?.fullAccess).toBeUndefined()
+    expect(agent.configs.get('acp-3')?.find((o) => o.id === 'mode')?.value).toBe('acceptEdits')
+    expect(agent.configs.get('acp-3')?.find((o) => o.id === 'sandbox_net')?.value).toBe('off')
+    await sessions.flush()
+    await optionsStore.flush()
+  })
+
+  it('gives explicit create options priority over prepared config and ignores mismatched agents', async () => {
+    const repo = path.join(dir, 'repo')
+    const wt1 = path.join(dir, 'wt-1')
+    const wt2 = path.join(dir, 'wt-2')
+    await mkdir(repo, { recursive: true })
+    await mkdir(wt1, { recursive: true })
+    await mkdir(wt2, { recursive: true })
+
+    let wtCount = 0
+    const worktrees: Partial<WorktreeManager> = {
+      create: async () => ({
+        path: ++wtCount === 1 ? wt1 : wt2,
+        branch: `sarto/wt-${wtCount}`,
+        base: 'main',
+        baseOid: BASE_OID,
+      }),
+      settings: () => ({ waitForSetup: false }) as never,
+      prepare: async () => ({ state: 'ready' }),
+    }
+    const agent = configurableAgent()
+    const { sessions } = manager(
+      {},
+      {
+        agents: agent.agents,
+        settings: { startModes: { 'claude-code': 'acceptEdits' } },
+        worktrees,
+      },
+    )
+    await sessions.load()
+
+    const prep = await sessions.prepare({ agentId: 'claude-code', projectPath: repo }, 'win-1')
+    await sessions.setConfigOption(prep.id, 'mode', 'bypassPermissions')
+
+    // Explicit options override the prepared session's mode.
+    await sessions.create(
+      {
+        agentId: 'claude-code',
+        projectPath: repo,
+        preparedId: prep.id,
+        options: { mode: 'plan' },
+        worktree: { base: 'main' },
+      },
+      'win-1',
+    )
+    expect(agent.configs.get('acp-2')?.find((o) => o.id === 'mode')?.value).toBe('plan')
+
+    // Passing a Claude preparedId when creating a Codex session must not leak Claude's options.
+    await sessions.create(
+      {
+        agentId: 'codex',
+        projectPath: repo,
+        preparedId: prep.id,
+        worktree: { base: 'main' },
+      },
+      'win-1',
+    )
+    expect(agent.configs.get('acp-3')?.find((o) => o.id === 'mode')?.value).toBe('default')
+    await sessions.flush()
+  })
+})
+
+describe('session manager shutdown and flush cleanup', () => {
+  it('cancels pending listed-title retries and prepared settings watchers on shutdown', async () => {
+    const repo = path.join(dir, 'repo')
+    await mkdir(repo, { recursive: true })
+
+    let seq = 0
+    let firstListed!: () => void
+    const listedOnce = new Promise<void>((resolve) => (firstListed = resolve))
+    const newSession = vi.fn(async () => ({ sessionId: `acp-${++seq}`, config: [] }))
+    const listSessions = vi.fn(async () => {
+      firstListed()
+      return {
+        sessions: [{ sessionId: 'acp-2', title: null, updatedAt: null, cwd: repo }],
+        nextCursor: null,
+      }
+    })
+    const prompt = vi.fn(async () => ({
+      stopReason: 'end_turn' as StopReason,
+      tokens: null,
+      models: [],
+    }))
+    const connection = {
+      isClosed: false,
+      closed: new Promise<void>(() => {}),
+      register: () => {},
+      unregister: () => {},
+      reopen: () => {},
+      newSession,
+      setConfigOption: async () => [],
+      listSessions,
+      prompt,
+      cancel: async () => {},
+      deleteSession: async () => {},
+    }
+    const runtime = {
+      agentId: 'claude-code' as const,
+      init: {
+        capabilities: {
+          listSessions: true,
+          ownTitles: 'listed' as const,
+          deleteSession: true,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+      },
+      connection,
+    }
+    const agents = {
+      name: () => 'Agent',
+      isDisabled: () => false,
+      signedIn: () => {},
+      authRequired: () => {},
+      status: () => ({ capabilities: runtime.init.capabilities, limits: [] }),
+      hasContext: () => false,
+      refreshLimits: async () => {},
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+    }
+
+    const { sessions } = manager(
+      {},
+      {
+        agents,
+        timings: { listedTitleRetryMs: 100, settingsDelayMs: 20 },
+        settingsTargets: () => [{ dir: repo, names: ['settings.json'] }],
+      },
+    )
+    await sessions.load()
+
+    await sessions.prepare({ agentId: 'claude-code', projectPath: repo }, 'win-1')
+    const created = await sessions.create({ agentId: 'claude-code', projectPath: repo })
+    expect(newSession).toHaveBeenCalledTimes(2)
+
+    await sessions.prompt(created.id, [{ type: 'text', text: 'First turn' }])
+    await listedOnce
+    // Let readListedTitle resume from await listSessions and arm live.listedTitleTimer.
+    await new Promise((resolve) => setImmediate(resolve))
+
+    sessions.shutdown()
+    await writeFile(path.join(repo, 'settings.json'), '{"changed":true}')
+    await new Promise((resolve) => setTimeout(resolve, 140))
+
+    expect(listSessions).toHaveBeenCalledTimes(1)
+    expect(newSession).toHaveBeenCalledTimes(2)
+  })
+
+  it('flushes session index, prepared records, and agent options together', async () => {
+    const repo = path.join(dir, 'repo')
+    await mkdir(repo, { recursive: true })
+
+    const prepared = new PreparedRecords(preparedFile(dir, log))
+    await prepared.load()
+    const options = new AgentOptionsStore({
+      file: agentOptionsFile(dir, log),
+      changed: () => {},
+    })
+    await options.load()
+
+    const config = [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model' as const,
+        type: 'select' as const,
+        value: 'default',
+        choices: [{ value: 'default', name: 'Default' }],
+      },
+    ]
+    const connection = {
+      isClosed: false,
+      closed: new Promise<void>(() => {}),
+      register: () => {},
+      unregister: () => {},
+      reopen: () => {},
+      newSession: async () => ({ sessionId: 'acp-prep', config }),
+      setConfigOption: async () => config,
+      listSessions: async () => ({
+        sessions: [{ sessionId: 'acp-imported', title: 'Imported', updatedAt: null, cwd: repo }],
+        nextCursor: null,
+      }),
+      deleteSession: async () => {},
+    }
+    const runtime = {
+      agentId: 'claude-code' as const,
+      init: {
+        capabilities: {
+          listSessions: true,
+          deleteSession: true,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+      },
+      connection,
+    }
+    const agents = {
+      name: () => 'Claude Code',
+      signedIn: () => {},
+      authRequired: () => {},
+      status: () => ({ capabilities: runtime.init.capabilities, limits: [] }),
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+    }
+
+    const { sessions } = manager({}, { agents, prepared, options })
+    await sessions.load()
+
+    await sessions.prepare({ agentId: 'claude-code', projectPath: repo }, 'win-1')
+    const imported = await sessions.importSession({
+      agentId: 'claude-code',
+      projectPath: repo,
+      acpSessionId: 'acp-imported',
+    })
+    await sessions.archive(imported.id)
+
+    sessions.shutdown()
+    await sessions.flush()
+
+    const savedSessions = await index()
+    expect(savedSessions?.sessions).toMatchObject([
+      { id: imported.id, archivedAt: expect.any(Number) },
+    ])
+    const savedPrepared = JSON.parse(
+      await readFile(path.join(dir, 'state', 'prepared-sessions.json'), 'utf8'),
+    ) as PreparedFile
+    expect(savedPrepared.sessions).toEqual([
+      { agentId: 'claude-code', acpSessionId: 'acp-prep', cwd: repo },
+    ])
+    const savedOptions = JSON.parse(
+      await readFile(path.join(dir, 'state', 'agent-options.json'), 'utf8'),
+    ) as { agents: Record<string, unknown> }
+    expect(savedOptions.agents['claude-code']).toBeDefined()
+  })
+})
+
+describe('agent-given session titles', () => {
+  function titleAgent(opts: {
+    ownTitles: OwnTitles | null
+    listedTitle?: string | null
+    writtenTitle?: string
+    onPrompt?: (acpId: string, target: SessionTarget) => void | Promise<void>
+    onLoad?: (acpId: string, target: SessionTarget) => void | Promise<void>
+    holdWrite?: () => Promise<string>
+  }) {
+    let seq = 0
+    const targets = new Map<string, SessionTarget>()
+    const defaultConfig = () => [
+      {
+        id: 'mode',
+        name: 'Mode',
+        category: 'mode' as const,
+        type: 'select' as const,
+        value: 'default',
+        choices: [{ value: 'default', name: 'Default' }],
+      },
+    ]
+    const newSession = vi.fn(async (_cwd: string, options?: SessionOptions) => ({
+      sessionId: `${options?.hidden ? 'hidden' : 'acp'}-${++seq}`,
+      config: defaultConfig(),
+    }))
+    const collect = vi.fn(async () => {
+      const title = opts.holdWrite ? await opts.holdWrite() : (opts.writtenTitle ?? 'Written title')
+      return [JSON.stringify({ '0': title })]
+    })
+    const listSessions = vi.fn(async () => ({
+      sessions: [...targets.keys()].map((sessionId) => ({
+        sessionId,
+        title: opts.listedTitle ?? 'Listed title',
+        updatedAt: null,
+        cwd: '/repo',
+      })),
+      nextCursor: null,
+    }))
+    const prompt = vi.fn(async (id: string) => {
+      const target = targets.get(id)
+      if (target && opts.onPrompt) await opts.onPrompt(id, target)
+      return { stopReason: 'end_turn' as const, tokens: null, models: [] }
+    })
+    const connection = {
+      closed: new Promise<void>(() => {}),
+      isClosed: false,
+      hiddenSessions: true,
+      close: () => {},
+      register: (id: string, target: SessionTarget) => {
+        targets.set(id, target)
+      },
+      unregister: (id: string) => {
+        targets.delete(id)
+      },
+      reopen: () => {},
+      newSession,
+      setConfigOption: async () => defaultConfig(),
+      loadSession: async (id: string) => {
+        const target = targets.get(id)
+        if (target && opts.onLoad) await opts.onLoad(id, target)
+        return { config: defaultConfig() }
+      },
+      resumeSession: async () => ({ config: defaultConfig() }),
+      listSessions,
+      collect,
+      removeHidden: async () => {},
+      cancel: async () => {},
+      prompt,
+    }
+    const runtime = {
+      agentId: 'claude-code' as const,
+      sarto: false,
+      init: {
+        name: 'Agent',
+        version: '1.0.0',
+        capabilities: {
+          loadSession: true,
+          listSessions: true,
+          resumeSession: true,
+          closeSession: false,
+          deleteSession: false,
+          forkSession: false,
+          forkAtMessage: false,
+          ownTitles: opts.ownTitles,
+          logout: false,
+          steering: false,
+          mcpHttp: true,
+          mcpSse: false,
+          mcpStdio: true,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+        authMethods: [],
+        raw: null,
+      },
+      connection,
+    }
+    const agents = {
+      name: () => 'Agent',
+      signedIn: () => {},
+      status: () => ({ capabilities: runtime.init.capabilities, limits: [] }),
+      hasContext: () => false,
+      refreshLimits: async () => {},
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+    }
+    return { agents, targets, newSession, collect, listSessions, prompt }
+  }
+
+  const titleSettings = { sessionTitles: true, lightModel: { mode: 'small' as const } }
+
+  it('keeps an explicit start_session title against agent title updates and allows user rename', async () => {
+    const agent = titleAgent({
+      ownTitles: 'sent',
+      onPrompt: (_id, target) => {
+        // Agent emits a model-written title update and then a null title clear during the turn.
+        target.apply({
+          patches: [
+            {
+              op: 'session.update',
+              changes: { title: 'SARTO_USER_DATA and debug port isolation', updatedAt: 999_999 },
+            },
+          ],
+          effects: [{ kind: 'title', title: 'SARTO_USER_DATA and debug port isolation' }],
+        })
+        target.apply({
+          patches: [{ op: 'session.update', changes: { title: null } }],
+          effects: [{ kind: 'title', title: null }],
+        })
+      },
+    })
+    const { sessions } = manager({}, { agents: agent.agents, settings: titleSettings })
+    await sessions.load()
+
+    const caller = await sessions.create({ agentId: 'claude-code', projectPath: '/repo' })
+    const startedId = await sessions.startFromTool(caller.id, {
+      prompt: 'Check SARTO_USER_DATA and debug port isolation across windows',
+      title: 'Keep this title',
+      options: {},
+      report: false,
+    })
+    await vi.waitFor(() => expect(agent.prompt).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() => expect(sessions.summary(startedId).status).toBe('ready'))
+
+    expect(agent.newSession.mock.calls[1]?.[1]?.titled).toBe(true)
+    expect(sessions.title(startedId)).toBe('Keep this title')
+    expect(sessions.summary(startedId).title).toBe('Keep this title')
+    expect(sessions.sessionInfo(startedId)?.title).toBe('Keep this title')
+
+    // Post-turn updates keep non-title fields (like updatedAt) while stripping generated titles.
+    const target = agent.targets.get('acp-2')!
+    target.apply({
+      patches: [
+        {
+          op: 'session.update',
+          changes: { title: 'Late generated title', updatedAt: 999_999 },
+        },
+      ],
+      effects: [{ kind: 'title', title: 'Late generated title' }],
+    })
+    expect(sessions.summary(startedId).title).toBe('Keep this title')
+    expect(sessions.summary(startedId).updatedAt).toBe(999_999)
+
+    await sessions.flush()
+    const saved = (await index())?.sessions.find((record) => record.id === startedId)
+    expect(saved?.title).toBe('Keep this title')
+    expect(saved?.titleSource).toBe('given')
+
+    // An explicit agent rename updates the given title and stays protected from generated updates.
+    sessions.renameByAgent(startedId, 'Agent renamed')
+    expect(sessions.summary(startedId).title).toBe('Agent renamed')
+    target.apply({
+      patches: [{ op: 'session.update', changes: { title: 'Another generated title' } }],
+      effects: [{ kind: 'title', title: 'Another generated title' }],
+    })
+    expect(sessions.summary(startedId).title).toBe('Agent renamed')
+
+    // Explicit user rename overrides the given title and stays over subsequent agent renames.
+    sessions.rename(startedId, 'User title')
+    expect(sessions.title(startedId)).toBe('User title')
+    expect(sessions.summary(startedId).title).toBe('User title')
+    sessions.renameByAgent(startedId, 'Should not override user')
+    expect(sessions.summary(startedId).title).toBe('User title')
+
+    // Clearing the user's custom title reveals the preserved given title, not a generated one.
+    sessions.rename(startedId, null)
+    expect(sessions.summary(startedId).title).toBe('Agent renamed')
+    await sessions.flush()
+  })
+
+  it('skips Sarto auto-titling and listed-title reads when start_session gives a title', async () => {
+    const written = titleAgent({ ownTitles: null, writtenTitle: 'Auto written title' })
+    const { sessions: s1 } = manager({}, { agents: written.agents, settings: titleSettings })
+    await s1.load()
+    const caller1 = await s1.create({ agentId: 'claude-code', projectPath: '/repo' })
+    const started1 = await s1.startFromTool(caller1.id, {
+      prompt: 'Investigate startup timing across multiple host windows',
+      title: 'Startup timing',
+      options: {},
+      report: false,
+    })
+    await vi.waitFor(() => expect(written.prompt).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() => expect(s1.summary(started1).status).toBe('ready'))
+    expect(written.collect).not.toHaveBeenCalled()
+    expect(s1.summary(started1).title).toBe('Startup timing')
+    await s1.flush()
+
+    const listed = titleAgent({ ownTitles: 'listed', listedTitle: 'Listed replacement' })
+    const { sessions: s2 } = manager({}, { agents: listed.agents, settings: titleSettings })
+    await s2.load()
+    const caller2 = await s2.create({ agentId: 'claude-code', projectPath: '/repo' })
+    const started2 = await s2.startFromTool(caller2.id, {
+      prompt: 'Check listed titles on OpenCode sessions',
+      title: 'Explicit listed title',
+      options: {},
+      report: false,
+    })
+    await vi.waitFor(() => expect(listed.prompt).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() => expect(s2.summary(started2).status).toBe('ready'))
+    expect(listed.listSessions).not.toHaveBeenCalled()
+    expect(s2.summary(started2).title).toBe('Explicit listed title')
+    await s2.flush()
+  })
+
+  it('still auto-titles start_session without a title, unless renamed by the agent first', async () => {
+    const sent = titleAgent({
+      ownTitles: 'sent',
+      onPrompt: (_id, target) => {
+        target.apply({
+          patches: [{ op: 'session.update', changes: { title: 'Agent generated title' } }],
+          effects: [{ kind: 'title', title: 'Agent generated title' }],
+        })
+      },
+    })
+    const { sessions: s1 } = manager({}, { agents: sent.agents, settings: titleSettings })
+    await s1.load()
+    const caller1 = await s1.create({ agentId: 'claude-code', projectPath: '/repo' })
+    const untitled1 = await s1.startFromTool(caller1.id, {
+      prompt: 'Please audit our login retry behavior',
+      options: {},
+      report: false,
+    })
+    await vi.waitFor(() => expect(s1.summary(untitled1).title).toBe('Agent generated title'))
+    expect(sent.newSession.mock.calls[1]?.[1]?.titled).toBeUndefined()
+    await s1.flush()
+
+    const written = titleAgent({ ownTitles: null, writtenTitle: 'Login retry audit' })
+    const { sessions: s2 } = manager({}, { agents: written.agents, settings: titleSettings })
+    await s2.load()
+    const caller2 = await s2.create({ agentId: 'claude-code', projectPath: '/repo' })
+    const untitled2 = await s2.startFromTool(caller2.id, {
+      prompt: 'Please audit our login retry behavior',
+      options: {},
+      report: false,
+    })
+    await vi.waitFor(() => expect(s2.summary(untitled2).title).toBe('Login retry audit'))
+    expect(written.collect).toHaveBeenCalledTimes(1)
+    await s2.flush()
+
+    // An explicit rename_session while auto-titling is in flight blocks the late written title.
+    let releaseTitle!: (title: string) => void
+    const delayed = titleAgent({
+      ownTitles: null,
+      holdWrite: () => new Promise<string>((resolve) => (releaseTitle = resolve)),
+    })
+    const { sessions: s3 } = manager({}, { agents: delayed.agents, settings: titleSettings })
+    await s3.load()
+    const caller3 = await s3.create({ agentId: 'claude-code', projectPath: '/repo' })
+    const untitled3 = await s3.startFromTool(caller3.id, {
+      prompt: 'Please audit our login retry behavior',
+      options: {},
+      report: false,
+    })
+    await vi.waitFor(() => expect(delayed.collect).toHaveBeenCalledTimes(1))
+    s3.renameByAgent(untitled3, 'Chosen mid-flight')
+    releaseTitle('Late generated title')
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(s3.summary(untitled3).title).toBe('Chosen mid-flight')
+    await s3.flush()
+  })
+
+  it('preserves a given title across reload when replay emits a generated title', async () => {
+    const firstAgent = titleAgent({ ownTitles: 'sent' })
+    const first = manager({}, { agents: firstAgent.agents })
+    await first.sessions.load()
+    const caller = await first.sessions.create({ agentId: 'claude-code', projectPath: '/repo' })
+    const startedId = await first.sessions.startFromTool(caller.id, {
+      prompt: 'Check persistence across restarts',
+      title: 'Persisted title',
+      options: {},
+      report: false,
+    })
+    await vi.waitFor(() => expect(first.sessions.summary(startedId).status).toBe('ready'))
+    await first.sessions.flush()
+
+    const replayAgent = titleAgent({
+      ownTitles: 'sent',
+      onLoad: (_id, target) => {
+        target.apply({
+          patches: [{ op: 'session.update', changes: { title: 'Replayed generated title' } }],
+          effects: [{ kind: 'title', title: 'Replayed generated title' }],
+        })
+      },
+    })
+    const reloaded = manager({}, { agents: replayAgent.agents })
+    await reloaded.sessions.load()
+    await reloaded.sessions.open(startedId)
+    expect(reloaded.sessions.summary(startedId).title).toBe('Persisted title')
+    await reloaded.sessions.flush()
+  })
+
+  it('keeps an explicit start_session title on a real Claude Code connection', async () => {
+    const sdkDir = await mkdtemp(path.join(dir, 'claude-sdk-'))
+    const entry = path.join(sdkDir, 'sdk.mjs')
+    await writeFile(path.join(sdkDir, 'package.json'), JSON.stringify({ version: '0.3.314' }))
+    const sdk = new FakeClaudeSdk()
+    sdk.generatedTitle = 'Debug port isolation'
+    sdk.script = (query) => {
+      query.running()
+      query.finish()
+    }
+    const connection = claudeSdkDriver(async () => sdk).connect({
+      def: CLAUDE_CODE,
+      hooks: {
+        traffic: () => {},
+        account: () => {},
+        ignored: () => {},
+        log: () => {},
+      },
+      spec: {
+        command: entry,
+        args: [],
+        env: { CLAUDE_CODE_EXECUTABLE: '/opt/claude/bin/claude' },
+        shell: false,
+        display: { command: entry, args: [], env: {} },
+      },
+      env: { PATH: '/usr/bin', HOME: dir },
+      claudeSettingsDir: path.join(sdkDir, 'settings'),
+      spawn: () => new FakeChild() as never,
+    })
+    const init = await connection.initialize('1.0.0')
+    const runtime = { agentId: 'claude-code' as const, sarto: false, init, connection }
+    const agents = {
+      name: () => 'Claude Code',
+      signedIn: () => {},
+      status: () => ({ capabilities: init.capabilities, limits: [] }),
+      hasContext: () => false,
+      refreshLimits: async () => {},
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+    }
+    const { sessions } = manager({}, { agents, settings: titleSettings })
+    await sessions.load()
+
+    try {
+      const caller = await sessions.create({ agentId: 'claude-code', projectPath: '/repo' })
+      const titledId = await sessions.startFromTool(caller.id, {
+        prompt: 'Check SARTO_USER_DATA and debug port isolation',
+        title: 'Given Claude title',
+        options: {},
+        report: false,
+      })
+      await vi.waitFor(() => expect(sdk.last.inputs).toHaveLength(1))
+      await vi.waitFor(() => expect(sessions.summary(titledId).status).toBe('ready'))
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(sessions.summary(titledId).title).toBe('Given Claude title')
+      const titledQuery = sdk.last
+      expect(titledQuery.calls.some((call) => call.method === 'generateSessionTitle')).toBe(false)
+      expect(titledQuery.calls.some((call) => call.method === 'renameSession')).toBe(false)
+
+      const untitledId = await sessions.startFromTool(caller.id, {
+        prompt: 'Check SARTO_USER_DATA and debug port isolation',
+        options: {},
+        report: false,
+      })
+      await vi.waitFor(() =>
+        expect(sessions.summary(untitledId).title).toBe('Debug port isolation'),
+      )
+      expect(sdk.last.calls.some((call) => call.method === 'generateSessionTitle')).toBe(true)
+
+      sessions.rename(titledId, 'Renamed by user')
+      expect(sessions.summary(titledId).title).toBe('Renamed by user')
+      await sessions.flush()
+    } finally {
+      connection.close()
+    }
+  })
+})
+describe('agent-started turns and empty turn_end deduplication', () => {
+  async function claudeSetup() {
+    const sdkDir = await mkdtemp(path.join(dir, 'claude-sdk-turn-end-'))
+    const entry = path.join(sdkDir, 'sdk.mjs')
+    await writeFile(path.join(sdkDir, 'package.json'), JSON.stringify({ version: '0.3.314' }))
+    const sdk = new FakeClaudeSdk()
+    const connection = claudeSdkDriver(async () => sdk).connect({
+      def: CLAUDE_CODE,
+      hooks: {
+        traffic: () => {},
+        account: () => {},
+        ignored: () => {},
+        log: () => {},
+      },
+      spec: {
+        command: entry,
+        args: [],
+        env: { CLAUDE_CODE_EXECUTABLE: '/opt/claude/bin/claude' },
+        shell: false,
+        display: { command: entry, args: [], env: {} },
+      },
+      env: { PATH: '/usr/bin', HOME: dir },
+      claudeSettingsDir: path.join(sdkDir, 'settings'),
+      spawn: () => new FakeChild() as never,
+    })
+    const init = await connection.initialize('1.0.0')
+    const runtime = { agentId: 'claude-code' as const, sarto: false, init, connection }
+    const agents = {
+      name: () => 'Claude Code',
+      isDisabled: () => false,
+      signedIn: () => {},
+      status: () => ({ capabilities: init.capabilities, limits: [] }),
+      hasContext: () => false,
+      refreshLimits: async () => {},
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+    }
+    const { sessions } = manager({}, { agents })
+    await sessions.load()
+    return { sdk, connection, sessions }
+  }
+
+  function fakeAgentHarness() {
+    const targets = new Map<string, SessionTarget>()
+    let nextId = 0
+    const connection = {
+      isClosed: false,
+      closed: new Promise<void>(() => {}),
+      close: () => {},
+      register: (id: string, target: SessionTarget) => {
+        targets.set(id, target)
+      },
+      unregister: (id: string) => {
+        targets.delete(id)
+      },
+      reopen: () => {},
+      newSession: async () => ({ sessionId: `acp-${++nextId}`, config: [] }),
+      setConfigOption: async () => [],
+      loadSession: async () => ({ config: [] }),
+      resumeSession: async () => ({ config: [] }),
+      listSessions: async () => ({ sessions: [], nextCursor: null }),
+      cancel: async () => {},
+      prompt: async () => ({ stopReason: 'end_turn' as StopReason, tokens: null, models: [] }),
+    }
+    const runtime = {
+      agentId: 'claude-code' as const,
+      sarto: false,
+      init: {
+        name: 'Agent',
+        version: '1.0.0',
+        capabilities: {
+          loadSession: true,
+          listSessions: true,
+          resumeSession: true,
+          closeSession: false,
+          deleteSession: false,
+          forkSession: false,
+          forkAtMessage: false,
+          ownTitles: null,
+          logout: false,
+          steering: false,
+          mcpHttp: true,
+          mcpSse: false,
+          mcpStdio: true,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+        authMethods: [],
+        raw: null,
+      },
+      connection,
+    }
+    const agents = {
+      name: () => 'Agent',
+      isDisabled: () => false,
+      signedIn: () => {},
+      status: () => ({ capabilities: runtime.init.capabilities, limits: [] }),
+      hasContext: () => false,
+      refreshLimits: async () => {},
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+    }
+    return { agents, targets }
+  }
+
+  it('omits turn_end for empty background Claude Code agentTurns while settling state, draining queue, and reporting real turns', async () => {
+    const { sdk, connection, sessions } = await claudeSetup()
+    const taskId = 'bg-subagent-1'
+    const system = (sessionId: string, fields: Record<string, unknown>): SdkMessage =>
+      ({ type: 'system', session_id: sessionId, ...fields }) as SdkMessage
+    const assistant = (sessionId: string, id: string, text: string): SdkMessage =>
+      ({
+        type: 'assistant',
+        uuid: `uuid-${id}`,
+        parent_tool_use_id: null,
+        session_id: sessionId,
+        message: { id, role: 'assistant', content: [{ type: 'text', text }] },
+      }) as SdkMessage
+    const result = (sessionId: string): SdkMessage =>
+      ({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        result: '',
+        stop_reason: 'end_turn',
+        terminal_reason: 'completed',
+        total_cost_usd: 0,
+        usage: { input_tokens: 0, output_tokens: 0 },
+        modelUsage: {},
+        session_id: sessionId,
+      }) as SdkMessage
+    const taskNotificationUser = (sessionId: string): SdkMessage =>
+      ({
+        type: 'user',
+        message: { role: 'user', content: '<task-notification>waiting</task-notification>' },
+        parent_tool_use_id: null,
+        origin: { kind: 'task-notification' },
+        isReplay: true,
+        session_id: sessionId,
+      }) as SdkMessage
+
+    let promptCount = 0
+    sdk.script = (q) => {
+      promptCount++
+      if (promptCount === 1) {
+        q.running()
+        q.emit(
+          system(q.sessionId, { subtype: 'init' }),
+          system(q.sessionId, {
+            subtype: 'task_started',
+            task_id: taskId,
+            tool_use_id: 'toolu_bg',
+            description: 'Inspect code',
+            subagent_type: 'general-purpose',
+            is_backgrounded: true,
+            task_type: 'local_agent',
+          }),
+          assistant(q.sessionId, 'msg_1', 'Started background work.'),
+          result(q.sessionId),
+        )
+        return
+      }
+      q.emit(
+        system(q.sessionId, { subtype: 'init' }),
+        assistant(q.sessionId, `msg_q_${promptCount}`, 'Handled queued follow-up.'),
+        result(q.sessionId),
+      )
+    }
+
+    try {
+      const created = await sessions.create({ agentId: 'claude-code', projectPath: '/repo' })
+      await sessions.prompt(created.id, [{ type: 'text', text: 'Investigate in background' }])
+      await vi.waitFor(() => expect(sessions.summary(created.id).status).toBe('ready'))
+
+      const turnEnds = async () =>
+        (await sessions.open(created.id)).entries.filter((entry) => entry.kind === 'turn_end')
+
+      expect(await turnEnds()).toHaveLength(1)
+      expect(sessions.summary(created.id).stillRunning).toEqual({
+        commands: 0,
+        subagents: 1,
+        reportsBack: true,
+      })
+
+      // Two empty background <task-notification> agentTurns settle cleanly with no stacked turn_end.
+      const query = sdk.last
+      for (let i = 0; i < 2; i++) {
+        query.emit(
+          system(query.sessionId, { subtype: 'init' }),
+          taskNotificationUser(query.sessionId),
+        )
+        await vi.waitFor(() => expect(sessions.summary(created.id).status).toBe('running'))
+        query.emit(result(query.sessionId))
+        await vi.waitFor(() => expect(sessions.summary(created.id).status).toBe('ready'))
+      }
+
+      expect(await turnEnds()).toHaveLength(1)
+      expect(sessions.summary(created.id).stillRunning).toEqual({
+        commands: 0,
+        subagents: 1,
+        reportsBack: true,
+      })
+
+      // A user prompt queued during an empty agentTurn drains once the empty turn finishes.
+      query.emit(
+        system(query.sessionId, { subtype: 'init' }),
+        taskNotificationUser(query.sessionId),
+      )
+      await vi.waitFor(() => expect(sessions.summary(created.id).status).toBe('running'))
+      await sessions.queue(created.id, [{ type: 'text', text: 'Queued question' }])
+      query.emit(result(query.sessionId))
+      await vi.waitFor(() => expect(promptCount).toBe(2))
+      await vi.waitFor(() => expect(sessions.summary(created.id).status).toBe('ready'))
+      expect(await turnEnds()).toHaveLength(2)
+
+      // When the background subagent finishes and Claude Code reports back with text, turn_end is written.
+      query.emit(
+        system(query.sessionId, {
+          subtype: 'task_notification',
+          task_id: taskId,
+          status: 'completed',
+        }),
+        system(query.sessionId, { subtype: 'init' }),
+        assistant(query.sessionId, 'msg_done', 'Background work finished.'),
+      )
+      await vi.waitFor(() => expect(sessions.summary(created.id).status).toBe('running'))
+      query.finish()
+      await vi.waitFor(() => expect(sessions.summary(created.id).status).toBe('ready'))
+
+      expect(await turnEnds()).toHaveLength(3)
+      expect(sessions.summary(created.id).stillRunning).toBeNull()
+      await sessions.flush()
+    } finally {
+      connection.close()
+    }
+  })
+
+  it('writes turn_end for agentTurns with thought/tool output, non-end_turn stop reasons, and user-initiated empty turns', async () => {
+    const harness = fakeAgentHarness()
+    const { sessions } = manager({}, { agents: harness.agents })
+    await sessions.load()
+
+    const created = await sessions.create({ agentId: 'claude-code', projectPath: '/repo' })
+    const turnEnds = async () =>
+      (await sessions.open(created.id)).entries.filter((entry) => entry.kind === 'turn_end')
+
+    // 1. User-initiated turn with zero agent output still records turn_end.
+    await sessions.prompt(created.id, [{ type: 'text', text: 'Ping' }])
+    await vi.waitFor(() => expect(sessions.summary(created.id).status).toBe('ready'))
+    expect(await turnEnds()).toHaveLength(1)
+
+    const target = harness.targets.get('acp-1')!
+
+    // 2. Empty agentTurn ending normally produces no turn_end.
+    target.apply({ patches: [], effects: [{ kind: 'agentTurn', phase: 'started' }] })
+    expect(sessions.summary(created.id).status).toBe('running')
+    target.apply({
+      patches: [],
+      effects: [
+        {
+          kind: 'agentTurn',
+          phase: 'ended',
+          result: { stopReason: 'end_turn', tokens: null, models: [] },
+        },
+      ],
+    })
+    expect(sessions.summary(created.id).status).toBe('ready')
+    expect(await turnEnds()).toHaveLength(1)
+
+    // 3. agentTurn with a thought still records turn_end.
+    target.apply({ patches: [], effects: [{ kind: 'agentTurn', phase: 'started' }] })
+    target.apply({
+      patches: [
+        {
+          op: 'entry.add',
+          entry: { kind: 'thought', id: 'th-1', markdown: 'Checking status', streaming: false },
+        },
+      ],
+      effects: [],
+    })
+    target.apply({
+      patches: [],
+      effects: [
+        {
+          kind: 'agentTurn',
+          phase: 'ended',
+          result: { stopReason: 'end_turn', tokens: null, models: [] },
+        },
+      ],
+    })
+    expect(await turnEnds()).toHaveLength(2)
+
+    // 4. agentTurn with a tool call still records turn_end.
+    target.apply({ patches: [], effects: [{ kind: 'agentTurn', phase: 'started' }] })
+    target.apply({
+      patches: [
+        {
+          op: 'entry.add',
+          entry: {
+            kind: 'tool',
+            id: 'tool-1',
+            title: 'Read file',
+            toolKind: 'read',
+            status: 'completed',
+            content: [],
+            locations: [],
+            permission: null,
+            permissionResult: null,
+          },
+        },
+      ],
+      effects: [],
+    })
+    target.apply({
+      patches: [],
+      effects: [
+        {
+          kind: 'agentTurn',
+          phase: 'ended',
+          result: { stopReason: 'end_turn', tokens: null, models: [] },
+        },
+      ],
+    })
+    expect(await turnEnds()).toHaveLength(3)
+
+    // 5. Empty agentTurn with non-end_turn stop reasons still records turn_end.
+    for (const reason of ['cancelled', 'max_tokens', 'refusal'] as const) {
+      target.apply({ patches: [], effects: [{ kind: 'agentTurn', phase: 'started' }] })
+      target.apply({
+        patches: [],
+        effects: [
+          {
+            kind: 'agentTurn',
+            phase: 'ended',
+            result: { stopReason: reason, tokens: null, models: [] },
+          },
+        ],
+      })
+    }
+    const ends = await turnEnds()
+    expect(ends).toHaveLength(6)
+    expect(ends.slice(3).map((entry) => entry.stopReason)).toEqual([
+      'cancelled',
+      'max_tokens',
+      'refusal',
+    ])
+
+    // 6. Empty agentTurn that fails still records an error notice and settles cleanly.
+    target.apply({ patches: [], effects: [{ kind: 'agentTurn', phase: 'started' }] })
+    target.apply({
+      patches: [],
+      effects: [{ kind: 'agentTurn', phase: 'failed', error: new Error('boom') }],
+    })
+    expect(sessions.summary(created.id).status).toBe('ready')
+    const notices = (await sessions.open(created.id)).entries.filter(
+      (entry) => entry.kind === 'notice' && entry.severity === 'error',
+    )
+    expect(notices).toHaveLength(1)
+    await sessions.flush()
+  })
+})
+describe('next-message suggestion clearing on send', () => {
+  it('emits suggestion: null on turn start even after revive and emits fresh suggestions on turn end', async () => {
+    const repo = path.join(dir, 'repo')
+    await mkdir(repo, { recursive: true })
+    const stored = new Map<string, StoredThread>()
+    const batches: {
+      sessionId: string
+      patches: readonly { op: string; changes?: Record<string, unknown> }[]
+    }[] = []
+    let target: SessionTarget | null = null
+    let promptCalls = 0
+    const connection = {
+      isClosed: false,
+      closed: new Promise<void>(() => {}),
+      register: (_acpId: string, next: SessionTarget) => {
+        target = next
+      },
+      unregister: () => {
+        target = null
+      },
+      reopen: () => {},
+      newSession: async () => ({ sessionId: 'acp-1', config: [] }),
+      loadSession: async () => ({ config: [] }),
+      closeSession: async () => {},
+      prompt: async () => {
+        promptCalls++
+        return { stopReason: 'end_turn' as StopReason, tokens: null, models: [] }
+      },
+      cancel: async () => {},
+    }
+    const runtime = {
+      agentId: 'claude-code' as const,
+      init: {
+        capabilities: {
+          loadSession: true,
+          closeSession: true,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+      },
+      connection,
+    }
+    const agents = {
+      name: () => 'Claude Code',
+      signedIn: () => {},
+      authRequired: () => {},
+      status: () => ({ capabilities: runtime.init.capabilities, limits: [] }),
+      hasContext: () => false,
+      refreshLimits: async () => {},
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+    }
+    const threads: Partial<ThreadStore> = {
+      load: async (id) => stored.get(id) ?? null,
+      write: async (id, change) => {
+        const prev = stored.get(id) ?? {
+          head: change.head,
+          session: { ...EMPTY_SESSION },
+          entries: [],
+          setAside: [],
+        }
+        const entries = change.replace ? [] : [...prev.entries]
+        for (const row of change.entries) {
+          const at = entries.findIndex((item) => item.entry.id === row.entry.id)
+          if (at >= 0) entries[at] = row
+          else entries.push(row)
+        }
+        stored.set(id, {
+          head: change.head,
+          session: change.session ?? prev.session,
+          entries,
+          setAside: change.setAside ?? prev.setAside,
+        })
+      },
+      remove: async (ids) => {
+        for (const id of ids) stored.delete(id)
+      },
+    }
+
+    const { sessions } = manager(
+      {},
+      {
+        agents,
+        threads,
+        settings: { promptSuggestions: true },
+        timings: { flushMs: 0 },
+        events: {
+          patches: (batch) => {
+            batches.push({
+              sessionId: batch.sessionId,
+              patches: batch.patches as readonly {
+                op: string
+                changes?: Record<string, unknown>
+              }[],
+            })
+          },
+        },
+      },
+    )
+    await sessions.load()
+
+    const created = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'First turn' }],
+    })
+    sessions.watch(created.id, 'win-1')
+    await vi.waitFor(() => expect(promptCalls).toBe(1))
+    await vi.waitFor(async () =>
+      expect((await sessions.snapshot(created.id))?.session.status).toBe('ready'),
+    )
+
+    // Deliver a suggestion after Turn 1, then release the session to simulate idle close before revive.
+    target!.apply({ patches: [], effects: [{ kind: 'suggestion', text: 'Run tests' }] })
+    await vi.waitFor(async () =>
+      expect((await sessions.snapshot(created.id))?.session.suggestion).toBe('Run tests'),
+    )
+    // Release the live session so the next send revives from stored history without memory-only suggestion.
+    await (
+      sessions as unknown as {
+        closeAll(records: SessionRecord[], keep: boolean): Promise<void>
+        recordOf(id: string): SessionRecord
+      }
+    ).closeAll(
+      [(sessions as unknown as { recordOf(id: string): SessionRecord }).recordOf(created.id)],
+      true,
+    )
+    batches.length = 0
+
+    // Sending on the revived session still explicitly emits `suggestion: null` on turn start.
+    await sessions.queue(created.id, [{ type: 'text', text: 'Run tests' }])
+    await vi.waitFor(() => expect(promptCalls).toBe(2))
+    await vi.waitFor(() =>
+      expect(
+        batches.some(
+          (batch) =>
+            batch.sessionId === created.id &&
+            batch.patches.some(
+              (patch) =>
+                patch.op === 'session.update' &&
+                patch.changes?.status === 'running' &&
+                patch.changes?.suggestion === null,
+            ),
+        ),
+      ).toBe(true),
+    )
+
+    // After Turn 2 finishes, a new suggestion arrives and is exposed cleanly.
+    await vi.waitFor(async () =>
+      expect((await sessions.snapshot(created.id))?.session.status).toBe('ready'),
+    )
+    target!.apply({ patches: [], effects: [{ kind: 'suggestion', text: 'Open a pull request' }] })
+    await vi.waitFor(async () =>
+      expect((await sessions.snapshot(created.id))?.session.suggestion).toBe('Open a pull request'),
+    )
+  })
+})
+
+describe('turnRoundOf', () => {
+  const user = (
+    id: string,
+    extra: Partial<Extract<ThreadEntry, { kind: 'user' }>> = {},
+  ): Extract<ThreadEntry, { kind: 'user' }> => ({
+    kind: 'user',
+    id,
+    content: [{ type: 'text', text: id }],
+    ...extra,
+  })
+  const agent = (id: string): ThreadEntry => ({
+    kind: 'agent',
+    id,
+    markdown: 'ok',
+    attachments: [],
+    streaming: false,
+  })
+
+  it('counts only non-steered, non-approval, non-report user turn starts up to the entry', () => {
+    const entries: ThreadEntry[] = [
+      user('u1'),
+      user('u1-steer', { steered: true }),
+      agent('a1'),
+      user('u-approve', { approval: true }),
+      user('u-grandchild-report', {
+        from: {
+          sessionId: 'grandchild',
+          title: 'Sub',
+          ended: { agent: 'Fake Agent', stopReason: 'end_turn', round: 1 },
+        },
+      }),
+      user('u2'),
+      agent('a2'),
+      user('u3'),
+    ]
+    const thread = {
+      order: entries.map((e) => e.id),
+      byId: Object.fromEntries(entries.map((e) => [e.id, e])),
+    }
+    expect(turnRoundOf(thread, 'u1')).toBe(1)
+    expect(turnRoundOf(thread, 'u2')).toBe(2)
+    expect(turnRoundOf(thread, 'u3')).toBe(3)
+    expect(turnRoundOf(thread, 'missing')).toBeUndefined()
   })
 })
 
