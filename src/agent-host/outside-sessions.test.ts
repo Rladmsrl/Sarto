@@ -239,6 +239,21 @@ describe('findHolder', () => {
     await expect(findHolder(folder, SESSION, (pid) => pid !== 202)).resolves.toBeNull()
   })
 
+  it('checks the pid in the file name before reading the file', async () => {
+    // The name's process has ended; the file names another one that runs, which is never asked.
+    await writeFile(
+      path.join(folder, '301.json'),
+      JSON.stringify({ pid: 9999, sessionId: SESSION, entrypoint: 'cli', status: 'idle' }),
+    )
+    const checked: number[] = []
+    const found = await findHolder(folder, SESSION, (pid) => {
+      checked.push(pid)
+      return pid === 9999
+    })
+    expect(found).toBeNull()
+    expect(checked).toEqual([301])
+  })
+
   it('has none when the folder is missing', async () => {
     await expect(findHolder(path.join(folder, 'missing'), SESSION, () => true)).resolves.toBeNull()
   })

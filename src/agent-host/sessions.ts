@@ -1271,6 +1271,7 @@ export class SessionManager {
     this.now = deps.now ?? Date.now
     deps.agents.hooks = {
       liveSessions: (agentId) => this.connectedCount(agentId),
+      activeSessions: (agentId) => this.connectedCount(agentId, false),
       agentExited: (agentId) => this.agentExited(agentId),
       signedIn: (agentId) => this.agentSignedIn(agentId),
       accountChanged: (agentId) => this.accountChanged(agentId),
@@ -1446,9 +1447,10 @@ export class SessionManager {
     return out
   }
 
-  private connectedCount(agentId: AgentId): number {
+  private connectedCount(agentId: AgentId, includePrepared = true): number {
     let count = 0
     for (const live of this.live.values()) {
+      if (!includePrepared && live.prepared) continue
       if (
         live.record.agentId === agentId &&
         !live.record.modelHost &&

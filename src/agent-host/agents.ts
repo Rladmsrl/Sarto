@@ -326,6 +326,9 @@ export interface AgentTimings {
   quitStopMs: number
 }
 
+/** The longest the background limits reads wait after reads that failed. */
+const LIMITS_BACKOFF_MAX_MS = 60 * 60_000
+
 export const AGENT_TIMINGS: AgentTimings = {
   idleMs: 5 * 60_000,
   initializeMs: 30_000,
@@ -356,6 +359,8 @@ export interface AgentRuntime {
 /** What the session layer tells the agents, and hears back. */
 export interface AgentSessionHooks {
   liveSessions(agentId: AgentId): number
+  /** The connected sessions but prepared ones nobody has used yet; `liveSessions` when absent. */
+  activeSessions?(agentId: AgentId): number
   agentExited(agentId: AgentId, info: ExitInfo): void
   signedIn(agentId: AgentId): void
   /** The agent's sign-in or account changed: release idle live sessions and defer busy ones. */
@@ -559,6 +564,12 @@ class Slot {
   remembered = ''
   limitsRun: Promise<void> | null = null
   limitsReadAt = 0
+  /** When a background limits read may run again after reads that failed. */
+  limitsNextReadAt = 0
+  /** The limits reads that failed in a row, which the background reads wait longer after. */
+  limitsFailures = 0
+  /** The way the agent signs in has no plan limits to read, such as Codex with an API key. */
+  limitsUnsupported = false
   /** Why the last limits read failed; null once one succeeds. */
   limitsError: string | null = null
   /** Codex's reset credits as last read; null while it holds none or none were read. */
@@ -722,6 +733,22 @@ function accountIdentityChanged(before: AccountSnapshot, after: AccountSnapshot)
     }
   }
   return false
+}
+
+/** The agent's models go through a gateway, which has no plan. */
+function throughGateway(slot: Slot): boolean {
+  return slot.account?.kind === 'gateway'
+}
+
+/** Codex reads rate limits only for a ChatGPT subscription, never for an API key. */
+function codexWithoutChatGptAuth(slot: Slot): boolean {
+  return slot.def.id === 'codex' && slot.account?.kind === 'api_key'
+}
+
+/** Whether a limits read failed for the way the agent signs in, which no retry changes. */
+function isPermanentLimitsError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? '')
+  return /chatgpt authentication required/i.test(message)
 }
 
 function runsPerSession(def: AgentDefinition): boolean {
@@ -2585,8 +2612,17 @@ export class AgentManager {
   startLimitReads(): void {
     if (this.limitsTimer || this.stopped) return
     this.limitsTimer = setInterval(() => {
+      const now = Date.now()
       for (const slot of this.slots.values()) {
-        if (!slot.runtime || this.liveCount(slot.id) === 0) continue
+        if (!slot.runtime || this.activeCount(slot.id) === 0) continue
+        if (
+          throughGateway(slot) ||
+          codexWithoutChatGptAuth(slot) ||
+          slot.limitsUnsupported ||
+          now < slot.limitsNextReadAt
+        ) {
+          continue
+        }
         this.refreshLimits(slot.id).catch((error: unknown) => {
           const message = (error as Error).message
           this.deps.diagnostics.log('warn', `${slot.name}: the plan limits read failed: ${message}`)
@@ -3818,6 +3854,13 @@ export class AgentManager {
     return live
   }
 
+  /** Like `liveCount`, without the session layer's prepared sessions nobody has used yet. */
+  private activeCount(agentId: AgentId): number {
+    let live = (this.hooks.activeSessions ?? this.hooks.liveSessions)(agentId)
+    for (const count of this.liveSources) live += count(agentId)
+    return live
+  }
+
   /** Arms or clears the idle stop after the agent's live session count changed. */
   sessionsChanged(agentId: AgentId): void {
     const slot = this.slots.get(agentId)
@@ -4016,6 +4059,7 @@ export class AgentManager {
         }
         this.emit(slot)
         if (accountIdentityChanged(before, accountSnapshot(slot))) {
+          this.resetLimitsBackoff(slot)
           void this.hooks.accountChanged(slot.id)
         }
       },
@@ -4044,6 +4088,13 @@ export class AgentManager {
     // A gateway has no plan: windows kept from a sign-in before it would show as its limits.
     if (named.kind === 'gateway') slot.limits.clear()
     slot.signIn = named.kind === 'none' ? 'required' : 'signed-in'
+    // Another way of signing in may read limits the last one could not, or the other way round.
+    if (
+      before?.kind !== slot.account?.kind ||
+      accountIdentityChanged(beforeSnapshot, accountSnapshot(slot))
+    ) {
+      this.resetLimitsBackoff(slot)
+    }
     this.emit(slot)
     if (accountIdentityChanged(beforeSnapshot, accountSnapshot(slot))) {
       void this.hooks.accountChanged(slot.id)
@@ -4174,16 +4225,23 @@ export class AgentManager {
     if (!this.hasLimits(agentId)) return
     await this.detectAll()
     const force = options?.force === true
+    if (force) this.resetLimitsBackoff(slot)
     // A forced read is how a finished sign-in clears "required": the last failure must not stick.
     if (!slot.runtime && slot.h.detection?.state !== 'available') return
     if (!force && slot.signIn === 'required') return
     if (slot.limitsRun) return slot.limitsRun
-    if (!force && Date.now() - slot.limitsReadAt < this.timings.limitsMs) return
+    const now = Date.now()
+    if (!force && (slot.limitsUnsupported || now < slot.limitsNextReadAt)) return
+    if (!force && now - slot.limitsReadAt < this.timings.limitsMs) return
     slot.limitsRun = this.afterOpenings(slot)
       .then(() => this.limitedRead(slot, this.readLimits(slot, force)))
       .then(
-        () => this.limitsReadEnded(slot, null),
+        () => {
+          this.resetLimitsBackoff(slot)
+          this.limitsReadEnded(slot, null)
+        },
         (error: unknown) => {
+          this.noteLimitsFailure(slot, error)
           this.limitsReadEnded(slot, agentError(error).message)
           throw error
         },
@@ -4192,6 +4250,27 @@ export class AgentManager {
         slot.limitsRun = null
       })
     return slot.limitsRun
+  }
+
+  private resetLimitsBackoff(slot: Slot): void {
+    slot.limitsFailures = 0
+    slot.limitsNextReadAt = 0
+    slot.limitsUnsupported = false
+  }
+
+  /** A failed read waits twice as long each time before the background reads try again. */
+  private noteLimitsFailure(slot: Slot, error: unknown): void {
+    if (isPermanentLimitsError(error)) {
+      slot.limitsUnsupported = true
+      slot.limitsNextReadAt = 0
+      return
+    }
+    slot.limitsFailures++
+    const wait = Math.min(
+      this.timings.limitsBackgroundMs * 2 ** (slot.limitsFailures - 1),
+      LIMITS_BACKOFF_MAX_MS,
+    )
+    slot.limitsNextReadAt = Date.now() + wait
   }
 
   /**
@@ -4330,6 +4409,17 @@ export class AgentManager {
       return
     }
     if (!connection.readLimits) return
+    if (throughGateway(slot)) {
+      slot.limitsReadAt = Date.now()
+      slot.limitsError = null
+      slot.limits.clear()
+      this.emit(slot)
+      return
+    }
+    if (!force && codexWithoutChatGptAuth(slot)) {
+      slot.limitsUnsupported = true
+      return
+    }
     let limits: PlanLimit[]
     try {
       limits = await connection.readLimits()
@@ -5756,6 +5846,7 @@ export class AgentManager {
     slot.account = null
     slot.limits.clear()
     slot.limitsReadAt = 0
+    this.resetLimitsBackoff(slot)
     slot.limitsError = null
     slot.resets = null
     slot.resetsError = null
