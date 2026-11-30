@@ -232,6 +232,7 @@ import type {
 } from '@shared/model-requests'
 import { missedCache, type IdleRelease } from './idle-release'
 import {
+  combineReportTexts,
   REPORT_LIMIT,
   reportText,
   type ToolChoices,
@@ -564,6 +565,8 @@ interface Turn {
   attachments: string[]
   /** The user entry the turn started with, which shows how its attachments went. */
   entryId: string | null
+  /** A message of the starter's steered into the turn, whose end the starter is told of. */
+  reportEntryId?: string
   /** The window or device that sent the message, which a failed turn gives it back to. */
   portId: string | null
   ended: boolean
@@ -804,6 +807,14 @@ interface Live {
   archiveAfterTurn: string | null
   /** Send now stopped the running turn, so the queue's first prompt goes when the turn ends. */
   sendNext: boolean
+  /** A session's message sent with `now` stopped the running turn, so it goes first next. */
+  sendNextInterSession: boolean
+  /** Other sessions' messages and reports waiting apart from the user's queue. */
+  pendingInterSession: QueuedPrompt[]
+  /** Gathers reports that arrive together into one delivery. */
+  interSessionTimer: ReturnType<typeof setTimeout> | null
+  /** A delivery of other sessions' messages is under way, so another waits for it. */
+  deliveringInterSession: boolean
   /** The entries an edit from a message took out, at their positions, while `record.rewound` holds. */
   setAside: PositionedEntry[] | null
   /** The set-aside entries changed since the last checkpoint, which writes them whole. */
@@ -3664,6 +3675,10 @@ export class SessionManager {
       contextReadAt: 0,
       archiveAfterTurn: null,
       sendNext: false,
+      sendNextInterSession: false,
+      pendingInterSession: record.pendingInterSession ? [...record.pendingInterSession] : [],
+      interSessionTimer: null,
+      deliveringInterSession: false,
       setAside: null,
       setAsideDirty: false,
       cutAt: null,
@@ -4050,6 +4065,8 @@ export class SessionManager {
     if (live.contextTimer) clearTimeout(live.contextTimer)
     this.contextRuns.delete(live.id)
     if (live.listedTitleTimer) clearTimeout(live.listedTitleTimer)
+    if (live.interSessionTimer) clearTimeout(live.interSessionTimer)
+    live.interSessionTimer = null
     if (live.turn?.fallback) clearTimeout(live.turn.fallback)
     live.connection?.unregister(live.record.acpSessionId, live.target)
     this.deps.mcp?.detached(live.id)
@@ -4077,6 +4094,11 @@ export class SessionManager {
     live.record.updatedAt = session.updatedAt
     if (session.queue.length > 0) live.record.queue = session.queue
     else delete live.record.queue
+    if (live.pendingInterSession.length > 0) {
+      live.record.pendingInterSession = live.pendingInterSession
+    } else {
+      delete live.record.pendingInterSession
+    }
     // Until the stored thread is read, the view has neither, and the record keeps what it had.
     if (session.usage?.cache) live.record.cache = session.usage.cache
     const model = modelOf(session.config)
@@ -4115,6 +4137,15 @@ export class SessionManager {
     ) {
       delete live.record.memorySentTo
       this.persist(live)
+    }
+    // Other sessions' messages wait out a compaction, so one that just ended lets them in.
+    if (
+      !live.replaying &&
+      live.pendingInterSession.length > 0 &&
+      output.patches.some((patch) => compacted(live.thread, patch)) &&
+      this.canSteerInterSession(live)
+    ) {
+      this.scheduleInterSessionDelivery(live, true)
     }
     for (const effect of output.effects) this.applyEffect(live, effect)
     if (
@@ -6084,6 +6115,7 @@ export class SessionManager {
         // The user had stopped it, so it ends stopped rather than cut short. The session closes
         // with its agent, so a prompt Send now chose waits first in the paused queue.
         live.sendNext = false
+        live.sendNextInterSession = false
         this.endTurn(live, turn, 'cancelled', null)
       } else if (turn) {
         const givenBack = agentAddedNothing(live.thread, turn.entryId)
@@ -8125,7 +8157,10 @@ export class SessionManager {
     this.refuseIfCannotSend(sessionId)
     const live = await this.revive(sessionId)
     this.update(live, { queuePaused: false })
-    this.drainQueue(live)
+    if (!this.drainInterSessionSync(live)) this.drainQueue(live)
+    if (live.pendingInterSession.length > 0 && this.canSteerInterSession(live)) {
+      this.scheduleInterSessionDelivery(live, true)
+    }
     this.persist(live)
     this.touch(live.id)
   }
@@ -8757,6 +8792,7 @@ export class SessionManager {
     turn.fallback = null
     if (live.turn === turn) live.turn = null
     live.sendNext = false
+    live.sendNextInterSession = false
     if (turn.attachments.length > 0) void this.deps.attachments?.release(turn.attachments)
     turn.attachments = []
     this.deps.mcp?.turnEnded(live.id)
@@ -9018,6 +9054,8 @@ export class SessionManager {
     )
     // The prompt Send now chose goes next, whether the stop landed or the turn finished first.
     const chosen = live.sendNext && (stopReason === 'cancelled' || stopReason === 'end_turn')
+    const chosenInterSession =
+      live.sendNextInterSession && (stopReason === 'cancelled' || stopReason === 'end_turn')
     const turnEntryId = this.finishTurn(live, turn, stopReason)
     const now = this.now()
     const changes: Partial<SessionView> = {
@@ -9082,8 +9120,16 @@ export class SessionManager {
         : this.titleOf(live),
       changed > 0 ? t('attention.withChanges', { text, count: changed }) : text,
     )
-    if (stopReason === 'end_turn' || chosen) this.drainQueue(live, chosen)
-    else this.pauseQueue(live)
+    // Other sessions' messages go ahead of the user's queue, which a pause does not hold them in.
+    if (chosenInterSession) {
+      if (!this.drainInterSessionSync(live)) this.drainQueue(live, chosen)
+    } else if (chosen) {
+      this.drainQueue(live, true)
+    } else if (stopReason === 'end_turn') {
+      if (!this.drainInterSessionSync(live)) this.drainQueue(live, false)
+    } else {
+      this.pauseQueue(live)
+    }
     this.suggestNext(live, turn, stopReason)
     this.followAgentTurn(live)
     // An agent that lists its titles sends none in the thread: the turn's end reads the session's.
@@ -9207,6 +9253,7 @@ export class SessionManager {
       // and a prompt Send now chose waits first in the paused queue.
       live.connection = null
       live.sendNext = false
+      live.sendNextInterSession = false
       this.endTurn(live, turn, 'cancelled', null)
       return
     }
@@ -10315,6 +10362,9 @@ export class SessionManager {
     }
     pending.answer(given)
     if (pending.outsideTurn) this.afterAnswer(live)
+    if (live.pendingInterSession.length > 0 && this.blockingWaitingCount(live) === 0) {
+      this.scheduleInterSessionDelivery(live, true)
+    }
     this.touch(live.id)
   }
 
@@ -10939,9 +10989,243 @@ export class SessionManager {
     return summary.id
   }
 
+  /** Other sessions' messages and reports waiting for the session, for tests and diagnostics. */
+  pendingInterSessionOf(sessionId: string): readonly QueuedPrompt[] {
+    const live = this.live.get(sessionId)
+    if (live) return [...live.pendingInterSession]
+    return [...(this.records.get(sessionId)?.pendingInterSession ?? [])]
+  }
+
+  /** The pending requests that hold the turn until the user answers them. */
+  private blockingWaitingCount(live: Live): number {
+    return [...live.permissions.values()].filter((pending) => !pending.nonBlocking).length
+  }
+
+  /** Whether the running turn is compacting its context. */
+  private hasActiveCompaction(live: Live): boolean {
+    if (!live.turn || live.turn.ended) return false
+    const { order, byId } = live.thread
+    const at = live.turn.entryId ? order.indexOf(live.turn.entryId) : -1
+    return order.slice(at + 1).some((id) => {
+      const entry = byId[id]
+      return entry?.kind === 'compaction' && entry.status === 'in_progress'
+    })
+  }
+
   /**
-   * Prompts a session the caller started, or queues the prompt while that session works.
-   * Unlike a message from the user, this brings an archived session back.
+   * Whether another session's message can go into the running turn now: the agent steers, and
+   * no request the user must answer or compaction holds the turn. The user's queue, paused or
+   * not, does not stand in its way.
+   */
+  private canSteerInterSession(live: Live): boolean {
+    return (
+      !this.stopped &&
+      !live.closing &&
+      !live.removing &&
+      !live.deliveringInterSession &&
+      live.thread.session.status === 'running' &&
+      live.turn !== null &&
+      !live.turn.ended &&
+      live.connection !== null &&
+      !live.record.modelHost &&
+      this.blockingWaitingCount(live) === 0 &&
+      !this.hasActiveCompaction(live) &&
+      this.deps.agents.has(live.record.agentId) &&
+      this.deps.agents.status(live.record.agentId).capabilities.steering
+    )
+  }
+
+  /**
+   * The next messages to deliver: the reports at the front go together, so sessions that ended at
+   * once wake the caller for one turn, while a session's own message goes alone, in order.
+   */
+  private takeInterSessionBatch(live: Live): QueuedPrompt[] {
+    const pending = live.pendingInterSession
+    const first = pending[0]
+    if (!first) return []
+    if (!first.from?.ended) return [first]
+    const batch: QueuedPrompt[] = []
+    for (const item of pending) {
+      if (!item.from?.ended) break
+      batch.push(item)
+    }
+    return batch
+  }
+
+  /** What the agent is sent for a batch: one message as it is, several reports as one. */
+  private interSessionWireContent(batch: readonly QueuedPrompt[]): UserContent[] {
+    if (batch.length === 1) return batch[0]!.content
+    const texts = batch.map((item) =>
+      item.content
+        .map((part) => (part.type === 'text' ? part.text : ''))
+        .join('\n')
+        .trim(),
+    )
+    return [{ type: 'text', text: combineReportTexts(texts) }]
+  }
+
+  /** Adds a message to the ones waiting apart from the user's queue, first for an urgent one. */
+  private enqueueInterSession(live: Live, item: QueuedPrompt, front = false): void {
+    live.pendingInterSession = front
+      ? [item, ...live.pendingInterSession]
+      : [...live.pendingInterSession, item]
+    this.persist(live)
+    this.touch(live.id)
+  }
+
+  /** Delivers the waiting messages soon, after a moment that gathers reports arriving together. */
+  private scheduleInterSessionDelivery(live: Live, immediate = false): void {
+    if (this.stopped || live.closing || live.removing || live.pendingInterSession.length === 0) {
+      return
+    }
+    if (immediate) {
+      if (live.interSessionTimer) {
+        clearTimeout(live.interSessionTimer)
+        live.interSessionTimer = null
+      }
+      queueMicrotask(() => {
+        void this.flushInterSession(live)
+      })
+      return
+    }
+    if (live.interSessionTimer) return
+    const delayMs = canSend(live.thread.session.status) ? 25 : 80
+    live.interSessionTimer = setTimeout(() => {
+      live.interSessionTimer = null
+      void this.flushInterSession(live)
+    }, delayMs)
+    live.interSessionTimer.unref?.()
+  }
+
+  /**
+   * Starts a turn with the next waiting batch while the session is free, whatever the user's
+   * queue holds or whether it is paused; true when one started.
+   */
+  private drainInterSessionSync(live: Live): boolean {
+    if (
+      this.stopped ||
+      live.closing ||
+      live.removing ||
+      live.deliveringInterSession ||
+      live.pendingInterSession.length === 0 ||
+      !this.deps.agents.has(live.record.agentId) ||
+      !canSend(live.thread.session.status) ||
+      this.waitsForWorktree(live)
+    ) {
+      return false
+    }
+    if (live.interSessionTimer) {
+      clearTimeout(live.interSessionTimer)
+      live.interSessionTimer = null
+    }
+    const batch = this.takeInterSessionBatch(live)
+    if (batch.length === 0) return false
+    const batchIds = new Set(batch.map((item) => item.id))
+    live.pendingInterSession = live.pendingInterSession.filter((item) => !batchIds.has(item.id))
+    live.used = true
+    live.userTurn = false
+    const now = this.now()
+    let lastEntryId: string | null = null
+    for (const item of batch) lastEntryId = this.addPrompt(live, item.content, now, item.from)
+    this.persist(live)
+    this.startTurn(live, this.interSessionWireContent(batch), now, lastEntryId, null)
+    return true
+  }
+
+  /**
+   * Steers a batch into the running turn: one message to the agent, while each report or message
+   * keeps an entry of its own. It never answers a question the user has not.
+   */
+  private async steerInterSessionBatch(
+    live: Live,
+    batch: readonly QueuedPrompt[],
+  ): Promise<'injected' | 'promptRequired'> {
+    if (!live.turn || live.turn.ended || !live.connection) return 'promptRequired'
+    const resolved = await this.resolveAttachments(live, this.interSessionWireContent(batch))
+    if (!live.turn || live.turn.ended || !live.connection) return 'promptRequired'
+    const outcome = await live.connection.steer(live.record.acpSessionId, resolved.wire)
+    if (outcome === 'promptRequired') return 'promptRequired'
+    const batchIds = new Set(batch.map((item) => item.id))
+    live.pendingInterSession = live.pendingInterSession.filter((item) => !batchIds.has(item.id))
+    const now = this.now()
+    for (const item of batch) {
+      const entry: ThreadEntry = {
+        kind: 'user',
+        id: this.nextId(live),
+        content: item.content,
+        at: now,
+        steered: true,
+        ...(item.from ? { from: item.from } : {}),
+      }
+      this.emit(live, [{ op: 'entry.add', entry }])
+      this.keepOrigin(live, entry)
+      // The starter's message steered in asks for a report when this turn ends.
+      if (
+        live.turn &&
+        !live.turn.ended &&
+        live.record.startedBy &&
+        item.from?.sessionId === live.record.startedBy &&
+        item.from.report !== false
+      ) {
+        live.turn.reportEntryId = entry.id
+      }
+    }
+    this.commitAttachments(live, resolved)
+    if (resolved.ids.length > 0) void this.deps.attachments?.release(resolved.ids)
+    this.stopSuggesting(live.id)
+    if (live.thread.session.suggestion) this.update(live, { suggestion: null })
+    this.persist(live)
+    this.touch(live.id)
+    return 'injected'
+  }
+
+  /** Delivers the waiting messages: as a turn when the session is free, else steered in. */
+  private async flushInterSession(live: Live): Promise<void> {
+    if (live.interSessionTimer) {
+      clearTimeout(live.interSessionTimer)
+      live.interSessionTimer = null
+    }
+    if (
+      this.stopped ||
+      live.closing ||
+      live.removing ||
+      live.deliveringInterSession ||
+      live.pendingInterSession.length === 0
+    ) {
+      return
+    }
+    if (this.drainInterSessionSync(live)) return
+    if (!this.canSteerInterSession(live)) return
+    const batch = this.takeInterSessionBatch(live)
+    if (batch.length === 0) return
+    live.deliveringInterSession = true
+    let outcome: 'injected' | 'promptRequired' = 'promptRequired'
+    try {
+      outcome = await this.steerInterSessionBatch(live, batch)
+    } catch (error) {
+      this.deps.diagnostics.log(
+        'warn',
+        `Could not steer other sessions' messages into ${live.id}: ${(error as Error).message}`,
+      )
+    } finally {
+      live.deliveringInterSession = false
+    }
+    if (live.pendingInterSession.length === 0) return
+    // A turn that was ending takes them as its own next turn, once it has.
+    if (outcome === 'promptRequired') {
+      if (canSend(live.thread.session.status)) this.drainInterSessionSync(live)
+      return
+    }
+    if (canSend(live.thread.session.status) || this.canSteerInterSession(live)) {
+      this.scheduleInterSessionDelivery(live)
+    }
+  }
+
+  /**
+   * Prompts a session the caller started, apart from the user's queue: at once while it is free,
+   * steered into its running turn where the agent steers, else waiting for the turn to end, or
+   * stopping it first with `now`. Unlike a message from the user, this brings an archived session
+   * back.
    */
   async sendFromTool(
     sessionId: string,
@@ -10952,23 +11236,63 @@ export class SessionManager {
     const content: UserContent[] = [{ type: 'text', text }]
     await this.unarchive(sessionId)
     const live = await this.revive(sessionId)
-    const { status, queue, queuePaused } = live.thread.session
-    if (canSend(status) && (queue.length === 0 || queuePaused)) {
+    const { status } = live.thread.session
+    const working = status === 'running' || status === 'awaiting_permission'
+    if (!canSend(status) && !working) throw busyError(status)
+    if (canSend(status) && !this.waitsForWorktree(live) && live.pendingInterSession.length === 0) {
       this.sendPrompt(live, content, from)
       return { delivered: 'sent' }
     }
-    const working = status === 'running' || status === 'awaiting_permission'
-    if (!canSend(status) && !working) throw busyError(status)
-    const item = { id: randomUUID(), content, at: this.now(), from }
-    this.update(live, { queue: [...queue, item] })
-    this.persist(live)
-    this.touch(live.id)
-    if (!now || !working) return { delivered: 'queued' }
-    // Queued first, so a prompt that cannot go in now still goes once the turn ends.
+    const item: QueuedPrompt = { id: randomUUID(), content, at: this.now(), from }
+    const sentYet = (): boolean =>
+      !live.pendingInterSession.some((pending) => pending.id === item.id)
+    if (canSend(status) && !this.waitsForWorktree(live)) {
+      this.enqueueInterSession(live, item, now)
+      return this.drainInterSessionSync(live) && sentYet()
+        ? { delivered: 'sent' }
+        : { delivered: 'queued' }
+    }
+    if (this.canSteerInterSession(live)) {
+      this.enqueueInterSession(live, item, now)
+      live.deliveringInterSession = true
+      let outcome: 'injected' | 'promptRequired'
+      try {
+        outcome = await this.steerInterSessionBatch(live, [item])
+      } catch (error) {
+        const reason = (error as Error).message
+        this.deps.diagnostics.log('warn', `Could not send a session's message now: ${reason}`)
+        return { delivered: 'queued', ...(now ? { reason } : {}) }
+      } finally {
+        live.deliveringInterSession = false
+      }
+      if (outcome === 'injected') {
+        if (live.pendingInterSession.length > 0) this.scheduleInterSessionDelivery(live)
+        return { delivered: 'steered' }
+      }
+      // The turn ended as the message went in: it goes as a turn of its own.
+      if (canSend(live.thread.session.status) && this.drainInterSessionSync(live) && sentYet()) {
+        return { delivered: 'sent' }
+      }
+      return { delivered: 'queued', ...(now ? { reason: 'its turn was ending' } : {}) }
+    }
+    this.enqueueInterSession(live, item, now)
+    if (!now) {
+      if (live.deliveringInterSession) this.scheduleInterSessionDelivery(live, true)
+      return { delivered: 'queued' }
+    }
+    if (!live.turn || live.turn.ended) {
+      if (canSend(live.thread.session.status) && this.drainInterSessionSync(live) && sentYet()) {
+        return { delivered: 'sent' }
+      }
+      return { delivered: 'queued', reason: 'its turn was ending' }
+    }
+    // An agent that does not steer, or a turn held by a question: stop it so this goes next.
+    live.sendNextInterSession = true
     try {
-      const delivered = await this.sendItemNow(live, item.id)
-      return delivered === 'queued' ? { delivered, reason: 'its turn was ending' } : { delivered }
+      await this.cancel(live.id)
+      return { delivered: 'interrupted' }
     } catch (error) {
+      live.sendNextInterSession = false
       const reason = (error as Error).message
       this.deps.diagnostics.log('warn', `Could not send a session's message now: ${reason}`)
       return { delivered: 'queued', reason }
@@ -10977,18 +11301,19 @@ export class SessionManager {
 
   /**
    * Tells the session that started this one that a turn it asked for ended: one whose first
-   * message came from it without `report: false`. Not while the session closes, which the user
-   * or the host chose.
+   * message, or a message steered into it, came from it without `report: false`. Not while the
+   * session closes, which the user or the host chose.
    */
   private reportTurn(live: Live, turn: Turn, stopReason: StopReason | null): void {
     const starterId = live.record.startedBy
-    if (!starterId || turn.entryId === null || this.stopped || live.closing) return
-    const entry = live.thread.byId[turn.entryId]
+    const entryId = turn.reportEntryId ?? turn.entryId
+    if (!starterId || entryId === null || this.stopped || live.closing) return
+    const entry = live.thread.byId[entryId]
     if (entry?.kind !== 'user' || entry.from?.sessionId !== starterId) return
     if (entry.from.report === false) return
     const agent = this.agentName(live.id)
-    const round = turnRoundOf(live.thread, turn.entryId)
-    const pos = live.positions.get(turn.entryId)
+    const round = turnRoundOf(live.thread, entryId)
+    const pos = live.positions.get(entryId)
     const text = reportText(agent, live.id, stopReason, round)
     const from: FromSession = {
       sessionId: live.id,
@@ -10998,7 +11323,7 @@ export class SessionManager {
         stopReason,
         ...(round !== undefined ? { round } : {}),
         completedAt: this.now(),
-        entryId: turn.entryId,
+        entryId,
         ...(pos !== undefined ? { pos } : {}),
       },
     }
@@ -11013,9 +11338,10 @@ export class SessionManager {
   }
 
   /**
-   * Sends a report as a turn when the session is idle, else at the end of its queue, which stays
-   * paused if it is. An archived session gets none. Past the limit since the user's last message
-   * there, the thread says so once and later reports go nowhere.
+   * Delivers a report apart from the user's queue, so a paused queue does not hold it, and
+   * gathers reports that arrive together into one turn or steer. An archived session gets none.
+   * Past the limit since the user's last message there, the thread says so once and later reports
+   * go nowhere.
    */
   private async deliverReport(sessionId: string, text: string, from: FromSession): Promise<void> {
     if (!this.has(sessionId) || this.isArchived(this.recordOf(sessionId))) return
@@ -11041,14 +11367,8 @@ export class SessionManager {
       return
     }
     const content: UserContent[] = [{ type: 'text', text }]
-    const { status, queue } = live.thread.session
-    if (canSend(status) && queue.length === 0 && !this.waitsForWorktree(live)) {
-      this.sendPrompt(live, content, from)
-      return
-    }
-    this.update(live, { queue: [...queue, { id: randomUUID(), content, at: this.now(), from }] })
-    this.persist(live)
-    this.touch(live.id)
+    this.enqueueInterSession(live, { id: randomUUID(), content, at: this.now(), from })
+    this.scheduleInterSessionDelivery(live)
   }
 
   /** A message from the user does not bring an archived session back; restoring it does. */
@@ -12146,6 +12466,10 @@ export class SessionManager {
       if (live.listedTitleTimer) {
         clearTimeout(live.listedTitleTimer)
         live.listedTitleTimer = null
+      }
+      if (live.interSessionTimer) {
+        clearTimeout(live.interSessionTimer)
+        live.interSessionTimer = null
       }
       if (live.prepared?.unwatch) {
         live.prepared.unwatch()

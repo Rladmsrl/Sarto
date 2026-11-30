@@ -1278,6 +1278,15 @@ export function reportText(
   )
 }
 
+/** Several reports as one message, so sessions that ended together wake the caller once. */
+export function combineReportTexts(texts: readonly string[]): string {
+  if (texts.length <= 1) return texts[0] ?? ''
+  return [
+    `Sarto: ${texts.length} sessions you started have finished. Read their replies with get_session:`,
+    ...texts.map((text, index) => `${index + 1}. ${text}`),
+  ].join('\n')
+}
+
 /** The latest reply cut to 8 KB at a line, so one long answer cannot fill a tool result. */
 export function cutReply(reply: string): string {
   if (Buffer.byteLength(reply, 'utf8') <= LAST_REPLY_BYTES) return reply

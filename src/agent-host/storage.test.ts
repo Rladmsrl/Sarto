@@ -475,6 +475,31 @@ describe('the host files', () => {
     })
   })
 
+  it("keeps other sessions' waiting messages apart from the queue, dropping malformed ones", () => {
+    const item = { id: 'p1', content: [{ type: 'text' as const, text: 'Sarto: report' }], at: 100 }
+    const report = {
+      ...item,
+      from: {
+        sessionId: 's-child',
+        title: 'Child task',
+        ended: { agent: 'Codex', stopReason: 'end_turn' as const, round: 1 },
+      },
+    }
+    expect(
+      parseSessionsFile({
+        sessions: [{ ...session, pendingInterSession: [report, { id: 'bad', at: 1 }] }],
+      }),
+    ).toEqual({ version: 1, sessions: [{ ...session, pendingInterSession: [report] }] })
+    expect(parseSessionsFile({ sessions: [{ ...session, pendingInterSession: [] }] })).toEqual({
+      version: 1,
+      sessions: [session],
+    })
+    expect(parseSessionsFile({ sessions: [{ ...session, pendingInterSession: 'x' }] })).toEqual({
+      version: 1,
+      sessions: [session],
+    })
+  })
+
   it("keeps a queued message's comment summary, dropping one that does not read", () => {
     const item = { id: 'q1', content: [{ type: 'text' as const, text: '> a\n\nb' }], at: 1 }
     const queued: SessionRecord = {
