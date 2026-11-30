@@ -302,6 +302,8 @@ export interface TestHostOptions {
   fakeAppServer?: FakeAppServer
   /** Drivers over the built-in ones, by protocol. */
   drivers?: HostOptions['drivers']
+  /** Protocols over the ACP that `fakeAs` agents speak, such as a scripted Claude Code SDK. */
+  protocols?: HostOptions['protocols']
   /** The version detection reads from the program of an agent that runs the fake agent. */
   programVersions?: Partial<Record<AgentId, string>>
   /** The version of Sarto's own install that the launch of an agent running the fake agent names. */
@@ -331,12 +333,15 @@ export async function startTestHost(options: TestHostOptions = {}): Promise<Test
   const launcher = options.fakeAppServer ? appServerLauncher(base, options.fakeAppServer) : base
   const sent: HostToMain[] = []
   // The fake agent speaks ACP under every id it runs as.
-  const protocols: HostOptions['protocols'] = Object.fromEntries(
-    [...(options.fakeAs ?? []), ...(options.fakeThroughRouter?.agentIds ?? [])].map((id) => [
-      id,
-      'acp',
-    ]),
-  )
+  const protocols: HostOptions['protocols'] = {
+    ...Object.fromEntries(
+      [...(options.fakeAs ?? []), ...(options.fakeThroughRouter?.agentIds ?? [])].map((id) => [
+        id,
+        'acp',
+      ]),
+    ),
+    ...options.protocols,
+  }
   const host = await AgentHost.start({
     userDataPath: dir,
     appVersion: '0.0.0-test',

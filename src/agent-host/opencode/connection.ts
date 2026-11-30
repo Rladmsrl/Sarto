@@ -20,6 +20,7 @@ import type {
 import {
   AgentRequestError,
   optionAnswer,
+  RewindPointMissingError,
   type AgentConnection,
   type AgentInit,
   type ConnectionHooks,
@@ -1094,7 +1095,7 @@ export class OpenCodeConnection implements AgentConnection {
     )
     const found = same[point.occurrence - 1]
     if (found) return found.id
-    throw new AgentRequestError('agent_error', t('rewind.noPoint'))
+    throw new RewindPointMissingError(t('rewind.noPoint'))
   }
 
   async closeSession(sessionId: string): Promise<void> {

@@ -38,7 +38,14 @@ import { LOCALES } from '@shared/locale'
 import { PROMPT_BYTES, promptShare } from '@shared/attachments'
 import { CONTEXT_REFRESH_MS, type ContextEstimates } from '@shared/context'
 import { carriedLevel } from '@shared/effort'
-import { canEditAt, promptLine, promptOccurrence, turnsFrom, usedAtEnd } from '@shared/rewind'
+import {
+  canEditAt,
+  hasAgentOutput,
+  promptLine,
+  promptOccurrence,
+  turnsFrom,
+  usedAtEnd,
+} from '@shared/rewind'
 import { firstLine, outlineText } from '@shared/outline'
 import { limitLevel, limitsForModel } from '@shared/plan-limits'
 import { reachedLimit } from '@shared/session-groups'
@@ -174,6 +181,7 @@ import { carryMode, lostValues, lostValuesNotice, type LostValue } from './confi
 import {
   AgentRequestError,
   promptBlocks,
+  RewindPointMissingError,
   type AgentConnection,
   type ForkPoint,
   type RewindPoint,
@@ -6944,10 +6952,16 @@ export class SessionManager {
    */
   private neverAnswered(live: Live, error: unknown): boolean {
     if (!(error instanceof AgentRequestError) || !unknownSession(error)) return false
-    return !live.thread.order.some((id) => {
-      const kind = live.thread.byId[id]?.kind
-      return kind === 'agent' || kind === 'thought' || kind === 'tool' || kind === 'turn_end'
-    })
+    const answered = (entry: ThreadEntry | undefined): boolean =>
+      entry !== undefined &&
+      (entry.kind === 'agent' ||
+        entry.kind === 'thought' ||
+        entry.kind === 'tool' ||
+        (entry.kind === 'turn_end' && entry.stopReason !== 'cancelled'))
+    return (
+      !live.thread.order.some((id) => answered(live.thread.byId[id])) &&
+      !(live.setAside ?? []).some(({ entry }) => answered(entry))
+    )
   }
 
   /**
@@ -8296,19 +8310,26 @@ export class SessionManager {
       throw new HostError('restricted', t('session.subagent.noFork'))
     }
     const source = await this.revive(sessionId)
-    // The fork copies the agent's session, which an edit not yet sent has not cut.
-    if (source.record.rewound) {
+    // A whole-session fork copies the agent's session, which an edit not yet sent has not cut. A
+    // fork from a reply carries a fork point and leaves the source's pending edit as it is.
+    if (entryId === undefined && source.record.rewound) {
       await this.applyRewind(source).catch((error: unknown) => {
         throw agentError(error)
       })
     }
     const status = source.thread.session.status
     const turnRuns = status === 'running' || status === 'awaiting_permission'
-    if (status !== 'closed' && !turnRuns && (status !== 'ready' || !source.connection)) {
+    if (
+      status !== 'closed' &&
+      !turnRuns &&
+      (status !== 'ready' || (!source.connection && !source.record.rewound))
+    ) {
       throw busyError(status)
     }
     const at = entryId ?? (turnRuns ? replyBeforeTurn(source.thread) : undefined)
-    const cut = at === undefined ? null : forkCut(source.thread, at)
+    // While the source has an edit not yet sent, the agent still holds the set-aside turns past the
+    // end of its thread, so a fork from a reply always carries a fork point.
+    const cut = at === undefined ? null : forkCut(source.thread, at, Boolean(source.record.rewound))
     // Nothing before the running turn, or a reply of it, has no end to cut at yet.
     if (turnRuns && cut === null) throw busyError(status)
     // A reply of an agent that had the session before goes to that agent, as a takeover would.
@@ -8403,10 +8424,19 @@ export class SessionManager {
     live.unread = false
     live.used = true
     live.blobs = new Map(blobs.map((blob) => [blob.hash, blob]))
-    for (const entry of entries) live.counter = Math.max(live.counter, idNumber(entry.id))
+    const forkRefs = setup.refs ? new Map(Object.entries(setup.refs)) : null
+    const forkedEntries =
+      forkRefs && forkRefs.size > 0
+        ? entries.map((entry) => {
+            if (entry.kind !== 'user' || !entry.agentRef) return entry
+            const ref = forkRefs.get(entry.agentRef)
+            return ref ? { ...entry, agentRef: ref } : entry
+          })
+        : entries
+    for (const entry of forkedEntries) live.counter = Math.max(live.counter, idNumber(entry.id))
     this.emit(
       live,
-      entries.map((entry) => ({ op: 'entry.add', entry })),
+      forkedEntries.map((entry) => ({ op: 'entry.add', entry })),
     )
     // Until its values are set, the fork shows and stores the source's, so one closed or stopped
     // meanwhile gets them from its next attach. It takes its connection only then, as an attach
@@ -8500,6 +8530,8 @@ export class SessionManager {
     }
     for (const key of [
       'queue',
+      'rewound',
+      'carried',
       'pinnedAt',
       'archivedAt',
       'leftSubSessions',
@@ -9303,14 +9335,35 @@ export class SessionManager {
         text: promptLine(entry.content),
         occurrence: promptOccurrence(live.thread, at),
       }
-      await this.stageRewind(live, point)
+      const suffixAt = (): PositionedEntry[] =>
+        live.thread.order.slice(at).flatMap((id) => {
+          const item = live.thread.byId[id]
+          const pos = live.positions.get(id)
+          return item && pos !== undefined ? [{ pos, entry: item }] : []
+        })
+      // An entry added after an edit not yet sent, such as a send that failed while rewound, keeps
+      // the earlier staged cut instead of staging one at a prompt the agent never got.
+      const afterCut = (suffix: PositionedEntry[]): boolean => {
+        const cutPos = live.setAside?.[0]?.pos
+        return (
+          live.record.rewound !== undefined &&
+          cutPos !== undefined &&
+          suffix[0] !== undefined &&
+          suffix[0].pos >= cutPos
+        )
+      }
+      const preview = suffixAt()
+      if (!afterCut(preview)) {
+        await this.stageRewind(
+          live,
+          point,
+          preview.map(({ entry: item }) => item),
+        )
+      }
       const content = await this.composerCopy(live, entry.content)
-      const aside = live.thread.order.slice(at).flatMap((id) => {
-        const item = live.thread.byId[id]
-        const pos = live.positions.get(id)
-        return item && pos !== undefined ? [{ pos, entry: item }] : []
-      })
+      const aside = suffixAt()
       const prior = live.record.rewound
+      const afterPrior = afterCut(aside)
       const carried = live.record.carried
       const carry =
         carried && aside.some((item) => item.entry.id === carried.entryId)
@@ -9321,11 +9374,11 @@ export class SessionManager {
       const stowed = lastTurn ? { ...lastTurn } : undefined
       if (stowed) delete stowed.continuesAt
       live.record.rewound = {
-        entryId,
+        entryId: afterPrior && prior ? prior.entryId : entryId,
         turns: turnsFrom(live.thread, at) + (prior?.turns ?? 0),
         draft: prior?.draft ?? draft,
         used: prior ? prior.used : (live.thread.session.usage?.used ?? null),
-        point,
+        point: afterPrior && prior ? prior.point : point,
         ...(carry ? { carry } : {}),
         ...(stowed ? { lastTurn: stowed } : {}),
       }
@@ -9341,6 +9394,7 @@ export class SessionManager {
       const usage = live.thread.session.usage
       this.stopSuggesting(live.id)
       this.update(live, {
+        ...(live.thread.session.status === 'failed' ? { status: 'closed' as const } : {}),
         rewound: { turns: live.record.rewound.turns },
         ...(usage && used !== null ? { usage: { ...usage, used } } : {}),
         ...(live.thread.session.suggestion ? { suggestion: null } : {}),
@@ -9494,12 +9548,25 @@ export class SessionManager {
    * An agent whose cut takes back the files stages it as the edit goes back, so the files go back
    * with the turns; when that fails nothing has changed.
    */
-  private async stageRewind(live: Live, point: RewindPoint): Promise<void> {
+  private async stageRewind(
+    live: Live,
+    point: RewindPoint,
+    suffix: readonly ThreadEntry[],
+  ): Promise<void> {
     const connection = await this.fileRewinder(live)
     if (!connection) return
     try {
       await connection.stageRewind!(live.record.acpSessionId, await this.cwdOf(live), point)
     } catch (error) {
+      // A trailing turn that failed before it reached the agent has no history or file edits.
+      if (
+        error instanceof RewindPointMissingError &&
+        suffix.length > 0 &&
+        !hasAgentOutput(suffix) &&
+        !live.record.rewound
+      ) {
+        return
+      }
       throw agentError(error)
     }
   }
@@ -9661,7 +9728,7 @@ export class SessionManager {
     const rewound = record.rewound
     if (!rewound) return
     const agent = this.deps.agents.name(record.agentId)
-    const from = record.acpSessionId
+    let from = record.acpSessionId
     let cut: RewoundSession = { sessionId: from }
     if (from !== '') {
       this.refuseOnModelHost(record)
@@ -9670,21 +9737,37 @@ export class SessionManager {
       if (!runtime.init.capabilities.rewind || !connection.rewindSession) {
         throw new HostError('restricted', t('rewind.unsupported', { agent }))
       }
-      if (connection.rewindsOpen) await this.connect(live)
-      try {
-        cut = await connection.rewindSession(
-          from,
-          await this.cwdOf(live),
-          rewound.point,
-          record.customTitle ?? live.thread.session.title,
-        )
-      } catch (error) {
-        const mapped = agentError(error)
-        throw new HostError(
-          mapped.code,
-          t('rewind.failed', { reason: mapped.message }),
-          mapped.data,
-        )
+      if (connection.rewindsOpen) {
+        await this.connect(live)
+        from = record.acpSessionId
+        cut = { sessionId: from }
+      }
+      if (from !== '') {
+        try {
+          cut = await connection.rewindSession(
+            from,
+            await this.cwdOf(live),
+            rewound.point,
+            record.customTitle ?? live.thread.session.title,
+          )
+        } catch (error) {
+          const aside = (live.setAside ?? []).map(({ entry }) => entry)
+          // A missing point means the agent is before the cut already only when the set-aside
+          // turns hold nothing it recorded, as a trailing turn that failed before it began.
+          if (!(
+            error instanceof RewindPointMissingError &&
+            aside.length > 0 &&
+            !hasAgentOutput(aside)
+          )) {
+            const mapped = agentError(error)
+            throw new HostError(
+              mapped.code,
+              t('rewind.failed', { reason: mapped.message }),
+              mapped.data,
+            )
+          }
+          cut = { sessionId: from }
+        }
       }
     }
     if (live.record !== record || record.rewound !== rewound) return
@@ -10231,7 +10314,7 @@ export class SessionManager {
     }
     let live = await this.revive(sessionId)
     const status = live.thread.session.status
-    if (!live.connection && status !== 'closed') throw busyError(status)
+    if ((!live.connection && status !== 'closed') || live.rewinding) throw busyError(status)
     const option = live.thread.session.config.find((o) => o.id === optionId)
     if (!option) throw invalidParams(t('session.noConfigOption', { option: optionId }))
     if (!isValueOf(option, value)) {
@@ -12185,6 +12268,7 @@ export function replyBeforeTurn(thread: Pick<ThreadState, 'order' | 'byId'>): st
 export function forkCut(
   thread: Pick<ThreadState, 'order' | 'byId'>,
   entryId: string,
+  forcePoint = false,
 ): { entries: ThreadEntry[]; point: ForkPoint } | null {
   const entry = thread.byId[entryId]
   if (entry?.kind !== 'agent') throw new HostError('invalid_params', t('session.noForkPoint'))
@@ -12199,7 +12283,7 @@ export function forkCut(
   if (thread.order.slice(at + 1, end).some((id) => thread.byId[id]?.kind === 'agent')) {
     throw new HostError('invalid_params', t('session.noForkPoint'))
   }
-  if (end === thread.order.length) return null
+  if (end === thread.order.length && !forcePoint) return null
   const messageId = entryMessageId(entryId)
   if (messageId === null) throw new HostError('invalid_params', t('session.noForkPoint'))
   const entries = thread.order.slice(0, end).map((id) => thread.byId[id]!)

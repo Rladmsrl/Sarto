@@ -175,6 +175,8 @@ export interface SessionSetup {
 /** A session the agent opened, with its own id for it. */
 export interface OpenedSession extends SessionSetup {
   sessionId: string
+  /** The ids of the prompts copied into a fork, by the ids they had, where the fork gave them new ones. */
+  refs?: Record<string, string>
 }
 
 export interface ListedSession {
@@ -197,6 +199,17 @@ export class AgentRequestError extends Error {
   ) {
     super(message)
     this.name = 'AgentRequestError'
+  }
+}
+
+/**
+ * The agent's own history does not hold the prompt a rewind names: it never reached the agent, as
+ * a turn that failed before the agent recorded it, or the history changed outside Sarto.
+ */
+export class RewindPointMissingError extends AgentRequestError {
+  constructor(message: string, code: number | null = null, data?: unknown) {
+    super('agent_error', message, code, data)
+    this.name = 'RewindPointMissingError'
   }
 }
 
