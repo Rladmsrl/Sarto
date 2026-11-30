@@ -10987,11 +10987,20 @@ export class SessionManager {
     if (entry?.kind !== 'user' || entry.from?.sessionId !== starterId) return
     if (entry.from.report === false) return
     const agent = this.agentName(live.id)
-    const text = reportText(agent, live.id, stopReason)
+    const round = turnRoundOf(live.thread, turn.entryId)
+    const pos = live.positions.get(turn.entryId)
+    const text = reportText(agent, live.id, stopReason, round)
     const from: FromSession = {
       sessionId: live.id,
       title: this.toolName(live.id),
-      ended: { agent, stopReason },
+      ended: {
+        agent,
+        stopReason,
+        ...(round !== undefined ? { round } : {}),
+        completedAt: this.now(),
+        entryId: turn.entryId,
+        ...(pos !== undefined ? { pos } : {}),
+      },
     }
     queueMicrotask(() => {
       void this.deliverReport(starterId, text, from).catch((error: unknown) => {
@@ -12518,4 +12527,24 @@ export function sessionWithPage<T extends Pick<SessionRecord, 'id' | 'origin' | 
     current = parent
   }
   return current
+}
+
+/**
+ * The 1-based round of the turn that `entryId` began in `thread`: the turn starts up to and
+ * including it, counting user messages that are not steered in, approvals or reports. Undefined
+ * when the entry is not there or no turn start comes before it.
+ */
+export function turnRoundOf(
+  thread: Pick<ThreadState, 'order' | 'byId'>,
+  entryId: string,
+): number | undefined {
+  let round = 0
+  for (const id of thread.order) {
+    const entry = thread.byId[id]
+    if (entry?.kind === 'user' && !entry.steered && !entry.approval && !entry.from?.ended) {
+      round++
+    }
+    if (id === entryId) return round > 0 ? round : undefined
+  }
+  return undefined
 }

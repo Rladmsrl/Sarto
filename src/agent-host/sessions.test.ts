@@ -19,12 +19,13 @@ import {
   type SessionEvents,
   type SessionManagerDeps,
   type SessionTimings,
+  turnRoundOf,
 } from './sessions'
 import { returnedFile, sessionsFile, type SessionRecord, type SessionsFile } from './storage'
 import { FakeChild, FakeClaudeSdk } from './testing/fake-claude-sdk'
 import { EMPTY_SESSION, type StoredThread } from './threads/model'
 import type { ThreadStore } from './threads/store'
-import type { StopReason } from '@shared/thread'
+import type { StopReason, ThreadEntry } from '@shared/thread'
 import type { WorktreeInspection } from './worktrees/api'
 import type { WorktreeManager } from './worktrees/manager'
 
@@ -2161,5 +2162,51 @@ describe('next-message suggestion clearing on send', () => {
     await vi.waitFor(async () =>
       expect((await sessions.snapshot(created.id))?.session.suggestion).toBe('Open a pull request'),
     )
+  })
+})
+
+describe('turnRoundOf', () => {
+  const user = (
+    id: string,
+    extra: Partial<Extract<ThreadEntry, { kind: 'user' }>> = {},
+  ): Extract<ThreadEntry, { kind: 'user' }> => ({
+    kind: 'user',
+    id,
+    content: [{ type: 'text', text: id }],
+    ...extra,
+  })
+  const agent = (id: string): ThreadEntry => ({
+    kind: 'agent',
+    id,
+    markdown: 'ok',
+    attachments: [],
+    streaming: false,
+  })
+
+  it('counts only non-steered, non-approval, non-report user turn starts up to the entry', () => {
+    const entries: ThreadEntry[] = [
+      user('u1'),
+      user('u1-steer', { steered: true }),
+      agent('a1'),
+      user('u-approve', { approval: true }),
+      user('u-grandchild-report', {
+        from: {
+          sessionId: 'grandchild',
+          title: 'Sub',
+          ended: { agent: 'Fake Agent', stopReason: 'end_turn', round: 1 },
+        },
+      }),
+      user('u2'),
+      agent('a2'),
+      user('u3'),
+    ]
+    const thread = {
+      order: entries.map((e) => e.id),
+      byId: Object.fromEntries(entries.map((e) => [e.id, e])),
+    }
+    expect(turnRoundOf(thread, 'u1')).toBe(1)
+    expect(turnRoundOf(thread, 'u2')).toBe(2)
+    expect(turnRoundOf(thread, 'u3')).toBe(3)
+    expect(turnRoundOf(thread, 'missing')).toBeUndefined()
   })
 })

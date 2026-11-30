@@ -1235,10 +1235,44 @@ public struct SlashCommand: Codable, Sendable, Equatable, Identifiable {
 public struct FromSessionEnded: Codable, Sendable, Equatable {
     public let agent: String
     public let stopReason: String?
+    /// The turn's 1-based round in the reporting session; nil from older hosts.
+    public let round: Int?
+    /// When the turn ended, in epoch ms; nil from older hosts.
+    public let completedAt: Double?
+    /// The reporting session's user entry that began the turn; nil from older hosts.
+    public let entryId: String?
+    /// The stored position of `entryId` in the reporting session; nil from older hosts.
+    public let pos: Int?
 
-    public init(agent: String, stopReason: String? = nil) {
+    public init(
+        agent: String,
+        stopReason: String? = nil,
+        round: Int? = nil,
+        completedAt: Double? = nil,
+        entryId: String? = nil,
+        pos: Int? = nil
+    ) {
         self.agent = agent
         self.stopReason = stopReason
+        self.round = round
+        self.completedAt = completedAt
+        self.entryId = entryId
+        self.pos = pos
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case agent, stopReason, round, completedAt, entryId, pos
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        agent = try c.decode(String.self, forKey: .agent)
+        stopReason = try c.decodeIfPresent(String.self, forKey: .stopReason)
+        // The round fields only add to the report, so one that does not read is left out.
+        round = (try? c.decodeIfPresent(Int.self, forKey: .round)).flatMap { $0 }
+        completedAt = (try? c.decodeIfPresent(Double.self, forKey: .completedAt)).flatMap { $0 }
+        entryId = (try? c.decodeIfPresent(String.self, forKey: .entryId)).flatMap { $0 }
+        pos = (try? c.decodeIfPresent(Int.self, forKey: .pos)).flatMap { $0 }
     }
 }
 

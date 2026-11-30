@@ -452,4 +452,26 @@ struct RewindProtocolTests {
         #expect(replica.entryExtras["e-rep"]?.fromSession == true)
         #expect(!replica.canEditFrom("e-rep"))
     }
+
+    @Test("FromSession ended reports decode their round, and drop a round field that does not read")
+    func decodesFromSessionEndedRound() throws {
+        let decoder = JSONDecoder()
+        let withRound = try decoder.decode(FromSessionEnded.self, from: Data("""
+        {"agent":"Codex","stopReason":"end_turn","round":2,"completedAt":1764200000000,"entryId":"e5","pos":4}
+        """.utf8))
+        #expect(withRound == FromSessionEnded(
+            agent: "Codex",
+            stopReason: "end_turn",
+            round: 2,
+            completedAt: 1_764_200_000_000,
+            entryId: "e5",
+            pos: 4
+        ))
+        let malformed = try decoder.decode(FromSessionEnded.self, from: Data("""
+        {"agent":"Codex","stopReason":null,"round":"two","entryId":7,"pos":1.5}
+        """.utf8))
+        #expect(malformed == FromSessionEnded(agent: "Codex", stopReason: nil))
+        let encoded = try JSONEncoder().encode(withRound)
+        #expect(try decoder.decode(FromSessionEnded.self, from: encoded) == withRound)
+    }
 }
