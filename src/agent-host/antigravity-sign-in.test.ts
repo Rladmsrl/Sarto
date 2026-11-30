@@ -78,9 +78,12 @@ function settings(program: string): HostSettings {
 function running(transport: unknown = {}) {
   let exit!: () => void
   const exited = new Promise<{ code: number; signal: null }>((resolve) => {
-    exit = () => resolve({ code: 0, signal: null })
+    exit = () => {
+      run.hasExited = true
+      resolve({ code: 0, signal: null })
+    }
   })
-  return {
+  const run = {
     pid: null,
     startedAt: 0,
     exited,
@@ -92,6 +95,7 @@ function running(transport: unknown = {}) {
     kill: async () => exit(),
     transport: transport as never,
   }
+  return run
 }
 
 /**
@@ -99,7 +103,13 @@ function running(transport: unknown = {}) {
  * sign-in when `holds`, and refuses the session otherwise; signing the running agy in with it
  * hands over a page to open when `opensPage`. The running agy refuses its first session.
  */
-async function manager(holds: boolean, { opensPage = false } = {}) {
+async function manager(
+  holds: boolean,
+  {
+    opensPage = false,
+    accountChanged = () => {},
+  }: { opensPage?: boolean; accountChanged?: () => Promise<void> | void } = {},
+) {
   const root = await tempFolder('sarto-agy-sign-in-')
   const program = path.join(root, process.platform === 'win32' ? 'agy.cmd' : 'agy')
   await writeFile(program, '')
@@ -108,6 +118,7 @@ async function manager(holds: boolean, { opensPage = false } = {}) {
   const nodeRuntime = { command: process.execPath, env: {} }
   const authenticated: string[] = []
   const checks: { spec: LaunchSpec; server: FakeAppServer }[] = []
+  const runs: ReturnType<typeof running>[] = []
   const opened: string[] = []
   const connection = {
     closed: new Promise<void>(() => {}),
@@ -161,7 +172,11 @@ async function manager(holds: boolean, { opensPage = false } = {}) {
     diagnostics: new Diagnostics(),
     launcher: {
       launch: (_def, spec) => {
-        if (!spec.args.includes('--gemini-dir')) return running()
+        if (!spec.args.includes('--gemini-dir')) {
+          const run = running()
+          runs.push(run)
+          return run
+        }
         const server = new FakeAppServer()
           .on('initialize', () => ({ protocolVersion: 1, agentCapabilities: {} }))
           .on('session/new', () => {
@@ -185,14 +200,14 @@ async function manager(holds: boolean, { opensPage = false } = {}) {
     liveSessions: () => 0,
     agentExited: () => {},
     signedIn: (agentId) => signedIn.push(agentId),
-    accountChanged: () => {},
+    accountChanged,
     optionsKnown: () => true,
     optionsSeen: () => {},
     configChanged: () => {},
   }
   const signIn = async () =>
     (await agents.list()).find((status) => status.id === 'antigravity')?.signIn
-  return { agents, authenticated, checks, opened, signedIn, signIn, root, program }
+  return { agents, authenticated, checks, opened, runs, signedIn, signIn, root, program }
 }
 
 /** New session's window over `agents`, with the prepared sessions' summaries it is sent. */
@@ -261,7 +276,7 @@ describe('Google Antigravity refusing a session though agy holds a Google sign-i
 
   it('opens New session again and reads the plan limits once it signed agy in', async () => {
     const setup = await manager(true)
-    const { agents, opened, root } = setup
+    const { agents, opened, runs, root } = setup
     const { sessions, ready } = await newSession(setup)
     const limits = vi.spyOn(agents, 'refreshLimits').mockResolvedValue()
 
@@ -271,6 +286,8 @@ describe('Google Antigravity refusing a session though agy holds a Google sign-i
 
     await vi.waitFor(() => expect(ready()).toHaveLength(1))
     expect(opened).toEqual([root, root])
+    expect(runs).toHaveLength(1)
+    expect(runs[0]!.hasExited).toBe(false)
     expect(limits.mock.calls).toEqual([['antigravity', { force: true }]])
     // The window's next ask takes the one opened for it.
     const again = await sessions.prepare({ agentId: 'antigravity', projectPath: root }, 'window')
@@ -299,10 +316,31 @@ describe('Google Antigravity refusing a session though agy holds a Google sign-i
   })
 
   it('checks once for each agy process', async () => {
-    const { agents, checks, signIn } = await manager(true)
+    let releaseAccountChanged!: () => void
+    const accountChangedStarted = new Promise<void>((resolve) => {
+      releaseAccountChanged = resolve
+    })
+    let finishAccountChanged!: () => void
+    const accountChangedDone = new Promise<void>((resolve) => {
+      finishAccountChanged = resolve
+    })
+    const { agents, checks, runs, signIn } = await manager(true, {
+      accountChanged: async () => {
+        releaseAccountChanged()
+        await accountChangedDone
+      },
+    })
     await agents.ensureReady('antigravity')
     agents.authRequired('antigravity')
+    await accountChangedStarted
+    // Status does not announce signed-in until accountChanged completes and the check finishes.
+    expect(await signIn()).toBe('unknown')
+    finishAccountChanged()
     await vi.waitFor(async () => expect(await signIn()).toBe('signed-in'))
+
+    // The running agy stays alive and is not checked again on its next refusal.
+    expect(runs).toHaveLength(1)
+    expect(runs[0]!.hasExited).toBe(false)
 
     agents.authRequired('antigravity')
 

@@ -5576,9 +5576,12 @@ export class AgentManager {
     const slot = this.slots.get(agentId)
     if (!slot || slot.signInCheck) return
     if (this.checksSavedSignIn(slot)) {
-      slot.signInCheck = this.checkSavedSignIn(slot).finally(() => {
-        slot.signInCheck = null
-      })
+      let check: Promise<void> | null = null
+      const finish = (): void => {
+        if (slot.signInCheck === check) slot.signInCheck = null
+      }
+      check = this.checkSavedSignIn(slot, finish).finally(finish)
+      slot.signInCheck = check
       return
     }
     if (slot.signIn === 'required') return
@@ -5607,7 +5610,7 @@ export class AgentManager {
    * shows that sign-in, the running one is signed in with it, which opens no browser; otherwise
    * the agent must sign in.
    */
-  private async checkSavedSignIn(slot: Slot): Promise<void> {
+  private async checkSavedSignIn(slot: Slot, finish: () => void): Promise<void> {
     const { runtime, launched } = slot
     slot.signInChecked = launched
     const log = (level: 'info' | 'warn', message: string): void =>
@@ -5631,11 +5634,20 @@ export class AgentManager {
         } finally {
           clearTimeout(timer)
         }
+        if (slot.runtime !== runtime) return
         log('info', `signed in again with the Google sign-in agy holds (${method})`)
+        // Release sessions bound to the refused method without stopping the process just signed in.
+        try {
+          await this.hooks.accountChanged(slot.id)
+        } catch (error) {
+          log('warn', `releasing sessions after account change failed: ${(error as Error).message}`)
+        }
+        if (slot.runtime !== runtime) return
+        // Clear the in-flight check before announcing signed-in so an immediate refusal is not dropped.
+        finish()
         slot.signIn = 'signed-in'
         slot.accountRefused = false
         this.emit(slot)
-        await this.notifyAccountChanged(slot)
         this.hooks.signedIn(slot.id)
         void this.readSignInMethod(slot)
         // The plan and limits shown were read under the method agy refused.
@@ -5648,6 +5660,7 @@ export class AgentManager {
     } catch (error) {
       log('warn', `could not sign in again with its Google sign-in: ${agentError(error).message}`)
     }
+    finish()
     if (slot.signIn === 'required') return
     slot.signIn = 'required'
     this.emit(slot)
