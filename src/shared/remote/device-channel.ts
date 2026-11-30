@@ -66,6 +66,7 @@ export async function startDeviceChannel(
   let listener: ((value: unknown) => void) | null = null
   let bytesListener: ((stream: number, data: Uint8Array) => void) | null = null
   const waiting: unknown[] = []
+  let closedDone = false
   let reading: Promise<void> = Promise.resolve()
   let resolveClosed!: () => void
   const closed = new Promise<void>((resolve) => (resolveClosed = resolve))
@@ -91,8 +92,9 @@ export async function startDeviceChannel(
       return handshakeMs
     },
     onMessage: (next) => {
-      listener = next
+      // Messages read before the close, as the host's closing reason, still reach a late listener.
       for (const value of waiting.splice(0)) next(value)
+      if (!closedDone) listener = next
     },
     onBytes: (next) => {
       bytesListener = next
@@ -114,6 +116,9 @@ export async function startDeviceChannel(
   // After the messages that arrived before the close are read.
   transport.onClose(() => {
     void reading.then(() => {
+      closedDone = true
+      listener = null
+      bytesListener = null
       resolveClosed()
       fail(new HandshakeDropped())
     })
