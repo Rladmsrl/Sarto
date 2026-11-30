@@ -9,6 +9,7 @@ import type { SessionOutputs } from '@shared/agent-host'
 import { githubReferenceFromLink } from '@shared/git'
 import { OUTLINE_TEXT } from '@shared/outline'
 import { isThreadEntry, type ThreadEntry } from '@shared/thread'
+import { isDiskFullError } from '../disk-full'
 import type { IndexedMessage } from '../search/messages'
 import { transaction } from '../sqlite'
 import { digestEntry, entryJsonBytes } from './digest'
@@ -147,8 +148,9 @@ const isCorrupt = (error: unknown): boolean => {
 // Less free space than this makes an I/O error a full disk's.
 const LOW_SPACE_BYTES = 64 * 1024 * 1024
 
-/** Whether the failure is for want of room: SQLite's own, or an I/O error on a disk nearly full. */
+/** Whether the failure is for want of room: SQLite's own, ENOSPC, or an I/O error on a disk nearly full. */
 function isFull(error: unknown, folder: string): boolean {
+  if (isDiskFullError(error)) return true
   const code = resultCode(error)
   if (code === SQLITE_FULL) return true
   if (code !== SQLITE_IOERR) return false
