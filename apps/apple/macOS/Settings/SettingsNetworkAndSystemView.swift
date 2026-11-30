@@ -132,17 +132,20 @@ struct RemoteCloudSettingsSectionView: View {
                                 let previous = store.localHostSettings
                                 store.localHostSettings.remoteDirectEnabled = next
                                 lanDirectRefreshTask?.cancel()
-                                lanDirectRefreshTask = Task {
+                                Task {
                                     await store.patchLocalRemote(
                                         ["direct": .object(["enabled": .bool(next)])],
                                         previous: previous,
                                         state: state,
                                         daemon: daemon
                                     )
-                                    // The remote host opens or closes the port a moment later.
-                                    try? await Task.sleep(for: .seconds(1))
-                                    guard !Task.isCancelled else { return }
-                                    await store.loadSidebarStatus(daemon: daemon)
+                                    lanDirectRefreshTask?.cancel()
+                                    lanDirectRefreshTask = Task {
+                                        // The remote host opens or closes the port a moment later.
+                                        try? await Task.sleep(for: .seconds(1))
+                                        guard !Task.isCancelled else { return }
+                                        await store.loadSidebarStatus(daemon: daemon)
+                                    }
                                 }
                             }
                         )
@@ -160,7 +163,7 @@ struct RemoteCloudSettingsSectionView: View {
                             .font(.system(size: 11.5))
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    .foregroundStyle(tokens.warning)
+                    .foregroundStyle(tokens.prismAmberInk)
                     .padding(.horizontal, 14)
                     .padding(.bottom, 11)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -176,6 +179,8 @@ struct RemoteCloudSettingsSectionView: View {
         }
         .onDisappear {
             state.endWatchingHostLoads()
+            lanDirectRefreshTask?.cancel()
+            lanDirectRefreshTask = nil
             for task in pendingCheckTimeoutTasks.values { task.cancel() }
             pendingCheckTimeoutTasks.removeAll()
         }
@@ -1556,7 +1561,7 @@ struct RemoteCloudSettingsSectionView: View {
                     .font(.system(size: 9.5))
                 Text(l10n.tr("settings.remote.lanFailed"))
             }
-            .foregroundStyle(tokens.warning)
+            .foregroundStyle(tokens.prismAmberInk)
             .help(localDirectFailure(direct))
         default:
             EmptyView()

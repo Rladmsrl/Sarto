@@ -138,56 +138,125 @@ final class GameStore {
         }
     }
 
-    /// Cached loadout permutations/salvage/merge/shop analysis, so SwiftUI bodies never simulate.
-    /// It is keyed on what the simulations read, not on the revision, so a push that changes only
-    /// the battle (kills, HP, ult) reuses it.
-    struct LoadoutAnalysisCache {
-        struct BenchEntry: Identifiable {
+    /// Cached loadout permutations/salvage/merge/shop analysis computed off `@MainActor`.
+    /// Keyed only on simulation inputs (using the 200*chapter coin bank bucket instead of raw coins),
+    /// so battle ticks and +1/min coin ticks reuse it without invalidation.
+    struct LoadoutAnalysisCache: Sendable {
+        struct BenchEntry: Identifiable, Sendable {
             let card: GameCardInfo
             let sim: GameFormatting.EquipDeltaSimulation
             let mergeCount: Int
             var id: String { card.id }
         }
 
-        struct ShopEntry {
+        struct ShopEntry: Sendable {
             let delta: Int
             let potentialDelta: Int
             let completesMerge: Bool
         }
 
-        struct Inputs: Equatable {
+        struct SalvagePreview: Sendable {
+            let safeIds: Set<String>
+            let coatedCount: Int
+            let mergePairCount: Int
+            let previewCards: [GameCardInfo]
+            let overflowCount: Int
+
+            nonisolated static let empty = SalvagePreview(
+                safeIds: [],
+                coatedCount: 0,
+                mergePairCount: 0,
+                previewCards: [],
+                overflowCount: 0
+            )
+
+            nonisolated static func build(
+                nonUpgrades: [GameCardInfo],
+                bulkSalvageable: [GameCardInfo],
+                maxTier: Int,
+                bucketCounts: [String: Int]
+            ) -> SalvagePreview {
+                guard !nonUpgrades.isEmpty else { return .empty }
+                let safeIds = Set(bulkSalvageable.map(\.id))
+                var coatedCount = 0
+                var mergePairCount = 0
+                for card in nonUpgrades {
+                    if card.edition != "none" { coatedCount += 1 }
+                    if GameFormatting.mergeBucketCount(for: card, maxTier: maxTier, bucketCounts: bucketCounts) >= 2 {
+                        mergePairCount += 1
+                    }
+                }
+                let sortedPreview = nonUpgrades.sorted { a, b in
+                    let aMerge = GameFormatting.mergeBucketCount(for: a, maxTier: maxTier, bucketCounts: bucketCounts) >= 2
+                    let bMerge = GameFormatting.mergeBucketCount(for: b, maxTier: maxTier, bucketCounts: bucketCounts) >= 2
+                    let aVal = (a.edition != "none" ? 4 : 0) + (aMerge ? 2 : 0)
+                    let bVal = (b.edition != "none" ? 4 : 0) + (bMerge ? 2 : 0)
+                    if aVal != bVal { return aVal > bVal }
+                    if a.tier != b.tier { return a.tier > b.tier }
+                    return a.salvageValue > b.salvageValue
+                }
+                let previewCards = Array(sortedPreview.prefix(6))
+                let overflowCount = max(0, nonUpgrades.count - previewCards.count)
+                return SalvagePreview(
+                    safeIds: safeIds,
+                    coatedCount: coatedCount,
+                    mergePairCount: mergePairCount,
+                    previewCards: previewCards,
+                    overflowCount: overflowCount
+                )
+            }
+        }
+
+        struct Inputs: Equatable, Sendable {
             let heroTag: String
             let cards: [GameCardInfo]
             let slots: [GameCardInfo?]
             let slotCount: Int
-            let compute: Int
+            /// Only `compute / (200 * max(1, chapter))` affects power (via review-vaultlord).
+            /// Coin and material affordability checks stay live and O(1) against `state`.
+            let vaultBankBucket: Int
+            let shopBankBuckets: [Int]
             let power: Int
             let totalPower: Int
             let basePower: Int
             let proficiencyBonus: Double
             let chapter: Int
             let mergeMaxTier: Int
-            let materials: [String: Int]
+            let mergeComputePerTier: Int
+            let mergeMaterialPerTier: Int
+            let perks: [GamePerkInfo]
             let shopItems: [GameMainShopItemInfo]
 
-            init(_ state: GameStateInfo) {
+            nonisolated init(_ state: GameStateInfo) {
                 heroTag = state.heroDisplayTag
                 cards = state.cards
                 slots = state.slots
                 slotCount = state.slotCount
-                compute = state.compute
+                let bankDivisor = 200 * max(1, state.chapter)
+                vaultBankBucket = max(0, state.compute) / bankDivisor
+                let hasBankChip = state.slots.prefix(state.slotCount).contains { $0?.def == "review-vaultlord" }
+                    || state.shop.items.contains { $0.card.def == "review-vaultlord" }
+                if hasBankChip {
+                    shopBankBuckets = state.shop.items.map { max(0, state.compute - $0.price) / bankDivisor }
+                } else {
+                    shopBankBuckets = []
+                }
                 power = state.power
                 totalPower = state.totalPower
                 basePower = state.basePower
                 proficiencyBonus = state.proficiencyBonus
                 chapter = state.chapter
                 mergeMaxTier = state.mergeMaxTier
-                materials = state.materials
+                mergeComputePerTier = state.mergeComputePerTier
+                mergeMaterialPerTier = state.mergeMaterialPerTier
+                perks = state.perks
                 shopItems = state.shop.items
             }
         }
 
         let inputs: Inputs
+        let isPending: Bool
+        let mergeBucketCounts: [String: Int]
         /// Shop simulations by item index.
         let shopEntries: [Int: ShopEntry]
         let benchEntries: [BenchEntry]
@@ -196,12 +265,202 @@ final class GameStore {
         /// Every bench chip that would not raise power if equipped, for the one-click salvage.
         let nonUpgrades: [GameCardInfo]
         let nonUpgradeRefund: Int
-        let mergeGroup: GameFormatting.MergeCandidate?
+        let salvagePreview: SalvagePreview
+        let mergeCandidates: [GameFormatting.MergeCandidate]
+        var mergeGroup: GameFormatting.MergeCandidate?
         let optimalOrder: GameFormatting.OptimalOrderResult?
         var bestBench: BenchEntry? { benchEntries.first }
+
+        nonisolated func withLiveMerge(for state: GameStateInfo) -> LoadoutAnalysisCache {
+            var copy = self
+            copy.mergeGroup = GameFormatting.resolveBestMergeCandidate(
+                from: mergeCandidates,
+                compute: state.compute,
+                materials: state.materials
+            )
+            return copy
+        }
+
+        nonisolated func reconciled(for state: GameStateInfo) -> LoadoutAnalysisCache {
+            let ownedIds = Set(state.cards.map(\.id))
+            let equippedIds = Set(state.slots.prefix(state.slotCount).compactMap { $0?.id })
+            let benchIds = ownedIds.subtracting(equippedIds)
+            let filteredBench = benchEntries.filter { benchIds.contains($0.card.id) }
+            let filteredBulk = bulkSalvageable.filter { benchIds.contains($0.id) }
+            let filteredNonUpgrades = nonUpgrades.filter { benchIds.contains($0.id) }
+            let bucketCounts = GameFormatting.mergeBucketCounts(in: state)
+            let validCandidates = mergeCandidates.filter { cand in
+                cand.cardIds.allSatisfy { ownedIds.contains($0) }
+            }
+            let liveMerge = GameFormatting.resolveBestMergeCandidate(
+                from: validCandidates,
+                compute: state.compute,
+                materials: state.materials
+            )
+            return LoadoutAnalysisCache(
+                inputs: inputs,
+                isPending: true,
+                mergeBucketCounts: bucketCounts,
+                shopEntries: shopEntries,
+                benchEntries: filteredBench,
+                bulkSalvageable: filteredBulk,
+                bulkRefund: filteredBulk.reduce(0) { $0 + $1.salvageValue },
+                nonUpgrades: filteredNonUpgrades,
+                nonUpgradeRefund: filteredNonUpgrades.reduce(0) { $0 + $1.salvageValue },
+                salvagePreview: SalvagePreview.build(
+                    nonUpgrades: filteredNonUpgrades,
+                    bulkSalvageable: filteredBulk,
+                    maxTier: state.mergeMaxTier,
+                    bucketCounts: bucketCounts
+                ),
+                mergeCandidates: validCandidates,
+                mergeGroup: liveMerge,
+                optimalOrder: optimalOrder
+            )
+        }
+
+        nonisolated static func placeholder(for state: GameStateInfo, inputs: Inputs) -> LoadoutAnalysisCache {
+            let equippedIds = Set(state.slots.prefix(state.slotCount).compactMap { $0?.id })
+            let bucketCounts = GameFormatting.mergeBucketCounts(in: state)
+            let benchEntries: [BenchEntry] = state.cards
+                .filter { !equippedIds.contains($0.id) }
+                .map { card in
+                    BenchEntry(
+                        card: card,
+                        sim: GameFormatting.EquipDeltaSimulation(delta: 0, targetSlot: 0),
+                        mergeCount: GameFormatting.mergeBucketCount(
+                            for: card,
+                            maxTier: state.mergeMaxTier,
+                            bucketCounts: bucketCounts
+                        )
+                    )
+                }
+                .sorted { lhs, rhs in
+                    if lhs.card.tier != rhs.card.tier { return lhs.card.tier > rhs.card.tier }
+                    return lhs.card.id < rhs.card.id
+                }
+            return LoadoutAnalysisCache(
+                inputs: inputs,
+                isPending: true,
+                mergeBucketCounts: bucketCounts,
+                shopEntries: [:],
+                benchEntries: benchEntries,
+                bulkSalvageable: [],
+                bulkRefund: 0,
+                nonUpgrades: [],
+                nonUpgradeRefund: 0,
+                salvagePreview: .empty,
+                mergeCandidates: [],
+                mergeGroup: nil,
+                optimalOrder: nil
+            )
+        }
+
+        nonisolated static func compute(for state: GameStateInfo, inputs: Inputs) -> LoadoutAnalysisCache {
+            let ctx = GameFormatting.MainSimContext(state: state)
+            let bucketCounts = GameFormatting.mergeBucketCounts(in: state)
+            let equippedIds = Set(state.slots.prefix(state.slotCount).compactMap { $0?.id })
+
+            // Deduplicate equivalent bench chip signatures so duplicate copies simulate once.
+            var deltaBySignature: [GameFormatting.SimCard.Signature: GameFormatting.EquipDeltaSimulation] = [:]
+            var benchEntries: [BenchEntry] = []
+            benchEntries.reserveCapacity(state.cards.count)
+            for card in state.cards where !equippedIds.contains(card.id) {
+                let sc = ctx.simCard(for: card)
+                let sim: GameFormatting.EquipDeltaSimulation
+                if let cachedSim = deltaBySignature[sc.signature] {
+                    sim = cachedSim
+                } else {
+                    sim = ctx.simulateEquipDelta(card: sc)
+                    deltaBySignature[sc.signature] = sim
+                }
+                benchEntries.append(BenchEntry(
+                    card: card,
+                    sim: sim,
+                    mergeCount: GameFormatting.mergeBucketCount(
+                        for: card,
+                        maxTier: state.mergeMaxTier,
+                        bucketCounts: bucketCounts
+                    )
+                ))
+            }
+            benchEntries.sort { lhs, rhs in
+                if lhs.sim.delta != rhs.sim.delta { return lhs.sim.delta > rhs.sim.delta }
+                if lhs.card.tier != rhs.card.tier { return lhs.card.tier > rhs.card.tier }
+                return lhs.card.id < rhs.card.id
+            }
+
+            let deltaMap = Dictionary(uniqueKeysWithValues: benchEntries.map { ($0.card.id, $0.sim.delta) })
+            let bulkSalvageable = GameFormatting.bulkSalvageableCards(
+                in: state,
+                precomputedDeltas: deltaMap,
+                bucketCounts: bucketCounts
+            )
+            let bulkRefund = bulkSalvageable.reduce(0) { $0 + $1.salvageValue }
+            let nonUpgrades = benchEntries.filter { $0.sim.delta <= 0 }.map(\.card)
+            let nonUpgradeRefund = nonUpgrades.reduce(0) { $0 + $1.salvageValue }
+            let salvagePreview = SalvagePreview.build(
+                nonUpgrades: nonUpgrades,
+                bulkSalvageable: bulkSalvageable,
+                maxTier: state.mergeMaxTier,
+                bucketCounts: bucketCounts
+            )
+            let mergeCandidates = GameFormatting.findAllMergeCandidates(in: state, context: ctx)
+            let mergeGroup = GameFormatting.resolveBestMergeCandidate(
+                from: mergeCandidates,
+                compute: state.compute,
+                materials: state.materials
+            )
+            let optimalOrder = GameFormatting.bestOptimalMainOrder(in: state, context: ctx)
+
+            var shopEntries: [Int: ShopEntry] = [:]
+            for item in state.shop.items {
+                let afterCoins = max(0, state.compute - item.price)
+                let delta = GameFormatting.simulateEquipDelta(
+                    in: state,
+                    card: item.card,
+                    computeOverride: afterCoins,
+                    context: ctx
+                ).delta
+                shopEntries[item.index] = ShopEntry(
+                    delta: delta,
+                    potentialDelta: delta <= 0
+                        ? GameFormatting.simulatePotentialDelta(
+                            in: state,
+                            card: item.card,
+                            computeOverride: afterCoins,
+                            context: ctx
+                        )
+                        : 0,
+                    completesMerge: GameFormatting.wouldCompleteMerge(
+                        buying: item.card,
+                        in: state,
+                        bucketCounts: bucketCounts
+                    )
+                )
+            }
+
+            return LoadoutAnalysisCache(
+                inputs: inputs,
+                isPending: false,
+                mergeBucketCounts: bucketCounts,
+                shopEntries: shopEntries,
+                benchEntries: benchEntries,
+                bulkSalvageable: bulkSalvageable,
+                bulkRefund: bulkRefund,
+                nonUpgrades: nonUpgrades,
+                nonUpgradeRefund: nonUpgradeRefund,
+                salvagePreview: salvagePreview,
+                mergeCandidates: mergeCandidates,
+                mergeGroup: mergeGroup,
+                optimalOrder: optimalOrder
+            )
+        }
     }
 
-    @ObservationIgnored private var cachedLoadoutAnalysis: LoadoutAnalysisCache? = nil
+    private(set) var cachedLoadoutAnalysis: LoadoutAnalysisCache? = nil
+    @ObservationIgnored private var loadoutAnalysisTask: Task<Void, Never>? = nil
+    @ObservationIgnored private var inFlightAnalysisInputs: LoadoutAnalysisCache.Inputs? = nil
 
     @ObservationIgnored private var simMemoInputs: LoadoutAnalysisCache.Inputs?
     @ObservationIgnored private var simMemo: [String: GameFormatting.EquipDeltaSimulation] = [:]
@@ -224,58 +483,70 @@ final class GameStore {
         return value
     }
 
+    /// Returns cached loadout analysis immediately without blocking `@MainActor`.
+    /// On a miss, dispatches computation on a detached task and publishes the result when ready.
     func loadoutAnalysis(for state: GameStateInfo) -> LoadoutAnalysisCache {
         let inputs = LoadoutAnalysisCache.Inputs(state)
         if let cached = cachedLoadoutAnalysis, cached.inputs == inputs {
-            return cached
+            return cached.withLiveMerge(for: state)
         }
-        let equippedIds = Set(state.slots.compactMap { $0?.id })
-        let benchEntries: [LoadoutAnalysisCache.BenchEntry] = state.cards
-            .filter { !equippedIds.contains($0.id) }
-            .map {
-                LoadoutAnalysisCache.BenchEntry(
-                    card: $0,
-                    sim: GameFormatting.simulateEquipDelta(in: state, card: $0),
-                    mergeCount: GameFormatting.mergeBucketCount(for: $0, in: state)
-                )
-            }
-            .sorted { lhs, rhs in
-                if lhs.sim.delta != rhs.sim.delta { return lhs.sim.delta > rhs.sim.delta }
-                if lhs.card.tier != rhs.card.tier { return lhs.card.tier > rhs.card.tier }
-                return lhs.card.id < rhs.card.id
-            }
-        let deltaMap = Dictionary(uniqueKeysWithValues: benchEntries.map { ($0.card.id, $0.sim.delta) })
-        let bulkSalvageable = GameFormatting.bulkSalvageableCards(in: state, precomputedDeltas: deltaMap)
-        let bulkRefund = bulkSalvageable.reduce(0) { $0 + $1.salvageValue }
-        let nonUpgrades = benchEntries.filter { $0.sim.delta <= 0 }.map(\.card)
-        let nonUpgradeRefund = nonUpgrades.reduce(0) { $0 + $1.salvageValue }
-        let mergeGroup = GameFormatting.findMergeCandidate(in: state)
-        let optimalOrder = GameFormatting.bestOptimalMainOrder(in: state)
-        var shopEntries: [Int: LoadoutAnalysisCache.ShopEntry] = [:]
-        for item in state.shop.items {
-            let afterCoins = max(0, state.compute - item.price)
-            let delta = GameFormatting.simulateEquipDelta(in: state, card: item.card, computeOverride: afterCoins).delta
-            shopEntries[item.index] = LoadoutAnalysisCache.ShopEntry(
-                delta: delta,
-                potentialDelta: delta <= 0
-                    ? GameFormatting.simulatePotentialDelta(in: state, card: item.card, computeOverride: afterCoins)
-                    : 0,
-                completesMerge: GameFormatting.wouldCompleteMerge(buying: item.card, in: state)
-            )
+        scheduleLoadoutAnalysis(for: state, inputs: inputs)
+        if let cached = cachedLoadoutAnalysis, cached.inputs.heroTag == inputs.heroTag {
+            return cached.reconciled(for: state)
         }
-        let result = LoadoutAnalysisCache(
-            inputs: inputs,
-            shopEntries: shopEntries,
-            benchEntries: benchEntries,
-            bulkSalvageable: bulkSalvageable,
-            bulkRefund: bulkRefund,
-            nonUpgrades: nonUpgrades,
-            nonUpgradeRefund: nonUpgradeRefund,
-            mergeGroup: mergeGroup,
-            optimalOrder: optimalOrder
-        )
-        cachedLoadoutAnalysis = result
-        return result
+        return LoadoutAnalysisCache.placeholder(for: state, inputs: inputs)
+    }
+
+    /// Awaits an exact up-to-date loadout analysis off `@MainActor` for confirm-action handlers.
+    func resolveLoadoutAnalysis(for state: GameStateInfo) async -> LoadoutAnalysisCache {
+        let inputs = LoadoutAnalysisCache.Inputs(state)
+        if let cached = cachedLoadoutAnalysis, cached.inputs == inputs {
+            return cached.withLiveMerge(for: state)
+        }
+        let generation = sessionGeneration
+        let computed = await Task.detached(priority: .userInitiated) {
+            LoadoutAnalysisCache.compute(for: state, inputs: inputs)
+        }.value
+        if sessionGeneration == generation,
+           self.state.map(LoadoutAnalysisCache.Inputs.init) == inputs
+        {
+            cachedLoadoutAnalysis = computed
+            if inFlightAnalysisInputs == inputs {
+                inFlightAnalysisInputs = nil
+                loadoutAnalysisTask = nil
+            }
+        }
+        return computed.withLiveMerge(for: state)
+    }
+
+    private func scheduleLoadoutAnalysis(for state: GameStateInfo, inputs: LoadoutAnalysisCache.Inputs) {
+        if inFlightAnalysisInputs == inputs { return }
+        loadoutAnalysisTask?.cancel()
+        inFlightAnalysisInputs = inputs
+        let generation = sessionGeneration
+        loadoutAnalysisTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let computed = LoadoutAnalysisCache.compute(for: state, inputs: inputs)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self,
+                      self.sessionGeneration == generation,
+                      self.inFlightAnalysisInputs == inputs,
+                      self.state.map(LoadoutAnalysisCache.Inputs.init) == inputs
+                else { return }
+                self.cachedLoadoutAnalysis = computed
+                self.inFlightAnalysisInputs = nil
+                self.loadoutAnalysisTask = nil
+            }
+        }
+    }
+
+    private func resetLoadoutAnalysis() {
+        loadoutAnalysisTask?.cancel()
+        loadoutAnalysisTask = nil
+        inFlightAnalysisInputs = nil
+        cachedLoadoutAnalysis = nil
+        simMemoInputs = nil
+        simMemo.removeAll(keepingCapacity: true)
     }
 
     /// Game time minus local time, in ms, from the latest state.
@@ -570,7 +841,7 @@ final class GameStore {
                 sessionGeneration &+= 1
                 clearTransientAnimations()
                 state = nil
-                cachedLoadoutAnalysis = nil
+                resetLoadoutAnalysis()
                 pending.removeAll()
                 displays.removeAll()
                 lastCommandError = nil
@@ -608,6 +879,7 @@ final class GameStore {
         if !sameHero {
             sessionGeneration &+= 1
             clearTransientAnimations()
+            resetLoadoutAnalysis()
             pending.removeAll()
             displays.removeAll()
         }
@@ -615,6 +887,17 @@ final class GameStore {
             clockOffset = next.serverNow - Date().timeIntervalSince1970 * 1000
         }
         if next != state { state = next }
+        if cachedLoadoutAnalysis != nil || inFlightAnalysisInputs != nil {
+            let nextInputs = LoadoutAnalysisCache.Inputs(next)
+            if cachedLoadoutAnalysis?.inputs != nextInputs {
+                scheduleLoadoutAnalysis(for: next, inputs: nextInputs)
+            } else {
+                // Cancel any in-flight recomputation for an intermediate state (A -> B -> A).
+                loadoutAnalysisTask?.cancel()
+                loadoutAnalysisTask = nil
+                inFlightAnalysisInputs = nil
+            }
+        }
         var main = displays["main"] ?? Display()
         main.scene.syncWeapon(next.mainWeapon)
         main.scene.syncAttackVfx(next.cosmetics.attackVfx)

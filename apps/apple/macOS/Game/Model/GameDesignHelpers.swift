@@ -11,9 +11,10 @@ enum GameInk {
         return .white
     }
 
-    /// High-contrast ink over `prismAmber`: dark ink in both dark and light palettes (≥5.8:1 AA on Crystal/Alabaster).
+    /// High-contrast ink over `prismAmber` fills: >= 10.3:1 on Obsidian/Warm, 6.59:1 on Crystal,
+    /// and 5.15:1 on Alabaster (where `tokens.foreground` drops to 4.39:1 on #B46D1E).
     static func onAmber(_ tokens: PrismTokens) -> Color {
-        tokens.palette.isDark ? tokens.background : tokens.foreground
+        tokens.palette.isDark ? tokens.background : tokens.island.onPrimaryButton
     }
 
     /// High-contrast ink over `danger`: dark ink on bright coral in dark palettes (e.g. Warm), white on deep crimson in light palettes.
@@ -32,24 +33,24 @@ enum GameFormatting {
     static let allSchools = ["review", "search", "rewrite", "orchestrate"]
     static let allMaterials = ["log", "index", "patch", "pipeline"]
 
-    struct MergeCandidate: Equatable {
+    struct MergeCandidate: Equatable, Sendable {
         let school: String
         let tier: Int
         let cardIds: [String]
         let needCompute: Int
         let needMaterial: Int
         let materialKey: String
-        let canAfford: Bool
+        var canAfford: Bool
         /// Simulated power change of the merge, after the game service refills the freed slots.
         var powerDelta: Int = 0
     }
 
-    struct EquipDeltaSimulation {
+    struct EquipDeltaSimulation: Sendable {
         let delta: Int
         let targetSlot: Int
     }
 
-    struct OptimalOrderResult {
+    struct OptimalOrderResult: Sendable {
         let gain: Int
         let order: [String?]
     }
@@ -158,6 +159,11 @@ enum GameFormatting {
         case "rewrite": tokens.prismCoral
         default: tokens.prismIris
         }
+    }
+
+    /// Contrast-safe foreground ink for a school label on light and dark surfaces.
+    static func schoolTextColor(_ key: String, tokens: PrismTokens) -> Color {
+        key == "review" ? tokens.prismAmberInk : schoolColor(key, tokens: tokens)
     }
 
     static func materialKey(for school: String) -> String {
@@ -474,17 +480,17 @@ enum GameFormatting {
         return motionTier == .subtle ? min(30, policy) : policy
     }
 
-    /// The colour of a chip's effect kind: chips cobalt, mult red, xMult amber, Clone and Echo iris.
+    /// Foreground text colour of a chip's effect kind: chips cobalt, mult red, xMult amber ink, Clone and Echo iris.
     static func statColor(_ effectKind: String?, tokens: PrismTokens) -> Color {
         switch effectKind {
         case "mult": tokens.danger
-        case "xmult": tokens.prismAmber
+        case "xmult": tokens.prismAmberInk
         case "copyRight", "retrigger": tokens.prismIris
         default: tokens.prismCobalt
         }
     }
 
-    /// A coating's accent, or `uncoated` for a chip without one.
+    /// A coating's accent for fills, borders and dots, or `uncoated` for a chip without one.
     static func editionAccent(_ edition: String, uncoated: Color, tokens: PrismTokens) -> Color {
         switch edition {
         case "foil": tokens.prismCobalt
@@ -492,6 +498,11 @@ enum GameFormatting {
         case "poly": tokens.prismAmber
         default: uncoated
         }
+    }
+
+    /// Contrast-safe foreground ink for a coating's badge text on light and dark surfaces.
+    static func editionTextColor(_ edition: String, uncoated: Color, tokens: PrismTokens) -> Color {
+        edition == "poly" ? tokens.prismAmberInk : editionAccent(edition, uncoated: uncoated, tokens: tokens)
     }
 
     static func editionBorderColor(_ edition: String, fallback: Color, tokens: PrismTokens) -> Color {
@@ -514,7 +525,7 @@ enum GameFormatting {
         return LinearGradient(colors: [topTint, tokens.surface2], startPoint: .topLeading, endPoint: .bottomTrailing)
     }
 
-    // MARK: - Local Mainline & Arcade Power Simulation (exact parity with game server)
+    // MARK: - Local Mainline Power Simulation (exact parity with game server)
 
     private static func resolveSpec(for card: GameCardInfo) -> MainCardSpec {
         if let def = card.def, let spec = mainCardSpecs[def] {
@@ -587,21 +598,1018 @@ enum GameFormatting {
         return "\(value)"
     }
 
-    private static func evaluateHandBonus(_ equipped: [GameCardInfo]) -> (chips: Int, mult: Double, speedBonus: Double) {
+    fileprivate enum SimKind: UInt8, Hashable, Sendable {
+        case chips
+        case mult
+        case xmult
+        case copyRight
+        case retrigger
+        case other
+    }
+
+    fileprivate enum SimEdition: UInt8, Hashable, Sendable {
+        case none
+        case foil
+        case holo
+        case poly
+    }
+
+    fileprivate struct SchoolQuad: Equatable, Hashable, Sendable {
+        var review: Int = 0
+        var search: Int = 0
+        var rewrite: Int = 0
+        var orchestrate: Int = 0
+        var other: Int = 0
+
+        mutating func add(_ idx: Int8) {
+            switch idx {
+            case 0: review += 1
+            case 1: search += 1
+            case 2: rewrite += 1
+            case 3: orchestrate += 1
+            default: other += 1
+            }
+        }
+
+        func count(for idx: Int8) -> Int {
+            switch idx {
+            case 0: review
+            case 1: search
+            case 2: rewrite
+            case 3: orchestrate
+            default: other
+            }
+        }
+
+        var distinctCount: Int {
+            (review > 0 ? 1 : 0)
+                + (search > 0 ? 1 : 0)
+                + (rewrite > 0 ? 1 : 0)
+                + (orchestrate > 0 ? 1 : 0)
+                + (other > 0 ? 1 : 0)
+        }
+    }
+
+    private static func schoolIndex(_ school: String) -> Int8 {
+        switch school {
+        case "review": 0
+        case "search": 1
+        case "rewrite": 2
+        case "orchestrate": 3
+        default: 4
+        }
+    }
+
+    /// Pre-resolved stack value for fast zero-allocation simulation loops.
+    struct SimCard: Sendable {
+        struct Signature: Hashable, Sendable {
+            let schoolIndex: Int8
+            let kind: UInt8
+            let edition: UInt8
+            let isWild: Bool
+            let rawChips: Int
+            let rawMult: Double
+            let xMultBase: Double
+            let rightmostBonus: Double
+            let leftmostBonus: Double
+            let sameSchoolScale: Double
+            let distinctSchoolScale: Double
+            let coatedScale: Double
+            let bankScale: Double
+            let hasteScaled: Double
+            let critRateBonus: Double
+            let critDamageBonus: Double
+            let copyScale: Double
+        }
+
+        fileprivate let schoolIndex: Int8
+        fileprivate let kind: SimKind
+        fileprivate let edition: SimEdition
+        fileprivate let isWild: Bool
+        fileprivate let rawChips: Int
+        fileprivate let rawMult: Double
+        fileprivate let xMultBase: Double
+        fileprivate let rightmostBonus: Double
+        fileprivate let leftmostBonus: Double
+        fileprivate let sameSchoolScale: Double
+        fileprivate let distinctSchoolScale: Double
+        fileprivate let coatedScale: Double
+        fileprivate let bankScale: Double
+        fileprivate let hasteScaled: Double
+        fileprivate let critRateBonus: Double
+        fileprivate let critDamageBonus: Double
+        fileprivate let copyScale: Double
+        let signature: Signature
+    }
+
+    /// Reusable per-state simulation context: precomputes baseline power, perk school counts,
+    /// and resolved equipped chips once so bench/shop/order analyses never repeat baseline work.
+    struct MainSimContext: Sendable {
+        let count: Int
+        let chapter: Int
+        let baseTotal: Double
+        let chipScale: Double
+        let foilChips: Int
+        let relicMult: Double
+        let bankDivisor: Int
+        let defaultBankBucket: Int
+        fileprivate let perkSchools: SchoolQuad
+        fileprivate let currentSlots: [SimCard?]
+        fileprivate let currentSlotIds: [String?]
+        fileprivate let curCombat: Double
+        fileprivate let baseEffectiveRatio: Double
+        private(set) var curPower: Int = 0
+
+        init(state: GameStateInfo) {
+            let count = max(1, min(8, state.slotCount))
+            self.count = count
+            self.chapter = state.chapter
+            let baseTotal = Double(state.basePower) * (1.0 + state.proficiencyBonus)
+            self.baseTotal = baseTotal
+            let chipScale = max(1.0, baseTotal / 100.0)
+            self.chipScale = chipScale
+            self.foilChips = max(1, GameFormatting.safeRoundInt(12.0 * chipScale))
+            self.relicMult = GameFormatting.chapterRelicMultiplier(chapter: state.chapter)
+            let bankDivisor = 200 * max(1, state.chapter)
+            self.bankDivisor = bankDivisor
+            let defaultBankBucket = max(0, state.compute) / bankDivisor
+            self.defaultBankBucket = defaultBankBucket
+
+            // Mirror battle.ts: perks (including monorepo wildcard) count toward 3-piece school sets.
+            var perkSchools = SchoolQuad()
+            for perk in state.perks {
+                if perk.id == "monorepo" {
+                    perkSchools.review += 1
+                    perkSchools.search += 1
+                    perkSchools.rewrite += 1
+                    perkSchools.orchestrate += 1
+                } else {
+                    perkSchools.add(GameFormatting.schoolIndex(perk.school))
+                }
+            }
+            self.perkSchools = perkSchools
+
+            var currentSlots: [SimCard?] = []
+            var currentSlotIds: [String?] = []
+            currentSlots.reserveCapacity(count)
+            currentSlotIds.reserveCapacity(count)
+            for idx in 0..<count {
+                if idx < state.slots.count, let card = state.slots[idx] {
+                    currentSlots.append(GameFormatting.makeSimCard(card, chipScale: chipScale))
+                    currentSlotIds.append(card.id)
+                } else {
+                    currentSlots.append(nil)
+                    currentSlotIds.append(nil)
+                }
+            }
+            self.currentSlots = currentSlots
+            self.currentSlotIds = currentSlotIds
+
+            let curEquipped = currentSlots.compactMap { $0 }
+            let curHand = GameFormatting.evaluateHandBonusSim(curEquipped)
+            let curSchoolCounts = GameFormatting.resolveSchoolCounts(slots: currentSlots)
+            self.curCombat = GameFormatting.cardCombatFactorSim(
+                equipped: curEquipped,
+                handSpeedBonus: curHand.speedBonus,
+                schoolCounts: curSchoolCounts,
+                perkSchools: perkSchools
+            )
+            self.baseEffectiveRatio = (state.totalPower > 0 && state.power > 0)
+                ? Double(state.power) / Double(state.totalPower)
+                : 1.0
+            self.curPower = 0
+            self.curPower = simulatePower(slots: currentSlots, bankBucket: defaultBankBucket)
+        }
+
+        func simCard(for card: GameCardInfo) -> SimCard {
+            GameFormatting.makeSimCard(card, chipScale: chipScale)
+        }
+
+        func bankBucket(for computeOverride: Int?) -> Int {
+            guard let computeOverride else { return defaultBankBucket }
+            return max(0, computeOverride) / bankDivisor
+        }
+
+        private struct PrecomputedNoCopy {
+            let schoolCounts: SchoolQuad
+            let distinctSchools: Int
+            let coatedCount: Int
+            let adjustedEffectiveRatio: Double
+            let startChips: Int
+            let startMult: Double
+        }
+
+        private func makePrecomputedNoCopy(
+            equipped: [SimCard],
+            hand: (chips: Int, mult: Double, speedBonus: Double)
+        ) -> PrecomputedNoCopy {
+            var schoolCounts = SchoolQuad()
+            var coatedCount = 0
+            for c in equipped {
+                schoolCounts.add(c.schoolIndex)
+                if c.edition != .none { coatedCount += 1 }
+            }
+            let candCombat = GameFormatting.cardCombatFactorSim(
+                equipped: equipped,
+                handSpeedBonus: hand.speedBonus,
+                schoolCounts: schoolCounts,
+                perkSchools: perkSchools
+            )
+            let ratio = baseEffectiveRatio * (candCombat / max(0.1, curCombat))
+            let startChips = GameFormatting.safeRoundInt(baseTotal * 0.5 + Double(hand.chips) * chipScale)
+            let startMult = ((2.0 + hand.mult) * 100.0).rounded() / 100.0
+            return PrecomputedNoCopy(
+                schoolCounts: schoolCounts,
+                distinctSchools: schoolCounts.distinctCount,
+                coatedCount: coatedCount,
+                adjustedEffectiveRatio: ratio,
+                startChips: startChips,
+                startMult: startMult
+            )
+        }
+
+        fileprivate func simulatePower(slots activeSlots: [SimCard?], bankBucket: Int) -> Int {
+            let equipped = activeSlots.compactMap { $0 }
+            let candHand = GameFormatting.evaluateHandBonusSim(equipped)
+            let schoolCounts = GameFormatting.resolveSchoolCounts(slots: activeSlots)
+            let candCombat = GameFormatting.cardCombatFactorSim(
+                equipped: equipped,
+                handSpeedBonus: candHand.speedBonus,
+                schoolCounts: schoolCounts,
+                perkSchools: perkSchools
+            )
+            let adjustedEffectiveRatio = baseEffectiveRatio * (candCombat / max(0.1, curCombat))
+
+            if equipped.isEmpty {
+                return GameFormatting.safeRoundInt(baseTotal * relicMult * adjustedEffectiveRatio)
+            }
+
+            let distinctSchools = schoolCounts.distinctCount
+            var coatedCount = 0
+            for c in equipped where c.edition != .none { coatedCount += 1 }
+            var chips = GameFormatting.safeRoundInt(baseTotal * 0.5 + Double(candHand.chips) * chipScale)
+            var mult = ((2.0 + candHand.mult) * 100.0).rounded() / 100.0
+
+            func applyEdition(_ card: SimCard) {
+                switch card.edition {
+                case .foil:
+                    chips += foilChips
+                case .holo:
+                    mult = ((mult + 0.85) * 100.0).rounded() / 100.0
+                case .poly:
+                    mult = (mult * 1.15 * 100.0).rounded() / 100.0
+                case .none:
+                    break
+                }
+            }
+
+            func applyCard(_ card: SimCard, sourceSlot: Int, scale: Double, isCopy: Bool) {
+                if card.kind == .copyRight {
+                    var nextSlot = sourceSlot + 1
+                    let ownScale = scale * card.copyScale
+                    var target: SimCard? = nil
+                    var targetSlot = -1
+                    while nextSlot < activeSlots.count {
+                        guard let cand = activeSlots[nextSlot] else { break }
+                        if cand.kind == .copyRight || cand.kind == .retrigger {
+                            nextSlot += 1
+                            continue
+                        }
+                        target = cand
+                        targetSlot = nextSlot
+                        break
+                    }
+                    if let target, targetSlot >= 0 {
+                        applyCard(target, sourceSlot: targetSlot, scale: ownScale, isCopy: true)
+                    }
+                    if !isCopy { applyEdition(card) }
+                    return
+                }
+
+                if card.kind == .retrigger {
+                    var prevSlot = sourceSlot - 1
+                    var target: SimCard? = nil
+                    var targetSlot = -1
+                    while prevSlot >= 0 {
+                        guard let cand = activeSlots[prevSlot] else { break }
+                        if cand.kind == .retrigger || cand.kind == .copyRight {
+                            prevSlot -= 1
+                            continue
+                        }
+                        target = cand
+                        targetSlot = prevSlot
+                        break
+                    }
+                    if let target, targetSlot >= 0 {
+                        applyCard(target, sourceSlot: targetSlot, scale: scale * card.copyScale, isCopy: true)
+                    }
+                    if !isCopy { applyEdition(card) }
+                    return
+                }
+
+                let isRightmost = sourceSlot == count - 1
+                let isLeftmost = sourceSlot == 0
+                let otherSameSchool = max(0, schoolCounts.count(for: card.schoolIndex) - 1)
+                switch card.kind {
+                case .chips:
+                    let raw = card.rawChips
+                    chips += isCopy ? max(1, GameFormatting.safeRoundInt(Double(raw) * scale)) : raw
+                case .mult:
+                    let raw = card.rawMult
+                    let val = isCopy ? (raw * scale * 100.0).rounded() / 100.0 : raw
+                    mult = ((mult + val) * 100.0).rounded() / 100.0
+                case .xmult:
+                    var raw = card.xMultBase
+                    if card.rightmostBonus > 0 && isRightmost { raw += card.rightmostBonus }
+                    if card.leftmostBonus > 0 && isLeftmost { raw += card.leftmostBonus }
+                    if card.sameSchoolScale > 0 && otherSameSchool > 0 {
+                        raw += card.sameSchoolScale * Double(otherSameSchool)
+                    }
+                    if card.distinctSchoolScale > 0 && distinctSchools > 0 {
+                        raw += card.distinctSchoolScale * Double(distinctSchools)
+                    }
+                    if card.coatedScale > 0 && coatedCount > 0 {
+                        raw += card.coatedScale * Double(coatedCount)
+                    }
+                    if card.bankScale > 0 && bankBucket > 0 {
+                        raw += min(0.36, Double(bankBucket) * card.bankScale)
+                    }
+                    raw = (raw * 100.0).rounded() / 100.0
+                    let val = isCopy ? ((1.0 + (raw - 1.0) * scale) * 100.0).rounded() / 100.0 : raw
+                    mult = (mult * val * 100.0).rounded() / 100.0
+                case .copyRight, .retrigger, .other:
+                    break
+                }
+                if !isCopy {
+                    applyEdition(card)
+                }
+            }
+
+            for idx in 0..<activeSlots.count {
+                guard let card = activeSlots[idx] else { continue }
+                applyCard(card, sourceSlot: idx, scale: 1.0, isCopy: false)
+            }
+
+            let total = Double(chips) * mult * relicMult
+            return GameFormatting.safeRoundInt(total * adjustedEffectiveRatio)
+        }
+
+        /// Evaluates a contiguous slice of `cards` placed at `offset ..< offset + cards.count`
+        /// with zero intermediate slot-array allocations.
+        private func simulatePowerContiguous(
+            cards: [SimCard],
+            offset: Int,
+            bankBucket: Int,
+            hand: (chips: Int, mult: Double, speedBonus: Double),
+            precomputedNoCopy: PrecomputedNoCopy?
+        ) -> Int {
+            let schoolCounts: SchoolQuad
+            let distinctSchools: Int
+            let coatedCount: Int
+            let adjustedEffectiveRatio: Double
+            var chips: Int
+            var mult: Double
+
+            if let pre = precomputedNoCopy {
+                schoolCounts = pre.schoolCounts
+                distinctSchools = pre.distinctSchools
+                coatedCount = pre.coatedCount
+                adjustedEffectiveRatio = pre.adjustedEffectiveRatio
+                chips = pre.startChips
+                mult = pre.startMult
+            } else {
+                schoolCounts = GameFormatting.resolveSchoolCounts(contiguous: cards)
+                distinctSchools = schoolCounts.distinctCount
+                var coated = 0
+                for c in cards where c.edition != .none { coated += 1 }
+                coatedCount = coated
+                let candCombat = GameFormatting.cardCombatFactorSim(
+                    equipped: cards,
+                    handSpeedBonus: hand.speedBonus,
+                    schoolCounts: schoolCounts,
+                    perkSchools: perkSchools
+                )
+                adjustedEffectiveRatio = baseEffectiveRatio * (candCombat / max(0.1, curCombat))
+                chips = GameFormatting.safeRoundInt(baseTotal * 0.5 + Double(hand.chips) * chipScale)
+                mult = ((2.0 + hand.mult) * 100.0).rounded() / 100.0
+            }
+
+            let n = cards.count
+
+            func applyEdition(_ card: SimCard) {
+                switch card.edition {
+                case .foil:
+                    chips += foilChips
+                case .holo:
+                    mult = ((mult + 0.85) * 100.0).rounded() / 100.0
+                case .poly:
+                    mult = (mult * 1.15 * 100.0).rounded() / 100.0
+                case .none:
+                    break
+                }
+            }
+
+            func applyCard(_ card: SimCard, pos: Int, scale: Double, isCopy: Bool) {
+                if card.kind == .copyRight {
+                    var nextPos = pos + 1
+                    let ownScale = scale * card.copyScale
+                    var targetPos = -1
+                    while nextPos < n {
+                        let cand = cards[nextPos]
+                        if cand.kind == .copyRight || cand.kind == .retrigger {
+                            nextPos += 1
+                            continue
+                        }
+                        targetPos = nextPos
+                        break
+                    }
+                    if targetPos >= 0 {
+                        applyCard(cards[targetPos], pos: targetPos, scale: ownScale, isCopy: true)
+                    }
+                    if !isCopy { applyEdition(card) }
+                    return
+                }
+
+                if card.kind == .retrigger {
+                    var prevPos = pos - 1
+                    var targetPos = -1
+                    while prevPos >= 0 {
+                        let cand = cards[prevPos]
+                        if cand.kind == .retrigger || cand.kind == .copyRight {
+                            prevPos -= 1
+                            continue
+                        }
+                        targetPos = prevPos
+                        break
+                    }
+                    if targetPos >= 0 {
+                        applyCard(cards[targetPos], pos: targetPos, scale: scale * card.copyScale, isCopy: true)
+                    }
+                    if !isCopy { applyEdition(card) }
+                    return
+                }
+
+                let sourceSlot = offset + pos
+                let isRightmost = sourceSlot == count - 1
+                let isLeftmost = sourceSlot == 0
+                let otherSameSchool = max(0, schoolCounts.count(for: card.schoolIndex) - 1)
+                switch card.kind {
+                case .chips:
+                    let raw = card.rawChips
+                    chips += isCopy ? max(1, GameFormatting.safeRoundInt(Double(raw) * scale)) : raw
+                case .mult:
+                    let raw = card.rawMult
+                    let val = isCopy ? (raw * scale * 100.0).rounded() / 100.0 : raw
+                    mult = ((mult + val) * 100.0).rounded() / 100.0
+                case .xmult:
+                    var raw = card.xMultBase
+                    if card.rightmostBonus > 0 && isRightmost { raw += card.rightmostBonus }
+                    if card.leftmostBonus > 0 && isLeftmost { raw += card.leftmostBonus }
+                    if card.sameSchoolScale > 0 && otherSameSchool > 0 {
+                        raw += card.sameSchoolScale * Double(otherSameSchool)
+                    }
+                    if card.distinctSchoolScale > 0 && distinctSchools > 0 {
+                        raw += card.distinctSchoolScale * Double(distinctSchools)
+                    }
+                    if card.coatedScale > 0 && coatedCount > 0 {
+                        raw += card.coatedScale * Double(coatedCount)
+                    }
+                    if card.bankScale > 0 && bankBucket > 0 {
+                        raw += min(0.36, Double(bankBucket) * card.bankScale)
+                    }
+                    raw = (raw * 100.0).rounded() / 100.0
+                    let val = isCopy ? ((1.0 + (raw - 1.0) * scale) * 100.0).rounded() / 100.0 : raw
+                    mult = (mult * val * 100.0).rounded() / 100.0
+                case .copyRight, .retrigger, .other:
+                    break
+                }
+                if !isCopy {
+                    applyEdition(card)
+                }
+            }
+
+            for pos in 0..<n {
+                applyCard(cards[pos], pos: pos, scale: 1.0, isCopy: false)
+            }
+
+            let total = Double(chips) * mult * relicMult
+            return GameFormatting.safeRoundInt(total * adjustedEffectiveRatio)
+        }
+
+        private struct OrderProfile {
+            let hasCopyRight: Bool
+            let hasRetrigger: Bool
+            let hasLeftmost: Bool
+            let hasRightmost: Bool
+            let hasAddMult: Bool
+            let mulMultCount: Int
+            let allMulSame: Bool
+
+            var isCompletelyOrderInvariant: Bool {
+                !hasCopyRight && !hasRetrigger && !hasLeftmost && !hasRightmost
+                    && (mulMultCount == 0 || (!hasAddMult && (mulMultCount <= 1 || allMulSame)))
+            }
+
+            var hasNoMetaOrPosition: Bool {
+                !hasCopyRight && !hasRetrigger && !hasLeftmost && !hasRightmost
+            }
+        }
+
+        private func classifyOrder(_ occupied: [SimCard]) -> OrderProfile {
+            var hasCopyRight = false
+            var hasRetrigger = false
+            var hasLeftmost = false
+            var hasRightmost = false
+            var hasAddMult = false
+            var mulMultCount = 0
+            var firstMulSig: SimCard.Signature? = nil
+            var allMulSame = true
+
+            for c in occupied {
+                if c.kind == .copyRight { hasCopyRight = true }
+                if c.kind == .retrigger { hasRetrigger = true }
+                if c.leftmostBonus > 0 { hasLeftmost = true }
+                if c.rightmostBonus > 0 { hasRightmost = true }
+                if c.kind == .mult || c.edition == .holo { hasAddMult = true }
+                if c.kind == .xmult || c.edition == .poly {
+                    mulMultCount += 1
+                    if let first = firstMulSig {
+                        if c.signature != first { allMulSame = false }
+                    } else {
+                        firstMulSig = c.signature
+                    }
+                }
+            }
+            return OrderProfile(
+                hasCopyRight: hasCopyRight,
+                hasRetrigger: hasRetrigger,
+                hasLeftmost: hasLeftmost,
+                hasRightmost: hasRightmost,
+                hasAddMult: hasAddMult,
+                mulMultCount: mulMultCount,
+                allMulSame: allMulSame
+            )
+        }
+
+        private struct MulOp {
+            let kind: SimKind
+            let edition: SimEdition
+            let rawMult: Double
+            let fixedXVal: Double
+            let rank: Int
+            let originalIndex: Int
+        }
+
+        private func fixedXMultValue(
+            for card: SimCard,
+            schoolCounts: SchoolQuad,
+            distinctSchools: Int,
+            coatedCount: Int,
+            bankBucket: Int
+        ) -> Double {
+            var raw = card.xMultBase
+            let otherSameSchool = max(0, schoolCounts.count(for: card.schoolIndex) - 1)
+            if card.sameSchoolScale > 0 && otherSameSchool > 0 {
+                raw += card.sameSchoolScale * Double(otherSameSchool)
+            }
+            if card.distinctSchoolScale > 0 && distinctSchools > 0 {
+                raw += card.distinctSchoolScale * Double(distinctSchools)
+            }
+            if card.coatedScale > 0 && coatedCount > 0 {
+                raw += card.coatedScale * Double(coatedCount)
+            }
+            if card.bankScale > 0 && bankBucket > 0 {
+                raw += min(0.36, Double(bankBucket) * card.bankScale)
+            }
+            return (raw * 100.0).rounded() / 100.0
+        }
+
+        /// Fast path when no meta (`copyRight`/`retrigger`) or positional (`leftmost`/`rightmost`) chips exist:
+        /// pure chips and pure +Mult collapse to constants and only multiplicative chips permute.
+        /// Returns nil if any custom xMult < 1.02 requires falling back to general permutation.
+        private func bestNoMetaNoPosOrder(
+            occupied: [SimCard],
+            bankBucket: Int,
+            hand: (chips: Int, mult: Double, speedBonus: Double)
+        ) -> (power: Int, orderedIndices: [Int])? {
+            let pre = makePrecomputedNoCopy(equipped: occupied, hand: hand)
+            var baseChips = pre.startChips
+            var baseMult = pre.startMult
+
+            var pureChipIndices: [Int] = []
+            var pureAddIndices: [Int] = []
+            var mulOps: [MulOp] = []
+            var sigRanks: [SimCard.Signature: Int] = [:]
+            var nextRank = 0
+            var minAddMult = Double.infinity
+            var minMulFactor = Double.infinity
+
+            for idx in 0..<occupied.count {
+                let c = occupied[idx]
+                let isMul = c.kind == .xmult || c.edition == .poly
+                if !isMul {
+                    let isAdd = c.kind == .mult || c.edition == .holo
+                    if isAdd {
+                        pureAddIndices.append(idx)
+                        if c.kind == .chips { baseChips += c.rawChips }
+                        if c.edition == .foil { baseChips += foilChips }
+                        var added = 0.0
+                        if c.kind == .mult {
+                            baseMult = ((baseMult + c.rawMult) * 100.0).rounded() / 100.0
+                            added += c.rawMult
+                        }
+                        if c.edition == .holo {
+                            baseMult = ((baseMult + 0.85) * 100.0).rounded() / 100.0
+                            added += 0.85
+                        }
+                        if added < minAddMult { minAddMult = added }
+                    } else {
+                        pureChipIndices.append(idx)
+                        if c.kind == .chips { baseChips += c.rawChips }
+                        if c.edition == .foil { baseChips += foilChips }
+                    }
+                } else {
+                    if c.kind == .chips { baseChips += c.rawChips }
+                    if c.edition == .foil { baseChips += foilChips }
+                    let xVal = c.kind == .xmult
+                        ? fixedXMultValue(
+                            for: c,
+                            schoolCounts: pre.schoolCounts,
+                            distinctSchools: pre.distinctSchools,
+                            coatedCount: pre.coatedCount,
+                            bankBucket: bankBucket
+                        )
+                        : 1.0
+                    let factor = (c.kind == .xmult ? xVal : 1.0) * (c.edition == .poly ? 1.15 : 1.0)
+                    if factor < minMulFactor { minMulFactor = factor }
+                    let rank: Int
+                    if let existing = sigRanks[c.signature] {
+                        rank = existing
+                    } else {
+                        rank = nextRank
+                        sigRanks[c.signature] = rank
+                        nextRank += 1
+                    }
+                    mulOps.append(MulOp(
+                        kind: c.kind,
+                        edition: c.edition,
+                        rawMult: c.rawMult,
+                        fixedXVal: xVal,
+                        rank: rank,
+                        originalIndex: idx
+                    ))
+                }
+            }
+
+            // Ensure putting +Mult ahead of xMult strictly dominates 0.01 rounding noise.
+            if !pureAddIndices.isEmpty && !mulOps.isEmpty && (minAddMult < 0.5 || minMulFactor < 1.05) {
+                return nil
+            }
+
+            func evalMulOps(_ ops: [MulOp]) -> Double {
+                var m = baseMult
+                for op in ops {
+                    switch op.kind {
+                    case .mult:
+                        m = ((m + op.rawMult) * 100.0).rounded() / 100.0
+                    case .xmult:
+                        m = (m * op.fixedXVal * 100.0).rounded() / 100.0
+                    case .chips, .copyRight, .retrigger, .other:
+                        break
+                    }
+                    switch op.edition {
+                    case .holo:
+                        m = ((m + 0.85) * 100.0).rounded() / 100.0
+                    case .poly:
+                        m = (m * 1.15 * 100.0).rounded() / 100.0
+                    case .none, .foil:
+                        break
+                    }
+                }
+                return m
+            }
+
+            var bestMult = -1.0
+            var bestMulOrder: [Int] = []
+            if mulOps.count <= 1 {
+                bestMult = evalMulOps(mulOps)
+                bestMulOrder = mulOps.map(\.originalIndex)
+            } else {
+                mulOps.sort { $0.rank < $1.rank }
+                while true {
+                    let m = evalMulOps(mulOps)
+                    if m > bestMult {
+                        bestMult = m
+                        bestMulOrder = mulOps.map(\.originalIndex)
+                    }
+                    if !GameFormatting.nextUniquePermutation(&mulOps, rank: \.rank) { break }
+                }
+            }
+
+            let power = GameFormatting.safeRoundInt(Double(baseChips) * bestMult * relicMult * pre.adjustedEffectiveRatio)
+            var fullOrder: [Int] = []
+            fullOrder.reserveCapacity(occupied.count)
+            fullOrder.append(contentsOf: pureChipIndices)
+            fullOrder.append(contentsOf: pureAddIndices)
+            fullOrder.append(contentsOf: bestMulOrder)
+            return (power, fullOrder)
+        }
+
+        private func bestPermutedPower(slots: [SimCard?], bankBucket: Int) -> Int {
+            var best = simulatePower(slots: slots, bankBucket: bankBucket)
+            let occupied = slots.compactMap { $0 }
+            let k = occupied.count
+            guard k >= 2, k <= 5 else { return best }
+
+            let profile = classifyOrder(occupied)
+            if profile.isCompletelyOrderInvariant {
+                return best
+            }
+
+            let hand = GameFormatting.evaluateHandBonusSim(occupied)
+            if profile.hasNoMetaOrPosition,
+               let fast = bestNoMetaNoPosOrder(occupied: occupied, bankBucket: bankBucket, hand: hand)
+            {
+                return max(best, fast.power)
+            }
+
+            let preNoCopy: PrecomputedNoCopy? = profile.hasCopyRight
+                ? nil
+                : makePrecomputedNoCopy(equipped: occupied, hand: hand)
+            let hasGap = k < count
+            let testRightAligned = hasGap && profile.hasRightmost
+            let rightOffset = count - k
+
+            var sigRanks: [SimCard.Signature: Int] = [:]
+            var nextRank = 0
+            var items: [(rank: Int, card: SimCard)] = []
+            items.reserveCapacity(k)
+            for c in occupied {
+                let r: Int
+                if let existing = sigRanks[c.signature] {
+                    r = existing
+                } else {
+                    r = nextRank
+                    sigRanks[c.signature] = r
+                    nextRank += 1
+                }
+                items.append((r, c))
+            }
+            items.sort { $0.rank < $1.rank }
+
+            var buffer: [SimCard] = items.map(\.card)
+            while true {
+                for i in 0..<k { buffer[i] = items[i].card }
+                let pLeft = simulatePowerContiguous(
+                    cards: buffer,
+                    offset: 0,
+                    bankBucket: bankBucket,
+                    hand: hand,
+                    precomputedNoCopy: preNoCopy
+                )
+                if pLeft > best { best = pLeft }
+                if testRightAligned {
+                    let pRight = simulatePowerContiguous(
+                        cards: buffer,
+                        offset: rightOffset,
+                        bankBucket: bankBucket,
+                        hand: hand,
+                        precomputedNoCopy: preNoCopy
+                    )
+                    if pRight > best { best = pRight }
+                }
+                if !GameFormatting.nextUniquePermutation(&items, rank: \.rank) { break }
+            }
+            return best
+        }
+
+        func simulateEquipDelta(card: SimCard, bankBucketOverride: Int? = nil) -> EquipDeltaSimulation {
+            let bucket = bankBucketOverride ?? defaultBankBucket
+            if let emptyIdx = currentSlots.firstIndex(where: { $0 == nil }) {
+                var next = currentSlots
+                next[emptyIdx] = card
+                let nextPower = bestPermutedPower(slots: next, bankBucket: bucket)
+                return EquipDeltaSimulation(delta: nextPower - curPower, targetSlot: emptyIdx)
+            }
+
+            var bestDelta = Int.min
+            var bestSlot = 0
+            for idx in 0..<count {
+                var next = currentSlots
+                next[idx] = card
+                let delta = bestPermutedPower(slots: next, bankBucket: bucket) - curPower
+                if delta > bestDelta {
+                    bestDelta = delta
+                    bestSlot = idx
+                }
+            }
+            return EquipDeltaSimulation(delta: bestDelta == Int.min ? 0 : bestDelta, targetSlot: bestSlot)
+        }
+
+        func bestOptimalOrder() -> OptimalOrderResult? {
+            var occupied: [SimCard] = []
+            var occupiedIds: [String] = []
+            occupied.reserveCapacity(count)
+            occupiedIds.reserveCapacity(count)
+            for idx in 0..<count {
+                if let card = currentSlots[idx], let id = currentSlotIds[idx] {
+                    occupied.append(card)
+                    occupiedIds.append(id)
+                }
+            }
+            let k = occupied.count
+            guard k >= 2, k <= 5 else { return nil }
+
+            let profile = classifyOrder(occupied)
+            if profile.isCompletelyOrderInvariant {
+                return nil
+            }
+
+            let hand = GameFormatting.evaluateHandBonusSim(occupied)
+            if profile.hasNoMetaOrPosition,
+               let fast = bestNoMetaNoPosOrder(occupied: occupied, bankBucket: defaultBankBucket, hand: hand)
+            {
+                guard fast.power > curPower else { return nil }
+                var order = Array<String?>(repeating: nil, count: count)
+                for (pos, origIdx) in fast.orderedIndices.enumerated() {
+                    order[pos] = occupiedIds[origIdx]
+                }
+                return OptimalOrderResult(gain: fast.power - curPower, order: order)
+            }
+
+            let preNoCopy: PrecomputedNoCopy? = profile.hasCopyRight
+                ? nil
+                : makePrecomputedNoCopy(equipped: occupied, hand: hand)
+            let hasGap = k < count
+            let testRightAligned = hasGap && profile.hasRightmost
+            let rightOffset = count - k
+
+            var sigRanks: [SimCard.Signature: Int] = [:]
+            var nextRank = 0
+            var items: [(rank: Int, card: SimCard, id: String)] = []
+            items.reserveCapacity(k)
+            for idx in 0..<k {
+                let c = occupied[idx]
+                let r: Int
+                if let existing = sigRanks[c.signature] {
+                    r = existing
+                } else {
+                    r = nextRank
+                    sigRanks[c.signature] = r
+                    nextRank += 1
+                }
+                items.append((r, c, occupiedIds[idx]))
+            }
+            items.sort { $0.rank < $1.rank }
+
+            var bestPower = curPower
+            var bestIds: [String]? = nil
+            var bestOffset = 0
+            var buffer: [SimCard] = items.map(\.card)
+
+            while true {
+                for i in 0..<k { buffer[i] = items[i].card }
+                let pLeft = simulatePowerContiguous(
+                    cards: buffer,
+                    offset: 0,
+                    bankBucket: defaultBankBucket,
+                    hand: hand,
+                    precomputedNoCopy: preNoCopy
+                )
+                if pLeft > bestPower {
+                    bestPower = pLeft
+                    bestIds = items.map(\.id)
+                    bestOffset = 0
+                }
+                if testRightAligned {
+                    let pRight = simulatePowerContiguous(
+                        cards: buffer,
+                        offset: rightOffset,
+                        bankBucket: defaultBankBucket,
+                        hand: hand,
+                        precomputedNoCopy: preNoCopy
+                    )
+                    if pRight > bestPower {
+                        bestPower = pRight
+                        bestIds = items.map(\.id)
+                        bestOffset = rightOffset
+                    }
+                }
+                if !GameFormatting.nextUniquePermutation(&items, rank: \.rank) { break }
+            }
+
+            guard let bestIds, bestPower > curPower else { return nil }
+            var order = Array<String?>(repeating: nil, count: count)
+            for (pos, id) in bestIds.enumerated() {
+                order[bestOffset + pos] = id
+            }
+            return OptimalOrderResult(gain: bestPower - curPower, order: order)
+        }
+    }
+
+    private static func makeSimCard(_ card: GameCardInfo, chipScale: Double) -> SimCard {
+        let spec = resolveSpec(for: card)
+        let kind: SimKind = {
+            switch spec.kind {
+            case "chips": .chips
+            case "mult": .mult
+            case "xmult": .xmult
+            case "copyRight": .copyRight
+            case "retrigger": .retrigger
+            default: .other
+            }
+        }()
+        let edition: SimEdition = {
+            switch card.edition {
+            case "foil": .foil
+            case "holo": .holo
+            case "poly": .poly
+            default: .none
+            }
+        }()
+        let tScale = tierScale(card.tier)
+        let rawChips = kind == .chips ? max(1, safeRoundInt(spec.baseVal * tScale * chipScale)) : 0
+        let rawMult = kind == .mult ? (spec.baseVal * tScale * 100.0).rounded() / 100.0 : 0
+        let xMultBase = kind == .xmult ? 1.0 + (spec.baseVal - 1.0) * xMultTierScale(card.tier) : 0
+        let copyScale: Double = {
+            if kind == .copyRight { return cloneTierScale(card.tier) }
+            if kind == .retrigger { return retriggerTierScale(for: card) }
+            return 1.0
+        }()
+        let hasteScaled = spec.hasteBonus > 0
+            ? spec.hasteBonus * (1.0 + Double(max(0, card.tier - 1)) * 0.05)
+            : 0
+        let sIdx = schoolIndex(card.school)
+        let isWild = card.def == "joker-blueprint" || card.def == "a-clone"
+        let sig = SimCard.Signature(
+            schoolIndex: sIdx,
+            kind: kind.rawValue,
+            edition: edition.rawValue,
+            isWild: isWild,
+            rawChips: rawChips,
+            rawMult: rawMult,
+            xMultBase: xMultBase,
+            rightmostBonus: spec.rightmostBonus,
+            leftmostBonus: spec.leftmostBonus,
+            sameSchoolScale: spec.sameSchoolScale,
+            distinctSchoolScale: spec.distinctSchoolScale,
+            coatedScale: spec.coatedScale,
+            bankScale: spec.bankScale,
+            hasteScaled: hasteScaled,
+            critRateBonus: spec.critRateBonus,
+            critDamageBonus: spec.critDamageBonus,
+            copyScale: copyScale
+        )
+        return SimCard(
+            schoolIndex: sIdx,
+            kind: kind,
+            edition: edition,
+            isWild: isWild,
+            rawChips: rawChips,
+            rawMult: rawMult,
+            xMultBase: xMultBase,
+            rightmostBonus: spec.rightmostBonus,
+            leftmostBonus: spec.leftmostBonus,
+            sameSchoolScale: spec.sameSchoolScale,
+            distinctSchoolScale: spec.distinctSchoolScale,
+            coatedScale: spec.coatedScale,
+            bankScale: spec.bankScale,
+            hasteScaled: hasteScaled,
+            critRateBonus: spec.critRateBonus,
+            critDamageBonus: spec.critDamageBonus,
+            copyScale: copyScale,
+            signature: sig
+        )
+    }
+
+    private static func evaluateHandBonusSim(_ equipped: [SimCard]) -> (chips: Int, mult: Double, speedBonus: Double) {
         let n = equipped.count
         if n == 0 { return (0, 0, 0) }
-        let wildCount = equipped.filter { $0.def == "joker-blueprint" || $0.def == "a-clone" }.count
-        var counts: [String: Int] = ["review": 0, "search": 0, "rewrite": 0, "orchestrate": 0]
-        for c in equipped where c.def != "joker-blueprint" && c.def != "a-clone" {
-            counts[c.school, default: 0] += 1
+        var wildCount = 0
+        var counts = SchoolQuad()
+        for c in equipped {
+            if c.isWild {
+                wildCount += 1
+            } else {
+                counts.add(c.schoolIndex)
+            }
         }
-        let sorted = counts.values.sorted(by: >)
-        let top1 = sorted.first ?? 0
-        let top2 = sorted.count > 1 ? sorted[1] : 0
+        var top1 = 0
+        var top2 = 0
+        var nonZero = 0
+        for v in [counts.review, counts.search, counts.rewrite, counts.orchestrate, counts.other] {
+            if v > 0 { nonZero += 1 }
+            if v >= top1 {
+                top2 = top1
+                top1 = v
+            } else if v > top2 {
+                top2 = v
+            }
+        }
         let maxSame = top1 + wildCount
         let canFullHouse = n >= 5 && (max(0, 3 - top1) + max(0, 2 - top2) <= wildCount)
         let canTwoPair = n >= 4 && (max(0, 2 - top1) + max(0, 2 - top2) <= wildCount)
-        let distinct = min(4, counts.values.filter { $0 > 0 }.count + wildCount)
+        let distinct = min(4, nonZero + wildCount)
         if n >= 5 && maxSame >= 5 { return (18, 1.6, 0.16) }
         if canFullHouse { return (13, 1.1, 0.10) }
         if n >= 4 && maxSame >= 4 { return (12, 1.0, 0.10) }
@@ -615,62 +1623,121 @@ enum GameFormatting {
     }
 
     /// Mirrors server `equippedSchools`: Clone Chip adopts the school of the card to its right (or dominant school).
-    private static func resolvedEffectiveSchools(_ activeSlots: [GameCardInfo?]) -> [String] {
-        var nonWildCounts: [String: Int] = [:]
-        var dominant: String? = nil
+    private static func resolveSchoolCounts(slots activeSlots: [SimCard?]) -> SchoolQuad {
+        var nonWild = SchoolQuad()
+        var dominant: Int8? = nil
         var dominantCount = 0
         for c in activeSlots {
-            guard let c, resolveSpec(for: c).kind != "copyRight" else { continue }
-            let next = (nonWildCounts[c.school] ?? 0) + 1
-            nonWildCounts[c.school] = next
+            guard let c, c.kind != .copyRight else { continue }
+            nonWild.add(c.schoolIndex)
+            let next = nonWild.count(for: c.schoolIndex)
             if next > dominantCount {
                 dominantCount = next
-                dominant = c.school
+                dominant = c.schoolIndex
             }
         }
-        var out: [String] = []
-        for (i, c) in activeSlots.enumerated() {
-            guard let c else { continue }
-            if resolveSpec(for: c).kind != "copyRight" {
-                out.append(c.school)
+        var out = SchoolQuad()
+        for i in 0..<activeSlots.count {
+            guard let c = activeSlots[i] else { continue }
+            if c.kind != .copyRight {
+                out.add(c.schoolIndex)
                 continue
             }
-            var copiedSchool: String? = nil
+            var copiedSchool: Int8? = nil
             var j = i + 1
             while j < activeSlots.count {
                 guard let right = activeSlots[j] else { break }
-                if resolveSpec(for: right).kind != "copyRight" {
-                    copiedSchool = right.school
+                if right.kind != .copyRight {
+                    copiedSchool = right.schoolIndex
                     break
                 }
                 j += 1
             }
-            out.append(copiedSchool ?? dominant ?? c.school)
+            out.add(copiedSchool ?? dominant ?? c.schoolIndex)
         }
         return out
     }
 
-    /// Estimates the card-driven effective DPS multiplier (crit + fire rate + 3-piece school haste/crit)
-    /// so previewing haste/crit chips (`search-overload`, `rewrite-overdrive`, `rewrite-cascade`) reflects real DPS.
-    private static func cardCombatFactor(slots: [GameCardInfo?], handSpeedBonus: Double, resolvedSchools: [String]) -> Double {
-        let equipped = slots.compactMap { $0 }
+    private static func resolveSchoolCounts(contiguous cards: [SimCard]) -> SchoolQuad {
+        var nonWild = SchoolQuad()
+        var dominant: Int8? = nil
+        var dominantCount = 0
+        for c in cards where c.kind != .copyRight {
+            nonWild.add(c.schoolIndex)
+            let next = nonWild.count(for: c.schoolIndex)
+            if next > dominantCount {
+                dominantCount = next
+                dominant = c.schoolIndex
+            }
+        }
+        var out = SchoolQuad()
+        let n = cards.count
+        for i in 0..<n {
+            let c = cards[i]
+            if c.kind != .copyRight {
+                out.add(c.schoolIndex)
+                continue
+            }
+            var copiedSchool: Int8? = nil
+            var j = i + 1
+            while j < n {
+                let right = cards[j]
+                if right.kind != .copyRight {
+                    copiedSchool = right.schoolIndex
+                    break
+                }
+                j += 1
+            }
+            out.add(copiedSchool ?? dominant ?? c.schoolIndex)
+        }
+        return out
+    }
+
+    /// Estimates the card-driven effective DPS multiplier (crit + fire rate + 3-piece school haste/crit),
+    /// including owned perks in school counts to match server battle.ts.
+    private static func cardCombatFactorSim(
+        equipped: [SimCard],
+        handSpeedBonus: Double,
+        schoolCounts: SchoolQuad,
+        perkSchools: SchoolQuad
+    ) -> Double {
         var critRate = 0.10
         var critMult = 2.0
         var speed = handSpeedBonus
-        var schoolCounts: [String: Int] = [:]
-        for s in resolvedSchools { schoolCounts[s, default: 0] += 1 }
-        if (schoolCounts["search"] ?? 0) >= 3 { critRate += 0.10 }
-        if (schoolCounts["rewrite"] ?? 0) >= 3 { speed += 0.15 }
+        if schoolCounts.search + perkSchools.search >= 3 { critRate += 0.10 }
+        if schoolCounts.rewrite + perkSchools.rewrite >= 3 { speed += 0.15 }
         for card in equipped {
-            let spec = resolveSpec(for: card)
-            if spec.hasteBonus > 0 {
-                speed += spec.hasteBonus * (1.0 + Double(max(0, card.tier - 1)) * 0.05)
-            }
-            critRate += spec.critRateBonus
-            critMult += spec.critDamageBonus
+            if card.hasteScaled > 0 { speed += card.hasteScaled }
+            critRate += card.critRateBonus
+            critMult += card.critDamageBonus
         }
         let critFactor = 1.0 + min(1.0, critRate) * max(0, critMult - 1.0)
         return critFactor * (1.0 + speed)
+    }
+
+    /// In-place Pandita next lexicographic multiset permutation (skips duplicate ranks, zero allocations).
+    private static func nextUniquePermutation<T>(_ items: inout [T], rank: (T) -> Int) -> Bool {
+        let n = items.count
+        guard n >= 2 else { return false }
+        var i = n - 2
+        while i >= 0 && rank(items[i]) >= rank(items[i + 1]) {
+            i -= 1
+        }
+        guard i >= 0 else { return false }
+        let pivotRank = rank(items[i])
+        var j = n - 1
+        while rank(items[j]) <= pivotRank {
+            j -= 1
+        }
+        items.swapAt(i, j)
+        var left = i + 1
+        var right = n - 1
+        while left < right {
+            items.swapAt(left, right)
+            left += 1
+            right -= 1
+        }
+        return true
     }
 
     static func simulateMainEffectivePower(
@@ -678,207 +1745,25 @@ enum GameFormatting {
         slotsOverride: [GameCardInfo?],
         computeOverride: Int? = nil
     ) -> Int {
-        let count = max(1, min(8, state.slotCount))
-        let currentSlots: [GameCardInfo?] = (0..<count).map { $0 < state.slots.count ? state.slots[$0] : nil }
-        let activeSlots: [GameCardInfo?] = (0..<count).map { idx in
-            idx < slotsOverride.count ? slotsOverride[idx] : nil
+        let ctx = MainSimContext(state: state)
+        let activeSlots: [SimCard?] = (0..<ctx.count).map { idx in
+            guard idx < slotsOverride.count, let card = slotsOverride[idx] else { return nil }
+            return ctx.simCard(for: card)
         }
-        let equipped = activeSlots.compactMap { $0 }
-        let baseTotal = Double(state.basePower) * (1.0 + state.proficiencyBonus)
-        let curEquipped = currentSlots.compactMap { $0 }
-        let curHand = evaluateHandBonus(curEquipped)
-        let curSchools = resolvedEffectiveSchools(currentSlots)
-        let curCombat = cardCombatFactor(slots: currentSlots, handSpeedBonus: curHand.speedBonus, resolvedSchools: curSchools)
-
-        let candHand = evaluateHandBonus(equipped)
-        let candSchools = resolvedEffectiveSchools(activeSlots)
-        let candCombat = cardCombatFactor(slots: activeSlots, handSpeedBonus: candHand.speedBonus, resolvedSchools: candSchools)
-
-        let baseEffectiveRatio = (state.totalPower > 0 && state.power > 0)
-            ? Double(state.power) / Double(state.totalPower)
-            : 1.0
-        let adjustedEffectiveRatio = baseEffectiveRatio * (candCombat / max(0.1, curCombat))
-        let relicMult = chapterRelicMultiplier(chapter: state.chapter)
-
-        if equipped.isEmpty {
-            return safeRoundInt(baseTotal * relicMult * adjustedEffectiveRatio)
-        }
-
-        var schoolCountsMap: [String: Int] = [:]
-        for s in candSchools {
-            schoolCountsMap[s, default: 0] += 1
-        }
-        let distinctSchools = schoolCountsMap.count
-        let coatedCount = equipped.filter { $0.edition != "none" }.count
-        let bankedCoins = max(0, computeOverride ?? state.compute)
-        let chipScale = max(1.0, baseTotal / 100.0)
-        var chips = safeRoundInt(baseTotal * 0.5 + Double(candHand.chips) * chipScale)
-        var mult = ((2.0 + candHand.mult) * 100.0).rounded() / 100.0
-
-        func applyEdition(_ card: GameCardInfo) {
-            switch card.edition {
-            case "foil":
-                chips += max(1, safeRoundInt(12.0 * chipScale))
-            case "holo":
-                mult = ((mult + 0.85) * 100.0).rounded() / 100.0
-            case "poly":
-                mult = (mult * 1.15 * 100.0).rounded() / 100.0
-            default:
-                break
-            }
-        }
-
-        func applyCard(_ card: GameCardInfo, sourceSlot: Int, scale: Double, isCopy: Bool) {
-            let spec = resolveSpec(for: card)
-            if spec.kind == "copyRight" {
-                var nextSlot = sourceSlot + 1
-                let ownScale = scale * cloneTierScale(card.tier)
-                var target: GameCardInfo? = nil
-                var targetSlot = -1
-                while nextSlot < activeSlots.count {
-                    guard let cand = activeSlots[nextSlot] else { break }
-                    let candKind = resolveSpec(for: cand).kind
-                    if candKind == "copyRight" || candKind == "retrigger" {
-                        nextSlot += 1
-                        continue
-                    }
-                    target = cand
-                    targetSlot = nextSlot
-                    break
-                }
-                if let target, targetSlot >= 0 {
-                    applyCard(target, sourceSlot: targetSlot, scale: ownScale, isCopy: true)
-                }
-                if !isCopy { applyEdition(card) }
-                return
-            }
-
-            if spec.kind == "retrigger" {
-                var prevSlot = sourceSlot - 1
-                var target: GameCardInfo? = nil
-                var targetSlot = -1
-                while prevSlot >= 0 {
-                    guard let cand = activeSlots[prevSlot] else { break }
-                    let candKind = resolveSpec(for: cand).kind
-                    if candKind == "retrigger" || candKind == "copyRight" {
-                        prevSlot -= 1
-                        continue
-                    }
-                    target = cand
-                    targetSlot = prevSlot
-                    break
-                }
-                if let target, targetSlot >= 0 {
-                    applyCard(target, sourceSlot: targetSlot, scale: scale * retriggerTierScale(for: card), isCopy: true)
-                }
-                if !isCopy { applyEdition(card) }
-                return
-            }
-
-            let tScale = tierScale(card.tier)
-            let isRightmost = sourceSlot == count - 1
-            let isLeftmost = sourceSlot == 0
-            let otherSameSchool = max(0, (schoolCountsMap[card.school] ?? 1) - 1)
-            if spec.kind == "chips" {
-                let raw = max(1, safeRoundInt(spec.baseVal * tScale * chipScale))
-                chips += isCopy ? max(1, safeRoundInt(Double(raw) * scale)) : raw
-            } else if spec.kind == "mult" {
-                let raw = (spec.baseVal * tScale * 100.0).rounded() / 100.0
-                let val = isCopy ? (raw * scale * 100.0).rounded() / 100.0 : raw
-                mult = ((mult + val) * 100.0).rounded() / 100.0
-            } else if spec.kind == "xmult" {
-                var raw = 1.0 + (spec.baseVal - 1.0) * xMultTierScale(card.tier)
-                if spec.rightmostBonus > 0 && isRightmost { raw += spec.rightmostBonus }
-                if spec.leftmostBonus > 0 && isLeftmost { raw += spec.leftmostBonus }
-                if spec.sameSchoolScale > 0 && otherSameSchool > 0 {
-                    raw += spec.sameSchoolScale * Double(otherSameSchool)
-                }
-                if spec.distinctSchoolScale > 0 && distinctSchools > 0 {
-                    raw += spec.distinctSchoolScale * Double(distinctSchools)
-                }
-                if spec.coatedScale > 0 && coatedCount > 0 {
-                    raw += spec.coatedScale * Double(coatedCount)
-                }
-                if spec.bankScale > 0 && bankedCoins > 0 {
-                    raw += min(0.36, Double(bankedCoins / (200 * max(1, state.chapter))) * spec.bankScale)
-                }
-                raw = (raw * 100.0).rounded() / 100.0
-                let val = isCopy ? ((1.0 + (raw - 1.0) * scale) * 100.0).rounded() / 100.0 : raw
-                mult = (mult * val * 100.0).rounded() / 100.0
-            }
-            if !isCopy {
-                applyEdition(card)
-            }
-        }
-
-        for (idx, card) in activeSlots.enumerated() {
-            guard let card else { continue }
-            applyCard(card, sourceSlot: idx, scale: 1.0, isCopy: false)
-        }
-
-        let total = Double(chips) * mult * relicMult
-        return safeRoundInt(total * adjustedEffectiveRatio)
-    }
-
-    private static func bestPermutedPower(
-        in state: GameStateInfo,
-        slots: [GameCardInfo?],
-        computeOverride: Int? = nil
-    ) -> Int {
-        let occupied = slots.compactMap { $0 }
-        let count = max(1, min(8, state.slotCount))
-        guard occupied.count >= 2, occupied.count <= 5 else {
-            return simulateMainEffectivePower(in: state, slotsOverride: slots, computeOverride: computeOverride)
-        }
-        var best = simulateMainEffectivePower(in: state, slotsOverride: slots, computeOverride: computeOverride)
-        let perms = permutations(occupied)
-        let hasGap = occupied.count < count
-        for perm in perms {
-            // Contiguous from slot 0 (enables leftmost + adjacent Clone/Echo chains)
-            var leftAligned = Array<GameCardInfo?>(repeating: nil, count: count)
-            for (k, c) in perm.enumerated() { leftAligned[k] = c }
-            let pLeft = simulateMainEffectivePower(in: state, slotsOverride: leftAligned, computeOverride: computeOverride)
-            if pLeft > best { best = pLeft }
-            // Also test right-aligned when empty slots exist (activates rightmostBonus like Twin Turbo)
-            if hasGap {
-                var rightAligned = Array<GameCardInfo?>(repeating: nil, count: count)
-                let offset = count - perm.count
-                for (k, c) in perm.enumerated() { rightAligned[offset + k] = c }
-                let pRight = simulateMainEffectivePower(in: state, slotsOverride: rightAligned, computeOverride: computeOverride)
-                if pRight > best { best = pRight }
-            }
-        }
-        return best
+        return ctx.simulatePower(slots: activeSlots, bankBucket: ctx.bankBucket(for: computeOverride))
     }
 
     static func simulateEquipDelta(
         in state: GameStateInfo,
         card: GameCardInfo,
-        computeOverride: Int? = nil
+        computeOverride: Int? = nil,
+        context: MainSimContext? = nil
     ) -> EquipDeltaSimulation {
-        let count = max(1, min(8, state.slotCount))
-        let currentSlots: [GameCardInfo?] = (0..<count).map { $0 < state.slots.count ? state.slots[$0] : nil }
-        let curPower = simulateMainEffectivePower(in: state, slotsOverride: currentSlots)
-
-        if let emptyIdx = currentSlots.firstIndex(where: { $0 == nil }) {
-            var next = currentSlots
-            next[emptyIdx] = card
-            let nextPower = bestPermutedPower(in: state, slots: next, computeOverride: computeOverride)
-            return EquipDeltaSimulation(delta: nextPower - curPower, targetSlot: emptyIdx)
-        }
-
-        var bestDelta = Int.min
-        var bestSlot = 0
-        for idx in 0..<count {
-            var next = currentSlots
-            next[idx] = card
-            let delta = bestPermutedPower(in: state, slots: next, computeOverride: computeOverride) - curPower
-            if delta > bestDelta {
-                bestDelta = delta
-                bestSlot = idx
-            }
-        }
-        return EquipDeltaSimulation(delta: bestDelta == Int.min ? 0 : bestDelta, targetSlot: bestSlot)
+        let ctx = context ?? MainSimContext(state: state)
+        return ctx.simulateEquipDelta(
+            card: ctx.simCard(for: card),
+            bankBucketOverride: computeOverride.map { ctx.bankBucket(for: $0) }
+        )
     }
 
     /// Simulates what a lower-tier or uncoated chip would yield once upgraded to match the player's
@@ -886,7 +1771,8 @@ enum GameFormatting {
     static func simulatePotentialDelta(
         in state: GameStateInfo,
         card: GameCardInfo,
-        computeOverride: Int? = nil
+        computeOverride: Int? = nil,
+        context: MainSimContext? = nil
     ) -> Int {
         let equipped = state.slots.prefix(state.slotCount).compactMap { $0 }
         guard !equipped.isEmpty else { return 0 }
@@ -899,48 +1785,30 @@ enum GameFormatting {
         if editionRank(card.edition) < bestEdRank {
             upgraded.edition = targetEd
         }
-        return simulateEquipDelta(in: state, card: upgraded, computeOverride: computeOverride).delta
+        return simulateEquipDelta(in: state, card: upgraded, computeOverride: computeOverride, context: context).delta
     }
 
-    static func wouldCompleteMerge(buying card: GameCardInfo, in state: GameStateInfo) -> Bool {
+    static func wouldCompleteMerge(
+        buying card: GameCardInfo,
+        in state: GameStateInfo,
+        bucketCounts: [String: Int]? = nil
+    ) -> Bool {
         guard card.tier < state.mergeMaxTier else { return false }
-        let owned = state.cards.filter { $0.school == card.school && $0.tier == card.tier }.count
+        let owned: Int
+        if let bucketCounts {
+            owned = bucketCounts[mergeBucketKey(school: card.school, tier: card.tier)] ?? 0
+        } else {
+            owned = state.cards.filter { $0.school == card.school && $0.tier == card.tier }.count
+        }
         return owned == 2
     }
 
-    static func bestOptimalMainOrder(in state: GameStateInfo) -> OptimalOrderResult? {
-        let count = max(1, min(8, state.slotCount))
-        let currentSlots: [GameCardInfo?] = (0..<count).map { $0 < state.slots.count ? state.slots[$0] : nil }
-        let occupied = currentSlots.compactMap { $0 }
-        guard occupied.count >= 2, occupied.count <= 5 else { return nil }
-
-        let curPower = simulateMainEffectivePower(in: state, slotsOverride: currentSlots)
-        let perms = permutations(occupied)
-        var bestPower = curPower
-        var bestSlots: [GameCardInfo?]? = nil
-        let hasGap = occupied.count < count
-
-        for perm in perms {
-            var leftAligned = Array<GameCardInfo?>(repeating: nil, count: count)
-            for (k, c) in perm.enumerated() { leftAligned[k] = c }
-            let pLeft = simulateMainEffectivePower(in: state, slotsOverride: leftAligned)
-            if pLeft > bestPower {
-                bestPower = pLeft
-                bestSlots = leftAligned
-            }
-            if hasGap {
-                var rightAligned = Array<GameCardInfo?>(repeating: nil, count: count)
-                let offset = count - perm.count
-                for (k, c) in perm.enumerated() { rightAligned[offset + k] = c }
-                let pRight = simulateMainEffectivePower(in: state, slotsOverride: rightAligned)
-                if pRight > bestPower {
-                    bestPower = pRight
-                    bestSlots = rightAligned
-                }
-            }
-        }
-        guard let bestSlots, bestPower > curPower else { return nil }
-        return OptimalOrderResult(gain: bestPower - curPower, order: bestSlots.map { $0?.id })
+    static func bestOptimalMainOrder(
+        in state: GameStateInfo,
+        context: MainSimContext? = nil
+    ) -> OptimalOrderResult? {
+        let ctx = context ?? MainSimContext(state: state)
+        return ctx.bestOptimalOrder()
     }
 
     static func simulateTierUpgradeDelta(
@@ -950,16 +1818,15 @@ enum GameFormatting {
         computeOverride: Int? = nil
     ) -> Int {
         let count = max(1, min(8, state.slotCount))
-        let currentSlots: [GameCardInfo?] = (0..<count).map { $0 < state.slots.count ? state.slots[$0] : nil }
-        guard slot >= 0, slot < count, var card = currentSlots[slot] else { return 0 }
+        guard slot >= 0, slot < count, slot < state.slots.count, var card = state.slots[slot] else { return 0 }
         let nextTier = targetTier ?? (card.tier + 1)
         if targetTier == nil, card.tier >= patchMaxTier(in: state) { return 0 }
         guard nextTier > card.tier else { return 0 }
-        let cur = simulateMainEffectivePower(in: state, slotsOverride: currentSlots)
+        let ctx = MainSimContext(state: state)
         card.tier = nextTier
-        var next = currentSlots
-        next[slot] = card
-        return max(0, simulateMainEffectivePower(in: state, slotsOverride: next, computeOverride: computeOverride) - cur)
+        var next = ctx.currentSlots
+        next[slot] = ctx.simCard(for: card)
+        return max(0, ctx.simulatePower(slots: next, bankBucket: ctx.bankBucket(for: computeOverride)) - ctx.curPower)
     }
 
     static func simulateEditionUpgradeDelta(
@@ -968,127 +1835,14 @@ enum GameFormatting {
         computeOverride: Int? = nil
     ) -> Int {
         let count = max(1, min(8, state.slotCount))
-        let currentSlots: [GameCardInfo?] = (0..<count).map { $0 < state.slots.count ? state.slots[$0] : nil }
-        guard slot >= 0, slot < count, var card = currentSlots[slot], let nextEd = nextEdition(card.edition) else {
-            return 0
-        }
-        let cur = simulateMainEffectivePower(in: state, slotsOverride: currentSlots)
+        guard slot >= 0, slot < count, slot < state.slots.count, var card = state.slots[slot],
+              let nextEd = nextEdition(card.edition)
+        else { return 0 }
+        let ctx = MainSimContext(state: state)
         card.edition = nextEd
-        var next = currentSlots
-        next[slot] = card
-        return max(0, simulateMainEffectivePower(in: state, slotsOverride: next, computeOverride: computeOverride) - cur)
-    }
-
-    static func simulateArcadePower(slots: [GameCardInfo?], kills: Int, credits: Int) -> Int {
-        let equipped = slots.compactMap { $0 }
-        let hand = evaluateHandBonus(equipped)
-        var chips = 26 + hand.chips
-        var mult = ((3.0 + hand.mult) * 100.0).rounded() / 100.0
-        var lastOccupied = -1
-        for (i, c) in slots.enumerated() where c != nil { lastOccupied = i }
-
-        func chipVal(_ card: GameCardInfo, isRightmost: Bool) -> Double {
-            if card.engineType == "compound" {
-                return ((1.15 + Double(kills) * 0.08) * 100.0).rounded() / 100.0
-            }
-            if card.engineType == "bank" {
-                return Double(max(4, (credits / 20) * 8))
-            }
-            if card.engineType == "cluster" {
-                let same = equipped.filter { $0.school == card.school }.count
-                return ((0.5 + Double(same) * 0.55) * 100.0).rounded() / 100.0
-            }
-            let base = card.effectValue ?? 1.0
-            if card.effectKind == "xmult", let rb = card.rightmostBonus, rb > 0 {
-                // Server decorates shop cards as rightmost; strip bonus if not placed rightmost.
-                let normalized = isRightmost ? base : max(1.0, base - rb)
-                return (normalized * 100.0).rounded() / 100.0
-            }
-            return base
-        }
-
-        func applyEffect(_ card: GameCardInfo, isRightmost: Bool) {
-            let val = chipVal(card, isRightmost: isRightmost)
-            switch card.effectKind {
-            case "chips":
-                chips += max(1, safeRoundInt(val))
-            case "mult":
-                mult = ((mult + val) * 100.0).rounded() / 100.0
-            case "xmult":
-                mult = (mult * val * 100.0).rounded() / 100.0
-            default:
-                break
-            }
-        }
-
-        func applyEdition(_ card: GameCardInfo) {
-            switch card.edition {
-            case "foil":
-                chips += 5
-            case "holo":
-                mult = ((mult + 0.6) * 100.0).rounded() / 100.0
-            case "poly":
-                mult = (mult * 1.15 * 100.0).rounded() / 100.0
-            default:
-                break
-            }
-        }
-
-        for (i, c) in slots.enumerated() {
-            guard let c else { continue }
-            if c.effectKind == "copyRight" {
-                var targetIdx = i + 1
-                while targetIdx < slots.count, let next = slots[targetIdx],
-                      next.effectKind == "copyRight" || next.effectKind == "retrigger"
-                {
-                    targetIdx += 1
-                }
-                if targetIdx < slots.count, let target = slots[targetIdx] {
-                    applyEffect(target, isRightmost: targetIdx == lastOccupied)
-                }
-                applyEdition(c)
-            } else if c.effectKind == "retrigger" {
-                let targetIdx = (0..<slots.count).reversed().first { idx in
-                    guard idx != i, let cand = slots[idx] else { return false }
-                    return cand.effectKind != "copyRight" && cand.effectKind != "retrigger"
-                } ?? -1
-                if targetIdx >= 0, let target = slots[targetIdx] {
-                    applyEffect(target, isRightmost: targetIdx == lastOccupied)
-                }
-                applyEdition(c)
-            } else {
-                applyEffect(c, isRightmost: i == lastOccupied)
-                applyEdition(c)
-            }
-        }
-        return max(10, safeRoundInt(Double(chips) * mult))
-    }
-
-    static func simulateArcadeShopBuyDelta(in run: GameRunInfo, offer: GameRunShopChipInfo) -> Int {
-        guard run.slots.contains(where: { $0 == nil }) else { return 0 }
-        let cur = simulateArcadePower(slots: run.slots, kills: run.kills, credits: run.credits)
-        let afterCredits = max(0, run.credits - offer.price)
-        var bestAfter = Int.min
-        for idx in run.slots.indices where run.slots[idx] == nil {
-            var next = run.slots
-            next[idx] = offer.card
-            let val = simulateArcadePower(slots: next, kills: run.kills, credits: afterCredits)
-            if val > bestAfter { bestAfter = val }
-        }
-        return bestAfter == Int.min ? 0 : (bestAfter - cur)
-    }
-
-    private static func permutations<T>(_ items: [T]) -> [[T]] {
-        if items.count <= 1 { return [items] }
-        var out: [[T]] = []
-        for i in items.indices {
-            var rest = items
-            let picked = rest.remove(at: i)
-            for sub in permutations(rest) {
-                out.append([picked] + sub)
-            }
-        }
-        return out
+        var next = ctx.currentSlots
+        next[slot] = ctx.simCard(for: card)
+        return max(0, ctx.simulatePower(slots: next, bankBucket: ctx.bankBucket(for: computeOverride)) - ctx.curPower)
     }
 
     // MARK: - 3-to-1 Merge Selection
@@ -1107,13 +1861,19 @@ enum GameFormatting {
         return nextEdition(best) ?? best
     }
 
-    static func findMergeCandidate(in state: GameStateInfo) -> MergeCandidate? {
+    /// Computes all mergeable (school, tier) groups sorted by tier descending then school ascending,
+    /// with power deltas precomputed. Affordability is resolved live in O(1) via `resolveBestMergeCandidate`.
+    static func findAllMergeCandidates(
+        in state: GameStateInfo,
+        context: MainSimContext? = nil
+    ) -> [MergeCandidate] {
         let equippedIds = Set(state.slots.compactMap { $0?.id })
         var buckets: [String: [GameCardInfo]] = [:]
         for card in state.cards where card.tier < state.mergeMaxTier {
-            buckets["\(card.school):\(card.tier)", default: []].append(card)
+            buckets[mergeBucketKey(school: card.school, tier: card.tier), default: []].append(card)
         }
-        let candidates: [MergeCandidate] = buckets.values
+        let ctx = context ?? MainSimContext(state: state)
+        return buckets.values
             .filter { $0.count >= 3 }
             .compactMap { list -> MergeCandidate? in
                 guard let first = list.first else { return nil }
@@ -1131,40 +1891,68 @@ enum GameFormatting {
                     if aEd != bEd { return aEd < bEd }
                     return a.id < b.id
                 }
+                let cardIds = ordered.prefix(3).map(\.id)
                 let needCompute = state.mergeComputePerTier * first.tier
                 let needMat = state.mergeMaterialPerTier * first.tier
                 let matKey = materialKey(for: first.school)
-                let affordable = state.compute >= needCompute && (needMat == 0 || (state.materials[matKey] ?? 0) >= needMat)
+                let affordable = state.compute >= needCompute
+                    && (needMat == 0 || (state.materials[matKey] ?? 0) >= needMat)
+                let delta = simulateMergeDelta(in: state, cardIds: cardIds, context: ctx)
                 return MergeCandidate(
                     school: first.school,
                     tier: first.tier,
-                    cardIds: ordered.prefix(3).map(\.id),
+                    cardIds: cardIds,
                     needCompute: needCompute,
                     needMaterial: needMat,
                     materialKey: matKey,
-                    canAfford: affordable
+                    canAfford: affordable,
+                    powerDelta: delta
                 )
             }
             .sorted { lhs, rhs in
-                if lhs.canAfford != rhs.canAfford { return lhs.canAfford && !rhs.canAfford }
                 if lhs.tier != rhs.tier { return lhs.tier > rhs.tier }
                 return lhs.school < rhs.school
             }
-        guard var best = candidates.first else { return nil }
-        best.powerDelta = simulateMergeDelta(in: state, cardIds: best.cardIds)
-        return best
+    }
+
+    /// Picks the highest-priority merge candidate against live coins and materials in O(K) (K <= ~3).
+    static func resolveBestMergeCandidate(
+        from candidates: [MergeCandidate],
+        compute: Int,
+        materials: [String: Int]
+    ) -> MergeCandidate? {
+        guard !candidates.isEmpty else { return nil }
+        for var cand in candidates {
+            let affordable = compute >= cand.needCompute
+                && (cand.needMaterial == 0 || (materials[cand.materialKey] ?? 0) >= cand.needMaterial)
+            if affordable {
+                cand.canAfford = true
+                return cand
+            }
+        }
+        var fallback = candidates[0]
+        fallback.canAfford = false
+        return fallback
+    }
+
+    static func findMergeCandidate(in state: GameStateInfo) -> MergeCandidate? {
+        let all = findAllMergeCandidates(in: state)
+        return resolveBestMergeCandidate(from: all, compute: state.compute, materials: state.materials)
     }
 
     /// Mirrors the game service's merge: deducts compute cost, places the forged card in the first
     /// slot the three held, and fills each other freed slot with the bench card that raises power most.
-    static func simulateMergeDelta(in state: GameStateInfo, cardIds: [String]) -> Int {
+    static func simulateMergeDelta(
+        in state: GameStateInfo,
+        cardIds: [String],
+        context: MainSimContext? = nil
+    ) -> Int {
         let merged = cardIds.compactMap { id in state.cards.first { $0.id == id } }
         guard merged.count == 3, let first = merged.first else { return 0 }
-        let count = max(1, min(8, state.slotCount))
-        let currentSlots: [GameCardInfo?] = (0..<count).map { $0 < state.slots.count ? state.slots[$0] : nil }
-        let before = simulateMainEffectivePower(in: state, slotsOverride: currentSlots)
+        let ctx = context ?? MainSimContext(state: state)
+        let before = ctx.curPower
         let needCompute = state.mergeComputePerTier * first.tier
-        let afterCompute = max(0, state.compute - needCompute)
+        let afterBucket = ctx.bankBucket(for: max(0, state.compute - needCompute))
 
         let preferred = merged.first { resolveSpec(for: $0).kind == "copyRight" }
             ?? merged.first { resolveSpec(for: $0).kind == "retrigger" }
@@ -1176,32 +1964,64 @@ enum GameFormatting {
         forged.tier = first.tier + 1
         forged.edition = nextEdition(bestEdition) ?? bestEdition
 
-        var slots = currentSlots
-        let freed = slots.indices.filter { idx in
-            guard let card = slots[idx] else { return false }
-            return cardIds.contains(card.id)
+        let mergedIdSet = Set(cardIds)
+        var slots = ctx.currentSlots
+        var slotIds = ctx.currentSlotIds
+        let freed = slotIds.indices.filter { idx in
+            guard let id = slotIds[idx] else { return false }
+            return mergedIdSet.contains(id)
         }
         guard let firstFreed = freed.first else {
-            return simulateMainEffectivePower(in: state, slotsOverride: currentSlots, computeOverride: afterCompute) - before
+            return ctx.simulatePower(slots: ctx.currentSlots, bankBucket: afterBucket) - before
         }
-        for idx in freed { slots[idx] = nil }
-        slots[firstFreed] = forged
+        for idx in freed {
+            slots[idx] = nil
+            slotIds[idx] = nil
+        }
+        slots[firstFreed] = ctx.simCard(for: forged)
+        slotIds[firstFreed] = forged.id
+
         for idx in freed.dropFirst() {
-            let equipped = Set(slots.compactMap { $0?.id })
-            var bestCard: GameCardInfo?
-            var bestPower = simulateMainEffectivePower(in: state, slotsOverride: slots, computeOverride: afterCompute)
-            for card in state.cards where !equipped.contains(card.id) && !cardIds.contains(card.id) {
+            let equipped = Set(slotIds.compactMap { $0 })
+            var bestCard: SimCard? = nil
+            var bestCardId: String? = nil
+            var bestPower = ctx.simulatePower(slots: slots, bankBucket: afterBucket)
+            var seenSignatures: Set<SimCard.Signature> = []
+            for card in state.cards where !equipped.contains(card.id) && !mergedIdSet.contains(card.id) {
+                let sc = ctx.simCard(for: card)
+                guard seenSignatures.insert(sc.signature).inserted else { continue }
                 var next = slots
-                next[idx] = card
-                let power = simulateMainEffectivePower(in: state, slotsOverride: next, computeOverride: afterCompute)
+                next[idx] = sc
+                let power = ctx.simulatePower(slots: next, bankBucket: afterBucket)
                 if power > bestPower {
                     bestPower = power
-                    bestCard = card
+                    bestCard = sc
+                    bestCardId = card.id
                 }
             }
             slots[idx] = bestCard
+            slotIds[idx] = bestCardId
         }
-        return simulateMainEffectivePower(in: state, slotsOverride: slots, computeOverride: afterCompute) - before
+        return ctx.simulatePower(slots: slots, bankBucket: afterBucket) - before
+    }
+
+    static func mergeBucketKey(school: String, tier: Int) -> String {
+        "\(school):\(tier)"
+    }
+
+    /// Computes merge-eligible `(school, tier)` card counts in a single O(N) pass.
+    static func mergeBucketCounts(in state: GameStateInfo) -> [String: Int] {
+        var counts: [String: Int] = [:]
+        counts.reserveCapacity(min(32, state.cards.count))
+        for card in state.cards where card.tier < state.mergeMaxTier {
+            counts[mergeBucketKey(school: card.school, tier: card.tier), default: 0] += 1
+        }
+        return counts
+    }
+
+    static func mergeBucketCount(for card: GameCardInfo, maxTier: Int, bucketCounts: [String: Int]) -> Int {
+        guard card.tier < maxTier else { return 1 }
+        return bucketCounts[mergeBucketKey(school: card.school, tier: card.tier)] ?? 0
     }
 
     /// Returns how many chips of the same (school, tier) the player currently owns,
@@ -1216,17 +2036,22 @@ enum GameFormatting {
     /// while protecting coated chips, positive power upgrades, rare mechanics, and 2/3+ merge pairs.
     static func bulkSalvageableCards(
         in state: GameStateInfo,
-        precomputedDeltas: [String: Int]? = nil
+        precomputedDeltas: [String: Int]? = nil,
+        bucketCounts: [String: Int]? = nil
     ) -> [GameCardInfo] {
+        let counts = bucketCounts ?? mergeBucketCounts(in: state)
         let equipped = state.slots.prefix(state.slotCount).compactMap { $0 }
         let equippedIds = Set(equipped.map(\.id))
         let minActiveTier = max(2, equipped.map(\.tier).min() ?? 1)
+        let ctx: MainSimContext? = precomputedDeltas == nil ? MainSimContext(state: state) : nil
         return state.cards.filter { card in
             guard !equippedIds.contains(card.id) else { return false }
             guard card.tier < minActiveTier, card.edition == "none" else { return false }
             guard !resolveSpec(for: card).isProtectedMechanic else { return false }
-            guard mergeBucketCount(for: card, in: state) < 2 else { return false }
-            let delta = precomputedDeltas?[card.id] ?? simulateEquipDelta(in: state, card: card).delta
+            guard mergeBucketCount(for: card, maxTier: state.mergeMaxTier, bucketCounts: counts) < 2 else {
+                return false
+            }
+            let delta = precomputedDeltas?[card.id] ?? simulateEquipDelta(in: state, card: card, context: ctx).delta
             return delta <= 0
         }
     }
@@ -1453,7 +2278,7 @@ struct GamePerkChoiceButton: View {
                 }
                 Text("\(GameFormatting.schoolName(perk.school, l10n: l10n)) · \(l10n.lookup("game.rarity.\(perk.rarity)") ?? perk.rarity)")
                     .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(GameFormatting.schoolColor(perk.school, tokens: tokens))
+                    .foregroundStyle(GameFormatting.schoolTextColor(perk.school, tokens: tokens))
                 Text(GameFormatting.perkDesc(perk, l10n: l10n))
                     .font(.system(size: 11))
                     .foregroundStyle(tokens.secondaryForeground)

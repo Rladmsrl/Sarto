@@ -2,8 +2,8 @@ import PrismDesign
 import SartoProtocol
 import SwiftUI
 
-/// Restrained Obsidian Prism chip card rendered in the active left-to-right rail, preview sheet,
-/// or 5-slot Arcade Challenge rail (no loud full-bleed color bricks; crisp typography & tactile footer).
+/// Restrained Obsidian Prism chip card rendered in the active left-to-right rail
+/// (no loud full-bleed color bricks; crisp typography and tactile footer).
 struct BalatroCardView: View {
     @Environment(\.prismTokens) private var tokens
     @Environment(\.prismL10n) private var l10n
@@ -16,14 +16,12 @@ struct BalatroCardView: View {
     let slotCount: Int
     var isTriggering: Bool = false
     var benchDelta: Int? = nil
-    var runMode: Bool = false
     var previewOnly: Bool = false
     var compactRail: Bool = false
     let busy: Bool
     let onTap: () -> Void
     let onSwap: (Int, Int) -> Void
     var onInspect: ((Int) -> Void)? = nil
-    var onSell: ((Int) -> Void)? = nil
 
     @State private var hovered = false
 
@@ -33,6 +31,10 @@ struct BalatroCardView: View {
 
     private var editionAccent: Color {
         GameFormatting.editionAccent(card.edition, uncoated: tokens.border, tokens: tokens)
+    }
+
+    private var editionInk: Color {
+        GameFormatting.editionTextColor(card.edition, uncoated: tokens.secondaryForeground, tokens: tokens)
     }
 
     var body: some View {
@@ -46,14 +48,14 @@ struct BalatroCardView: View {
         VStack(alignment: .leading, spacing: compactRail ? 4 : 6) {
             VStack(alignment: .leading, spacing: compactRail ? 3.5 : 5) {
                 HStack(spacing: compactRail ? 3 : 4) {
-                    Text(runMode ? l10n.tr("game.arcade.chipTag") : GameFormatting.tierLabel(card.tier, l10n: l10n))
+                    Text(GameFormatting.tierLabel(card.tier, l10n: l10n))
                         .font(.system(size: compactRail ? 9 : 9.5, weight: .bold))
-                        .foregroundStyle(!runMode && card.tier >= 2 ? tokens.prismAmberInk : tokens.secondaryForeground)
+                        .foregroundStyle(card.tier >= 2 ? tokens.prismAmberInk : tokens.secondaryForeground)
                         .padding(.horizontal, compactRail ? 4 : 5)
                         .padding(.vertical, 1.5)
                         .background(
                             RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(!runMode && card.tier >= 2 ? tokens.prismAmber.opacity(0.14) : tokens.surface2)
+                                .fill(card.tier >= 2 ? tokens.prismAmber.opacity(0.14) : tokens.surface2)
                         )
                     if card.cursed {
                         Image(systemName: "exclamationmark.triangle.fill")
@@ -70,12 +72,12 @@ struct BalatroCardView: View {
 
                 if card.edition != "none" {
                     GameFormatting.editionText(card.edition, short: compactRail, l10n: l10n)
-                    .font(.system(size: compactRail ? 8.5 : 9, weight: .bold))
-                    .foregroundStyle(editionAccent)
-                    .padding(.horizontal, compactRail ? 4.5 : 6)
-                    .padding(.vertical, 1.5)
-                    .background(Capsule().fill(editionAccent.opacity(0.12)))
-                    .lineLimit(1)
+                        .font(.system(size: compactRail ? 8.5 : 9, weight: .bold))
+                        .foregroundStyle(editionInk)
+                        .padding(.horizontal, compactRail ? 4.5 : 6)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill(editionAccent.opacity(0.12)))
+                        .lineLimit(1)
                 }
 
                 Text(GameFormatting.cardName(card, l10n: l10n))
@@ -89,16 +91,6 @@ struct BalatroCardView: View {
                     .foregroundStyle(statColor)
                     .lineLimit(1)
                     .minimumScaleFactor(0.76)
-
-                if let stackText = liveStackLabel {
-                    Text(stackText)
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(tokens.prismAmberInk)
-                        .padding(.horizontal, 5.5)
-                        .padding(.vertical, 1.5)
-                        .background(Capsule().fill(tokens.prismAmber.opacity(0.12)))
-                        .lineLimit(1)
-                }
 
                 if !desc.isEmpty {
                     Text(desc)
@@ -147,19 +139,6 @@ struct BalatroCardView: View {
                 hovered = isHovering
             }
         }
-    }
-
-    private var liveStackLabel: String? {
-        guard runMode else { return nil }
-        if card.engineType == "compound" {
-            let val = String(format: "%.2f", card.effectValue ?? 1.15)
-            return l10n.tr("game.arcade.stackKills", "\(card.liveStacks ?? 0)", val)
-        }
-        if card.engineType == "bank" {
-            let val = "\(Int((card.effectValue ?? 4).rounded()))"
-            return l10n.tr("game.arcade.stackBank", "\(card.liveStacks ?? 0)", val)
-        }
-        return nil
     }
 
     @ViewBuilder
@@ -215,49 +194,32 @@ struct BalatroCardView: View {
 
             Spacer(minLength: 1)
 
-            if runMode {
-                Button {
-                    onSell?(idx)
-                } label: {
-                    Text(l10n.tr("game.arcade.sellBtn", GameFormatting.formatCompact(card.sellValue ?? 15)))
-                        .font(.system(size: 9.5, weight: .bold))
-                        .foregroundStyle(tokens.prismAmberInk)
-                        .lineLimit(1)
-                        .padding(.horizontal, 6)
-                        .frame(height: btnH)
-                        .contentShape(Rectangle())
-                        .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(tokens.prismAmber.opacity(0.14)))
-                }
-                .buttonStyle(GamePressableButtonStyle())
-                .disabled(busy)
-            } else {
-                Button {
-                    onInspect?(idx)
-                } label: {
-                    Group {
-                        if compactRail {
-                            Image(systemName: "arrow.up.circle.fill")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(tokens.primary)
-                                .frame(width: 24, height: btnH)
-                        } else {
-                            Text(l10n.tr("game.chip.manageShort"))
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(tokens.secondaryForeground)
-                                .lineLimit(1)
-                                .fixedSize()
-                                .padding(.horizontal, 8)
-                                .frame(height: btnH)
-                        }
+            Button {
+                onInspect?(idx)
+            } label: {
+                Group {
+                    if compactRail {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(tokens.primary)
+                            .frame(width: 24, height: btnH)
+                    } else {
+                        Text(l10n.tr("game.chip.manageShort"))
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(tokens.secondaryForeground)
+                            .lineLimit(1)
+                            .fixedSize()
+                            .padding(.horizontal, 8)
+                            .frame(height: btnH)
                     }
-                    .contentShape(Rectangle())
-                    .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(tokens.surface2))
                 }
-                .buttonStyle(GamePressableButtonStyle())
-                .disabled(busy)
-                .help(l10n.tr("game.chip.manageShort"))
-                .accessibilityLabel(l10n.tr("game.chip.manageShort"))
+                .contentShape(Rectangle())
+                .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(tokens.surface2))
             }
+            .buttonStyle(GamePressableButtonStyle())
+            .disabled(busy)
+            .help(l10n.tr("game.chip.manageShort"))
+            .accessibilityLabel(l10n.tr("game.chip.manageShort"))
 
             Spacer(minLength: 1)
 

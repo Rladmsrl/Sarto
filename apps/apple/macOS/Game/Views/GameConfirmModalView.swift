@@ -262,6 +262,7 @@ private struct GameConfirmEmblem: View {
 
     let systemImage: String
     let accent: Color
+    var ink: Color? = nil
     let secondaryAccent: Color
     let spinOnAppear: Bool
     let shakeOnAppear: Bool
@@ -307,7 +308,7 @@ private struct GameConfirmEmblem: View {
 
             Image(systemName: systemImage)
                 .font(.system(size: 18, weight: .bold))
-                .foregroundStyle(accent)
+                .foregroundStyle(ink ?? accent)
                 .rotationEffect(.degrees(spinAngle))
                 .scaleEffect(popped ? 1.0 : 0.55)
         }
@@ -362,7 +363,6 @@ private struct SalvageConfirmDialogCard: View {
 
     @State private var hoverMode: HoverMode = .none
     @State private var chipsRevealed = false
-    @State private var rollProgress: Double = 0
 
     private var animateEnabled: Bool {
         !reduceMotion && motionTier != .off
@@ -375,31 +375,20 @@ private struct SalvageConfirmDialogCard: View {
         let bulkSalvageable = analysis.bulkSalvageable
         let bulkRefund = analysis.bulkRefund
         let hasSafeSubset = !bulkSalvageable.isEmpty && bulkSalvageable.count < nonUpgrades.count
-        let safeIds = Set(bulkSalvageable.map(\.id))
-
-        let mergeCounts: [String: Int] = Dictionary(
-            uniqueKeysWithValues: nonUpgrades.map { ($0.id, GameFormatting.mergeBucketCount(for: $0, in: state)) }
-        )
-        let coatedCount = nonUpgrades.filter { $0.edition != "none" }.count
-        let mergePairCount = nonUpgrades.filter { (mergeCounts[$0.id] ?? 1) >= 2 }.count
-
-        // Prioritize coated and merge-pair chips in the preview rack so high-value items are immediately visible.
-        let sortedPreview = nonUpgrades.sorted { a, b in
-            let aVal = (a.edition != "none" ? 4 : 0) + ((mergeCounts[a.id] ?? 1) >= 2 ? 2 : 0)
-            let bVal = (b.edition != "none" ? 4 : 0) + ((mergeCounts[b.id] ?? 1) >= 2 ? 2 : 0)
-            if aVal != bVal { return aVal > bVal }
-            if a.tier != b.tier { return a.tier > b.tier }
-            return a.salvageValue > b.salvageValue
-        }
-        let previewLimit = 6
-        let previewCards = Array(sortedPreview.prefix(previewLimit))
-        let overflowCount = max(0, nonUpgrades.count - previewCards.count)
+        let preview = analysis.salvagePreview
+        let safeIds = preview.safeIds
+        let coatedCount = preview.coatedCount
+        let mergePairCount = preview.mergePairCount
+        let previewCards = preview.previewCards
+        let overflowCount = preview.overflowCount
+        let bucketCounts = analysis.mergeBucketCounts
 
         let previewingSafe = hoverMode == .safe && hasSafeSubset
         let activeCount = previewingSafe ? bulkSalvageable.count : nonUpgrades.count
         let targetRefund = previewingSafe ? bulkRefund : nonUpgradeRefund
-        let displayedRefund = Int((Double(targetRefund) * rollProgress).rounded())
         let accent: Color = previewingSafe ? tokens.prismAmber : tokens.danger
+        let accentInk: Color = previewingSafe ? tokens.prismAmberInk : tokens.danger
+        let shouldDismiss = !analysis.isPending && nonUpgrades.isEmpty
         let micro = PrismSpringSpec.micro.animation(tier: motionTier, reduceMotion: reduceMotion)
         let bouncy = PrismSpringSpec.bouncy.animation(tier: motionTier, reduceMotion: reduceMotion)
 
@@ -410,6 +399,7 @@ private struct SalvageConfirmDialogCard: View {
                     GameConfirmEmblem(
                         systemImage: "arrow.3.trianglepath",
                         accent: accent,
+                        ink: accentInk,
                         secondaryAccent: tokens.prismAmber,
                         spinOnAppear: true,
                         shakeOnAppear: false
@@ -423,7 +413,7 @@ private struct SalvageConfirmDialogCard: View {
 
                             Text(l10n.tr("game.salvage.modalBadge", "\(activeCount)"))
                                 .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(accent)
+                                .foregroundStyle(accentInk)
                                 .monospacedDigit()
                                 .contentTransition(.numericText())
                                 .padding(.horizontal, 7)
@@ -456,13 +446,10 @@ private struct SalvageConfirmDialogCard: View {
 
                         Spacer(minLength: 8)
 
-                        Text("+\(GameFormatting.formatCompact(displayedRefund))")
-                            .font(.system(size: 20, weight: .black))
-                            .foregroundStyle(tokens.prismAmberInk)
-                            .contentTransition(.numericText(countsDown: false))
-                            .monospacedDigit()
-                            .scaleEffect(hoverMode == .all ? 1.05 : 1.0)
-                            .animation(bouncy, value: hoverMode)
+                        SalvageRollingRefundView(
+                            targetRefund: targetRefund,
+                            emphasize: hoverMode == .all
+                        )
                     }
 
                     Rectangle()
@@ -474,7 +461,11 @@ private struct SalvageConfirmDialogCard: View {
                         ForEach(Array(previewCards.enumerated()), id: \.element.id) { idx, card in
                             let isSafe = safeIds.contains(card.id)
                             let isCoated = card.edition != "none"
-                            let isMergePair = (mergeCounts[card.id] ?? 1) >= 2
+                            let isMergePair = GameFormatting.mergeBucketCount(
+                                for: card,
+                                maxTier: state.mergeMaxTier,
+                                bucketCounts: bucketCounts
+                            ) >= 2
                             let keptInSafeHover = previewingSafe && !isSafe
                             let dangerHover = hoverMode == .all
 
@@ -621,27 +612,11 @@ private struct SalvageConfirmDialogCard: View {
                 .padding(.top, 2)
             }
         }
-        .onChange(of: nonUpgrades.isEmpty, initial: true) { _, empty in
+        .onChange(of: shouldDismiss, initial: true) { _, empty in
             if empty { onDismiss() }
         }
-        .task {
+        .onAppear {
             chipsRevealed = true
-            guard animateEnabled else {
-                rollProgress = 1.0
-                return
-            }
-            rollProgress = 0
-            let steps = 11
-            for step in 1...steps {
-                try? await Task.sleep(nanoseconds: 28_000_000)
-                guard !Task.isCancelled else { return }
-                let t = Double(step) / Double(steps)
-                let eased = 1.0 - pow(1.0 - t, 3.0)
-                // Set without a transaction: the stepped roll is the motion, and a spring per step
-                // on top of the text's numeric transition would smear the digits.
-                rollProgress = eased
-            }
-            rollProgress = 1.0
         }
     }
 
@@ -651,21 +626,70 @@ private struct SalvageConfirmDialogCard: View {
             onDismiss()
             return
         }
-        let latestAnalysis = store.loadoutAnalysis(for: latest)
-        let targetCards = safeOnly ? latestAnalysis.bulkSalvageable : latestAnalysis.nonUpgrades
-        let targetIds = targetCards.map(\.id)
-        let expectedCoins = safeOnly ? latestAnalysis.bulkRefund : latestAnalysis.nonUpgradeRefund
-        guard !targetIds.isEmpty else {
-            onDismiss()
-            return
-        }
         onDismiss()
         Task {
+            let current = store.state ?? latest
+            let latestAnalysis = await store.resolveLoadoutAnalysis(for: current)
+            guard !store.busy,
+                  store.state?.heroDisplayTag == current.heroDisplayTag,
+                  store.state?.revision == current.revision
+            else { return }
+            let targetCards = safeOnly ? latestAnalysis.bulkSalvageable : latestAnalysis.nonUpgrades
+            let targetIds = targetCards.map(\.id)
+            let expectedCoins = safeOnly ? latestAnalysis.bulkRefund : latestAnalysis.nonUpgradeRefund
+            guard !targetIds.isEmpty else { return }
             let ok = await store.salvageCards(targetIds)
             if ok {
                 onActionVfx(.salvage(count: targetIds.count, coins: expectedCoins))
             }
         }
+    }
+}
+
+/// Leaf view isolating the 11-step coin roll-up animation so 28ms ticks re-render only this label.
+private struct SalvageRollingRefundView: View {
+    @Environment(\.prismTokens) private var tokens
+    @Environment(\.prismMotionTier) private var motionTier
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    let targetRefund: Int
+    let emphasize: Bool
+
+    @State private var rollProgress: Double = 0
+
+    private var animateEnabled: Bool {
+        !reduceMotion && motionTier != .off
+    }
+
+    var body: some View {
+        let displayedRefund = Int((Double(targetRefund) * rollProgress).rounded())
+        let bouncy = PrismSpringSpec.bouncy.animation(tier: motionTier, reduceMotion: reduceMotion)
+
+        Text("+\(GameFormatting.formatCompact(displayedRefund))")
+            .font(.system(size: 20, weight: .black))
+            .foregroundStyle(tokens.prismAmberInk)
+            .contentTransition(.numericText(countsDown: false))
+            .monospacedDigit()
+            .scaleEffect(emphasize ? 1.05 : 1.0)
+            .animation(bouncy, value: emphasize)
+            .task {
+                guard animateEnabled else {
+                    rollProgress = 1.0
+                    return
+                }
+                rollProgress = 0
+                let steps = 11
+                for step in 1...steps {
+                    try? await Task.sleep(nanoseconds: 28_000_000)
+                    guard !Task.isCancelled else { return }
+                    let t = Double(step) / Double(steps)
+                    let eased = 1.0 - pow(1.0 - t, 3.0)
+                    // Set without a transaction: the stepped roll is the motion, and a spring per step
+                    // on top of the text's numeric transition would smear the digits.
+                    rollProgress = eased
+                }
+                rollProgress = 1.0
+            }
     }
 }
 
@@ -753,10 +777,14 @@ private struct LossyMergeConfirmDialogCard: View {
     }
 
     var body: some View {
-        let liveMerge = store.loadoutAnalysis(for: state).mergeGroup
+        let analysis = store.loadoutAnalysis(for: state)
+        let liveMerge = analysis.mergeGroup
         let activeCandidate = (liveMerge?.cardIds == candidate.cardIds ? liveMerge : nil) ?? candidate
         let isStillLossy = activeCandidate.powerDelta < 0
+        let shouldDismiss = !analysis.isPending
+            && (liveMerge?.cardIds != candidate.cardIds || (liveMerge?.powerDelta ?? 0) >= 0)
         let schoolColor = GameFormatting.schoolColor(activeCandidate.school, tokens: tokens)
+        let schoolInk = GameFormatting.schoolTextColor(activeCandidate.school, tokens: tokens)
         let schoolName = GameFormatting.schoolName(activeCandidate.school, l10n: l10n)
         let equippedIds = Set(state.slots.compactMap { $0?.id })
         let sourceCards = activeCandidate.cardIds.compactMap { id in
@@ -801,7 +829,7 @@ private struct LossyMergeConfirmDialogCard: View {
                         HStack(spacing: 6) {
                             Text(l10n.tr("game.merge.formula", schoolName, "\(activeCandidate.tier)", "\(activeCandidate.tier + 1)"))
                                 .font(.system(size: 10.5, weight: .bold))
-                                .foregroundStyle(schoolColor)
+                                .foregroundStyle(schoolInk)
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 2)
                                 .background(Capsule().fill(schoolColor.opacity(0.14)))
@@ -834,7 +862,7 @@ private struct LossyMergeConfirmDialogCard: View {
                                     if card.edition != "none" {
                                         GameFormatting.editionText(card.edition, short: true, l10n: l10n)
                                             .font(.system(size: 8.5, weight: .bold))
-                                            .foregroundStyle(editionAccent(card.edition))
+                                            .foregroundStyle(editionInk(card.edition))
                                             .lineLimit(1)
                                     }
                                     Spacer(minLength: 2)
@@ -889,13 +917,14 @@ private struct LossyMergeConfirmDialogCard: View {
                                 .foregroundStyle(tokens.foreground)
                             Text(schoolName)
                                 .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(schoolColor)
+                                .foregroundStyle(schoolInk)
                                 .lineLimit(1)
                             if forgedEdition != "none" {
                                 let forgedAccent = editionAccent(forgedEdition)
+                                let forgedInk = editionInk(forgedEdition)
                                 GameFormatting.editionText(forgedEdition, short: true, l10n: l10n)
                                     .font(.system(size: 9, weight: .bold))
-                                    .foregroundStyle(forgedAccent)
+                                    .foregroundStyle(forgedInk)
                                     .padding(.horizontal, 5.5)
                                     .padding(.vertical, 1.5)
                                     .background(Capsule().fill(forgedAccent.opacity(0.14)))
@@ -1001,10 +1030,8 @@ private struct LossyMergeConfirmDialogCard: View {
                 .padding(.top, 2)
             }
         }
-        .onChange(of: liveMerge, initial: true) { _, next in
-            if next?.cardIds != candidate.cardIds || (next?.powerDelta ?? 0) >= 0 {
-                onDismiss()
-            }
+        .onChange(of: shouldDismiss, initial: true) { _, dismiss in
+            if dismiss { onDismiss() }
         }
         .onAppear {
             revealed = true
@@ -1015,23 +1042,31 @@ private struct LossyMergeConfirmDialogCard: View {
         GameFormatting.editionAccent(edition, uncoated: tokens.prismIris, tokens: tokens)
     }
 
+    private func editionInk(_ edition: String) -> Color {
+        GameFormatting.editionTextColor(edition, uncoated: tokens.prismIris, tokens: tokens)
+    }
+
     private func performMerge() {
         // The state may have moved on while the modal was open.
-        guard !store.busy,
-              let latest = store.state,
-              let latestMerge = store.loadoutAnalysis(for: latest).mergeGroup,
-              latestMerge.cardIds == candidate.cardIds,
-              latestMerge.canAfford,
-              latestMerge.powerDelta < 0
-        else {
+        guard !store.busy, let latest = store.state else {
             onDismiss()
             return
         }
-        let school = latestMerge.school
-        let fromTier = latestMerge.tier
-        let cardIds = latestMerge.cardIds
         onDismiss()
         Task {
+            let current = store.state ?? latest
+            let latestAnalysis = await store.resolveLoadoutAnalysis(for: current)
+            guard !store.busy,
+                  store.state?.heroDisplayTag == current.heroDisplayTag,
+                  store.state?.revision == current.revision,
+                  let latestMerge = latestAnalysis.mergeGroup,
+                  latestMerge.cardIds == candidate.cardIds,
+                  latestMerge.canAfford,
+                  latestMerge.powerDelta < 0
+            else { return }
+            let school = latestMerge.school
+            let fromTier = latestMerge.tier
+            let cardIds = latestMerge.cardIds
             let powerBefore = store.state?.power ?? 0
             let ok = await store.send("merge", args: [
                 "cardIds": .array(cardIds.map(JSONValue.string)),

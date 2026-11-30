@@ -303,6 +303,7 @@ private struct HarvestMetricGridView: View {
                 value: "+\(scaled(totalCoins))",
                 label: l10n.tr("game.vault.statCoins"),
                 accent: tokens.prismAmber,
+                ink: tokens.prismAmberInk,
                 featured: true
             )
             metricTile(
@@ -352,15 +353,17 @@ private struct HarvestMetricGridView: View {
         value: String,
         label: String,
         accent: Color,
+        ink: Color? = nil,
         featured: Bool
     ) -> some View {
-        VStack(spacing: 4) {
+        let fg = ink ?? accent
+        return VStack(spacing: 4) {
             Image(systemName: symbol)
                 .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(accent)
+                .foregroundStyle(fg)
             Text(value)
                 .font(.system(size: featured ? 18 : 15, weight: .black))
-                .foregroundStyle(accent)
+                .foregroundStyle(fg)
                 .contentTransition(.numericText(countsDown: false))
                 .monospacedDigit()
                 .lineLimit(1)

@@ -319,7 +319,7 @@ public struct PrismTokens: Sendable {
         switch palette {
         case .obsidian, .warm: return prismAmber
         case .crystal: return Color(hex: 0xA14A08)
-        case .alabaster: return Color(hex: 0x8A5A14)
+        case .alabaster: return Color(hex: 0x7D4E0E)
         }
     }
 

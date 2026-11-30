@@ -1161,15 +1161,20 @@ public struct SessionThreadView: View {
             )
 
         case .projectHooks(let payload):
-            // The folder-settings ask replaced this one; old threads keep it as history only.
+            // The folder-settings ask replaced this one; current hosts only replay it as history,
+            // but an older daemon may still wait on it, so keep it answerable while undecided.
             ProtocolApprovalEntryCardView(
                 icon: "bolt.shield",
                 title: l10n.tr("thread.hooks.title"),
                 subtitle: nil,
                 details: payload.hooks.map { "[\($0.event)] \($0.target)" },
-                isPending: false,
-                settledBadge: FolderSettingsEntryCardView.settledLabel(payload.decision ?? "timeout", l10n: l10n),
-                buttons: []
+                isPending: payload.decision == nil,
+                settledBadge: FolderSettingsEntryCardView.settledLabel(payload.decision, l10n: l10n),
+                buttons: [
+                    (l10n.tr("thread.entry.allow"), true, { cardActions.onAnswerProjectHooks?(payload.id, "use") }),
+                    (l10n.tr("thread.entry.allowAll"), false, { cardActions.onAnswerProjectHooks?(payload.id, "all") }),
+                    (l10n.tr("thread.entry.skip"), false, { cardActions.onAnswerProjectHooks?(payload.id, "skip") }),
+                ]
             )
 
         case .problemReport(let payload):

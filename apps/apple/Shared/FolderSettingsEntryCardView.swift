@@ -133,10 +133,14 @@ public struct FolderSettingsEntryCardView: View {
     }
 
     private var noticeText: some View {
-        let names = rows.map { $0.name ?? $0.target }
-        var text = l10n.tr("thread.folder.notice", joined(names))
+        let names = rows.map { $0.name ?? $0.target }.filter { !$0.isEmpty }
+        var text = names.isEmpty
+            ? l10n.tr("thread.folder.title")
+            : l10n.tr("thread.folder.notice", joined(names))
         if let files = payload.files, !files.isEmpty {
-            text += " " + l10n.tr("thread.folder.noticeFrom", joined(files))
+            let fromText = l10n.tr("thread.folder.noticeFrom", joined(files))
+            let endsWithCJKPunctuation = text.last.map { "。！？：；".contains($0) } ?? false
+            text += (endsWithCJKPunctuation ? "" : " ") + fromText
         }
         return Text(text)
             .font(.system(size: 12))

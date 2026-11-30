@@ -1206,6 +1206,8 @@ final class PrismSettingsStore {
                 }
             }
             await finishLocalRemotePatch(failed: false, state: state, daemon: daemon)
+        } catch is CancellationError {
+            await finishLocalRemotePatch(failed: false, state: state, daemon: daemon)
         } catch {
             if revision == localRemotePatchRevision {
                 localHostSettings = previous

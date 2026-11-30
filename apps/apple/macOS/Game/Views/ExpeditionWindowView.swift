@@ -302,7 +302,7 @@ struct ExpeditionWindowView: View {
     /// level-up that often comes with it. Only live changes count, not the first state on open.
     private func celebrate(from previous: GameStateInfo?, to next: GameStateInfo?) {
         guard let previous, let next, previous.heroRegistered, next.heroRegistered,
-              previous.heroName == next.heroName
+              previous.heroDisplayTag == next.heroDisplayTag
         else { return }
         if next.chapter > previous.chapter {
             triggerActionVfx(.chapterClear(chapter: previous.chapter))

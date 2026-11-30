@@ -17,8 +17,13 @@ final class TerminalSecretPromptPanelController: NSObject, NSWindowDelegate {
     private var lastSubmittedTerminalID: String?
     private var lastSubmittedPrompt: String?
     private var lastSubmittedContext: [String]?
+    private var submittedPromptKey: String?
+    private var awaitingPostSubmitClear: Bool = false
+    private var submissionRPCCompleted: Bool = false
+    private var submissionGeneration: UInt64 = 0
     private var graceTask: Task<Void, Never>?
     private var autoCloseTask: Task<Void, Never>?
+    private var resizeTask: Task<Void, Never>?
 
     private weak var boundState: SartoState?
 
@@ -26,32 +31,40 @@ final class TerminalSecretPromptPanelController: NSObject, NSWindowDelegate {
         boundState = state
         applyPresentationStyle(from: state)
 
-        let activePromptKeys = Set(waitingTerminals.map(Self.promptKey(for:)))
+        let resolvedWaiting = waitingTerminals.map { resolvedTerminalInfo($0, state: state) }
+        let activePromptKeys = Set(resolvedWaiting.map(Self.promptKey(for:)))
         dismissedPromptKeys = dismissedPromptKeys.intersection(activePromptKeys)
-        model.terminals = waitingTerminals
+        model.terminals = resolvedWaiting
 
         // While waiting for a just-submitted secret's outcome, watch for a follow-up prompt or completion.
         if model.phase == .submitting, let targetID = lastSubmittedTerminalID {
-            if let nextPrompt = waitingTerminals.first(where: { $0.id == targetID }) {
+            if let nextPrompt = resolvedWaiting.first(where: { $0.id == targetID }) {
+                let samePrompt = Self.promptKey(for: nextPrompt) == submittedPromptKey
+                    && nextPrompt.waitingPrompt == lastSubmittedPrompt
+                    && nextPrompt.waitingContext == lastSubmittedContext
+                // Do not abort .submitting while the pre-submit waiting flag has not cleared yet.
+                if awaitingPostSubmitClear && samePrompt {
+                    return
+                }
                 graceTask?.cancel()
                 graceTask = nil
-                let samePrompt = nextPrompt.waitingPrompt == lastSubmittedPrompt
-                    && nextPrompt.waitingContext == lastSubmittedContext
-                model.activeTerminal = resolvedTerminalInfo(nextPrompt, state: state)
+                clearSubmissionTracking()
+                model.activeTerminal = nextPrompt
                 model.sessionSubtitle = resolveSubtitle(for: nextPrompt, state: state)
                 model.phase = .ready
                 model.errorText = nil
                 model.retryNotice = samePrompt
                 model.stepCompletedNotice = !samePrompt
-                model.clearInputNonce &+= 1
+                model.clearInput()
                 model.focusNonce &+= 1
-                presentOrResizePanel(activate: true)
+                presentOrResizePanel(activateApp: false)
                 return
             }
 
-            // If the terminal already exited or returned to shell prompt, finish right away.
+            awaitingPostSubmitClear = false
+            // If the terminal already exited or returned to shell prompt after submission, finish right away.
             let latest = state.workspace.terminalInfo(for: targetID)
-            if latest == nil || latest?.exitCode != nil || latest?.busy == false {
+            if submissionRPCCompleted && (latest == nil || latest?.exitCode != nil || latest?.busy == false) {
                 finishSubmission(state: state)
             }
             return
@@ -59,15 +72,15 @@ final class TerminalSecretPromptPanelController: NSObject, NSWindowDelegate {
 
         if model.phase == .completed {
             // If another prompt appeared while showing the completion check, pivot cleanly to it.
-            if let next = waitingTerminals.first(where: { !dismissedPromptKeys.contains(Self.promptKey(for: $0)) }) {
+            if let next = resolvedWaiting.first(where: { !dismissedPromptKeys.contains(Self.promptKey(for: $0)) }) {
                 autoCloseTask?.cancel()
                 autoCloseTask = nil
-                activateTerminal(next, state: state, resetProgress: true, forcePresent: true)
+                activateTerminal(next, state: state, resetProgress: true, forcePresent: true, activateApp: false)
             }
             return
         }
 
-        let visible = waitingTerminals.filter { !dismissedPromptKeys.contains(Self.promptKey(for: $0)) }
+        let visible = resolvedWaiting.filter { !dismissedPromptKeys.contains(Self.promptKey(for: $0)) }
         guard !visible.isEmpty else {
             if panel?.isVisible == true {
                 closePanel()
@@ -78,8 +91,7 @@ final class TerminalSecretPromptPanelController: NSObject, NSWindowDelegate {
         }
 
         if let current = model.activeTerminal,
-           let updatedRaw = visible.first(where: { $0.id == current.id }) {
-            let updated = resolvedTerminalInfo(updatedRaw, state: state)
+           let updated = visible.first(where: { $0.id == current.id }) {
             let promptChanged = updated.waitingPrompt != current.waitingPrompt
                 || updated.waitingContext != current.waitingContext
             model.activeTerminal = updated
@@ -88,30 +100,34 @@ final class TerminalSecretPromptPanelController: NSObject, NSWindowDelegate {
                 model.focusNonce &+= 1
             }
             if panel?.isVisible != true {
-                presentOrResizePanel(activate: true)
+                presentOrResizePanel(activateApp: false)
             } else if promptChanged {
-                resizePanelToFit()
+                scheduleResizePanelToFit()
             }
             return
         }
 
-        activateTerminal(visible[0], state: state, resetProgress: true, forcePresent: true)
+        activateTerminal(visible[0], state: state, resetProgress: true, forcePresent: true, activateApp: false)
     }
 
     /// Re-opens the floating panel for a specific waiting terminal (e.g. from the terminal banner or top bar pill).
     func reopen(terminalID: String?, state: SartoState) {
         boundState = state
         applyPresentationStyle(from: state)
-        let waiting = state.workspace.waitingPasswordTerminals
+        let waiting = state.workspace.waitingPasswordTerminals.map { resolvedTerminalInfo($0, state: state) }
         guard !waiting.isEmpty else { return }
         let target = terminalID.flatMap { id in waiting.first(where: { $0.id == id }) } ?? waiting[0]
         dismissedPromptKeys.remove(Self.promptKey(for: target))
+        model.terminals = waiting
+        if model.phase == .submitting, target.id == model.activeTerminal?.id {
+            presentOrResizePanel(activateApp: true)
+            return
+        }
         graceTask?.cancel()
         graceTask = nil
         autoCloseTask?.cancel()
         autoCloseTask = nil
-        model.terminals = waiting
-        activateTerminal(target, state: state, resetProgress: false, forcePresent: true)
+        activateTerminal(target, state: state, resetProgress: true, forcePresent: true, activateApp: true)
     }
 
     /// Refreshes palette, language and motion tokens when the user changes appearance settings while open.
@@ -127,11 +143,22 @@ final class TerminalSecretPromptPanelController: NSObject, NSWindowDelegate {
         model.motionTier = state.motionTier
     }
 
+    private func clearSubmissionTracking() {
+        submissionGeneration &+= 1
+        lastSubmittedTerminalID = nil
+        lastSubmittedPrompt = nil
+        lastSubmittedContext = nil
+        submittedPromptKey = nil
+        awaitingPostSubmitClear = false
+        submissionRPCCompleted = false
+    }
+
     private func activateTerminal(
         _ info: TerminalInfo,
         state: SartoState,
         resetProgress: Bool,
-        forcePresent: Bool
+        forcePresent: Bool,
+        activateApp: Bool
     ) {
         let resolved = resolvedTerminalInfo(info, state: state)
         model.activeTerminal = resolved
@@ -142,33 +169,37 @@ final class TerminalSecretPromptPanelController: NSObject, NSWindowDelegate {
         if resetProgress {
             model.submittedCount = 0
             model.stepCompletedNotice = false
-            lastSubmittedTerminalID = nil
-            lastSubmittedPrompt = nil
-            lastSubmittedContext = nil
+            clearSubmissionTracking()
         }
-        model.clearInputNonce &+= 1
+        model.clearInput()
         model.focusNonce &+= 1
         if forcePresent {
-            presentOrResizePanel(activate: true)
+            presentOrResizePanel(activateApp: activateApp)
         } else {
-            resizePanelToFit()
+            scheduleResizePanelToFit()
         }
     }
 
-    private func presentOrResizePanel(activate: Bool) {
+    private func presentOrResizePanel(activateApp: Bool) {
         ensurePanelExists()
         guard let panel else { return }
         let wasVisible = panel.isVisible
-        resizePanelToFit(recenter: !wasVisible)
-        if activate {
+        if !wasVisible {
+            resizePanelToFit(recenter: true)
+        }
+        if activateApp {
             if NSApp.activationPolicy() != .regular {
                 _ = NSApp.setActivationPolicy(.regular)
             }
             panel.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
+        } else if NSApp.isActive {
+            panel.makeKeyAndOrderFront(nil)
         } else if !wasVisible {
+            // Avoid hijacking focus from password managers (e.g. 1Password) during background sync.
             panel.orderFront(nil)
         }
+        scheduleResizePanelToFit(recenter: !wasVisible)
     }
 
     private func ensurePanelExists() {
@@ -202,6 +233,7 @@ final class TerminalSecretPromptPanelController: NSObject, NSWindowDelegate {
         created.titlebarAppearsTransparent = true
         created.isMovableByWindowBackground = true
         created.isReleasedWhenClosed = false
+        created.hidesOnDeactivate = false
         created.level = .floating
         created.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         created.standardWindowButton(.miniaturizeButton)?.isHidden = true
@@ -210,6 +242,16 @@ final class TerminalSecretPromptPanelController: NSObject, NSWindowDelegate {
         created.contentViewController = controller
         hosting = controller
         panel = created
+    }
+
+    private func scheduleResizePanelToFit(recenter: Bool = false) {
+        resizeTask?.cancel()
+        resizeTask = Task { @MainActor [weak self] in
+            // Let SwiftUI commit the updated view hierarchy before measuring fittingSize.
+            await Task.yield()
+            guard let self, !Task.isCancelled else { return }
+            self.resizePanelToFit(recenter: recenter)
+        }
     }
 
     private func resizePanelToFit(recenter: Bool = false) {
@@ -251,48 +293,74 @@ final class TerminalSecretPromptPanelController: NSObject, NSWindowDelegate {
         else { return }
 
         graceTask?.cancel()
+        graceTask = nil
         autoCloseTask?.cancel()
+        autoCloseTask = nil
+        submissionGeneration &+= 1
+        let generation = submissionGeneration
         lastSubmittedTerminalID = target.id
         lastSubmittedPrompt = target.waitingPrompt
         lastSubmittedContext = target.waitingContext
+        submittedPromptKey = Self.promptKey(for: target)
+        awaitingPostSubmitClear = true
+        submissionRPCCompleted = false
         model.submittedCount += 1
         model.phase = .submitting
         model.errorText = nil
         model.retryNotice = false
         model.stepCompletedNotice = false
-        model.clearInputNonce &+= 1
-        resizePanelToFit()
+        model.clearInput()
+        scheduleResizePanelToFit()
 
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
                 try await state.workspace.submitTerminalSecret(secret, terminalID: target.id)
-                self.scheduleSubmissionGraceTimer(terminalID: target.id, state: state)
+                guard self.submissionGeneration == generation,
+                      self.model.phase == .submitting,
+                      self.lastSubmittedTerminalID == target.id
+                else { return }
+                self.submissionRPCCompleted = true
+                if !state.workspace.waitingPasswordTerminals.contains(where: { $0.id == target.id }) {
+                    self.awaitingPostSubmitClear = false
+                    let latest = state.workspace.terminalInfo(for: target.id)
+                    if latest == nil || latest?.exitCode != nil || latest?.busy == false {
+                        self.finishSubmission(state: state)
+                        return
+                    }
+                }
+                self.scheduleSubmissionGraceTimer(terminalID: target.id, generation: generation, state: state)
             } catch {
-                self.lastSubmittedTerminalID = nil
-                self.lastSubmittedPrompt = nil
-                self.lastSubmittedContext = nil
+                guard self.submissionGeneration == generation,
+                      self.model.phase == .submitting,
+                      self.lastSubmittedTerminalID == target.id
+                else { return }
+                self.clearSubmissionTracking()
                 self.model.phase = .ready
                 self.model.errorText = error.localizedDescription
                 self.model.submittedCount = max(0, self.model.submittedCount - 1)
                 self.model.focusNonce &+= 1
-                self.resizePanelToFit()
+                self.scheduleResizePanelToFit()
             }
         }
     }
 
-    private func scheduleSubmissionGraceTimer(terminalID: String, state: SartoState) {
+    private func scheduleSubmissionGraceTimer(terminalID: String, generation: UInt64, state: SartoState) {
         graceTask?.cancel()
         graceTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(1_150))
+            try? await Task.sleep(for: .milliseconds(2_300))
             guard let self, !Task.isCancelled else { return }
-            guard self.model.phase == .submitting, self.lastSubmittedTerminalID == terminalID else { return }
+            guard self.submissionGeneration == generation,
+                  self.model.phase == .submitting,
+                  self.lastSubmittedTerminalID == terminalID
+            else { return }
             if let stillWaiting = state.workspace.waitingPasswordTerminals.first(where: { $0.id == terminalID }) {
+                self.clearSubmissionTracking()
                 self.model.activeTerminal = self.resolvedTerminalInfo(stillWaiting, state: state)
                 self.model.phase = .ready
                 self.model.retryNotice = true
                 self.model.focusNonce &+= 1
-                self.resizePanelToFit()
+                self.scheduleResizePanelToFit()
                 return
             }
             self.finishSubmission(state: state)
@@ -302,15 +370,15 @@ final class TerminalSecretPromptPanelController: NSObject, NSWindowDelegate {
     private func finishSubmission(state: SartoState) {
         graceTask?.cancel()
         graceTask = nil
-        lastSubmittedTerminalID = nil
-        lastSubmittedPrompt = nil
-        lastSubmittedContext = nil
+        clearSubmissionTracking()
 
-        let remaining = state.workspace.waitingPasswordTerminals.filter {
+        let waiting = state.workspace.waitingPasswordTerminals.map { resolvedTerminalInfo($0, state: state) }
+        model.terminals = waiting
+        let remaining = waiting.filter {
             !dismissedPromptKeys.contains(Self.promptKey(for: $0))
         }
         if let next = remaining.first {
-            activateTerminal(next, state: state, resetProgress: true, forcePresent: true)
+            activateTerminal(next, state: state, resetProgress: true, forcePresent: true, activateApp: false)
             return
         }
 
@@ -318,7 +386,7 @@ final class TerminalSecretPromptPanelController: NSObject, NSWindowDelegate {
         model.errorText = nil
         model.retryNotice = false
         model.stepCompletedNotice = false
-        resizePanelToFit()
+        scheduleResizePanelToFit()
 
         autoCloseTask?.cancel()
         autoCloseTask = Task { @MainActor [weak self] in
@@ -333,7 +401,8 @@ final class TerminalSecretPromptPanelController: NSObject, NSWindowDelegate {
               model.phase == .ready,
               let next = model.terminals.first(where: { $0.id == id })
         else { return }
-        activateTerminal(next, state: state, resetProgress: true, forcePresent: false)
+        dismissedPromptKeys.remove(Self.promptKey(for: next))
+        activateTerminal(next, state: state, resetProgress: true, forcePresent: false, activateApp: false)
     }
 
     private func handleOpenTerminal() {
@@ -349,7 +418,7 @@ final class TerminalSecretPromptPanelController: NSObject, NSWindowDelegate {
         guard let state = boundState, let target = model.activeTerminal else { return }
         let targetID = target.id
         dismissedPromptKeys.insert(Self.promptKey(for: target))
-        closePanel()
+        advanceOrClosePanel()
         Task { @MainActor in
             await state.workspace.cancelTerminalSecretPrompt(terminalID: targetID)
         }
@@ -359,7 +428,25 @@ final class TerminalSecretPromptPanelController: NSObject, NSWindowDelegate {
         if let target = model.activeTerminal {
             dismissedPromptKeys.insert(Self.promptKey(for: target))
         }
-        closePanel()
+        advanceOrClosePanel()
+    }
+
+    private func advanceOrClosePanel() {
+        guard let state = boundState else {
+            closePanel()
+            return
+        }
+        let waiting = state.workspace.waitingPasswordTerminals.map { resolvedTerminalInfo($0, state: state) }
+        model.terminals = waiting
+        if let next = waiting.first(where: { !dismissedPromptKeys.contains(Self.promptKey(for: $0)) }) {
+            graceTask?.cancel()
+            graceTask = nil
+            autoCloseTask?.cancel()
+            autoCloseTask = nil
+            activateTerminal(next, state: state, resetProgress: true, forcePresent: false, activateApp: false)
+        } else {
+            closePanel()
+        }
     }
 
     private func closePanel() {
@@ -367,16 +454,18 @@ final class TerminalSecretPromptPanelController: NSObject, NSWindowDelegate {
         graceTask = nil
         autoCloseTask?.cancel()
         autoCloseTask = nil
-        lastSubmittedTerminalID = nil
-        lastSubmittedPrompt = nil
-        lastSubmittedContext = nil
+        resizeTask?.cancel()
+        resizeTask = nil
+        clearSubmissionTracking()
         model.phase = .ready
         model.errorText = nil
         model.retryNotice = false
         model.stepCompletedNotice = false
         model.submittedCount = 0
-        model.clearInputNonce &+= 1
+        // Synchronously clear secret text and flush any AppKit field editor before hiding the panel.
+        model.clearInput()
         model.activeTerminal = nil
+        panel?.makeFirstResponder(nil)
         panel?.orderOut(nil)
     }
 
@@ -388,16 +477,17 @@ final class TerminalSecretPromptPanelController: NSObject, NSWindowDelegate {
         graceTask = nil
         autoCloseTask?.cancel()
         autoCloseTask = nil
-        lastSubmittedTerminalID = nil
-        lastSubmittedPrompt = nil
-        lastSubmittedContext = nil
+        resizeTask?.cancel()
+        resizeTask = nil
+        clearSubmissionTracking()
         model.phase = .ready
         model.errorText = nil
         model.retryNotice = false
         model.stepCompletedNotice = false
         model.submittedCount = 0
-        model.clearInputNonce &+= 1
+        model.clearInput()
         model.activeTerminal = nil
+        panel?.makeFirstResponder(nil)
     }
 
     private func resolvedTerminalInfo(_ info: TerminalInfo, state: SartoState) -> TerminalInfo {
@@ -463,12 +553,23 @@ private final class TerminalSecretPromptModel {
     var retryNotice: Bool = false
     var errorText: String?
     var focusNonce: Int = 0
-    var clearInputNonce: Int = 0
+    var secretText: String = ""
+    var revealSecret: Bool = false
+    var pastedToast: Bool = false
+    @ObservationIgnored var pastedToastTask: Task<Void, Never>?
 
     var tokens: PrismTokens = PrismTokens.resolved(palette: .obsidian, accent: .model)
     var l10n: PrismL10n = PrismL10n(language: PrismLanguage.loadSaved())
     var colorScheme: ColorScheme = .dark
     var motionTier: PrismMotionTier = .standard
+
+    func clearInput() {
+        secretText = ""
+        revealSecret = false
+        pastedToastTask?.cancel()
+        pastedToastTask = nil
+        pastedToast = false
+    }
 }
 
 private struct TerminalSecretPromptModalView: View {
@@ -480,10 +581,6 @@ private struct TerminalSecretPromptModalView: View {
     let onStopCommand: () -> Void
     let onDismiss: () -> Void
 
-    @State private var secretText: String = ""
-    @State private var revealSecret: Bool = false
-    @State private var pastedToast: Bool = false
-    @State private var pastedToastTask: Task<Void, Never>? = nil
     @State private var isSubmitHovered: Bool = false
     @State private var isPasteHovered: Bool = false
     @State private var isOpenTerminalHovered: Bool = false
@@ -548,13 +645,6 @@ private struct TerminalSecretPromptModalView: View {
         .animation(spring, value: model.phase)
         .animation(spring, value: model.stepCompletedNotice)
         .animation(spring, value: model.retryNotice)
-        .onChange(of: model.clearInputNonce) { _, _ in
-            secretText = ""
-            revealSecret = false
-            pastedToastTask?.cancel()
-            pastedToastTask = nil
-            pastedToast = false
-        }
         .onChange(of: model.focusNonce) { _, _ in
             Task { @MainActor in
                 isInputFocused = true
@@ -737,7 +827,7 @@ private struct TerminalSecretPromptModalView: View {
                     Text(l10n.tr("terminalSecret.stillWaitingHint"))
                         .font(.system(size: 11, weight: .medium))
                 }
-                .foregroundStyle(tokens.warning)
+                .foregroundStyle(tokens.prismAmberInk)
                 .padding(.horizontal, 9)
                 .padding(.vertical, 4.5)
                 .background(Capsule().fill(tokens.warningSoft))
@@ -751,10 +841,10 @@ private struct TerminalSecretPromptModalView: View {
 
             HStack(spacing: 8) {
                 Group {
-                    if revealSecret {
-                        TextField(l10n.tr("terminalSecret.inputPlaceholder"), text: $secretText)
+                    if model.revealSecret {
+                        TextField(l10n.tr("terminalSecret.inputPlaceholder"), text: $model.secretText)
                     } else {
-                        SecureField(l10n.tr("terminalSecret.inputPlaceholder"), text: $secretText)
+                        SecureField(l10n.tr("terminalSecret.inputPlaceholder"), text: $model.secretText)
                     }
                 }
                 .textFieldStyle(.plain)
@@ -766,37 +856,37 @@ private struct TerminalSecretPromptModalView: View {
                 }
 
                 Button {
-                    revealSecret.toggle()
+                    model.revealSecret.toggle()
                     isInputFocused = true
                 } label: {
-                    Image(systemName: revealSecret ? "eye.slash" : "eye")
+                    Image(systemName: model.revealSecret ? "eye.slash" : "eye")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(tokens.mutedForeground)
                         .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(l10n.tr(revealSecret ? "terminalSecret.hideTooltip" : "terminalSecret.revealTooltip"))
+                .help(l10n.tr(model.revealSecret ? "terminalSecret.hideTooltip" : "terminalSecret.revealTooltip"))
 
                 Button {
                     pasteFromClipboard()
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: pastedToast ? "checkmark" : "doc.on.clipboard")
+                        Image(systemName: model.pastedToast ? "checkmark" : "doc.on.clipboard")
                             .font(.system(size: 10.5, weight: .semibold))
-                        Text(l10n.tr(pastedToast ? "terminalSecret.pasted" : "terminalSecret.paste"))
+                        Text(l10n.tr(model.pastedToast ? "terminalSecret.pasted" : "terminalSecret.paste"))
                             .font(.system(size: 11, weight: .semibold))
                     }
-                    .foregroundStyle(pastedToast ? tokens.success : tokens.secondaryForeground)
+                    .foregroundStyle(model.pastedToast ? tokens.success : tokens.secondaryForeground)
                     .padding(.horizontal, 8.5)
                     .padding(.vertical, 4.5)
                     .background(
                         RoundedRectangle(cornerRadius: tokens.rXS, style: .continuous)
-                            .fill(pastedToast ? tokens.successSoft : (isPasteHovered ? tokens.activeWash : tokens.surface2))
+                            .fill(model.pastedToast ? tokens.successSoft : (isPasteHovered ? tokens.activeWash : tokens.surface2))
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: tokens.rXS, style: .continuous)
-                            .strokeBorder(pastedToast ? tokens.success.opacity(0.3) : tokens.borderEtched, lineWidth: 1)
+                            .strokeBorder(model.pastedToast ? tokens.success.opacity(0.3) : tokens.borderEtched, lineWidth: 1)
                     )
                 }
                 .buttonStyle(.plain)
@@ -933,31 +1023,41 @@ private struct TerminalSecretPromptModalView: View {
             .keyboardShortcut(.cancelAction)
             .onHover { isLaterHovered = $0 }
 
-            Button(action: submitNow) {
-                Text(l10n.tr("terminalSecret.submit"))
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(tokens.onPrimary)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 7)
-                    .background(
-                        RoundedRectangle(cornerRadius: tokens.rSM, style: .continuous)
-                            .fill(tokens.primary.opacity(model.phase == .submitting ? 0.55 : (isSubmitHovered ? 0.9 : 1.0)))
-                    )
-            }
-            .buttonStyle(.plain)
-            .disabled(model.phase == .submitting)
-            .keyboardShortcut(.defaultAction)
-            .onHover { isSubmitHovered = $0 }
+            submitButton
         }
         .padding(.top, 2)
     }
 
+    @ViewBuilder
+    private var submitButton: some View {
+        let base = Button(action: submitNow) {
+            Text(l10n.tr("terminalSecret.submit"))
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(tokens.onPrimary)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: tokens.rSM, style: .continuous)
+                        .fill(tokens.primary.opacity(model.phase == .submitting ? 0.55 : (isSubmitHovered ? 0.9 : 1.0)))
+                )
+        }
+        .buttonStyle(.plain)
+        .disabled(model.phase == .submitting)
+        .onHover { isSubmitHovered = $0 }
+
+        // Avoid stealing Return during CJK IME composition in the plain TextField when revealed;
+        // TextField.onSubmit still handles confirmed Return presses cleanly.
+        if model.revealSecret {
+            base
+        } else {
+            base.keyboardShortcut(.defaultAction)
+        }
+    }
+
     private func submitNow() {
         guard model.phase == .ready else { return }
-        let value = secretText
-        secretText = ""
-        revealSecret = false
-        pastedToast = false
+        let value = model.secretText
+        model.clearInput()
         onSubmit(value)
     }
 
@@ -971,14 +1071,14 @@ private struct TerminalSecretPromptModalView: View {
             return v == 0x09 || (v >= 0x20 && v != 0x7F)
         })
         guard !cleaned.isEmpty else { return }
-        secretText = cleaned
-        pastedToast = true
+        model.secretText = cleaned
+        model.pastedToast = true
         isInputFocused = true
-        pastedToastTask?.cancel()
-        pastedToastTask = Task { @MainActor in
+        model.pastedToastTask?.cancel()
+        model.pastedToastTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(1_400))
             guard !Task.isCancelled else { return }
-            pastedToast = false
+            model.pastedToast = false
         }
     }
 }

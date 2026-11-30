@@ -1566,6 +1566,7 @@ public enum ComposerWaitingCardAction: Sendable, Equatable {
     case answerComputerApp(entryId: String, decision: String)
     case declineComputerSetup(entryId: String)
     case answerProjectMcp(entryId: String, decision: String)
+    case answerProjectHooks(entryId: String, decision: String)
 }
 
 public enum ComposerWaitingCard {
@@ -1622,6 +1623,9 @@ public enum ComposerWaitingCard {
 
             case .projectMcp(let p) where p.awaitsAnswer:
                 return .answerProjectMcp(entryId: p.id, decision: key == .escape ? "skip" : "use")
+
+            case .projectHooks(let p) where p.decision == nil:
+                return .answerProjectHooks(entryId: p.id, decision: key == .escape ? "skip" : "use")
 
             default:
                 continue

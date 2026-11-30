@@ -20,6 +20,7 @@ public struct ThreadEntryCardActions: Sendable {
     public var onAnswerComputerApp: (@Sendable (String, String) -> Void)?
     public var onDeclineComputerSetup: (@Sendable (String) -> Void)?
     public var onAnswerProjectMcp: (@Sendable (String, String) -> Void)?
+    public var onAnswerProjectHooks: (@Sendable (String, String) -> Void)?
     public var onAnswerProblemReport: (@Sendable (String, String) -> Void)?
     public var onSubmitProblemReport: (@MainActor @Sendable (ProblemReportEntryPayload) async throws -> Void)?
     public var onOpenProblemReport: (@Sendable (ProblemReportEntryPayload) -> Void)?
@@ -40,6 +41,7 @@ public struct ThreadEntryCardActions: Sendable {
         onAnswerComputerApp: (@Sendable (String, String) -> Void)? = nil,
         onDeclineComputerSetup: (@Sendable (String) -> Void)? = nil,
         onAnswerProjectMcp: (@Sendable (String, String) -> Void)? = nil,
+        onAnswerProjectHooks: (@Sendable (String, String) -> Void)? = nil,
         onAnswerProblemReport: (@Sendable (String, String) -> Void)? = nil,
         onSubmitProblemReport: (@MainActor @Sendable (ProblemReportEntryPayload) async throws -> Void)? = nil,
         onOpenProblemReport: (@Sendable (ProblemReportEntryPayload) -> Void)? = nil,
@@ -59,6 +61,7 @@ public struct ThreadEntryCardActions: Sendable {
         self.onAnswerComputerApp = onAnswerComputerApp
         self.onDeclineComputerSetup = onDeclineComputerSetup
         self.onAnswerProjectMcp = onAnswerProjectMcp
+        self.onAnswerProjectHooks = onAnswerProjectHooks
         self.onAnswerProblemReport = onAnswerProblemReport
         self.onSubmitProblemReport = onSubmitProblemReport
         self.onOpenProblemReport = onOpenProblemReport
@@ -247,7 +250,7 @@ public struct MemoryWriteEntryCardView: View {
     private var statusText: String {
         switch payload.status {
         case "undone": return l10n.tr("thread.entry.undone")
-        case "declined": return l10n.tr("thread.entry.declined")
+        case "declined", "skipped": return l10n.tr("thread.entry.declined")
         case "accepted", "written": return l10n.tr("thread.entry.saved")
         default: return payload.status
         }

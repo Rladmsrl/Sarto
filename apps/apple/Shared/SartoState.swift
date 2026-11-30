@@ -1394,6 +1394,8 @@ public final class SartoState {
                 await self.declineComputerSetup(sessionId: sessionId, entryId: entryId)
             case .answerProjectMcp(let entryId, let decision):
                 await self.answerProjectMcp(sessionId: sessionId, entryId: entryId, decision: decision)
+            case .answerProjectHooks(let entryId, let decision):
+                await self.answerProjectHooks(sessionId: sessionId, entryId: entryId, decision: decision)
             }
         }
         return true
@@ -5754,6 +5756,12 @@ public final class SartoState {
     public func answerProjectMcp(sessionId: String, entryId: String, decision: String) async {
         guard let hostSession else { return }
         do { try await hostSession.answerProjectMcp(sessionId: sessionId, entryId: entryId, decision: decision) }
+        catch { reportConnectionError(error) }
+    }
+
+    public func answerProjectHooks(sessionId: String, entryId: String, decision: String) async {
+        guard let hostSession else { return }
+        do { try await hostSession.answerProjectHooks(sessionId: sessionId, entryId: entryId, decision: decision) }
         catch { reportConnectionError(error) }
     }
 

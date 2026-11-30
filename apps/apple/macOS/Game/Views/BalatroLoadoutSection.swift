@@ -107,7 +107,7 @@ struct BalatroLoadoutSection: View {
 
                 // 3-Slot Visible Chip Shop (replaces exponentially escalating blind draw)
                 if !state.shop.items.isEmpty {
-                    chipShopTray
+                    chipShopTray(shopEntries: analysis.shopEntries)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -205,9 +205,8 @@ struct BalatroLoadoutSection: View {
         }
     }
 
-    private var chipShopTray: some View {
+    private func chipShopTray(shopEntries: [Int: GameStore.LoadoutAnalysisCache.ShopEntry]) -> some View {
         let shop = state.shop
-        let shopEntries = store.loadoutAnalysis(for: state).shopEntries
         let hasFree = shop.freeRerolls > 0
         let canReroll = hasFree || state.compute >= shop.rerollCost
         let rerollTitle = hasFree
@@ -802,6 +801,10 @@ private struct ShopChipCard: View {
         GameFormatting.editionAccent(item.card.edition, uncoated: tokens.border, tokens: tokens)
     }
 
+    private var editionInk: Color {
+        GameFormatting.editionTextColor(item.card.edition, uncoated: tokens.secondaryForeground, tokens: tokens)
+    }
+
     var body: some View {
         let positive = delta > 0
         let disabled = item.sold || !canAfford || busy
@@ -820,7 +823,7 @@ private struct ShopChipCard: View {
                 if item.card.edition != "none" {
                     GameFormatting.editionText(item.card.edition, short: true, l10n: l10n)
                         .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(editionAccent)
+                        .foregroundStyle(editionInk)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
                         .background(Capsule().fill(editionAccent.opacity(0.13)))
@@ -949,6 +952,10 @@ private struct BenchChipRow: View {
         GameFormatting.editionAccent(card.edition, uncoated: tokens.prismIris, tokens: tokens)
     }
 
+    private var editionInk: Color {
+        GameFormatting.editionTextColor(card.edition, uncoated: tokens.prismIris, tokens: tokens)
+    }
+
     var body: some View {
         let positive = delta > 0
         let deltaText = delta > 0 ? "+\(GameFormatting.formatCompact(delta))" : (delta == 0 ? "±0" : GameFormatting.formatCompact(delta))
@@ -976,7 +983,7 @@ private struct BenchChipRow: View {
                             if card.edition != "none" {
                                 GameFormatting.editionText(card.edition, short: true, l10n: l10n)
                                     .font(.system(size: 9, weight: .bold))
-                                    .foregroundStyle(editionAccent)
+                                    .foregroundStyle(editionInk)
                                     .padding(.horizontal, 4.5)
                                     .padding(.vertical, 1)
                                     .background(Capsule().fill(editionAccent.opacity(0.12)))

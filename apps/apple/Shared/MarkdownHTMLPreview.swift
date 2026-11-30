@@ -962,24 +962,31 @@ struct GitHubMarkdownHTMLRenderer {
 
         private mutating func renderCodeFence(language: String?, filename: String?, code: String) -> String {
             let lower = language?.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if lower == "mermaid", let svg = OfflineMermaidCompiler.compileToSVG(code, isDark: options.theme.isDark) {
-                return """
-                <div class="md-diagram-card">
-                  <div class="md-code-header">Mermaid</div>
-                  <div class="md-diagram-body">\(svg)</div>
-                </div>
-                """
-            }
-            if lower == "svg" {
-                let sanitized = Self.sanitizeSVGMarkup(code)
-                if sanitized.contains("<svg") {
+            if lower == "mermaid" {
+                let mermaidTheme = OfflineMermaidCompiler.Theme(
+                    nodeFill: options.theme.surface1,
+                    nodeStroke: options.theme.cobalt,
+                    edgeStroke: options.theme.mutedForeground,
+                    textColor: options.theme.foreground,
+                    labelBackground: options.theme.background,
+                    lifelineStroke: options.theme.borderStrong
+                )
+                if let svg = OfflineMermaidCompiler.compileToSVG(code, isDark: options.theme.isDark, theme: mermaidTheme) {
                     return """
                     <div class="md-diagram-card">
-                      <div class="md-code-header">SVG</div>
-                      <div class="md-diagram-body">\(sanitized)</div>
+                      <div class="md-code-header">Mermaid</div>
+                      <div class="md-diagram-body">\(svg)</div>
                     </div>
                     """
                 }
+            }
+            if lower == "svg", let sanitized = Self.sanitizeSVGMarkup(code) {
+                return """
+                <div class="md-diagram-card">
+                  <div class="md-code-header">SVG</div>
+                  <div class="md-diagram-body">\(sanitized)</div>
+                </div>
+                """
             }
             if lower == "math" || lower == "latex" || lower == "tex" {
                 return renderMathBlock(code)
@@ -1324,9 +1331,10 @@ struct GitHubMarkdownHTMLRenderer {
             let payloadData: Data
             switch ext {
             case "svg":
-                guard let svgText = String(data: rawData, encoding: .utf8) else { return nil }
-                let cleanSVG = Self.sanitizeSVGMarkup(svgText)
-                guard cleanSVG.contains("<svg"), let cleanBytes = cleanSVG.data(using: .utf8) else { return nil }
+                guard let svgText = String(data: rawData, encoding: .utf8),
+                      let cleanSVG = Self.sanitizeSVGMarkup(svgText),
+                      let cleanBytes = cleanSVG.data(using: .utf8)
+                else { return nil }
                 mime = "image/svg+xml"
                 payloadData = cleanBytes
             case "png":
@@ -2150,21 +2158,8 @@ struct GitHubMarkdownHTMLRenderer {
         }.joined()
     }
 
-    static func sanitizeSVGMarkup(_ raw: String) -> String {
-        var s = raw
-        let patterns = [
-            "(?is)<script[^>]*>.*?</script>",
-            "(?is)<foreignObject[^>]*>.*?</foreignObject>",
-            "(?i)\\son[a-z]+\\s*=\\s*\"[^\"]*\"",
-            "(?i)\\son[a-z]+\\s*=\\s*'[^']*'",
-            "(?i)javascript:",
-        ]
-        for p in patterns {
-            if let rx = try? NSRegularExpression(pattern: p) {
-                s = rx.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
-            }
-        }
-        return s
+    static func sanitizeSVGMarkup(_ raw: String) -> String? {
+        SartoSVGSanitizer.sanitize(raw)
     }
 
     static func escHTML(_ s: String) -> String {
@@ -2319,7 +2314,10 @@ struct MarkdownDocumentWebView: NSViewRepresentable {
             decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
         ) {
             if navigationAction.navigationType == .other {
-                decisionHandler(.allow)
+                let url = navigationAction.request.url
+                let isInitialBlankLoad = navigationAction.targetFrame?.isMainFrame == true
+                    && (url == nil || url?.absoluteString == "about:blank")
+                decisionHandler(isInitialBlankLoad ? .allow : .cancel)
                 return
             }
             guard let url = navigationAction.request.url else {
@@ -2331,7 +2329,9 @@ struct MarkdownDocumentWebView: NSViewRepresentable {
 
             // Same-document `#anchor` navigation handled natively by WebKit C++ scrollToAnchor
             if scheme == "about" {
-                decisionHandler(.allow)
+                let allowedAnchor = navigationAction.targetFrame?.isMainFrame == true
+                    && (url.absoluteString == "about:blank" || url.absoluteString.hasPrefix("about:blank#"))
+                decisionHandler(allowedAnchor ? .allow : .cancel)
                 return
             }
 

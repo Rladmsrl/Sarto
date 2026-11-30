@@ -566,6 +566,14 @@ public enum OfflineDiagramKind: Sendable, Hashable {
         }
     }
 
+    public func localizedTitle(_ l10n: PrismL10n) -> String {
+        switch self {
+        case .svg: return "SVG"
+        case .mermaid: return "Mermaid"
+        case .math: return l10n.tr("thread.diagram.math")
+        }
+    }
+
     public var rawSource: String {
         switch self {
         case .svg(let s), .mermaid(let s), .math(let s): return s
@@ -601,7 +609,8 @@ public struct OfflineDiagramCardView: View {
 
     public var body: some View {
         let isDark = tokens.palette.isDark
-        let compiled = Self.cachedBundle(kind: kind, isDark: isDark)
+        let diagramTheme = DiagramHTMLTheme(tokens: tokens)
+        let compiled = Self.cachedBundle(kind: kind, theme: diagramTheme)
 
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
@@ -609,7 +618,7 @@ public struct OfflineDiagramCardView: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(tokens.prismCobalt)
 
-                Text(kind.title)
+                Text(kind.localizedTitle(l10n))
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .foregroundStyle(tokens.secondaryForeground)
 
@@ -677,6 +686,7 @@ public struct OfflineDiagramCardView: View {
             if let bundle = compiled, !showSource {
                 SandboxedHTMLView(
                     html: bundle.inlineHTML,
+                    isDark: isDark,
                     measuredHeight: $measuredHeight,
                     minHeight: isMath ? 54 : 110,
                     maxHeight: 520
@@ -742,12 +752,33 @@ public struct OfflineDiagramCardView: View {
     }
 
     #if os(macOS)
+    @MainActor
     fileprivate static func saveSVGToDisk(_ svg: String, defaultName: String = "diagram.svg") {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.svg]
         panel.nameFieldStringValue = defaultName
-        if panel.runModal() == .OK, let url = panel.url {
-            try? svg.write(to: url, atomically: true, encoding: .utf8)
+        let handleResponse: @MainActor (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .OK, let url = panel.url else { return }
+            let payload = svg
+            Task.detached(priority: .userInitiated) {
+                do {
+                    try payload.write(to: url, atomically: true, encoding: .utf8)
+                } catch {
+                    await MainActor.run {
+                        let alert = NSAlert(error: error)
+                        if let window = NSApp.keyWindow {
+                            alert.beginSheetModal(for: window)
+                        } else {
+                            alert.runModal()
+                        }
+                    }
+                }
+            }
+        }
+        if let window = NSApp.keyWindow {
+            panel.beginSheetModal(for: window, completionHandler: handleResponse)
+        } else {
+            panel.begin(completionHandler: handleResponse)
         }
     }
     #endif
@@ -759,9 +790,54 @@ public struct OfflineDiagramCardView: View {
         let intrinsicSize: CGSize?
     }
 
+    private struct DiagramHTMLTheme: Sendable, Hashable {
+        let isDark: Bool
+        let foreground: String
+        let mermaid: OfflineMermaidCompiler.Theme
+
+        @MainActor
+        init(tokens: PrismTokens) {
+            self.isDark = tokens.palette.isDark
+            let fg = Self.cssRGBA(tokens.foreground)
+            self.foreground = fg
+            self.mermaid = OfflineMermaidCompiler.Theme(
+                nodeFill: Self.cssRGBA(tokens.surface1),
+                nodeStroke: Self.cssRGBA(tokens.prismCobalt),
+                edgeStroke: Self.cssRGBA(tokens.mutedForeground),
+                textColor: fg,
+                labelBackground: Self.cssRGBA(tokens.codeBackground),
+                lifelineStroke: Self.cssRGBA(tokens.borderStrong)
+            )
+        }
+
+        @MainActor
+        private static func cssRGBA(_ color: Color) -> String {
+            #if os(macOS)
+            let ns = NSColor(color).usingColorSpace(.sRGB) ?? NSColor.labelColor.usingColorSpace(.sRGB) ?? .white
+            let r = Int((ns.redComponent * 255).rounded())
+            let g = Int((ns.greenComponent * 255).rounded())
+            let b = Int((ns.blueComponent * 255).rounded())
+            let a = Double((ns.alphaComponent * 1000).rounded()) / 1000.0
+            if a >= 0.999 {
+                return "rgb(\(r), \(g), \(b))"
+            }
+            return "rgba(\(r), \(g), \(b), \(a))"
+            #else
+            let ui = UIColor(color)
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
+            ui.getRed(&r, green: &g, blue: &b, alpha: &a)
+            let alpha = Double((a * 1000).rounded()) / 1000.0
+            if alpha >= 0.999 {
+                return "rgb(\(Int((r * 255).rounded())), \(Int((g * 255).rounded())), \(Int((b * 255).rounded())))"
+            }
+            return "rgba(\(Int((r * 255).rounded())), \(Int((g * 255).rounded())), \(Int((b * 255).rounded())), \(alpha))"
+            #endif
+        }
+    }
+
     private struct HTMLCacheKey: Hashable {
         let kind: OfflineDiagramKind
-        let isDark: Bool
+        let theme: DiagramHTMLTheme
     }
 
     /// Compiled pages per diagram, so a parent re-render never recompiles a Mermaid chart.
@@ -784,14 +860,14 @@ public struct OfflineDiagramCardView: View {
 
     private static let htmlCache = HTMLCache()
 
-    private static func cachedBundle(kind: OfflineDiagramKind, isDark: Bool) -> CompiledDiagramBundle? {
-        htmlCache.bundle(for: HTMLCacheKey(kind: kind, isDark: isDark)) {
-            buildBundle(kind: kind, isDark: isDark)
+    private static func cachedBundle(kind: OfflineDiagramKind, theme: DiagramHTMLTheme) -> CompiledDiagramBundle? {
+        htmlCache.bundle(for: HTMLCacheKey(kind: kind, theme: theme)) {
+            buildBundle(kind: kind, theme: theme)
         }
     }
 
-    private static func buildBundle(kind: OfflineDiagramKind, isDark: Bool) -> CompiledDiagramBundle? {
-        let fg = isDark ? "#E6E9F2" : "#181C26"
+    private static func buildBundle(kind: OfflineDiagramKind, theme: DiagramHTMLTheme) -> CompiledDiagramBundle? {
+        let fg = theme.foreground
         let bg = "transparent"
         let inlineBody: String
         let inspectorBody: String
@@ -800,8 +876,7 @@ public struct OfflineDiagramCardView: View {
 
         switch kind {
         case .svg(let raw):
-            let sanitized = sanitizeSVG(raw)
-            guard sanitized.contains("<svg") else { return nil }
+            guard let sanitized = SartoSVGSanitizer.sanitize(raw) else { return nil }
             let size = extractSVGIntrinsicSize(sanitized)
             let normalized = ensureExplicitSVGDimensions(sanitized, intrinsicSize: size)
             inlineBody = "<div class=\"scroll-host\"><div class=\"wrap\">\(normalized)</div></div>"
@@ -809,7 +884,7 @@ public struct OfflineDiagramCardView: View {
             exportSVG = normalized
             intrinsicSize = size
         case .mermaid(let raw):
-            guard let svg = OfflineMermaidCompiler.compileToSVG(raw, isDark: isDark) else { return nil }
+            guard let svg = OfflineMermaidCompiler.compileToSVG(raw, isDark: theme.isDark, theme: theme.mermaid) else { return nil }
             let size = extractSVGIntrinsicSize(svg)
             inlineBody = "<div class=\"scroll-host\"><div class=\"wrap\">\(svg)</div></div>"
             inspectorBody = "<div class=\"stage\"><div class=\"canvas\">\(svg)</div></div>"
@@ -823,10 +898,11 @@ public struct OfflineDiagramCardView: View {
             intrinsicSize = nil
         }
 
-        // Prevent wide diagrams from collapsing into unreadable thumbnails in the inline card.
+        // Prevent wide diagrams from collapsing into unreadable thumbnails in the inline card,
+        // while capping the WebKit backing layer width to avoid excessive memory allocations.
         let inlineMinWidthRule: String
         if let size = intrinsicSize, size.width > 0 {
-            let minReadableWidth = Int((size.width * 0.75).rounded())
+            let minReadableWidth = max(1, min(4096, Int((size.width * 0.75).rounded())))
             inlineMinWidthRule = "min-width: \(minReadableWidth)px; max-width: calc(100vw - 32px);"
         } else {
             inlineMinWidthRule = "max-width: 100%;"
@@ -972,7 +1048,7 @@ public struct OfflineDiagramCardView: View {
         }
 
         func numericAttr(_ name: String) -> Double? {
-            let pattern = "\\b\(name)\\s*=\\s*[\"']\\s*([0-9]+(?:\\.[0-9]+)?)(?:px)?\\s*[\"']"
+            let pattern = "(?<![A-Za-z0-9_-])\(name)\\s*=\\s*[\"']\\s*([0-9]+(?:\\.[0-9]+)?)(?:px)?\\s*[\"']"
             guard let rx = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return nil }
             let ns = openTag as NSString
             guard let m = rx.firstMatch(in: openTag, range: NSRange(location: 0, length: ns.length)),
@@ -987,52 +1063,52 @@ public struct OfflineDiagramCardView: View {
         return nil
     }
 
-    /// Ensures `<svg>` carries concrete pixel dimensions when only `viewBox` was supplied,
-    /// so `width: max-content` inspector stages do not collapse the vector.
+    /// Ensures `<svg>` carries concrete pixel dimensions when `width`/`height` are missing or
+    /// percentage-based (such as `width="100%"` paired with a `viewBox`), so `width: max-content`
+    /// containers do not collapse the vector.
     private static func ensureExplicitSVGDimensions(_ svg: String, intrinsicSize: CGSize?) -> String {
         guard let size = intrinsicSize,
               let openTagRange = svg.range(of: "<svg[^>]*>", options: [.regularExpression, .caseInsensitive]) else {
             return svg
         }
-        let openTag = String(svg[openTagRange])
-        let hasWidth = openTag.range(of: "\\bwidth\\s*=", options: [.regularExpression, .caseInsensitive]) != nil
-        let hasHeight = openTag.range(of: "\\bheight\\s*=", options: [.regularExpression, .caseInsensitive]) != nil
-        guard !hasWidth || !hasHeight else { return svg }
+        var openTag = String(svg[openTagRange])
+        var changed = false
 
-        var injection = ""
-        if !hasWidth { injection += " width=\"\(Int(ceil(size.width)))\"" }
-        if !hasHeight { injection += " height=\"\(Int(ceil(size.height)))\"" }
-
-        var updated = svg
-        if openTag.hasSuffix("/>") {
-            let insertAt = svg.index(openTagRange.upperBound, offsetBy: -2)
-            updated.insert(contentsOf: injection, at: insertAt)
-        } else {
-            let insertAt = svg.index(before: openTagRange.upperBound)
-            updated.insert(contentsOf: injection, at: insertAt)
-        }
-        return updated
-    }
-
-    /// Strips `<script>`, `on*` event attributes, and `javascript:` URLs before handing SVG to WKWebView or saving to disk.
-    private static func sanitizeSVG(_ raw: String) -> String {
-        var s = raw
-        let patterns = [
-            "(?is)<script[^>]*>.*?</script>",
-            "(?is)<script[^>]*/>",
-            "(?is)<script[^>]*>",
-            "(?is)<foreignObject[^>]*>.*?</foreignObject>",
-            "(?i)\\son[a-z]+\\s*=\\s*\"[^\"]*\"",
-            "(?i)\\son[a-z]+\\s*=\\s*'[^']*'",
-            "(?i)\\son[a-z]+\\s*=\\s*[^\\s>\"']+",
-            "(?i)javascript:",
-        ]
-        for p in patterns {
-            if let rx = try? NSRegularExpression(pattern: p) {
-                s = rx.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
+        func applyConcreteDimension(_ name: String, value: Int) {
+            let attrPattern = "(?<![A-Za-z0-9_-])\(name)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')"
+            if let rx = try? NSRegularExpression(pattern: attrPattern, options: .caseInsensitive),
+               let match = rx.firstMatch(in: openTag, range: NSRange(openTag.startIndex..., in: openTag)),
+               let fullRange = Range(match.range, in: openTag) {
+                let nsTag = openTag as NSString
+                let valRange = match.range(at: 1).location != NSNotFound ? match.range(at: 1) : match.range(at: 2)
+                let rawVal = valRange.location != NSNotFound
+                    ? nsTag.substring(with: valRange).trimmingCharacters(in: .whitespacesAndNewlines)
+                    : ""
+                if rawVal.hasSuffix("%") || rawVal.isEmpty {
+                    openTag.replaceSubrange(fullRange, with: "\(name)=\"\(value)\"")
+                    changed = true
+                }
+                return
             }
+
+            let injection = " \(name)=\"\(value)\""
+            if openTag.hasSuffix("/>") {
+                let insertAt = openTag.index(openTag.endIndex, offsetBy: -2)
+                openTag.insert(contentsOf: injection, at: insertAt)
+            } else {
+                let insertAt = openTag.index(before: openTag.endIndex)
+                openTag.insert(contentsOf: injection, at: insertAt)
+            }
+            changed = true
         }
-        return s
+
+        applyConcreteDimension("width", value: Int(ceil(size.width)))
+        applyConcreteDimension("height", value: Int(ceil(size.height)))
+
+        guard changed else { return svg }
+        var updated = svg
+        updated.replaceSubrange(openTagRange, with: openTag)
+        return updated
     }
 }
 
@@ -1098,7 +1174,7 @@ private struct DiagramInspectorSheet: View {
                 Image(systemName: iconName)
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(tokens.prismCobalt)
-                Text(kind.title)
+                Text(kind.localizedTitle(l10n))
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(tokens.foreground)
                 if let size = displayedSize {
@@ -1280,21 +1356,11 @@ private struct DiagramInspectorSheet: View {
 
     @ViewBuilder
     private var contentArea: some View {
-        if showSource {
-            ScrollView([.vertical, .horizontal]) {
-                Text(CodeSyntaxHighlighter.highlight(kind.rawSource, language: kind.sourceLanguage, tokens: tokens, findQuery: findQuery))
-                    .font(.system(size: 12.5, design: .monospaced))
-                    .lineSpacing(4)
-                    .textSelection(.enabled)
-                    .padding(18)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(tokens.codeBackground)
-        } else {
+        ZStack {
             ZStack(alignment: .bottomTrailing) {
                 DiagramInspectorWebView(
                     html: bundle.inspectorHTML,
+                    isDark: tokens.palette.isDark,
                     zoomLevel: $zoomLevel,
                     isFitMode: $isFitMode,
                     measuredContentSize: $measuredContentSize,
@@ -1318,8 +1384,24 @@ private struct DiagramInspectorSheet: View {
                     .allowsHitTesting(false)
                 #endif
             }
-            .background(tokens.codeBackground)
+            .opacity(showSource ? 0 : 1)
+            .allowsHitTesting(!showSource)
+            .accessibilityHidden(showSource)
+
+            if showSource {
+                ScrollView([.vertical, .horizontal]) {
+                    Text(CodeSyntaxHighlighter.highlight(kind.rawSource, language: kind.sourceLanguage, tokens: tokens, findQuery: findQuery))
+                        .font(.system(size: 12.5, design: .monospaced))
+                        .lineSpacing(4)
+                        .textSelection(.enabled)
+                        .padding(18)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(tokens.codeBackground)
+            }
         }
+        .background(tokens.codeBackground)
     }
 
     private func triggerZoom(_ request: DiagramInspectorZoomRequest) {
@@ -1350,6 +1432,15 @@ private struct DiagramInspectorSheet: View {
             copied = false
         }
     }
+}
+
+@MainActor
+private func isAllowedOfflineNavigation(_ navigationAction: WKNavigationAction) -> Bool {
+    guard navigationAction.navigationType == .other,
+          navigationAction.targetFrame?.isMainFrame == true
+    else { return false }
+    guard let url = navigationAction.request.url else { return true }
+    return url.absoluteString == "about:blank"
 }
 
 #if os(macOS)
@@ -1487,6 +1578,7 @@ private final class DiagramInspectorWKWebView: WKWebView, NSGestureRecognizerDel
 
 private struct DiagramInspectorWebView: NSViewRepresentable {
     let html: String
+    let isDark: Bool
     @Binding var zoomLevel: CGFloat
     @Binding var isFitMode: Bool
     @Binding var measuredContentSize: CGSize
@@ -1497,9 +1589,11 @@ private struct DiagramInspectorWebView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> DiagramInspectorWKWebView {
         let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = .nonPersistent()
         cfg.defaultWebpagePreferences.allowsContentJavaScript = false
         let web = DiagramInspectorWKWebView(frame: .zero, configuration: cfg)
         web.setValue(false, forKey: "drawsBackground")
+        web.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
         web.navigationDelegate = context.coordinator
 
         let coordinator = context.coordinator
@@ -1519,6 +1613,7 @@ private struct DiagramInspectorWebView: NSViewRepresentable {
 
         coordinator.lastHTML = html
         coordinator.lastZoomRequestID = zoomRequestID
+        coordinator.loadGeneration &+= 1
         web.loadHTMLString(html, baseURL: nil)
         return web
     }
@@ -1526,9 +1621,13 @@ private struct DiagramInspectorWebView: NSViewRepresentable {
     func updateNSView(_ webView: DiagramInspectorWKWebView, context: Context) {
         context.coordinator.parent = self
         context.coordinator.webView = webView
+        webView.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
         if context.coordinator.lastHTML != html {
             context.coordinator.lastHTML = html
             context.coordinator.hasInitializedZoom = false
+            context.coordinator.needsInitialZoomOnResize = false
+            context.coordinator.loadGeneration &+= 1
+            context.coordinator.zoomGeneration &+= 1
             webView.loadHTMLString(html, baseURL: nil)
         }
         if context.coordinator.lastZoomRequestID != zoomRequestID {
@@ -1544,11 +1643,12 @@ private struct DiagramInspectorWebView: NSViewRepresentable {
         var lastHTML: String = ""
         var lastZoomRequestID: Int = 0
         var hasInitializedZoom: Bool = false
-        private var needsInitialZoomOnResize: Bool = false
+        var needsInitialZoomOnResize: Bool = false
+        var loadGeneration: UInt64 = 0
+        var zoomGeneration: UInt64 = 0
         private var contentSize: CGSize = .zero
         private var currentZoom: CGFloat = 1.0
         private var fitMode: Bool = false
-        private var zoomGeneration: UInt64 = 0
 
         private static let minZoom: CGFloat = 0.25
         private static let maxZoom: CGFloat = 4.0
@@ -1556,7 +1656,7 @@ private struct DiagramInspectorWebView: NSViewRepresentable {
         init(parent: DiagramInspectorWebView) { self.parent = parent }
 
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
-            decisionHandler(navigationAction.navigationType == .other ? .allow : .cancel)
+            decisionHandler(isAllowedOfflineNavigation(navigationAction) ? .allow : .cancel)
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -1621,6 +1721,8 @@ private struct DiagramInspectorWebView: NSViewRepresentable {
 
         private func measureAndApplyInitialZoom() {
             guard let webView else { return }
+            let expectedLoadGen = loadGeneration
+            let expectedZoomGen = zoomGeneration
             let js = """
             (() => {
               const svg = document.querySelector('.canvas > svg');
@@ -1640,7 +1742,10 @@ private struct DiagramInspectorWebView: NSViewRepresentable {
             """
             webView.evaluateJavaScript(js) { [weak self] val, _ in
                 Task { @MainActor [weak self] in
-                    guard let self, let webView = self.webView else { return }
+                    guard let self,
+                          let webView = self.webView,
+                          self.loadGeneration == expectedLoadGen
+                    else { return }
                     if let arr = val as? [NSNumber], arr.count == 2 {
                         let w = arr[0].doubleValue
                         let h = arr[1].doubleValue
@@ -1651,6 +1756,7 @@ private struct DiagramInspectorWebView: NSViewRepresentable {
                             }
                         }
                     }
+                    guard self.zoomGeneration == expectedZoomGen else { return }
                     if webView.bounds.width < 200 || webView.bounds.height < 200 {
                         self.needsInitialZoomOnResize = true
                     } else {
@@ -1688,20 +1794,20 @@ private struct DiagramInspectorWebView: NSViewRepresentable {
             let clamped = min(Self.maxZoom, max(Self.minZoom, rawTarget))
             zoomGeneration &+= 1
             let generation = zoomGeneration
+            let isFit = fitMode
 
-            func finish(on webView: DiagramInspectorWKWebView) {
-                webView.pageZoom = clamped
-                self.currentZoom = clamped
-                if abs(self.parent.zoomLevel - clamped) > 0.002 {
-                    self.parent.zoomLevel = clamped
-                }
-                if self.parent.isFitMode != self.fitMode {
-                    self.parent.isFitMode = self.fitMode
-                }
+            // Update zoom state synchronously so 60-120Hz pinch and Cmd+scroll deltas accumulate
+            // instead of resetting against the pre-IPC zoom while `readRatioJS` is in flight.
+            self.currentZoom = clamped
+            if abs(self.parent.zoomLevel - clamped) > 0.002 {
+                self.parent.zoomLevel = clamped
+            }
+            if self.parent.isFitMode != isFit {
+                self.parent.isFitMode = isFit
             }
 
             guard preserveCenter else {
-                finish(on: webView)
+                webView.pageZoom = clamped
                 return
             }
 
@@ -1720,7 +1826,7 @@ private struct DiagramInspectorWebView: NSViewRepresentable {
                     let ratios = val as? [NSNumber]
                     let rx = ratios?.first?.doubleValue ?? 0.5
                     let ry = (ratios?.count ?? 0) > 1 ? ratios![1].doubleValue : 0.5
-                    finish(on: webView)
+                    webView.pageZoom = clamped
                     let restoreJS = """
                     (() => {
                       const vp = document.getElementById('viewport');
@@ -1738,6 +1844,7 @@ private struct DiagramInspectorWebView: NSViewRepresentable {
 
 private struct SandboxedHTMLView: NSViewRepresentable {
     let html: String
+    let isDark: Bool
     @Binding var measuredHeight: CGFloat
     let minHeight: CGFloat
     let maxHeight: CGFloat
@@ -1747,43 +1854,51 @@ private struct SandboxedHTMLView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = .nonPersistent()
         cfg.defaultWebpagePreferences.allowsContentJavaScript = false
         let web = NonHijackingWKWebView(frame: .zero, configuration: cfg)
         web.allowInnerScroll = allowScroll
         web.setValue(false, forKey: "drawsBackground")
+        web.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
         web.navigationDelegate = context.coordinator
         context.coordinator.lastHTML = html
+        context.coordinator.loadGeneration &+= 1
         web.loadHTMLString(html, baseURL: nil)
         return web
     }
 
     func updateNSView(_ webView: WKWebView, context: Context) {
         context.coordinator.parent = self
+        webView.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
         if let custom = webView as? NonHijackingWKWebView {
             custom.allowInnerScroll = allowScroll
         }
         if context.coordinator.lastHTML != html {
             context.coordinator.lastHTML = html
+            context.coordinator.loadGeneration &+= 1
             webView.loadHTMLString(html, baseURL: nil)
         }
     }
 
+    @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate {
         var parent: SandboxedHTMLView
         var lastHTML: String = ""
+        var loadGeneration: UInt64 = 0
 
         init(parent: SandboxedHTMLView) { self.parent = parent }
 
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
-            decisionHandler(navigationAction.navigationType == .other ? .allow : .cancel)
+            decisionHandler(isAllowedOfflineNavigation(navigationAction) ? .allow : .cancel)
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            let expectedGen = loadGeneration
             webView.evaluateJavaScript("Math.ceil(document.body.scrollHeight)") { [weak self] val, _ in
-                guard let self else { return }
-                let h = (val as? NSNumber)?.doubleValue ?? Double(self.parent.minHeight)
-                let clamped = max(self.parent.minHeight, min(self.parent.maxHeight, CGFloat(h)))
-                Task { @MainActor in
+                Task { @MainActor [weak self] in
+                    guard let self, self.loadGeneration == expectedGen else { return }
+                    let h = (val as? NSNumber)?.doubleValue ?? Double(self.parent.minHeight)
+                    let clamped = max(self.parent.minHeight, min(self.parent.maxHeight, CGFloat(h)))
                     if abs(self.parent.measuredHeight - clamped) > 1 {
                         self.parent.measuredHeight = clamped
                     }
@@ -1797,6 +1912,7 @@ import UIKit
 
 private struct DiagramInspectorWebView: UIViewRepresentable {
     let html: String
+    let isDark: Bool
     @Binding var zoomLevel: CGFloat
     @Binding var isFitMode: Bool
     @Binding var measuredContentSize: CGSize
@@ -1807,6 +1923,7 @@ private struct DiagramInspectorWebView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = .nonPersistent()
         cfg.defaultWebpagePreferences.allowsContentJavaScript = false
         let web = WKWebView(frame: .zero, configuration: cfg)
         web.isOpaque = false
@@ -1828,6 +1945,7 @@ private struct DiagramInspectorWebView: UIViewRepresentable {
         }
     }
 
+    @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate {
         var parent: DiagramInspectorWebView
         var lastHTML: String = ""
@@ -1835,13 +1953,14 @@ private struct DiagramInspectorWebView: UIViewRepresentable {
         init(parent: DiagramInspectorWebView) { self.parent = parent }
 
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
-            decisionHandler(navigationAction.navigationType == .other ? .allow : .cancel)
+            decisionHandler(isAllowedOfflineNavigation(navigationAction) ? .allow : .cancel)
         }
     }
 }
 
 private struct SandboxedHTMLView: UIViewRepresentable {
     let html: String
+    let isDark: Bool
     @Binding var measuredHeight: CGFloat
     let minHeight: CGFloat
     let maxHeight: CGFloat
@@ -1851,6 +1970,7 @@ private struct SandboxedHTMLView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = .nonPersistent()
         cfg.defaultWebpagePreferences.allowsContentJavaScript = false
         let web = WKWebView(frame: .zero, configuration: cfg)
         web.isOpaque = false
@@ -1859,6 +1979,7 @@ private struct SandboxedHTMLView: UIViewRepresentable {
         web.scrollView.isScrollEnabled = allowScroll
         web.navigationDelegate = context.coordinator
         context.coordinator.lastHTML = html
+        context.coordinator.loadGeneration &+= 1
         web.loadHTMLString(html, baseURL: nil)
         return web
     }
@@ -1868,26 +1989,30 @@ private struct SandboxedHTMLView: UIViewRepresentable {
         webView.scrollView.isScrollEnabled = allowScroll
         if context.coordinator.lastHTML != html {
             context.coordinator.lastHTML = html
+            context.coordinator.loadGeneration &+= 1
             webView.loadHTMLString(html, baseURL: nil)
         }
     }
 
+    @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate {
         var parent: SandboxedHTMLView
         var lastHTML: String = ""
+        var loadGeneration: UInt64 = 0
 
         init(parent: SandboxedHTMLView) { self.parent = parent }
 
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
-            decisionHandler(navigationAction.navigationType == .other ? .allow : .cancel)
+            decisionHandler(isAllowedOfflineNavigation(navigationAction) ? .allow : .cancel)
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            let expectedGen = loadGeneration
             webView.evaluateJavaScript("Math.ceil(document.body.scrollHeight)") { [weak self] val, _ in
-                guard let self else { return }
-                let h = (val as? NSNumber)?.doubleValue ?? Double(self.parent.minHeight)
-                let clamped = max(self.parent.minHeight, min(self.parent.maxHeight, CGFloat(h)))
-                Task { @MainActor in
+                Task { @MainActor [weak self] in
+                    guard let self, self.loadGeneration == expectedGen else { return }
+                    let h = (val as? NSNumber)?.doubleValue ?? Double(self.parent.minHeight)
+                    let clamped = max(self.parent.minHeight, min(self.parent.maxHeight, CGFloat(h)))
                     if abs(self.parent.measuredHeight - clamped) > 1 {
                         self.parent.measuredHeight = clamped
                     }
@@ -2154,6 +2279,42 @@ public enum LatexMathConverter {
 // MARK: - 4c. Offline Mermaid Flowchart / Sequence / State -> Vector SVG Compiler
 
 public enum OfflineMermaidCompiler {
+    public struct Theme: Sendable, Hashable {
+        public let nodeFill: String
+        public let nodeStroke: String
+        public let edgeStroke: String
+        public let textColor: String
+        public let labelBackground: String
+        public let lifelineStroke: String
+
+        public init(
+            nodeFill: String,
+            nodeStroke: String,
+            edgeStroke: String,
+            textColor: String,
+            labelBackground: String,
+            lifelineStroke: String
+        ) {
+            self.nodeFill = nodeFill
+            self.nodeStroke = nodeStroke
+            self.edgeStroke = edgeStroke
+            self.textColor = textColor
+            self.labelBackground = labelBackground
+            self.lifelineStroke = lifelineStroke
+        }
+
+        static func fallback(isDark: Bool) -> Theme {
+            Theme(
+                nodeFill: isDark ? "#1B1F2B" : "#FFFFFF",
+                nodeStroke: isDark ? "#3B82F6" : "#2563EB",
+                edgeStroke: isDark ? "#6B768F" : "#64748B",
+                textColor: isDark ? "#E6E9F2" : "#181C26",
+                labelBackground: isDark ? "#131620" : "#F8FAFC",
+                lifelineStroke: isDark ? "#4B5563" : "#94A3B8"
+            )
+        }
+    }
+
     private struct FlowNode {
         let id: String
         var label: String
@@ -2166,7 +2327,8 @@ public enum OfflineMermaidCompiler {
         let dashed: Bool
     }
 
-    public static func compileToSVG(_ source: String, isDark: Bool) -> String? {
+    public static func compileToSVG(_ source: String, isDark: Bool, theme: Theme? = nil) -> String? {
+        let resolvedTheme = theme ?? .fallback(isDark: isDark)
         let lines = source
             .replacingOccurrences(of: "\r\n", with: "\n")
             .split(separator: "\n")
@@ -2175,11 +2337,11 @@ public enum OfflineMermaidCompiler {
         guard let first = lines.first else { return nil }
 
         if first.hasPrefix("sequenceDiagram") {
-            return compileSequence(lines: Array(lines.dropFirst()), isDark: isDark)
+            return compileSequence(lines: Array(lines.dropFirst()), theme: resolvedTheme)
         }
         if first.hasPrefix("flowchart") || first.hasPrefix("graph") || first.hasPrefix("stateDiagram") {
             let isLR = first.contains("LR") || first.contains("RL")
-            return compileFlow(lines: Array(lines.dropFirst()), horizontal: isLR, isDark: isDark)
+            return compileFlow(lines: Array(lines.dropFirst()), horizontal: isLR, theme: resolvedTheme)
         }
         return nil
     }
@@ -2191,7 +2353,7 @@ public enum OfflineMermaidCompiler {
             .replacingOccurrences(of: "\"", with: "&quot;")
     }
 
-    private static func compileFlow(lines: [String], horizontal: Bool, isDark: Bool) -> String? {
+    private static func compileFlow(lines: [String], horizontal: Bool, theme: Theme) -> String? {
         var nodes: [String: FlowNode] = [:]
         var order: [String] = []
         var edges: [FlowEdge] = []
@@ -2502,11 +2664,11 @@ public enum OfflineMermaidCompiler {
 
         let width = Int(ceil(maxX + pad))
         let height = Int(ceil(maxY + pad))
-        let fill = isDark ? "#1B1F2B" : "#FFFFFF"
-        let stroke = isDark ? "#3B82F6" : "#2563EB"
-        let edgeStroke = isDark ? "#6B768F" : "#64748B"
-        let textCol = isDark ? "#E6E9F2" : "#181C26"
-        let labelBg = isDark ? "#131620" : "#F8FAFC"
+        let fill = theme.nodeFill
+        let stroke = theme.nodeStroke
+        let edgeStroke = theme.edgeStroke
+        let textCol = theme.textColor
+        let labelBg = theme.labelBackground
 
         var svg = """
         <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 \(width) \(height)" width="\(width)" height="\(height)" style="font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', sans-serif;">
@@ -2564,7 +2726,7 @@ public enum OfflineMermaidCompiler {
         return svg
     }
 
-    private static func compileSequence(lines: [String], isDark: Bool) -> String? {
+    private static func compileSequence(lines: [String], theme: Theme) -> String? {
         var actors: [String] = []
         var msgs: [(from: String, to: String, label: String, dashed: Bool)] = []
 
@@ -2584,8 +2746,10 @@ public enum OfflineMermaidCompiler {
                 if let r = line.range(of: arr) {
                     let from = String(line[..<r.lowerBound]).trimmingCharacters(in: .whitespaces)
                     let rest = String(line[r.upperBound...])
-                    let parts = rest.split(separator: ":", maxSplits: 1).map(String.init)
-                    let to = parts[0].trimmingCharacters(in: .whitespaces)
+                    let parts = rest.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+                    guard let rawTo = parts.first else { break }
+                    let to = rawTo.trimmingCharacters(in: .whitespaces)
+                    guard !from.isEmpty && !to.isEmpty else { break }
                     let lbl = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
                     addActor(from)
                     addActor(to)
@@ -2618,10 +2782,10 @@ public enum OfflineMermaidCompiler {
         let rowH: Double = 44
         let width = Int(ceil(pad * 2 + Double(actors.count) * colW))
         let height = Int(ceil(pad * 2 + headerH + Double(max(1, msgs.count)) * rowH + 24))
-        let fill = isDark ? "#1B1F2B" : "#FFFFFF"
-        let stroke = isDark ? "#3B82F6" : "#2563EB"
-        let lineCol = isDark ? "#4B5563" : "#94A3B8"
-        let textCol = isDark ? "#E6E9F2" : "#181C26"
+        let fill = theme.nodeFill
+        let stroke = theme.nodeStroke
+        let lineCol = theme.lifelineStroke
+        let textCol = theme.textColor
 
         func centerX(_ actor: String) -> Double {
             let idx = actors.firstIndex(of: actor) ?? 0

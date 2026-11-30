@@ -614,6 +614,7 @@
 
 "thread.diagram.preview" = "Preview";
 "thread.diagram.source" = "Source";
+"thread.diagram.math" = "Math";
 "thread.diagram.zoom" = "Inspect larger";
 "thread.diagram.downloadSvg" = "Save SVG";
 "thread.diagram.zoomOut" = "Zoom out";
@@ -1126,7 +1127,7 @@
 "terminalSecret.pasted" = "Pasted";
 "terminalSecret.revealTooltip" = "Show input";
 "terminalSecret.hideTooltip" = "Hide input";
-"terminalSecret.helperNote" = "Sent directly to the local terminal; never shown to the agent or saved in chat history.";
+"terminalSecret.helperNote" = "Sent directly to the terminal; never shown to the agent or saved in chat history.";
 "terminalSecret.stepSubmitted" = "Entry %d sent — ready for the next input";
 "terminalSecret.stillWaitingHint" = "The command is still waiting for input. Please check and try again.";
 "terminalSecret.noLongerWaiting" = "This terminal is no longer waiting for password input.";

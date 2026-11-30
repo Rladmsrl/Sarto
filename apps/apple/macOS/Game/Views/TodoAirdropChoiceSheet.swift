@@ -22,6 +22,9 @@ struct TodoAirdropChoiceSheet: View {
     /// What the last pick granted, shown briefly so a pick is confirmed before the next offer.
     @State private var grantStamp: String? = nil
     @State private var stampTask: Task<Void, Never>? = nil
+    /// Keeps the last crate's cards and confirmation stamp visible for 650ms before closing.
+    @State private var closingAfterGrant = false
+    @State private var lastOffer: GameTodoCrateOffer? = nil
 
     private var animateEnabled: Bool {
         !reduceMotion && motionTier != .off
@@ -29,7 +32,7 @@ struct TodoAirdropChoiceSheet: View {
 
     var body: some View {
         let bounce = PrismSpringSpec.bouncy.animation(tier: motionTier, reduceMotion: reduceMotion)
-        let offer = state.todoCrate.offer
+        let offer = state.todoCrate.offer ?? ((closingAfterGrant || pickedOption != nil) ? lastOffer : nil)
 
         VStack(spacing: 15) {
             // Header
@@ -113,8 +116,10 @@ struct TodoAirdropChoiceSheet: View {
         .onDisappear { stampTask?.cancel() }
         .background(tokens.background)
         .task(id: state.todoCrate.offer?.id) {
-            pickedOption = nil
             guard let currentOffer = state.todoCrate.offer else { return }
+            lastOffer = currentOffer
+            pickedOption = nil
+            closingAfterGrant = false
             let totalChoices = max(1, currentOffer.choices.count)
             if !animateEnabled {
                 revealedCount = totalChoices
@@ -128,8 +133,11 @@ struct TodoAirdropChoiceSheet: View {
             }
         }
         .onChange(of: state.todoCrate.offer?.id) { _, nextId in
-            pickedOption = nil
-            if nextId == nil {
+            if nextId != nil {
+                pickedOption = nil
+                closingAfterGrant = false
+                lastOffer = state.todoCrate.offer
+            } else if !closingAfterGrant && grantStamp == nil && pickedOption == nil {
                 onClose()
             }
         }
@@ -154,11 +162,15 @@ struct TodoAirdropChoiceSheet: View {
             try? await Task.sleep(nanoseconds: 1_400_000_000)
             guard !Task.isCancelled else { return }
             grantStamp = nil
+            if store.state?.todoCrate.offer == nil && !closingAfterGrant && pickedOption == nil {
+                onClose()
+            }
         }
     }
 
     private func select(option: Int, autoEquip: Bool = false) {
-        guard pickedOption == nil, !store.busy else { return }
+        guard pickedOption == nil, !closingAfterGrant, !store.busy else { return }
+        lastOffer = state.todoCrate.offer ?? lastOffer
         pickedOption = option
         let previousOfferId = state.todoCrate.offer?.id
         selectTask?.cancel()
@@ -177,11 +189,16 @@ struct TodoAirdropChoiceSheet: View {
             let ok = await store.send("pickTodoCrate", args: args)
             guard !Task.isCancelled else { return }
             if ok {
+                let closingFinal = (store.state?.todoCrate.pending ?? 0) <= 0
+                    || store.state?.todoCrate.offer == nil
+                if closingFinal {
+                    closingAfterGrant = true
+                }
                 showGrantStamp(
                     power: (store.state?.power ?? 0) - powerBefore,
                     coins: (store.state?.compute ?? 0) - coinsBefore
                 )
-                if (store.state?.todoCrate.pending ?? 0) <= 0 {
+                if closingFinal {
                     // Hold the sheet a moment so the stamp is seen before it closes.
                     if animateEnabled {
                         try? await Task.sleep(nanoseconds: 650_000_000)
@@ -194,6 +211,9 @@ struct TodoAirdropChoiceSheet: View {
                 }
             } else {
                 pickedOption = nil
+                if store.state?.todoCrate.offer == nil {
+                    onClose()
+                }
             }
         }
     }
@@ -220,6 +240,8 @@ struct TodoAirdropChoiceSheet: View {
 
     private func cardChoiceView(choice: GameTodoCrateChoice, card: GameCardInfo, isPicked: Bool) -> some View {
         let accent = GameFormatting.editionBorderColor(card.edition, fallback: GameFormatting.schoolColor(card.school, tokens: tokens), tokens: tokens)
+        let pillAccent = GameFormatting.editionAccent(card.edition, uncoated: GameFormatting.schoolColor(card.school, tokens: tokens), tokens: tokens)
+        let inkAccent = GameFormatting.editionTextColor(card.edition, uncoated: GameFormatting.schoolTextColor(card.school, tokens: tokens), tokens: tokens)
         let sim = store.memoizedSim("crate:\(card.id):\(card.tier):\(card.edition):\(card.def ?? "")", in: state) {
             GameFormatting.simulateEquipDelta(in: state, card: card)
         }
@@ -240,10 +262,10 @@ struct TodoAirdropChoiceSheet: View {
             HStack {
                 Text(l10n.tr("game.supply.tagCard"))
                     .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(accent)
+                    .foregroundStyle(inkAccent)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2.5)
-                    .background(Capsule().fill(accent.opacity(0.14)))
+                    .background(Capsule().fill(pillAccent.opacity(0.14)))
                 Spacer()
                 Text(GameFormatting.tierLabel(card.tier, l10n: l10n))
                     .font(.system(size: 10, weight: .black))
@@ -256,10 +278,10 @@ struct TodoAirdropChoiceSheet: View {
                 if card.edition != "none" {
                     GameFormatting.editionText(card.edition, short: false, l10n: l10n)
                         .font(.system(size: 9.5, weight: .bold))
-                        .foregroundStyle(accent)
+                        .foregroundStyle(inkAccent)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 1.5)
-                        .background(Capsule().fill(accent.opacity(0.14)))
+                        .background(Capsule().fill(pillAccent.opacity(0.14)))
                 }
 
                 Text(GameFormatting.cardName(card, l10n: l10n))
@@ -269,7 +291,7 @@ struct TodoAirdropChoiceSheet: View {
 
                 Text(GameFormatting.effectPillText(card, l10n: l10n))
                     .font(.system(size: 12.5, weight: .bold))
-                    .foregroundStyle(accent)
+                    .foregroundStyle(inkAccent)
 
                 Text(GameFormatting.cardDesc(card, l10n: l10n))
                     .font(.system(size: 10.5))
@@ -310,7 +332,7 @@ struct TodoAirdropChoiceSheet: View {
                         )
                 }
                 .buttonStyle(GamePressableButtonStyle())
-                .disabled(store.busy || pickedOption != nil)
+                .disabled(store.busy || pickedOption != nil || closingAfterGrant)
                 .keyboardShortcut(KeyEquivalent(Character("\(choice.index + 1)")), modifiers: [])
 
                 if canAutoEquip {
@@ -322,7 +344,7 @@ struct TodoAirdropChoiceSheet: View {
                             .foregroundStyle(tokens.mutedForeground)
                     }
                     .buttonStyle(GamePressableButtonStyle())
-                    .disabled(store.busy || pickedOption != nil)
+                    .disabled(store.busy || pickedOption != nil || closingAfterGrant)
                 }
             }
         }
@@ -423,7 +445,7 @@ struct TodoAirdropChoiceSheet: View {
                     .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(accent))
             }
             .buttonStyle(GamePressableButtonStyle())
-            .disabled(store.busy || pickedOption != nil)
+            .disabled(store.busy || pickedOption != nil || closingAfterGrant)
             .keyboardShortcut(KeyEquivalent(Character("\(choice.index + 1)")), modifiers: [])
         }
         .padding(14)
@@ -449,7 +471,7 @@ struct TodoAirdropChoiceSheet: View {
             HStack {
                 Text(l10n.tr("game.supply.tagJackpot"))
                     .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(accent)
+                    .foregroundStyle(tokens.prismAmberInk)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2.5)
                     .background(Capsule().fill(accent.opacity(0.14)))
@@ -464,7 +486,7 @@ struct TodoAirdropChoiceSheet: View {
                     .foregroundStyle(tokens.prismAmberInk)
                 Text(l10n.tr("game.supply.jackpotTitle", GameFormatting.formatCompact(choice.coins)))
                     .font(.system(size: 17, weight: .black))
-                    .foregroundStyle(accent)
+                    .foregroundStyle(tokens.prismAmberInk)
                 if choice.freeRerolls > 0 {
                     Text(l10n.tr("game.supply.jackpotRerolls", "\(choice.freeRerolls)"))
                         .font(.system(size: 11, weight: .bold))
@@ -492,7 +514,7 @@ struct TodoAirdropChoiceSheet: View {
                     .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(accent))
             }
             .buttonStyle(GamePressableButtonStyle())
-            .disabled(store.busy || pickedOption != nil)
+            .disabled(store.busy || pickedOption != nil || closingAfterGrant)
             .keyboardShortcut(KeyEquivalent(Character("\(choice.index + 1)")), modifiers: [])
         }
         .padding(14)

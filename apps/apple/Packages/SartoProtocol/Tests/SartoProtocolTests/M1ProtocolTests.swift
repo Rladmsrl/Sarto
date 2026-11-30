@@ -662,9 +662,17 @@ struct M1ProtocolTests {
         #expect(!notice.awaitsAnswer)
         #expect(notice.after == nil)
 
-        // Only a pending ask answers from the keyboard: never a notice, never an old hooks ask.
-        #expect(ComposerWaitingCard.action(for: .enter, in: [decoded[2], decoded[3]]) == nil)
-        #expect(ComposerWaitingCard.action(for: .escape, in: [decoded[2], decoded[3]]) == nil)
+        // Notices and settled project_hooks never answer from the keyboard; an undecided
+        // project_hooks from an older (<= 0.3.5) remote daemon stays answerable.
+        let settledHooks = ThreadEntry.projectHooks(ProjectHooksEntryPayload(
+            id: "ph-settled",
+            hooks: [DeclaredHookPayload(event: "PreToolUse", target: "./check.sh")],
+            decision: "use"
+        ))
+        #expect(ComposerWaitingCard.action(for: .enter, in: [decoded[2], settledHooks]) == nil)
+        #expect(ComposerWaitingCard.action(for: .escape, in: [decoded[2], settledHooks]) == nil)
+        #expect(ComposerWaitingCard.action(for: .enter, in: [decoded[2], decoded[3]]) == .answerProjectHooks(entryId: "ph-old", decision: "use"))
+        #expect(ComposerWaitingCard.action(for: .escape, in: [decoded[2], decoded[3]]) == .answerProjectHooks(entryId: "ph-old", decision: "skip"))
         #expect(ComposerWaitingCard.action(for: .enter, in: decoded) == .answerProjectMcp(entryId: "pm-new", decision: "use"))
         #expect(ComposerWaitingCard.action(for: .escape, in: decoded) == .answerProjectMcp(entryId: "pm-new", decision: "skip"))
 

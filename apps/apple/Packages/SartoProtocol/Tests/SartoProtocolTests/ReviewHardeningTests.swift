@@ -313,4 +313,180 @@ struct RelayTrustAndNumberTests {
         let moved = JSONValue.array([.string("a")]).setting(.string("b"), at: [.number(1e30)])
         #expect(moved == .array([.string("a")]))
     }
+
+    @Test("SVG sanitizer fails closed on malformed XML, non-SVG roots, and DTD entity payloads")
+    func svgSanitizerFailsClosed() {
+        let rejected = [
+            "",
+            "<html><body><svg/></body></html>",
+            "<meta http-equiv=\"refresh\" content=\"0;url=https://evil.example\"/>",
+            "<meta http-equiv=\"refresh\" content=\"0;url=https://evil.example\"><svg></svg>",
+            "<svg><rect width=\"10\"></svg>",
+            "<svg xmlns=\"http://www.w3.org/1999/xhtml\"><script>alert(1)</script></svg>",
+            "<svg><use href=\"data:image/svg+xml,<svg/>\"/></svg>",
+            "<!DOCTYPE svg [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><svg>&xxe;</svg>",
+            "<!DOCTYPE svg [<!ATTLIST svg onload CDATA \"alert(1)\">]><svg/>",
+        ]
+        for raw in rejected {
+            #expect(SartoSVGSanitizer.sanitize(raw) == nil, "Expected nil for: \(raw)")
+        }
+    }
+
+    @Test("SVG sanitizer strips dangerous elements, event handlers, URIs, and CSS tricks while keeping safe diagrams")
+    func svgSanitizerStripsXSSAndPreservesSafeSVG() throws {
+        let hostile = """
+        <?xml-stylesheet type="text/xsl" href="https://evil.example/a.xsl"?>
+        <!-- comment -->
+        <svg xmlns="http://www.w3.org/2000/svg"
+             xmlns:xlink="http://www.w3.org/1999/xlink"
+             xmlns:x="http://www.w3.org/1999/xlink"
+             viewBox="0 0 200 100"
+             onload="alert(1)"
+             ONCLICK="alert(2)"
+             x:onmouseover="alert(3)">
+          <defs>
+            <linearGradient id="g1"><stop offset="0%" stop-color="#111"/></linearGradient>
+          </defs>
+          <script>alert('xss')</script>
+          <svg:script xmlns:svg="http://www.w3.org/2000/svg">alert('ns')</svg:script>
+          <foreignObject width="100" height="100">
+            <body xmlns="http://www.w3.org/1999/xhtml">
+              <meta http-equiv="refresh" content="0;url=https://evil.example"/>
+              <iframe src="https://evil.example"/>
+            </body>
+          </foreignObject>
+          <animate attributeName="href" values="javascript:alert(1)"/>
+          <set attributeName="onbegin" to="alert(1)"/>
+          <animateTransform attributeName="transform" type="rotate"/>
+          <animateMotion path="M0,0 L10,10"/>
+          <handler>alert(1)</handler>
+          <listener event="load" handler="#h"/>
+          <image href="https://evil.example/leak.png"/>
+          <filter id="f1"><feImage href="https://evil.example/leak.svg"/><feGaussianBlur stdDeviation="2"/></filter>
+          <style><![CDATA[
+            /* tricky */ @import url("https://evil.example/x.css");
+            @font-face { font-family: evil; src: url("https://evil.example/f.woff2"); }
+            .box { fill: url(#g1); background: url(https://evil.example/bg.png); width: expression(alert(1)); behavior: url(xss.htc); stroke: \\75 rl(https://evil.example); }
+          ]]></style>
+          <style>@&#x69;mport "https://evil.example/split.css"; .ok { stroke: #333; }</style>
+          <a href="&#x6a;avascript:alert(1)" xlink:href="https://evil.example"><rect class="box" width="50" height="50" fill="url(#g1)" src="https://evil.example" action="https://evil.example" formaction="https://evil.example" style="fill: url(#g1); background-image: url(data:text/html,hi); behavior: url(x.htc);"/></a>
+          <a href="#node-1"><use xlink:href="#box-1" x:href="javascript:alert(9)"/><use href="data:image/svg+xml,&lt;svg/&gt;"/></a>
+          <text x="10" y="20">A &lt; B &amp; C</text>
+        </svg>
+        """
+
+        let clean = try #require(SartoSVGSanitizer.sanitize(hostile))
+        #expect(clean.hasPrefix("<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\""))
+        #expect(clean.contains("viewBox=\"0 0 200 100\""))
+        #expect(clean.contains("<linearGradient id=\"g1\">"))
+        #expect(clean.contains("<feGaussianBlur stdDeviation=\"2\"/>"))
+        #expect(clean.contains("fill=\"url(#g1)\""))
+        #expect(clean.contains("style=\"fill: url(#g1)\""))
+        #expect(clean.contains("href=\"#node-1\""))
+        #expect(clean.contains("xlink:href=\"#box-1\""))
+        #expect(clean.contains(".box { fill: url(#g1) }"))
+        #expect(clean.contains(".ok { stroke: #333 }"))
+        #expect(clean.contains("A &lt; B &amp; C"))
+
+        for forbidden in [
+            "xml-stylesheet",
+            "<script",
+            "alert(",
+            "foreignObject",
+            "http-equiv",
+            "<iframe",
+            "<animate",
+            "<set",
+            "<handler",
+            "<listener",
+            "<image",
+            "<feImage",
+            "onload",
+            "ONCLICK",
+            "onmouseover",
+            "javascript:",
+            "vbscript:",
+            "data:",
+            "evil.example",
+            "@import",
+            "@font-face",
+            "expression(",
+            "behavior",
+            "src=",
+            "action=",
+            "formaction=",
+        ] {
+            #expect(!clean.localizedCaseInsensitiveContains(forbidden), "Sanitized SVG still contained forbidden token '\(forbidden)': \(clean)")
+        }
+    }
+
+    @Test("SVG sanitizer blocks title/desc mXSS, skips empty style tags, deduplicates case-folded attrs, and handles CSS edge cases")
+    func svgSanitizerHardensMXSSDedupAndCSSEdgeCases() throws {
+        // HTML5 integration points `<title>` and `<desc>` must drop nested child elements (e.g. `<style/>`),
+        // and empty `<style>` elements must never be serialized as self-closing `<style/>`.
+        let titleMXSS = try #require(
+            SartoSVGSanitizer.sanitize("<svg><title><style/>@import url(https://evil.example/a.css);</title></svg>")
+        )
+        #expect(!titleMXSS.localizedCaseInsensitiveContains("<style"))
+        #expect(titleMXSS.contains("<title>"))
+
+        let descMXSS = try #require(
+            SartoSVGSanitizer.sanitize("<svg><desc><style/>@import url(https://evil.example/b.css);<rect width=\"1\"/></desc></svg>")
+        )
+        #expect(!descMXSS.localizedCaseInsensitiveContains("<style"))
+        #expect(!descMXSS.localizedCaseInsensitiveContains("<rect"))
+        #expect(descMXSS.contains("<desc>"))
+
+        let emptyStyle = try #require(
+            SartoSVGSanitizer.sanitize("<svg><style/><style>@import url(https://evil.example/c.css);</style><rect width=\"10\"/></svg>")
+        )
+        #expect(!emptyStyle.localizedCaseInsensitiveContains("<style"))
+        #expect(emptyStyle.contains("<rect width=\"10\"/>"))
+
+        // Duplicate case-folded attributes must collapse deterministically into valid XML with exact-case winning.
+        let dupAttrs = try #require(
+            SartoSVGSanitizer.sanitize("<svg viewbox=\"0 0 1 1\" viewBox=\"0 0 20 20\"><rect fill=\"red\" FILL=\"blue\" Fill=\"green\"/></svg>")
+        )
+        #expect(dupAttrs.contains("viewBox=\"0 0 20 20\""))
+        #expect(!dupAttrs.contains("viewbox="))
+        #expect(dupAttrs.contains("fill=\"red\""))
+        #expect(!dupAttrs.contains("fill=\"blue\""))
+        #expect(!dupAttrs.contains("fill=\"green\""))
+        #expect(!dupAttrs.contains("FILL="))
+        let reparsed = XMLParser(data: Data(dupAttrs.utf8))
+        #expect(reparsed.parse())
+        #expect(SartoSVGSanitizer.sanitize(dupAttrs) == dupAttrs)
+
+        // Unclosed CSS rule block must not truncate the last character (`red` -> `re`).
+        let unclosedRule = try #require(
+            SartoSVGSanitizer.sanitize("<svg><style>.a { fill: red</style><rect class=\"a\"/></svg>")
+        )
+        #expect(unclosedRule.contains(".a { fill: red }"))
+
+        // CSS comment recombination (`//*x*/*`), stray closing comments (`/*/*x*/*/`), and comment-stripped attributes.
+        let commentCases = try #require(
+            SartoSVGSanitizer.sanitize(
+                """
+                <svg>
+                  <style>
+                    //*x*/*@import url("https://evil.example/r.css");
+                    /*/*x*/*/ .bad { fill: red; }
+                    .ok { fill: /*/*x*/*/ blue; stroke: /* note */ #222; }
+                  </style>
+                  <rect fill="/* c */ url(#g1)" style="fill: /* c */ #111; stroke: //*x*/* url(https://evil.example/s.png); color: /*/*x*/*/ red;"/>
+                  <rect fill="//*x*/* url(https://evil.example/f.png)"/>
+                </svg>
+                """
+            )
+        )
+        #expect(!commentCases.contains("/*"))
+        #expect(!commentCases.contains("*/"))
+        #expect(!commentCases.localizedCaseInsensitiveContains("@import"))
+        #expect(!commentCases.localizedCaseInsensitiveContains("evil.example"))
+        #expect(!commentCases.contains(".bad"))
+        #expect(commentCases.contains(".ok { stroke: #222 }"))
+        #expect(commentCases.contains("fill=\"url(#g1)\""))
+        #expect(commentCases.contains("style=\"fill: #111\""))
+        #expect(!commentCases.contains("note"))
+    }
 }

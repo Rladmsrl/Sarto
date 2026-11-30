@@ -614,6 +614,7 @@
 
 "thread.diagram.preview" = "预览";
 "thread.diagram.source" = "源码";
+"thread.diagram.math" = "数学公式";
 "thread.diagram.zoom" = "放大查看";
 "thread.diagram.downloadSvg" = "保存 SVG";
 "thread.diagram.zoomOut" = "缩小";

@@ -2828,14 +2828,23 @@ public struct TerminalWorkbenchView: View {
             Rectangle().fill(tokens.borderEtched).frame(height: 1)
 
             // Isolated Command Input Strip (typing never invalidates terminal output lines)
+            let activeTerminalID = workspace.activeTerminal?.id
+            let isPasswordMode = workspace.activeTerminal?.info.isWaitingForPassword == true
             TerminalCommandInputBar(
-                isPasswordMode: workspace.activeTerminal?.info.isWaitingForPassword == true
+                terminalID: activeTerminalID,
+                isPasswordMode: isPasswordMode,
+                isActiveTerminal: { submittedID in
+                    workspace.activeTerminal?.id == submittedID
+                },
+                isStillPasswordMode: { submittedID in
+                    guard let submittedID, workspace.activeTerminal?.id == submittedID else { return false }
+                    return workspace.terminalInfo(for: submittedID)?.isWaitingForPassword == true
+                }
             ) { cmd in
-                if let active = workspace.activeTerminal, active.info.isWaitingForPassword {
-                    let targetID = active.id
-                    Task { try? await workspace.submitTerminalSecret(cmd, terminalID: targetID) }
+                if isPasswordMode, let targetID = activeTerminalID {
+                    try await workspace.submitTerminalSecret(cmd, terminalID: targetID)
                 } else {
-                    Task { await workspace.sendTerminalInput(cmd + "\r") }
+                    await workspace.sendTerminalInput(cmd + "\r")
                 }
             }
         }
@@ -2850,10 +2859,10 @@ public struct TerminalWorkbenchView: View {
             if info.isWaitingForPassword {
                 Image(systemName: "lock.shield.fill")
                     .font(.system(size: 11.5))
-                    .foregroundStyle(tokens.warning)
+                    .foregroundStyle(tokens.prismAmberInk)
                 Text(l10n.tr("workbench.terminal.waitingPassword"))
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(tokens.warning)
+                    .foregroundStyle(tokens.prismAmberInk)
                     .lineLimit(1)
             } else if info.control.isAgent {
                 Image(systemName: "cpu")
@@ -2893,10 +2902,15 @@ public struct TerminalWorkbenchView: View {
                         Text(l10n.tr("workbench.terminal.openSecretPrompt"))
                             .font(.system(size: 10.5, weight: .semibold))
                     }
-                    .foregroundStyle(tokens.inverseInk)
+                    .foregroundStyle(tokens.prismAmberInk)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 3.5)
-                    .background(Capsule().fill(tokens.warning))
+                    .background(
+                        Capsule()
+                            .fill(tokens.surface1)
+                            .overlay(Capsule().fill(tokens.warningSoft))
+                    )
+                    .overlay(Capsule().strokeBorder(tokens.warning.opacity(0.45), lineWidth: 1))
                 }
                 .buttonStyle(.plain)
             }
@@ -3124,16 +3138,50 @@ private struct TerminalCommandInputBar: View {
     @Environment(\.prismL10n) private var l10n
     @Environment(\.prismTypography) private var typography
     @State private var commandDraft: String = ""
+    @State private var submitError: String?
+    @State private var isSubmitting: Bool = false
 
-    let isPasswordMode: Bool
-    let onSubmitCommand: (String) -> Void
+    var terminalID: String? = nil
+    var isPasswordMode: Bool = false
+    var isActiveTerminal: @MainActor (String?) -> Bool = { _ in true }
+    var isStillPasswordMode: @MainActor (String?) -> Bool = { _ in false }
+    let onSubmitCommand: @MainActor (String) async throws -> Void
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            inputRow
+            if let submitError {
+                Text(submitError)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(tokens.danger)
+                    .lineLimit(2)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(isPasswordMode ? tokens.warningSoft.opacity(0.45) : tokens.surface1.opacity(0.65))
+        .onChange(of: isPasswordMode) { _, _ in
+            commandDraft = ""
+            submitError = nil
+        }
+        .onChange(of: terminalID) { _, _ in
+            commandDraft = ""
+            submitError = nil
+        }
+        .onDisappear {
+            if isPasswordMode {
+                commandDraft = ""
+                submitError = nil
+            }
+        }
+    }
+
+    private var inputRow: some View {
         HStack(spacing: 8) {
             if isPasswordMode {
                 Image(systemName: "lock.fill")
                     .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(tokens.warning)
+                    .foregroundStyle(tokens.prismAmberInk)
                 SecureField(l10n.tr("workbench.terminal.passwordInputPlaceholder"), text: $commandDraft)
                     .textFieldStyle(.plain)
                     .font(typography.terminalFont())
@@ -3156,25 +3204,37 @@ private struct TerminalCommandInputBar: View {
             Button(action: submit) {
                 Image(systemName: "return")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(isPasswordMode ? tokens.warning : tokens.secondaryForeground)
+                    .foregroundStyle(isPasswordMode ? tokens.prismAmberInk : tokens.secondaryForeground)
                     .frame(width: 24, height: 24)
                     .background(Circle().fill(isPasswordMode ? tokens.warningSoft : tokens.hoverWash))
             }
             .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(isPasswordMode ? tokens.warningSoft.opacity(0.45) : tokens.surface1.opacity(0.65))
-        .onChange(of: isPasswordMode) { oldValue, newValue in
-            if oldValue && !newValue {
-                commandDraft = ""
-            }
+            .disabled(isSubmitting)
         }
     }
 
     private func submit() {
+        guard !isSubmitting else { return }
         let cmd = commandDraft
+        let submittedTerminalID = terminalID
+        let wasPasswordMode = isPasswordMode
         commandDraft = ""
-        onSubmitCommand(cmd)
+        submitError = nil
+        isSubmitting = true
+        Task { @MainActor in
+            defer { isSubmitting = false }
+            do {
+                try await onSubmitCommand(cmd)
+            } catch {
+                // Restore the secret only while the same terminal is still waiting for a password;
+                // never write a secret back into a plaintext command field.
+                if wasPasswordMode && isStillPasswordMode(submittedTerminalID) && commandDraft.isEmpty {
+                    commandDraft = cmd
+                }
+                if isActiveTerminal(submittedTerminalID) {
+                    submitError = error.localizedDescription
+                }
+            }
+        }
     }
 }
