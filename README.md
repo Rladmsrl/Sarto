@@ -38,7 +38,7 @@ flowchart LR
         W3["Notch Dynamic Island<br/>Cross-Mac Approvals & Plan Quotas"]
         W1 --> W2 --> W3
     end
-    subgraph GAME["Pixel Arcade · Live in v0.3.5"]
+    subgraph GAME["Pixel Arcade · Live"]
         G1["7-Chapter Pixel Battlefield & Bosses<br/>Custom Avatar · Todo Orbital Strikes"]
         G2["5-Slot Chip Combos & Idle Vault<br/>3-Pick-1 Airdrops · Arcade Runs"]
         G1 --> G2
@@ -50,16 +50,16 @@ flowchart LR
 
 - **46 coding agents, your own accounts**: dedicated SDK, server and RPC drivers for **Claude Code**, **Codex**, **OpenCode**, **Pi**, **DeepSeek Harness** and **Cline** (OpenCode and Cline fall back to ACP), plus 40 **Agent Client Protocol (ACP)** agents including **Google Antigravity** (with full context telemetry, subagents, steering and plugins), **Gemini CLI**, **Cursor**, **GitHub Copilot**, **Qwen Code** and **Kimi Code**.
 - **Switch or parallelize at will**: isolate parallel agent runs in **Git worktrees**, hand a session to another agent mid-conversation with optional summary, import history from your existing CLIs, or rewind a message and its file edits together.
-- **Full workbench around the thread**: two-tier floating composer (`@` files/sessions, `/` commands, model-accurate effort picker, live context & prompt-cache popovers), inline passage comments, per-file Git staging and PR drafting, fast file search and a conflict-safe editor with live Markdown HTML preview, take-over PTY terminals (pausing agents on password prompts), and side-by-side **web browser, iOS simulator and Android emulator** previews.
+- **Full workbench around the thread**: two-tier floating composer (`@` files/sessions, `/` commands, model-accurate effort & Codex `/fast`/`/ultrafast` speed picker, live context & prompt-cache popovers), per-reply cost & model breakdown, inline passage comments, unified folder-settings trust card, offline interactive Mermaid/SVG diagram inspector, per-file Git staging and PR drafting, fast file search and a conflict-safe editor with live Markdown HTML preview, take-over PTY terminals with a secure password input modal, and side-by-side **web browser, iOS simulator and Android emulator** previews.
 - **Remote Claude Code**: run Claude Code's model turn on another signed-in Mac of your account while project files, shell commands and permissions stay on the Mac in front of you.
 - **Shared memory & MCP Hub**: one global and per-project memory across all agents (with inline approval for proposed global entries), OAuth-ready MCP Hub stored in macOS Keychain, and plugin management for Claude Code, Codex and Antigravity.
 
 ## Pixel Arcade: grind while you code
 
-Now live in **v0.3.5** (opt-in from **Settings → Idle Game**), Sarto pairs your running-sessions rail, Dynamic Island, and companion **Expedition** window with a live pixel-art idle RPG fueled by real shipping:
+Now live (opt-in from **Settings → Idle Game**), Sarto pairs your running-sessions rail, Dynamic Island, and companion **Expedition** window with a live pixel-art idle RPG fueled by real shipping:
 
 - **Custom pixel commander & multi-surface arena**: design a 16×22 modular pixel avatar with a unique `#xxxx` BattleTag and watch your agents fight as custom pixel sprites across the Expedition window, right running rail, and collapsed Dynamic Island (with thermal- and battery-aware frame pacing).
-- **7-chapter campaign & 5-slot chip combos**: push through 7 chapters (16 enemies and bosses) with left-to-right 5-slot chip synergies (Blueprint clone, Retrigger, Foil/Holo/Poly editions, 3-to-1 synthesis, salvage, and 3-slot chip shop), an **Idle Vault** that pays out accumulated progress, daily bounties, non-expiring midboss perk picks, and 3-round **Arcade Runs**.
+- **7-chapter campaign & 5-slot chip combos**: push through 7 chapters (16 enemies and bosses) with left-to-right 5-slot chip synergies (Blueprint clone, Retrigger, Foil/Holo/Poly editions, 3-to-1 synthesis with pre-merge power preview, batch salvage, and 3-slot chip shop), an **Idle Vault** that pays out accumulated progress, daily bounties, non-expiring midboss perk picks, and 3-round **Arcade Runs**.
 - **Todo-powered strikes & zero-stat cosmetics**: every completed Todo plan step fires an energy conduit orbital strike into the battlefield and builds toward 3-pick-1 **Todo Airdrops**; completing full plans unlocks cosmetic Attack VFX skins and titles without skewing combat balance.
 - **Opt-in and strictly private**: off by default per Mac, gated by an explicit consent sheet before anything is sent, transmitting only minimal sanitized work facts (timing, step counts, bucketed token counts and harness type — never source code, prompts, file names or repo paths), with a local upload log you can inspect and instant deletion of unsent facts when turned off.
 
@@ -88,14 +88,14 @@ Liquid quota tubes, plan rings, live session banner, model rankings and 7/30/90-
 </tr>
 </table>
 
-- **Zero Electron, zero third-party Swift packages**: pure Swift 6, SwiftUI, AppKit and Metal, with Ed25519 + Apple code-signed delta updates that keep the daemon and running sessions alive on app-only updates, plus a headless `sarto` CLI daemon.
+- **Zero Electron, zero third-party Swift packages**: pure Swift 6, SwiftUI, AppKit and Metal, with Ed25519 + Apple code-signed delta updates (keeping the daemon and running sessions alive on app-only updates), one-click remote updates for paired Macs and standalone daemons, and a headless `sarto` CLI daemon.
 
 ## Private by design, across Macs, Linux hosts and iOS
 
 Sarto runs agents with shell access, so **you never have to trust a server with your work**:
 
 - **Local-first**: source code, threads and agent sign-ins stay on your own machines. Zero telemetry, zero analytics, optional account.
-- **End-to-end encrypted (`Noise_IK` + `AES-256-GCM`)**: one sidebar connects all trusted Macs, headless Linux hosts (over SSH or relay, `sarto login` device code) and **Sarto for iOS** (iPhone & iPad, iPhone Duo foldable-ready, available now via [TestFlight public beta](https://testflight.apple.com/join/U477bmyH)) over padded ciphertext relays and sealed push notifications (decrypted on-device by the notification extension, auto-paused while your Mac is active).
+- **End-to-end encrypted (`Noise_IK` + `AES-256-GCM`)**: one sidebar connects all trusted Macs, headless Linux hosts (over SSH or relay, `sarto login` device code) and **Sarto for iOS** (iPhone & iPad, iPhone Duo foldable-ready, available now via [TestFlight public beta](https://testflight.apple.com/join/U477bmyH)) — automatically preferring encrypted **LAN / VPN direct connections** for lower latency and falling back to padded ciphertext relays, with sealed push notifications (decrypted on-device by the notification extension, auto-paused while your Mac is active).
 - **Verifiable to the wire**: AGPL-3.0 app and daemon, Apache-2.0 wire spec in [`packages/sarto-wire`](./packages/sarto-wire/PROTOCOL.md), and public [GitHub Actions](./.github/workflows/release-mac.yml) builds with SLSA provenance and `SHA256SUMS.txt`. See [SECURITY.md](./SECURITY.md) and [PRIVACY.md](./PRIVACY.md).
 
 ## Tailored from the best

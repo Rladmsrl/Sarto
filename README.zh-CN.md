@@ -38,7 +38,7 @@ flowchart LR
         W3["MacBook 刘海灵动岛<br/>跨机实时审批与套餐额度"]
         W1 --> W2 --> W3
     end
-    subgraph GAME["像素街机 · v0.3.5 正式上线"]
+    subgraph GAME["像素街机 · 正式上线"]
         G1["7 章像素战场与 Boss 挑战<br/>自定义形象 · Todo 能量打击"]
         G2["5 槽芯片构筑与挂机金库<br/>三选一空投 · 3 轮街机闯关"]
         G1 --> G2
@@ -50,16 +50,16 @@ flowchart LR
 
 - **46 个编程 Agent，复用自有账号**：为 **Claude Code**、**Codex**、**OpenCode**、**Pi**、**DeepSeek Harness** 与 **Cline** 提供专门的 SDK、Server 与 RPC 原生驱动（OpenCode 与 Cline 可回退至 ACP），另通过 **ACP（Agent Client Protocol）** 接入 40 个 Agent，含深度适配的 **Google Antigravity**（上下文明细、逐请求遥测、子 Agent、插话与插件）、**Gemini CLI**、**Cursor**、**GitHub Copilot**、**Qwen Code** 与 **Kimi Code**。
 - **自由并行与中途接力**：用 **Git Worktree** 隔离并行跑多个 Agent；两轮之间带上下文把会话交给另一个 Agent；一键导入各 CLI 历史会话；编辑已发消息即可连同文件改动一起回退，反悔还能恢复。
-- **围绕对话的完整开发台**：双层悬浮输入框（`@` 引用文件/会话、`/` 命令、思考深度、实时上下文与缓存浮窗）、段落内联评论、按文件暂存提交与 AI 起草 PR、快速文件检索与防冲突文件编辑器（内置 Markdown HTML 实时预览）、可随时接管再交还的 PTY 终端（遇密码提示自动暂停 Agent），以及并排的 **内置浏览器、iOS 模拟器与 Android 模拟器/真机** 预览。
+- **围绕对话的完整开发台**：双层悬浮输入框（`@` 引用文件/会话、`/` 命令、思考深度与 Codex `/fast` `/ultrafast` 速度档位、实时上下文与缓存浮窗）、每条回复费用与分模型明细、段落内联评论、统一项目配置信任卡片、离线交互式 Mermaid/SVG 图表查看器、按文件暂存提交与 AI 起草 PR、快速文件检索与防冲突文件编辑器（内置 Markdown HTML 实时预览）、可随时接管再交还的 PTY 终端（遇密码提示弹出安全密码输入面板），以及并排的 **内置浏览器、iOS 模拟器与 Android 模拟器/真机** 预览。
 - **远程 Claude Code**：让 Claude Code 的模型回合跑在你账号下另一台已登录的 Mac 上，而项目文件、Shell 命令与权限全部留在眼前这台 Mac。
 - **跨 Agent 记忆与 MCP Hub**：所有 Agent 共享全局与项目记忆（支持内联确认 Agent 提议的全局记忆）；MCP 密钥存入 macOS 钥匙串；集中管理 Claude Code、Codex 与 Antigravity 插件。
 
 ## 像素街机：边 Coding 边挂机
 
-**v0.3.5 现已正式上线**（可在 **设置 → 挂机游戏** 主动开启）：Sarto 将右侧运行栏、刘海灵动岛与独立的「远征」窗口打通，用真实交付驱动一套原生的像素挂机玩法：
+**现已正式上线**（可在 **设置 → 挂机游戏** 主动开启）：Sarto 将右侧运行栏、刘海灵动岛与独立的「远征」窗口打通，用真实交付驱动一套原生的像素挂机玩法：
 
 - **自定义像素指挥官与多端战场**：通过浏览器捏出专属 16×22 模块化像素形象并分配唯一 `#xxxx` 编号，各编程 Agent 化身专属像素战机，在远征窗口、右侧运行栏与空闲灵动岛同步参战（全程遵循低电量与发热降帧纪律）。
-- **7 章战役与 5 槽芯片构筑**：横跨 7 个章节（16 种敌人与 Boss），支持从左到右联动触发的 5 槽芯片构筑（蓝图复制、二次触发、闪卡/全息/多彩版本、三合一进阶、分解与 3 槽商店）、**挂机金库**累计收益一键收获、每日赏金、永久保留待选的中 Boss 三选一增益，以及 3 轮制的**街机模式**闯关。
+- **7 章战役与 5 槽芯片构筑**：横跨 7 个章节（16 种敌人与 Boss），支持从左到右联动触发的 5 槽芯片构筑（蓝图复制、二次触发、闪卡/全息/多彩版本、三合一合成前战力预览、批量分解与 3 槽商店）、**挂机金库**累计收益一键收获、每日赏金、永久保留待选的中 Boss 三选一增益，以及 3 轮制的**街机模式**闯关。
 - **Todo 联动演出与零数值外观解锁**：每完成一个 Todo 节点都会向上方战场发射能量光束打击并累计三选一**Todo 空投**；全部完成整套计划还能解锁不影响战力平衡的专属攻击特效皮肤与称号。
 - **主动开启，绝不泄密**：每台 Mac 默认关闭，开启前先弹出完整告知页；仅上传脱敏工作事实（耗时、步骤计数、Token 桶与 Agent 类型，源代码、Prompt、文件名与仓库路径永不离开本机），本机保留可审计上传日志，关闭即清空未发队列。
 
@@ -88,14 +88,14 @@ flowchart LR
 </tr>
 </table>
 
-- **零 Electron，零第三方 Swift 依赖**：纯 Swift 6、SwiftUI、AppKit 与 Metal 打造；支持 Ed25519 + Apple 代码签名增量热更新（仅更应用时不断 daemon 与会话），并提供无界面 `sarto` CLI。
+- **零 Electron，零第三方 Swift 依赖**：纯 Swift 6、SwiftUI、AppKit 与 Metal 打造；支持 Ed25519 + Apple 代码签名增量热更新（仅更应用时不断 daemon 与会话）及设置页远程一键升级已配对 Mac 与独立 daemon，并提供无界面 `sarto` CLI。
 
 ## 隐私为本，跨 Mac、Linux 主机与 iOS 端到端加密
 
 Sarto 驱动拥有 Shell 权限的 Agent，因此**从设计上保证你无需信任任何服务器**：
 
 - **本地优先**：代码、对话与各 Agent 登录态只留在你自己的机器上；零遥测、零统计、账号可选。
-- **端到端加密（`Noise_IK` + `AES-256-GCM`）**：一个侧栏串起账号下全部受信任的 Mac、无头 Linux 主机（支持 SSH 直连或 `sarto login` 设备码接入中继）以及 **Sarto for iOS**（支持 iPhone / iPad 与 iPhone Duo 折叠屏，现已开放 [TestFlight 公开测试](https://testflight.apple.com/join/U477bmyH)），中继只见填充密文，推送逐设备密封并在手机本地解密（电脑活跃时可自动暂停手机推送）。
+- **端到端加密（`Noise_IK` + `AES-256-GCM`）**：一个侧栏串起账号下全部受信任的 Mac、无头 Linux 主机（支持 SSH 直连或 `sarto login` 设备码接入中继）以及 **Sarto for iOS**（支持 iPhone / iPad 与 iPhone Duo 折叠屏，现已开放 [TestFlight 公开测试](https://testflight.apple.com/join/U477bmyH)）；同局域网或 VPN 下优先建立点对点加密直连以降低延迟，跨网走填充密文中继，推送逐设备密封并在手机本地解密（电脑活跃时可自动暂停手机推送）。
 - **协议与构建全程可验证**：应用与 daemon 采用 AGPL-3.0 开源，通信协议在 Apache-2.0 的 [`packages/sarto-wire`](./packages/sarto-wire/PROTOCOL.md) 完整公开，发布包由 [GitHub Actions](./.github/workflows/release-mac.yml) 构建并附 SLSA 溯源证明与 `SHA256SUMS.txt`。详见 [SECURITY.zh-CN.md](./SECURITY.zh-CN.md) 与 [PRIVACY.zh-CN.md](./PRIVACY.zh-CN.md)。
 
 ## 博采众长
