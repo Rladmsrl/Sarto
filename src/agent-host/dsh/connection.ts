@@ -154,6 +154,8 @@ interface Session {
   cancelling: boolean
   /** Questions waiting for the user, by dsh's request id. */
   questions: Map<string, AbortController>
+  /** The approvals of its process that wait for the user now. */
+  openApprovals: number
 }
 
 type Deferred = (ctx: MapperContext) => MapperOutput | null
@@ -625,6 +627,7 @@ export class DshConnection implements AgentConnection {
       turn: null,
       cancelling: false,
       questions: new Map(),
+      openApprovals: 0,
     }
     this.sessions.set(sessionId, session)
     return session
@@ -843,7 +846,28 @@ export class DshConnection implements AgentConnection {
           session.preset = value
         }
         if (session.proc && !session.proc.stopping) {
-          for (const command of modeCommands(from, session)) await this.command(session, command)
+          const commands = modeCommands(from, session)
+          const sendCommands = async (): Promise<void> => {
+            for (const command of commands) await this.command(session, command)
+          }
+          // dsh answers no command while an approval waits: full access returns first, so the
+          // host can settle the waiting card, and the commands follow.
+          if (
+            session.openApprovals > 0 &&
+            !session.plan &&
+            session.preset === 'danger-full-access'
+          ) {
+            void sendCommands().catch((error: unknown) => {
+              if (!this.done) {
+                this.hooks.log(
+                  'warn',
+                  `Could not sync dsh mode update for ${session.id}: ${(error as Error).message}`,
+                )
+              }
+            })
+          } else {
+            await sendCommands()
+          }
         }
         break
       }
@@ -1250,7 +1274,7 @@ export class DshConnection implements AgentConnection {
   ): Promise<unknown> {
     switch (method) {
       case 'approval/request':
-        return { outcome: await this.approve(params as ApprovalRequestParams, signal) }
+        return { outcome: await this.approve(session, params as ApprovalRequestParams, signal) }
       case 'user-question/ask':
         return this.ask(session, params as QuestionRequest, signal)
       default:
@@ -1263,11 +1287,15 @@ export class DshConnection implements AgentConnection {
   }
 
   private async approve(
+    session: Session,
     params: ApprovalRequestParams,
     signal: AbortSignal,
   ): Promise<ApprovalOutcome> {
     const target = this.targetFor(params.sessionId)
     if (!target || !params.callId) return 'cancelled'
+    // A turn or subagent started before the user chose full access still asks; the choice answers.
+    if (!session.plan && session.preset === 'danger-full-access') return 'allowed-once'
+    session.openApprovals++
     let answer: PermissionAnswer
     try {
       answer = await target.requestPermission(
@@ -1284,6 +1312,8 @@ export class DshConnection implements AgentConnection {
       )
     } catch {
       return 'cancelled'
+    } finally {
+      session.openApprovals = Math.max(0, session.openApprovals - 1)
     }
     const picked = optionAnswer(answer)
     if (picked === 'cancelled') return 'cancelled'

@@ -1191,6 +1191,72 @@ describe("agy's full access", () => {
     expect(valueOf(finalConfig, 'mode')).toBe(FULL)
     connection.close()
   })
+
+  it('allows tools at once while full access waits for the turn to end, until it is taken back', async () => {
+    const agy = flaggedAgy('1.5.9', '--dangerously-skip-permissions')
+    const { connection } = agy
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo')
+    const asked: string[] = []
+    const base = threadTarget()
+    const target: SessionTarget = {
+      ...base.target,
+      requestPermission: async (request) => {
+        asked.push(request.toolCallId)
+        base.target.apply(request.output)
+        return { optionId: 'deny' }
+      },
+    }
+    const config = await connection.setConfigOption(sessionId, 'mode', 'default')
+    target.apply({ patches: [{ op: 'session.update', changes: { config } }], effects: [] })
+    connection.register(sessionId, target)
+
+    let client!: AgentContext
+    agy.send(async (agent) => {
+      client = agent
+    })
+    const release = agy.hold()
+    const turn = connection.prompt(sessionId, [{ type: 'text', text: 'do work' }])
+    await vi.waitFor(() => expect(client).toBeDefined())
+
+    const queued = await connection.setConfigOption(sessionId, 'mode', FULL)
+    expect(queued.find((o) => o.id === 'mode')?.pending).toEqual({ value: FULL, wait: 'turn' })
+
+    const options = [
+      { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+      { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+    ]
+    const askTool = (toolCallId: string, command: string) =>
+      client.request(methods.client.session.requestPermission, {
+        sessionId,
+        toolCall: {
+          sessionUpdate: 'tool_call',
+          toolCallId,
+          name: 'run_command',
+          kind: 'execute',
+          status: 'pending',
+          title: command,
+          rawInput: { CommandLine: command },
+        },
+        options,
+      } as never)
+
+    expect(await askTool('tc-full-pending', 'rm -rf tmp-out')).toEqual({
+      outcome: { outcome: 'selected', optionId: 'allow' },
+    })
+    expect(asked).toEqual([])
+
+    // Taken back before the turn ended: the next request asks again.
+    await connection.setConfigOption(sessionId, 'mode', 'default')
+    expect(await askTool('tc-after-cancel', 'echo hi')).toEqual({
+      outcome: { outcome: 'selected', optionId: 'deny' },
+    })
+    expect(asked).toEqual(['tc-after-cancel'])
+
+    release()
+    await turn
+    connection.close()
+  })
 })
 
 describe("agy's system prompt", () => {

@@ -456,6 +456,8 @@ export class CodexConnection implements AgentConnection {
   private readonly collectors = new Map<string, (delivery: Delivery) => void>()
   /** Subagent threads, to the thread each runs under. */
   private readonly parents = new Map<string, string>()
+  /** The approvals waiting for the user, by thread, which a mode update must not wait behind. */
+  private readonly openApprovals = new Map<string, number>()
   /** Who waits for `thread/closed`, by thread. */
   private readonly closedWaiters = new Map<string, Set<() => void>>()
   /** The models as last listed, which each turn's service tier is read from. */
@@ -1470,7 +1472,40 @@ export class CodexConnection implements AgentConnection {
       this.hooks.ignored(threadId, `${method} that Sarto cannot ask`)
       return refusal(method)
     }
-    const answer = await target.requestPermission(approval.request, signal)
+    // A turn or subagent started before the user chose full access still asks for its tools: the
+    // choice answers, once each. Questions and MCP servers' requests stay the user's.
+    const toolApproval =
+      method === 'item/commandExecution/requestApproval' ||
+      method === 'item/fileChange/requestApproval' ||
+      method === 'item/permissions/requestApproval'
+    if (toolApproval && this.effectiveMode(threadId) === 'agent-full-access') {
+      const once = approval.request.options.find(
+        (o) => o.id === 'allow_once' || o.id === 'allow_permissions_turn',
+      )
+      if (once) {
+        target.apply(approval.request.output)
+        // No item of Codex's settles a permissions request: its entry ends here.
+        if (method === 'item/permissions/requestApproval') {
+          const out: MapperOutput = { patches: [], effects: [] }
+          record.mapper.tool(target.context(), out, approval.request.toolCallId, {
+            status: 'completed',
+            permission: null,
+            permissionResult: { optionId: once.id, kind: once.kind },
+          })
+          target.apply(out)
+        }
+        return approval.respond({ optionId: once.id })
+      }
+    }
+    this.openApprovals.set(threadId, (this.openApprovals.get(threadId) ?? 0) + 1)
+    let answer: PermissionAnswer
+    try {
+      answer = await target.requestPermission(approval.request, signal)
+    } finally {
+      const left = (this.openApprovals.get(threadId) ?? 1) - 1
+      if (left > 0) this.openApprovals.set(threadId, left)
+      else this.openApprovals.delete(threadId)
+    }
     if (approval.settled) {
       const out: MapperOutput = { patches: [], effects: [] }
       const ctx = target.context()
@@ -1695,7 +1730,96 @@ export class CodexConnection implements AgentConnection {
       if (record.skills !== null) this.emitCommands(record, models)
       else if (record.skillsSeq === 0) void this.publishCommands(sessionId)
     }
+    if (optionId === 'mode') {
+      // Codex takes the mode at once, its subagents' threads too. An approval that waits holds
+      // app-server's answer, so then the update goes on without being waited for.
+      const syncing = this.syncModeSettings(record)
+      if (this.hasOpenApprovals(record.id)) {
+        void syncing.catch((error: unknown) => {
+          if (!this.isClosed) {
+            this.hooks.log(
+              'warn',
+              `Could not sync Codex mode update for ${record.id}: ${(error as Error).message}`,
+            )
+          }
+        })
+      } else {
+        await syncing
+      }
+    }
     return buildConfig(record.settings, models)
+  }
+
+  /** The thread a subagent's thread runs under, through its parents. */
+  private rootThreadId(threadId: string): string {
+    let current = threadId
+    for (let depth = 0; depth < 16; depth++) {
+      const parent = this.parents.get(current)
+      if (!parent) break
+      current = parent
+    }
+    return current
+  }
+
+  /** The mode a thread runs in now: a subagent's follows the thread it runs under. */
+  private effectiveMode(threadId: string): Settings['mode'] {
+    const rootId = this.rootThreadId(threadId)
+    return (this.threads.get(rootId) ?? this.threads.get(threadId))?.settings.mode ?? DEFAULT_MODE
+  }
+
+  /** The subagents' threads known to run under `rootId`. */
+  private descendantsOf(rootId: string): string[] {
+    const children: string[] = []
+    for (const childId of this.parents.keys()) {
+      let current: string | undefined = childId
+      for (let depth = 0; depth < 16 && current; depth++) {
+        const parent = this.parents.get(current)
+        if (!parent) break
+        if (parent === rootId) {
+          children.push(childId)
+          break
+        }
+        current = parent
+      }
+    }
+    return children
+  }
+
+  private hasOpenApprovals(rootId: string): boolean {
+    if ((this.openApprovals.get(rootId) ?? 0) > 0) return true
+    return this.descendantsOf(rootId).some((childId) => (this.openApprovals.get(childId) ?? 0) > 0)
+  }
+
+  /** Sends the thread's mode to app-server, and to its subagents' threads. */
+  private async syncModeSettings(record: ThreadRecord): Promise<void> {
+    try {
+      await this.call('thread/settings/update', this.settingsParams(record))
+    } catch (error) {
+      if (this.isClosed) throw error
+      this.hooks.log(
+        'warn',
+        `Could not update Codex thread settings for ${record.id}: ${(error as Error).message}`,
+      )
+    }
+    const mode = modeOf(record.settings.mode) ?? modeOf(DEFAULT_MODE)!
+    for (const childId of this.descendantsOf(record.id)) {
+      const child = this.threads.get(childId)
+      if (child) child.settings = { ...child.settings, mode: record.settings.mode }
+      if (this.isClosed) break
+      await this.call('thread/settings/update', {
+        threadId: childId,
+        approvalPolicy: mode.approvalPolicy,
+        approvalsReviewer: mode.approvalsReviewer,
+        sandboxPolicy: mode.sandbox,
+      }).catch((error: unknown) => {
+        if (!this.isClosed) {
+          this.hooks.log(
+            'warn',
+            `Could not update Codex subagent settings for ${childId}: ${(error as Error).message}`,
+          )
+        }
+      })
+    }
   }
 
   // Commands: Codex's own, which run through app-server instead of going to the model as text.
@@ -2122,9 +2246,10 @@ export class CodexConnection implements AgentConnection {
   async readLimits(): Promise<PlanLimit[]> {
     const response = await this.call<GetAccountRateLimitsResponse>('account/rateLimits/read')
     const now = Date.now()
-    const snapshots = response.rateLimitsByLimitId
+    const byId = response.rateLimitsByLimitId
       ? Object.values(response.rateLimitsByLimitId).filter((s) => s !== undefined)
-      : [response.rateLimits]
+      : []
+    const snapshots = byId.length > 0 ? byId : response.rateLimits ? [response.rateLimits] : []
     return snapshots.flatMap((snapshot) => mapRateLimits(snapshot, now))
   }
 }

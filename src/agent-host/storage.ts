@@ -23,6 +23,7 @@ import {
   type UserContent,
 } from '@shared/thread'
 import type { AgentInit, RewindPoint } from './connection'
+import type { StorageWriteOutcome } from './disk-full'
 import { isVersion } from './versions'
 
 export type LogFn = (level: 'info' | 'warn' | 'error', message: string) => void
@@ -60,26 +61,70 @@ export function migrate(
 
 const RETRYABLE = new Set(['EPERM', 'EACCES', 'EBUSY'])
 
+interface StorageWriteObserver {
+  root: string
+  listener: (outcome: StorageWriteOutcome) => void
+}
+
+const storageWriteObservers = new Set<StorageWriteObserver>()
+
+function isWithinRoot(file: string, root: string): boolean {
+  const rel = path.relative(root, path.resolve(file))
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel)
+}
+
+/**
+ * Hears how each write of a state file under `rootDir`, a host's data folder, ended; returns the
+ * call that stops it. Kept per folder, so hosts that run side by side in tests never cross.
+ */
+export function observeStorageWrites(
+  rootDir: string,
+  listener: (outcome: StorageWriteOutcome) => void,
+): () => void {
+  const observer: StorageWriteObserver = { root: path.resolve(rootDir), listener }
+  storageWriteObservers.add(observer)
+  return () => {
+    storageWriteObservers.delete(observer)
+  }
+}
+
+/** Tells the observers of the file's folder how a write of the file ended. */
+export function notifyStorageWrite(file: string, ok: boolean, error?: unknown): void {
+  if (storageWriteObservers.size === 0) return
+  const outcome: StorageWriteOutcome = ok ? { file, ok: true } : { file, ok: false, error }
+  for (const observer of [...storageWriteObservers]) {
+    if (isWithinRoot(file, observer.root)) observer.listener(outcome)
+  }
+}
+
 /** Writes to `<file>.tmp`, flushes it to disk and renames it over the file. */
 export async function writeFileAtomic(file: string, contents: string): Promise<void> {
-  await mkdir(path.dirname(file), { recursive: true })
   const tmp = `${file}.tmp`
-  const handle = await open(tmp, 'w')
   try {
-    await handle.writeFile(contents, 'utf8')
-    await handle.sync()
-  } finally {
-    await handle.close()
+    await mkdir(path.dirname(file), { recursive: true })
+    const handle = await open(tmp, 'w')
+    try {
+      await handle.writeFile(contents, 'utf8')
+      await handle.sync()
+    } finally {
+      await handle.close()
+    }
+  } catch (error) {
+    await rm(tmp, { force: true }).catch(() => {})
+    notifyStorageWrite(file, false, error)
+    throw error
   }
   // On Windows a scanner or indexer can hold the target open for a moment.
   for (let attempt = 0; ; attempt++) {
     try {
       await rename(tmp, file)
+      notifyStorageWrite(file, true)
       return
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code ?? ''
       if (attempt >= 4 || !RETRYABLE.has(code)) {
-        await rm(tmp, { force: true })
+        await rm(tmp, { force: true }).catch(() => {})
+        notifyStorageWrite(file, false, error)
         throw error
       }
       await new Promise((resolve) => setTimeout(resolve, 50 * (attempt + 1)))
@@ -105,6 +150,10 @@ export interface JsonFileOptions<T> {
   /** The first wait before a failed write is tried again; each failure after it doubles it. */
   retryMs?: number
   now?: () => number
+  /** Takes the place of `writeFileAtomic`, for tests that make writes fail, as with ENOSPC. */
+  writeFile?: (file: string, contents: string) => Promise<void>
+  /** Hears how each write ended: on disk or failed. */
+  onWrite?: (outcome: StorageWriteOutcome) => void
 }
 
 /** The longest a failed write waits before it is tried again. */
@@ -124,15 +173,30 @@ export class JsonFile<T> {
   private failures = 0
   /** The writes in turn; each settles to whether it reached the disk. */
   private writing: Promise<boolean> = Promise.resolve(true)
+  private readonly writeListeners = new Set<(outcome: StorageWriteOutcome) => void>()
   /** A file from a newer version of the app is never overwritten. */
   readOnly = false
   status: LoadStatus = 'missing'
   backupPath: string | null = null
 
-  constructor(private readonly options: JsonFileOptions<T>) {}
+  constructor(private readonly options: JsonFileOptions<T>) {
+    if (options.onWrite) this.writeListeners.add(options.onWrite)
+  }
 
   get file(): string {
     return this.options.file
+  }
+
+  /** Hears how each write of this file ends; returns the call that stops it. */
+  onWrite(listener: (outcome: StorageWriteOutcome) => void): () => void {
+    this.writeListeners.add(listener)
+    return () => {
+      this.writeListeners.delete(listener)
+    }
+  }
+
+  private emitWrite(outcome: StorageWriteOutcome): void {
+    for (const listener of [...this.writeListeners]) listener(outcome)
   }
 
   async load(): Promise<T> {
@@ -208,11 +272,16 @@ export class JsonFile<T> {
     const { serialize, compact } = this.options
     const json = JSON.stringify(serialize ? serialize(data) : data, null, compact ? undefined : 2)
     const contents = `${json}\n`
+    const writer = this.options.writeFile ?? writeFileAtomic
+    // `writeFileAtomic` tells the folder's observers itself; another writer does not.
+    const customWriter = this.options.writeFile !== undefined
     this.writing = this.writing
-      .then(() => writeFileAtomic(this.options.file, contents))
+      .then(() => writer(this.options.file, contents))
       .then(
         () => {
           this.failures = 0
+          if (customWriter) notifyStorageWrite(this.options.file, true)
+          this.emitWrite({ file: this.options.file, ok: true })
           return true
         },
         (error: unknown) => {
@@ -220,6 +289,8 @@ export class JsonFile<T> {
             'error',
             `Could not write ${this.options.file}: ${(error as Error).message}`,
           )
+          if (customWriter) notifyStorageWrite(this.options.file, false, error)
+          this.emitWrite({ file: this.options.file, ok: false, error })
           // Kept for the next try, unless a later save has replaced it.
           this.pending ??= data
           this.retryLater()

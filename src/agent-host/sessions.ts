@@ -164,6 +164,7 @@ import {
   toArrayBuffer,
   type Attachments,
 } from './attachments'
+import type { ExitInfo } from './agent-process'
 import { agentError, type AgentManager, type AgentRuntime } from './agents'
 import type { RemoteClaudeManager } from './remote-claude/client'
 import {
@@ -198,6 +199,8 @@ import {
   type SessionTarget,
 } from './connection'
 import type { Diagnostics } from './diagnostics'
+import { isDiskFullError } from './disk-full'
+import { formatExitReason, type AgentExitDetail } from './exit-reason'
 import { answeredFields, checkedValues } from './elicitation'
 import { holdsNothing, mayBeEmpty } from './empty-sessions'
 import type { McpTransports } from './marketplace/servers'
@@ -355,6 +358,8 @@ export interface SessionTimings {
   /** The free direct context reader's polling interval and activity coalescing window. */
   contextRefreshMs: number
   contextDebounceMs: number
+  /** The least time between two alerts that the disk is full. */
+  diskFullCooldownMs: number
 }
 
 /** The longest a thread's write waits after writes that failed. */
@@ -372,6 +377,7 @@ export const SESSION_TIMINGS: SessionTimings = {
   listedTitleRetryMs: 10_000,
   contextRefreshMs: CONTEXT_REFRESH_MS,
   contextDebounceMs: 500,
+  diskFullCooldownMs: 60_000,
 }
 
 export interface SessionEvents {
@@ -738,6 +744,8 @@ interface Live {
   retryAt: number
   /** The thread says the disk is full, until a write succeeds again. */
   fullNoticed: boolean
+  /** The notice of the last turn an agent's exit cut, which the exit's details fill in later. */
+  cutNoticeId: string | null
   /** A replay failed partway, so the thread is not stored until one completes. */
   partial: boolean
   /** Bytes of sent attachments for the next checkpoint, by hash. */
@@ -802,6 +810,8 @@ interface Live {
   idleSince: number | null
   hiddenSince: number | null
   releaseTimer: ReturnType<typeof setTimeout> | null
+  /** Why it lets its agent go once idle, set while it was busy or held when that came up. */
+  releaseAfterIdle: string | null
   /** The version of the harness's program its agent runs, when the agent says. */
   harnessVersion: string | null
   /**
@@ -893,6 +903,9 @@ const RECOVERED_CARRY_ID = '__recovered__'
 
 const isTakeoverCarry = (carry: PendingCarry | undefined): carry is PendingCarry =>
   carry !== undefined && carry.entryId !== RECOVERED_CARRY_ID
+
+/** The release reason logged when an agent's sign-in or account changes. */
+const ACCOUNT_CHANGED_REASON = 'account changed'
 
 // Titles from `session/list`, kept for an import that follows; bounded like every cache here.
 const LISTED_SESSIONS = 1_000
@@ -1382,20 +1395,39 @@ export class SessionManager {
   /** Each window's prepared sessions, by port. */
   private readonly preparedSlots = new Map<string, PreparedSlot>()
   private emptyRemoval: Promise<void> | null = null
+  /** The state files and threads whose writes fail now for a full disk. */
+  private readonly fullSources = new Set<string>()
+  /** When the last alert said the disk is full, which a cooldown spaces out. */
+  private diskFullAttentionAt = 0
+  /** Stops hearing the writes of the files this manager keeps. */
+  private readonly fileWatchers: (() => void)[] = []
 
   constructor(private readonly deps: SessionManagerDeps) {
     this.timings = { ...SESSION_TIMINGS, ...deps.timings }
     this.now = deps.now ?? Date.now
     deps.agents.hooks = {
       liveSessions: (agentId) => this.connectedCount(agentId),
-      agentExited: (agentId) => this.agentExited(agentId),
+      activeSessions: (agentId) => this.connectedCount(agentId, false),
+      agentExited: (agentId, info) => this.agentExited(agentId, info),
       signedIn: (agentId) => this.agentSignedIn(agentId),
+      accountChanged: (agentId) => this.accountChanged(agentId),
       optionsKnown: (agentId) => !deps.options || deps.options.known(agentId),
       optionsSeen: (agentId, config, folder) => {
         deps.options?.started(agentId, config, pathKey(folder, deps.platform))
       },
       configChanged: (agentId) => this.configChanged(agentId),
     }
+    const watchFile = (file: { onWrite?: JsonFile<unknown>['onWrite'] } | undefined): void => {
+      if (!file?.onWrite) return
+      this.fileWatchers.push(
+        file.onWrite((outcome) => {
+          if (outcome.ok) this.noteDiskWriteSucceeded(outcome.file)
+          else if (isDiskFullError(outcome.error)) this.reportDiskFull(outcome.file)
+        }),
+      )
+    }
+    watchFile(deps.file)
+    watchFile(deps.returned)
   }
 
   async load(): Promise<void> {
@@ -1564,9 +1596,10 @@ export class SessionManager {
     return out
   }
 
-  private connectedCount(agentId: AgentId): number {
+  private connectedCount(agentId: AgentId, includePrepared = true): number {
     let count = 0
     for (const live of this.live.values()) {
+      if (!includePrepared && live.prepared) continue
       if (
         live.record.agentId === agentId &&
         !live.record.modelHost &&
@@ -3004,7 +3037,7 @@ export class SessionManager {
       () => {
         live.writeFailures = 0
         live.retryAt = 0
-        live.fullNoticed = false
+        this.noteDiskWriteSucceeded(`threads:${live.id}`, live.id)
       },
       (error: unknown) => this.writeFailed(live, change, write, error),
     )
@@ -3042,9 +3075,31 @@ export class SessionManager {
       `Could not store the thread of session ${live.id}; trying again in ${Math.round(wait / 1000)} s: ${(error as Error).message}`,
     )
     if (this.live.get(live.id) !== live) return
-    if (code === 'full' && !live.fullNoticed) {
+    if (code === 'full' || isDiskFullError(error)) {
+      this.reportDiskFull(`threads:${live.id}`, live.id)
+    }
+    this.scheduleCheckpoint(live)
+  }
+
+  /** Whether a state file's or a thread's writes fail now for a full disk. */
+  get isDiskFull(): boolean {
+    return this.fullSources.size > 0
+  }
+
+  /**
+   * A state file, such as sessions.json or agent-processes.json, or a thread failed to be written
+   * for a full disk: the sessions it concerns say so once, and an alert says so, spaced out.
+   */
+  reportDiskFull(source: string, sessionId?: string): void {
+    this.fullSources.add(source)
+    if (this.stopped) return
+    const title = t('notice.diskFull.title')
+    const description = t('notice.diskFull.description')
+    const targets = this.diskFullTargets(sessionId)
+    const notified: Live[] = []
+    for (const live of targets) {
+      if (live.fullNoticed) continue
       live.fullNoticed = true
-      const title = t('notice.diskFull.title')
       this.emit(live, [
         {
           op: 'entry.add',
@@ -3053,14 +3108,85 @@ export class SessionManager {
             id: this.nextId(live),
             severity: 'error',
             title,
-            description: t('notice.diskFull.description'),
+            description,
             after: agentEntryBefore(live.thread),
           },
         },
       ])
-      this.deps.events.attention(live.id, 'error', this.titleOf(live), title)
+      notified.push(live)
     }
-    this.scheduleCheckpoint(live)
+    const now = this.now()
+    const canAttend =
+      this.diskFullAttentionAt === 0 ||
+      now - this.diskFullAttentionAt >= this.timings.diskFullCooldownMs
+    if (!canAttend) return
+    if (notified.length > 0) {
+      this.diskFullAttentionAt = now
+      const primary = notified[0]!
+      this.deps.events.attention(primary.id, 'error', this.titleOf(primary), title)
+      return
+    }
+    // With no session live, as just after an agent's crash closed them, a session shown or the
+    // latest still carries the alert, so a full disk never goes unsaid.
+    if (targets.length === 0) {
+      const fallback = this.diskFullFallbackRecord(sessionId)
+      if (fallback) {
+        this.diskFullAttentionAt = now
+        const label =
+          fallback.customTitle ?? fallback.title ?? this.deps.agents.name(fallback.agentId)
+        this.deps.events.attention(fallback.id, 'error', label, title)
+      }
+    }
+  }
+
+  private diskFullFallbackRecord(sessionId?: string): SessionRecord | null {
+    if (sessionId) {
+      const record = this.records.get(sessionId)
+      return record && record.origin !== 'subagent' ? record : null
+    }
+    for (const shown of this.shown.values()) {
+      for (const id of shown) {
+        const record = this.records.get(id)
+        if (record && record.origin !== 'subagent') return record
+      }
+    }
+    let latest: SessionRecord | null = null
+    for (const record of this.records.values()) {
+      if (record.origin === 'subagent') continue
+      if (!latest || record.updatedAt > latest.updatedAt) latest = record
+    }
+    return latest
+  }
+
+  /** A write went through: once no source fails any longer, a full disk is said again next time. */
+  noteDiskWriteSucceeded(source: string, sessionId?: string): void {
+    const hadFull = this.fullSources.delete(source)
+    if (this.fullSources.size > 0) return
+    if (!hadFull && sessionId) {
+      const live = this.live.get(sessionId)
+      if (live) live.fullNoticed = false
+      return
+    }
+    if (!hadFull) return
+    this.diskFullAttentionAt = 0
+    for (const live of this.live.values()) live.fullNoticed = false
+  }
+
+  private diskFullTargets(sessionId?: string): Live[] {
+    if (sessionId) {
+      const live = this.live.get(sessionId)
+      return live && !live.prepared && !live.closing ? [live] : []
+    }
+    const candidates = [...this.live.values()].filter(
+      (live) => !live.prepared && !live.closing && live.record.origin !== 'subagent',
+    )
+    if (candidates.length === 0) return []
+    const active = candidates.filter(
+      (live) => this.inFront(live.id) || (live.turn !== null && !live.turn.ended),
+    )
+    if (active.length > 0) return active
+    candidates.sort((a, b) => b.record.updatedAt - a.record.updatedAt)
+    return [candidates[0]!]
   }
 
   // Snapshots and pages: a session's view with the latest page of its thread, from memory while
@@ -3754,6 +3880,7 @@ export class SessionManager {
       writeFailures: 0,
       retryAt: 0,
       fullNoticed: false,
+      cutNoticeId: null,
       partial: false,
       blobs: new Map(),
       keeper: null,
@@ -3782,6 +3909,7 @@ export class SessionManager {
       idleSince: null,
       hiddenSince: this.inFront(record.id) ? null : this.now(),
       releaseTimer: null,
+      releaseAfterIdle: null,
       harnessVersion: null,
       resumeRead: null,
       modelsReadAt: null,
@@ -6302,12 +6430,29 @@ export class SessionManager {
    * goes back to closed with its thread stored, to attach again when it is used. Nothing restarts
    * the agent, so a crash never brings back sessions no one is using.
    */
-  private agentExited(agentId: AgentId): void {
+  private agentExited(agentId: AgentId, info?: ExitInfo): void {
     // A session whose model runs on another computer has no process of this agent's.
     this.connectionLost(
       agentId,
       (live) => live.record.agentId === agentId && !live.record.modelHost,
+      this.exitDetailOf(agentId, info),
     )
+  }
+
+  /** How the agent's process exited and what it last wrote to stderr, for a cut turn's notice. */
+  private exitDetailOf(
+    agentId: AgentId,
+    info?: ExitInfo | null,
+    errorMessage?: string,
+  ): AgentExitDetail {
+    const ctx = this.deps.agents.exitContext?.(agentId)
+    const stderr = ctx ? ctx.stderr : this.deps.diagnostics.stderrText(agentId).toString()
+    return {
+      info: info ?? ctx?.info ?? null,
+      stderr,
+      ...(errorMessage !== undefined ? { errorMessage } : {}),
+      diskFull: this.isDiskFull,
+    }
   }
 
   /** The connection to a model host closed: its sessions go back to closed, as on an exit. */
@@ -6324,8 +6469,13 @@ export class SessionManager {
     }
   }
 
-  private connectionLost(agentId: AgentId, held: (live: Live) => boolean): void {
+  private connectionLost(
+    agentId: AgentId,
+    held: (live: Live) => boolean,
+    exit?: AgentExitDetail,
+  ): void {
     const name = this.deps.agents.name(agentId)
+    const notice = stoppedNotice(name, exit)
     const closing: SessionRecord[] = []
     for (const live of [...this.live.values()]) {
       if (!held(live)) continue
@@ -6357,6 +6507,7 @@ export class SessionManager {
         const givenBack = agentAddedNothing(live.thread, turn.entryId)
         if (givenBack) turn.attachments = []
         this.finishTurn(live, turn, null)
+        live.cutNoticeId = null
         this.emit(live, [
           {
             op: 'entry.add',
@@ -6364,12 +6515,39 @@ export class SessionManager {
               kind: 'notice',
               id: this.nextId(live),
               severity: 'error',
-              ...stoppedNotice(name),
+              ...notice,
               after: agentEntryBefore(live.thread),
             },
           },
         ])
         if (givenBack) this.giveBack(live, turn)
+      } else if (live.cutNoticeId !== null) {
+        // The failed prompt came before the exit event: its notice takes the exit's details now.
+        const cutNoticeId = live.cutNoticeId
+        live.cutNoticeId = null
+        const existing = live.thread.byId[cutNoticeId]
+        if (
+          notice.description &&
+          existing?.kind === 'notice' &&
+          existing.cause === 'agent_stopped' &&
+          existing.description !== notice.description
+        ) {
+          this.emit(live, [
+            {
+              op: 'entry.update',
+              id: cutNoticeId,
+              changes: { description: notice.description },
+            },
+          ])
+          if (live.record.lastTurn?.reason === 'failed') {
+            live.record.lastTurn = this.failedTurn(
+              live,
+              `${notice.title}: ${notice.description}`,
+              this.now(),
+            )
+            this.persist(live)
+          }
+        }
       }
       this.clearPermissions(live, 'withdrawn')
       live.childRunning = false
@@ -6377,13 +6555,21 @@ export class SessionManager {
         const now = this.now()
         this.update(live, { updatedAt: now })
         if (this.inFront(live.id)) live.record.lastViewedAt = now
-        const stopped: { message: string } = { message: t('notice.stopped.title', { agent: name }) }
         if (turn) {
-          live.record.lastTurn = this.failedTurn(live, stopped.message, now)
+          live.record.lastTurn = this.failedTurn(
+            live,
+            notice.description ? `${notice.title}: ${notice.description}` : notice.title,
+            now,
+          )
           this.planContinue(live.record)
         }
         this.persist(live)
-        this.deps.events.attention(live.id, 'error', this.titleOf(live), stopped.message)
+        this.deps.events.attention(
+          live.id,
+          'error',
+          this.titleOf(live),
+          notice.description ?? notice.title,
+        )
       }
       closing.push(live.record)
     }
@@ -6396,6 +6582,55 @@ export class SessionManager {
       )
     })
     this.updateBadge()
+  }
+
+  /**
+   * The agent's sign-in or account changed: drops its prepared sessions and lets every idle live
+   * session of `agentId` go, so its next turn starts on a fresh process with the new credentials.
+   * A busy or held session goes once it is idle.
+   */
+  private async accountChanged(agentId: AgentId): Promise<void> {
+    const waits: Promise<void>[] = []
+    for (const live of [...this.live.values()]) {
+      if (live.record.agentId !== agentId || live.record.origin === 'subagent') continue
+      if (live.prepared) {
+        waits.push(this.dropPrepared(live).catch(() => {}))
+        continue
+      }
+      const releasing = this.releasing.get(live.id)
+      if (releasing) {
+        waits.push(releasing)
+        continue
+      }
+      if (live.closing) continue
+      if (!live.connection && !live.opening && !live.attaching) continue
+      if (!this.canReopen(live)) continue
+      if (
+        live.thread.session.status === 'auth_required' &&
+        !live.turn &&
+        !live.agentTurn &&
+        !live.opening &&
+        !live.attaching &&
+        !live.rewinding &&
+        !live.background &&
+        live.scheduled === 0 &&
+        waitingCount(live) === 0 &&
+        this.workingSubagents(live).length === 0
+      ) {
+        // The failure stays, so Retry attaches anew; only the stale connection goes.
+        waits.push(this.detachStale(live))
+        continue
+      }
+      if (live.saved && this.holdReason(live) === null) {
+        live.releaseAfterIdle = null
+        this.release(live, ACCOUNT_CHANGED_REASON)
+        const run = this.releasing.get(live.id)
+        if (run) waits.push(run)
+        continue
+      }
+      live.releaseAfterIdle = ACCOUNT_CHANGED_REASON
+    }
+    if (waits.length > 0) await Promise.all(waits)
   }
 
   private agentSignedIn(agentId: AgentId): void {
@@ -6505,9 +6740,10 @@ export class SessionManager {
   private holdReason(live: Live): string | null {
     const { status } = live.thread.session
     if (status !== 'ready' && status !== 'closed') return status
-    if (live.turn) return 'turn'
+    if (live.turn || live.agentTurn) return 'turn'
     if (live.opening || live.attaching) return 'attach'
     if (live.detaching) return 'detach'
+    if (live.rewinding) return 'rewind'
     if (live.background) return 'background'
     if (live.scheduled > 0) return 'scheduled'
     if (waitingCount(live) > 0) return 'waiting'
@@ -6690,6 +6926,7 @@ export class SessionManager {
    * Claude Code's follow the idle rule, the others `timings`.
    */
   private releaseAt(live: Live, now: number): { due: number; why: string } | null {
+    if (live.releaseAfterIdle !== null) return { due: now, why: live.releaseAfterIdle }
     const soon = this.releaseSoon.get(live.id)
     if (soon !== undefined) return { due: now, why: soon }
     const idleSince = live.idleSince ?? now
@@ -6847,7 +7084,10 @@ export class SessionManager {
   /** Stores the session's thread, closes its agent's session and its subagents, and drops it. */
   private release(live: Live, why: string): void {
     if (this.releasing.has(live.id)) return
-    if (harnessOf(live.record.agentId) === 'claude-code') this.idleReleased.add(live.id)
+    live.releaseAfterIdle = null
+    if (harnessOf(live.record.agentId) === 'claude-code' && why !== ACCOUNT_CHANGED_REASON) {
+      this.idleReleased.add(live.id)
+    }
     const reason = why === 'unused' && live.typed ? 'typed, nothing sent' : why
     this.deps.diagnostics.event(live.record.agentId, 'session released', `${live.id}: ${reason}`)
     const run = this.closeAll([...this.descendants(live.id, 'subagent'), live.record], true)
@@ -8529,6 +8769,7 @@ export class SessionManager {
       suggestion: null,
     }
     live.turn = turn
+    live.cutNoticeId = null
     this.stopSuggesting(live.id)
     live.sender =
       portId === null ? null : { portId, device: this.deps.portDevice?.(portId) ?? null }
@@ -8982,6 +9223,21 @@ export class SessionManager {
     }
     let connection: AgentConnection
     try {
+      // A release the account change put off goes now, so the turn attaches with the new account.
+      if (
+        live.releaseAfterIdle !== null &&
+        live.connection !== null &&
+        !live.background &&
+        live.scheduled === 0 &&
+        this.workingSubagents(live).length === 0 &&
+        this.canReopen(live)
+      ) {
+        const why = live.releaseAfterIdle
+        live.releaseAfterIdle = null
+        this.deps.diagnostics.event(live.record.agentId, 'session released', `${live.id}: ${why}`)
+        await this.detachStale(live)
+        if (turn.ended) return
+      }
       connection = await this.connect(live)
     } catch (error) {
       if (!turn.ended) this.failConnect(live, turn, error)
@@ -9584,10 +9840,21 @@ export class SessionManager {
     if (givenBack) turn.attachments = []
     this.finishTurn(live, turn, null)
     const now = this.now()
-    live.record.lastTurn = this.failedTurn(live, mapped.message, now)
+    const agentName = this.deps.agents.name(live.record.agentId)
+    const rawError = error instanceof Error ? error.message : undefined
+    const cutNotice = closed
+      ? stoppedNotice(agentName, this.exitDetailOf(live.record.agentId, null, rawError))
+      : null
+    const failureText = cutNotice
+      ? cutNotice.description
+        ? `${cutNotice.title}: ${cutNotice.description}`
+        : cutNotice.title
+      : mapped.message
+    live.record.lastTurn = this.failedTurn(live, failureText, now)
     this.planContinue(live.record)
     const noticeId = this.nextId(live)
     if (authRequired) live.signInNotices.push(noticeId)
+    live.cutNoticeId = closed ? noticeId : null
     this.emit(live, [
       {
         op: 'entry.add',
@@ -9597,19 +9864,13 @@ export class SessionManager {
           severity: 'error',
           ...(authRequired
             ? {
-                title: t('notice.signInNeeded', {
-                  agent: this.deps.agents.name(live.record.agentId),
-                }),
+                title: t('notice.signInNeeded', { agent: agentName }),
                 description: mapped.message,
               }
-            : closed
-              ? stoppedNotice(this.deps.agents.name(live.record.agentId))
+            : cutNotice
+              ? cutNotice
               : isOutOfCredit(mapped)
-                ? outOfCreditNotice(
-                    this.deps.agents.name(live.record.agentId),
-                    live.thread.session.config,
-                    mapped.message,
-                  )
+                ? outOfCreditNotice(agentName, live.thread.session.config, mapped.message)
                 : {
                     title: t('notice.turnFailed'),
                     description: mapped.message,
@@ -9655,7 +9916,12 @@ export class SessionManager {
     this.persist(live)
     this.touch(live.id)
     if (givenBack) this.giveBack(live, turn)
-    this.deps.events.attention(live.id, 'error', this.titleOf(live), mapped.message)
+    this.deps.events.attention(
+      live.id,
+      'error',
+      this.titleOf(live),
+      cutNotice?.description ?? cutNotice?.title ?? mapped.message,
+    )
     this.followAgentTurn(live)
     this.checkpoint(live)
     this.refreshContext(live, 0, true)
@@ -10141,6 +10407,7 @@ export class SessionManager {
     if (!live.record.rewound) return Promise.resolve()
     live.rewinding ??= this.cutAgentSession(live).finally(() => {
       live.rewinding = null
+      this.refreshRelease(live)
     })
     return live.rewinding
   }
@@ -10359,6 +10626,7 @@ export class SessionManager {
 
   /** Closes the connection of a session that stays live, as one whose agent stopped answering. */
   private async detachStale(live: Live): Promise<void> {
+    live.releaseAfterIdle = null
     if (!live.connection) {
       if (live.detaching) await live.detaching.catch(() => {})
       return
@@ -10668,7 +10936,10 @@ export class SessionManager {
     const nonBlocking =
       [...live.permissions.values()].filter((p) => p.nonBlocking).length + live.lateCards.size
     if (waitingCount(live) - nonBlocking > 0) return
-    if (live.thread.session.status !== 'awaiting_permission') return
+    if (live.thread.session.status !== 'awaiting_permission') {
+      if (waitingCount(live) === 0) this.refreshRelease(live)
+      return
+    }
     this.update(live, { status: live.turn || live.childRunning ? 'running' : 'ready' })
   }
 
@@ -10837,6 +11108,15 @@ export class SessionManager {
         this.update(live, { config: next })
         this.deps.options?.chose(live.record.agentId, option, value, next)
       }
+      // Full access the user chose, running or waiting for the turn to end, answers the tool
+      // cards its session and subagents wait on now.
+      if (option.category === 'mode' && typeof value === 'string' && isFullAccessMode(value)) {
+        const updated = live.thread.session.config.find((o) => o.id === optionId)
+        const activeOrPendingFull =
+          (typeof updated?.value === 'string' && isFullAccessMode(updated.value)) ||
+          (typeof updated?.pending?.value === 'string' && isFullAccessMode(updated.pending.value))
+        if (activeOrPendingFull) this.allowPendingForFullAccess(live)
+      }
       if (live.prepared) {
         // Chosen again, so whatever the notice said of it no longer holds.
         live.prepared.notices = live.prepared.notices.filter((n) => n.optionId !== optionId)
@@ -10844,6 +11124,48 @@ export class SessionManager {
       }
     } catch (error) {
       throw agentError(error)
+    }
+  }
+
+  /** Whether `candidate` is a subagent of `rootId`, through its parents; a user's child is not. */
+  private subagentBelongsTo(candidate: Live, rootId: string): boolean {
+    if (candidate.record.origin !== 'subagent') return false
+    let current: SessionRecord | undefined = candidate.record
+    const seen = new Set<string>()
+    while (current && current.origin === 'subagent' && current.parentId !== null) {
+      if (seen.has(current.id)) return false
+      seen.add(current.id)
+      if (current.parentId === rootId) return true
+      current = this.live.get(current.parentId)?.record ?? this.records.get(current.parentId)
+    }
+    return false
+  }
+
+  /**
+   * Allows once each tool's permission the session and its subagents wait on. Questions, plans,
+   * MCP servers' forms and links, and requests that hold nothing stay the user's.
+   */
+  private allowPendingForFullAccess(root: Live): void {
+    const targets: Live[] = [root]
+    for (const candidate of this.live.values()) {
+      if (candidate !== root && this.subagentBelongsTo(candidate, root.id)) targets.push(candidate)
+    }
+    for (const target of targets) {
+      let changed = false
+      for (const [requestId, pending] of [...target.permissions]) {
+        if (pending.questions || pending.plan || pending.elicitation || pending.nonBlocking) {
+          continue
+        }
+        const entry = target.thread.byId[pending.toolEntryId]
+        if (entry?.kind === 'tool' && entry.question !== undefined) continue
+        const allow = pending.options.find((o) => o.kind === 'allow_once')
+        if (!allow) continue
+        this.settlePermission(target, requestId, { optionId: allow.id, kind: allow.kind })
+        pending.answer({ optionId: allow.id })
+        if (pending.outsideTurn) this.afterAnswer(target)
+        changed = true
+      }
+      if (changed) this.touch(target.id)
     }
   }
 
@@ -12867,6 +13189,7 @@ export class SessionManager {
     this.suggestRuns.clear()
     if (this.followTimer) clearInterval(this.followTimer)
     this.followTimer = null
+    for (const unsubscribe of this.fileWatchers.splice(0)) unsubscribe()
   }
 }
 
@@ -13106,8 +13429,16 @@ function outOfCreditNotice(
 
 // The exit event and the failed prompt race, so both say the same thing. The notice ends the cut
 // turn, where the renderer offers to resume it.
-function stoppedNotice(name: string): { title: string; cause: 'agent_stopped' } {
-  return { title: t('notice.stopped.title', { agent: name }), cause: 'agent_stopped' }
+function stoppedNotice(
+  name: string,
+  detail?: AgentExitDetail,
+): { title: string; description?: string; cause: 'agent_stopped' } {
+  const description = detail ? formatExitReason(detail) : undefined
+  return {
+    title: t('notice.stopped.title', { agent: name }),
+    ...(description ? { description } : {}),
+    cause: 'agent_stopped',
+  }
 }
 
 /**

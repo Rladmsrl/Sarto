@@ -6,6 +6,7 @@ import { agentOptionsFile, AgentOptionsStore } from './agent-options'
 import type { AgentManager } from './agents'
 import { CLAUDE_CODE } from './catalog'
 import { claudeSdkDriver } from './claude/driver'
+import { CodexConnection } from './codex/connection'
 import type { SdkMessage } from './claude/sdk'
 import {
   AgentRequestError,
@@ -27,6 +28,7 @@ import {
   turnRoundOf,
 } from './sessions'
 import { returnedFile, sessionsFile, type SessionRecord, type SessionsFile } from './storage'
+import { FakeAppServer, threadResponse, turn as codexTurn } from './testing/fake-app-server'
 import { FakeChild, FakeClaudeSdk } from './testing/fake-claude-sdk'
 import { EMPTY_SESSION, type StoredThread } from './threads/model'
 import type { ThreadStore } from './threads/store'
@@ -64,6 +66,7 @@ function manager(
     timings?: Partial<SessionTimings>
     settingsTargets?: SessionManagerDeps['settingsTargets']
     events?: Partial<SessionEvents>
+    diagnostics?: Diagnostics
   } = {},
 ) {
   const added: string[] = []
@@ -94,7 +97,7 @@ function manager(
     portOpen: () => false,
     threads: (extra.threads ?? null) as ThreadStore | null,
     reportsDir: path.join(dir, 'reports'),
-    diagnostics: new Diagnostics(),
+    diagnostics: extra.diagnostics ?? new Diagnostics(),
     git: () => null,
     events: new Proxy(extra.events ?? {}, {
       get: (target, prop) => Reflect.get(target, prop) ?? (() => {}),
@@ -2452,5 +2455,204 @@ describe('a session whose agent lost its history', () => {
     expect((await sessions.snapshot('moved-config')).session.error?.message).toContain(
       '/home/ada/.claude-work',
     )
+  })
+})
+
+describe('SessionManager mid-turn full-access upgrade', () => {
+  it('resolves pending tool approvals and stops prompting for a read-only sub-session upgraded to full access, without escalating sibling sub-sessions', async () => {
+    const server = new FakeAppServer()
+    const connection = new CodexConnection(server.transport, {
+      log: () => {},
+      traffic: () => {},
+      ignored: () => {},
+      account: () => {},
+    })
+    const init = await connection.initialize('1.0.0')
+    try {
+      const { sessions } = manager(
+        {},
+        {
+          agents: {
+            name: () => 'Codex',
+            isDisabled: () => false,
+            signedIn: () => {},
+            status: () => ({ capabilities: init.capabilities, limits: [] }),
+            ensureReady: async () => ({ init, connection }),
+          },
+          threads: {
+            write: async () => undefined,
+            putOrigin: async () => undefined,
+          },
+          diagnostics: new Diagnostics(),
+        },
+      )
+      await sessions.load()
+
+      // 1. The parent session starts read-only.
+      const parent = await sessions.create({
+        agentId: 'codex',
+        projectPath: '/repo',
+        options: { mode: 'read-only' },
+      })
+      expect((await sessions.toolMode(parent.id))?.id).toBe('read-only')
+
+      // 2. Two sessions started from a tool take read-only from it and start their first turns.
+      const childAId = await sessions.startFromTool(parent.id, {
+        prompt: 'Implement fix in sub-session A',
+        options: {},
+        report: false,
+      })
+      const childBId = await sessions.startFromTool(parent.id, {
+        prompt: 'Audit code in sub-session B',
+        options: {},
+        report: false,
+      })
+      expect((await sessions.toolMode(childAId))?.id).toBe('read-only')
+      expect((await sessions.toolMode(childBId))?.id).toBe('read-only')
+
+      const childASnap = await sessions.open(childAId)
+      const childBSnap = await sessions.open(childBId)
+      const childAThread = childASnap.session.acpSessionId
+      const childBThread = childBSnap.session.acpSessionId
+      const parentThread = (await sessions.open(parent.id)).session.acpSessionId
+
+      await vi.waitFor(() => expect(server.sent('turn/start')).toHaveLength(2))
+      server.notify('turn/started', { threadId: childAThread, turn: codexTurn('turn-a') })
+      server.notify('turn/started', { threadId: childBThread, turn: codexTurn('turn-b') })
+
+      // 3. Session A's read-only turn asks to run a command and asks the user a question.
+      const pendingCmd = server.request('item/commandExecution/requestApproval', {
+        threadId: childAThread,
+        turnId: 'turn-a',
+        itemId: 'exec-pending-1',
+        command: "/bin/zsh -lc 'echo hello > out.txt'",
+        cwd: '/repo',
+        commandActions: [{ type: 'unknown', command: 'echo hello > out.txt' }],
+      })
+      const pendingQuestion = server.request('item/tool/requestUserInput', {
+        threadId: childAThread,
+        turnId: 'turn-a',
+        itemId: 'ask-pending-1',
+        questions: [
+          {
+            id: 'q1',
+            header: 'Confirm',
+            question: 'Keep old API?',
+            isOther: false,
+            isSecret: false,
+            options: [
+              { label: 'Yes', description: '' },
+              { label: 'No', description: '' },
+            ],
+          },
+        ],
+      })
+      await vi.waitFor(async () => {
+        const snap = await sessions.open(childAId)
+        expect(snap.session.status).toBe('awaiting_permission')
+        const pendingEntries = snap.entries.filter(
+          (e) => e.kind === 'tool' && e.permission !== null,
+        )
+        expect(pendingEntries).toHaveLength(2)
+      })
+
+      // 4. Full access for session A allows the waiting command at once; the question still waits.
+      await sessions.setConfigOption(childAId, 'mode', 'agent-full-access')
+      expect(await pendingCmd.answer).toEqual({ decision: 'accept' })
+
+      const afterUpgrade = await sessions.open(childAId)
+      expect(afterUpgrade.session.config.find((o) => o.id === 'mode')?.value).toBe(
+        'agent-full-access',
+      )
+      const remainingCards = afterUpgrade.entries.filter(
+        (e) => e.kind === 'tool' && e.permission !== null,
+      )
+      expect(remainingCards).toHaveLength(1)
+      expect(remainingCards[0]!.id).toBe('t:ask-pending-1')
+
+      // 5. The tools session A's turn asks for afterwards are allowed without a card.
+      const nextCmd = server.request('item/commandExecution/requestApproval', {
+        threadId: childAThread,
+        turnId: 'turn-a',
+        itemId: 'exec-next-2',
+        command: "/bin/zsh -lc 'echo more >> out.txt'",
+        cwd: '/repo',
+        commandActions: [{ type: 'unknown', command: 'echo more >> out.txt' }],
+      })
+      const nextPatch = server.request('item/fileChange/requestApproval', {
+        threadId: childAThread,
+        turnId: 'turn-a',
+        itemId: 'patch-next-3',
+      })
+      expect(await nextCmd.answer).toEqual({ decision: 'accept' })
+      expect(await nextPatch.answer).toEqual({ decision: 'accept' })
+
+      // 6. A Codex subagent of the parent and the separate read-only session B both ask.
+      server.notify('thread/started', {
+        thread: { ...threadResponse('native-sub-1').thread, parentThreadId: parentThread },
+      })
+      await vi.waitFor(() =>
+        expect(
+          sessions.list().some((s) => s.origin === 'subagent' && s.parentId === parent.id),
+        ).toBe(true),
+      )
+      const nativeSub = sessions
+        .list()
+        .find((s) => s.origin === 'subagent' && s.parentId === parent.id)!
+      const nativeSubAsk = server.request('item/commandExecution/requestApproval', {
+        threadId: 'native-sub-1',
+        turnId: 'turn-native',
+        itemId: 'exec-native-1',
+        command: 'echo sub',
+        cwd: '/repo',
+        commandActions: [{ type: 'unknown', command: 'echo sub' }],
+      })
+      const childBAsk = server.request('item/commandExecution/requestApproval', {
+        threadId: childBThread,
+        turnId: 'turn-b',
+        itemId: 'exec-b-1',
+        command: 'echo b',
+        cwd: '/repo',
+        commandActions: [{ type: 'unknown', command: 'echo b' }],
+      })
+      await vi.waitFor(async () => {
+        expect((await sessions.open(nativeSub.id)).session.status).toBe('awaiting_permission')
+        expect((await sessions.open(childBId)).session.status).toBe('awaiting_permission')
+      })
+
+      // 7. Full access for the parent allows its subagent's waiting card, but never session B's,
+      //    which is a session of its own and stays read-only, waiting for the user.
+      await sessions.setConfigOption(parent.id, 'mode', 'agent-full-access')
+      expect(await nativeSubAsk.answer).toEqual({ decision: 'accept' })
+      expect((await sessions.open(childBId)).session.status).toBe('awaiting_permission')
+      expect((await sessions.toolMode(childBId))?.id).toBe('read-only')
+
+      // Answer what still waits and end the turns.
+      const qReqId = (
+        remainingCards[0]! as Extract<(typeof remainingCards)[number], { kind: 'tool' }>
+      ).permission!.requestId
+      sessions.respond(childAId, qReqId, { optionId: 'answer:0' })
+      expect(await pendingQuestion.answer).toEqual({ answers: { q1: { answers: ['Yes'] } } })
+
+      const bSnap = await sessions.open(childBId)
+      const bTool = bSnap.entries.find((e) => e.kind === 'tool' && e.permission !== null)
+      sessions.respond(
+        childBId,
+        (bTool as Extract<typeof bTool, { kind: 'tool' }>).permission!.requestId,
+        { optionId: 'decline' },
+      )
+      expect(await childBAsk.answer).toEqual({ decision: 'decline' })
+
+      server.notify('turn/completed', {
+        threadId: childAThread,
+        turn: codexTurn('turn-a', 'completed'),
+      })
+      server.notify('turn/completed', {
+        threadId: childBThread,
+        turn: codexTurn('turn-b', 'completed'),
+      })
+    } finally {
+      connection.close()
+    }
   })
 })

@@ -114,3 +114,46 @@ it('covers a used-up window with extra usage until an event says it is over', as
   await window.until(() => fiveHour()?.extraUsage === undefined && fiveHour()?.state === 'ok')
   expect(fiveHour()).toMatchObject({ usedPercent: 12, state: 'ok' })
 })
+
+it('backs off the background limits reads after a failure, though a forced read still runs', async () => {
+  const host = await startTestHost({
+    agentEnv: { FAKE_AGENT_USAGE: 'unreadable' },
+    agentTimings: { limitsMs: 10, limitsBackgroundMs: 100 },
+  })
+  hosts.push(host)
+  const window = host.connect()
+  const { id } = await window.request('sessions.create', {
+    agentId: 'fake-agent',
+    projectPath: host.project,
+  })
+  await window.open(id)
+  await window.untilStatus(id, 'ready')
+
+  // The failure puts the agent in backoff: a read that is not forced does not run at once.
+  await expect(
+    window.request('agents.refreshLimits', { agentId: 'fake-agent', force: true }),
+  ).rejects.toThrow()
+  await expect(
+    window.request('agents.refreshLimits', { agentId: 'fake-agent' }),
+  ).resolves.toBeUndefined()
+  await expect(
+    window.request('agents.refreshLimits', { agentId: 'fake-agent', force: true }),
+  ).rejects.toThrow()
+})
+
+it('reads no limits in the background for an agent with only prepared sessions', async () => {
+  const host = await startTestHost({
+    agentEnv: { FAKE_AGENT_USAGE: 'unreadable' },
+    agentTimings: { limitsMs: 10, limitsBackgroundMs: 40 },
+  })
+  hosts.push(host)
+  const window = host.connect()
+  const prepared = await window.request('sessions.prepare', {
+    agentId: 'fake-agent',
+    projectPath: host.project,
+  })
+  expect(prepared.prepared).toBeDefined()
+
+  await new Promise((resolve) => setTimeout(resolve, 160))
+  expect(fakeStatus(window)?.limitsError).toBeUndefined()
+})

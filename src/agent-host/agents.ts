@@ -326,6 +326,9 @@ export interface AgentTimings {
   quitStopMs: number
 }
 
+/** The longest the background limits reads wait after reads that failed. */
+const LIMITS_BACKOFF_MAX_MS = 60 * 60_000
+
 export const AGENT_TIMINGS: AgentTimings = {
   idleMs: 5 * 60_000,
   initializeMs: 30_000,
@@ -356,8 +359,12 @@ export interface AgentRuntime {
 /** What the session layer tells the agents, and hears back. */
 export interface AgentSessionHooks {
   liveSessions(agentId: AgentId): number
+  /** The connected sessions but prepared ones nobody has used yet; `liveSessions` when absent. */
+  activeSessions?(agentId: AgentId): number
   agentExited(agentId: AgentId, info: ExitInfo): void
   signedIn(agentId: AgentId): void
+  /** The agent's sign-in or account changed: release idle live sessions and defer busy ones. */
+  accountChanged(agentId: AgentId): Promise<void> | void
   /** Whether New session knows the agent's config options already. */
   optionsKnown(agentId: AgentId): boolean
   /** The config options of a hidden session in `folder`, at the agent's own values. */
@@ -557,6 +564,12 @@ class Slot {
   remembered = ''
   limitsRun: Promise<void> | null = null
   limitsReadAt = 0
+  /** When a background limits read may run again after reads that failed. */
+  limitsNextReadAt = 0
+  /** The limits reads that failed in a row, which the background reads wait longer after. */
+  limitsFailures = 0
+  /** The way the agent signs in has no plan limits to read, such as Codex with an API key. */
+  limitsUnsupported = false
   /** Why the last limits read failed; null once one succeeds. */
   limitsError: string | null = null
   /** Codex's reset credits as last read; null while it holds none or none were read. */
@@ -571,6 +584,12 @@ class Slot {
   /** The removal of the hidden session that read the options, once its `session/new` answered. */
   optionsRemoval: Promise<void> | null = null
   progress = new TextRing(8 * 1024)
+  /** The stderr of the agent's current or last run, cleared as it starts. */
+  runStderr = new TextRing(16 * 1024)
+  /** The agent's last exit nobody asked for, cleared as it starts. */
+  lastExit: { at: number; info: ExitInfo } | null = null
+  /** The last abnormal exit of a process a hosted agent ran for a session. */
+  lastChildExit: { at: number; info: ExitInfo } | null = null
   /** Stops the sign-in in progress; the agent is not stopped for being idle while it runs. */
   signInAbort: AbortController | null = null
   /** The process whose refused sign-in was checked against the Google sign-in agy holds. */
@@ -609,6 +628,135 @@ class Slot {
 }
 
 /** Whether the agent runs each session in a process of its own, through the session router. */
+/**
+ * Whether two OpenCode provider account lists hold the same credentials. A credential lookup that
+ * fails for a moment leaves `active` out of the fresh list, so a missing flag on either side is
+ * no account change.
+ */
+function sameOpenCodeAccounts(
+  before: readonly AgentProvider['accounts'][number][],
+  after: readonly AgentProvider['accounts'][number][],
+): boolean {
+  if (before.length !== after.length) return false
+  return before.every((prev, index) => {
+    const next = after[index]!
+    if (
+      prev.id !== next.id ||
+      prev.label !== next.label ||
+      prev.method !== next.method ||
+      prev.needsAuth !== next.needsAuth
+    ) {
+      return false
+    }
+    return prev.active === undefined || next.active === undefined || prev.active === next.active
+  })
+}
+
+interface AccountSnapshot {
+  signIn: AgentStatus['signIn']
+  kind: AgentAccount['kind'] | null
+  email: string | null
+  label: string | null
+  signInMethod: string | null
+  providersKey: string | null
+}
+
+function providersIdentity(slot: Slot): string | null {
+  if (slot.def.id !== 'opencode' || slot.providersReadAt === 0) return null
+  return JSON.stringify(
+    slot.providers.map((provider) => ({
+      id: provider.id,
+      accounts: provider.accounts.map((account) => ({
+        id: account.id,
+        label: account.label,
+        method: account.method,
+        needsAuth: account.needsAuth,
+        active: account.active ?? false,
+      })),
+    })),
+  )
+}
+
+function accountSnapshot(slot: Slot): AccountSnapshot {
+  return {
+    signIn: slot.signIn,
+    kind: slot.account?.kind ?? null,
+    email: slot.account?.email ?? null,
+    label: slot.account?.label ?? null,
+    signInMethod: slot.signInMethod,
+    providersKey: providersIdentity(slot),
+  }
+}
+
+/**
+ * Whether two snapshots differ by a real sign-in or account switch, not by a first discovery or
+ * details filled in later, such as an email, a tier or an expiry.
+ */
+function accountIdentityChanged(before: AccountSnapshot, after: AccountSnapshot): boolean {
+  if (before.signIn !== after.signIn) {
+    if (
+      (before.signIn === 'signed-in' && after.signIn === 'required') ||
+      (before.signIn === 'required' && after.signIn === 'signed-in') ||
+      (before.signIn === 'unknown' && after.signIn === 'required')
+    ) {
+      return true
+    }
+  }
+  if (
+    before.signInMethod !== null &&
+    after.signInMethod !== null &&
+    before.signInMethod !== after.signInMethod
+  ) {
+    return true
+  }
+  if (
+    before.providersKey !== null &&
+    after.providersKey !== null &&
+    before.providersKey !== after.providersKey
+  ) {
+    return true
+  }
+  const beforeKind = before.kind === 'none' ? null : before.kind
+  const afterKind = after.kind === 'none' ? null : after.kind
+  if (beforeKind !== null && afterKind === null) return true
+  if (beforeKind !== null && afterKind !== null && beforeKind !== afterKind) return true
+  if (beforeKind !== null && afterKind !== null && beforeKind === afterKind) {
+    if (before.email !== null && after.email !== null && before.email !== after.email) return true
+    if (beforeKind === 'external' && before.label && after.label && before.label !== after.label) {
+      return true
+    }
+    if (
+      beforeKind === 'account' &&
+      before.email === null &&
+      after.email === null &&
+      before.label &&
+      after.label &&
+      before.label !== OAUTH_ACCOUNT_LABEL &&
+      after.label !== OAUTH_ACCOUNT_LABEL &&
+      before.label !== after.label
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+/** The agent's models go through a gateway, which has no plan. */
+function throughGateway(slot: Slot): boolean {
+  return slot.account?.kind === 'gateway'
+}
+
+/** Codex reads rate limits only for a ChatGPT subscription, never for an API key. */
+function codexWithoutChatGptAuth(slot: Slot): boolean {
+  return slot.def.id === 'codex' && slot.account?.kind === 'api_key'
+}
+
+/** Whether a limits read failed for the way the agent signs in, which no retry changes. */
+function isPermanentLimitsError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? '')
+  return /chatgpt authentication required/i.test(message)
+}
+
 function runsPerSession(def: AgentDefinition): boolean {
   return (def.launch.kind === 'binary' || def.launch.kind === 'package') && !!def.launch.perSession
 }
@@ -809,6 +957,7 @@ export class AgentManager {
     liveSessions: () => 0,
     agentExited: () => {},
     signedIn: () => {},
+    accountChanged: () => {},
     optionsKnown: () => true,
     optionsSeen: () => {},
     configChanged: () => {},
@@ -1105,10 +1254,20 @@ export class AgentManager {
       .map((h) => h.def.id)
   }
 
+  /**
+   * Detects `harnesses` again and waits for each binary program's `--version` answer, so callers
+   * that report versions or compare them against updates see what is on disk now.
+   */
+  private async refreshHarnesses(harnesses: readonly Harness[]): Promise<void> {
+    this.cliVersions.clear()
+    await Promise.all(harnesses.map((h) => this.detect(h)))
+    await Promise.all(harnesses.map((h) => h.binaryVersionAsked))
+  }
+
   async check(agentId?: AgentId): Promise<AgentStatus[]> {
     await this.detectAll()
     const harnesses = agentId ? [this.slot(agentId).h] : [...this.harnesses.values()]
-    await Promise.all(harnesses.map((h) => this.detect(h)))
+    await this.refreshHarnesses(harnesses)
     return this.statuses()
   }
 
@@ -1119,9 +1278,8 @@ export class AgentManager {
 
   /** Detects every harness again in the environment as it is now. */
   async redetect(): Promise<AgentStatus[]> {
-    this.cliVersions.clear()
     this.npmConfigs.clear()
-    await Promise.all([...this.harnesses.values()].map((h) => this.detect(h)))
+    await this.refreshHarnesses([...this.harnesses.values()])
     return this.statuses()
   }
 
@@ -1406,6 +1564,9 @@ export class AgentManager {
     slot.state = 'starting'
     slot.detail = null
     slot.progress.clear()
+    slot.runStderr.clear()
+    slot.lastExit = null
+    slot.lastChildExit = null
     slot.intentionalStop = false
     slot.launchSpec = spec
     const base = this.deps.env.agentEnv(agentId)
@@ -1634,7 +1795,13 @@ export class AgentManager {
         }
         this.emitProcesses()
       },
-      exited: (child) => {
+      exited: (child, info) => {
+        if (
+          !slot.intentionalStop &&
+          (info.code !== 0 || info.signal !== null || info.error !== undefined)
+        ) {
+          slot.lastChildExit = { at: Date.now(), info }
+        }
         void this.reapTree(slot, child)
         this.givenUp.delete(child)
         this.emitProcesses()
@@ -1693,6 +1860,7 @@ export class AgentManager {
       return
     }
     // Nothing restarts it: its sessions go back to closed, and the next one used starts it.
+    slot.lastExit = { at: Date.now(), info }
     this.hooks.agentExited(agentId, info)
     if (this.recordFailure(slot)) {
       slot.state = 'failed'
@@ -2473,8 +2641,17 @@ export class AgentManager {
   startLimitReads(): void {
     if (this.limitsTimer || this.stopped) return
     this.limitsTimer = setInterval(() => {
+      const now = Date.now()
       for (const slot of this.slots.values()) {
-        if (!slot.runtime || this.liveCount(slot.id) === 0) continue
+        if (!slot.runtime || this.activeCount(slot.id) === 0) continue
+        if (
+          throughGateway(slot) ||
+          codexWithoutChatGptAuth(slot) ||
+          slot.limitsUnsupported ||
+          now < slot.limitsNextReadAt
+        ) {
+          continue
+        }
         this.refreshLimits(slot.id).catch((error: unknown) => {
           const message = (error as Error).message
           this.deps.diagnostics.log('warn', `${slot.name}: the plan limits read failed: ${message}`)
@@ -2545,9 +2722,15 @@ export class AgentManager {
       await before
       await this.detectAll()
       if (this.stopped) return { checked: 0, failures: [] }
+      const now = Date.now()
+      // A CLI upgraded outside Sarto is compared as it is on disk now, not as it was at startup.
+      const due = all
+        ? [...this.harnesses.values()]
+        : this.checkable().filter((h) => this.checkDue(h) <= now)
+      if (due.length > 0) await this.refreshHarnesses(due)
+      if (this.stopped) return { checked: 0, failures: [] }
       const abort = new AbortController()
       this.updateAbort = abort
-      const now = Date.now()
       const harnesses = this.checkable().filter((h) => all || this.checkDue(h) <= now)
       const [listing, ...results] = await Promise.all([
         all ? this.readListing(abort.signal) : null,
@@ -3208,8 +3391,7 @@ export class AgentManager {
         const name = path.basename(run.program).replace(/\.(?:cmd|exe)$/i, '')
         const failure = programFailure(name, result, timeoutMs)
         if (failure) throw new Error(failure)
-        this.cliVersions.clear()
-        await this.detect(h)
+        await this.refreshHarnesses([h])
         h.cliSkipped = null
         const update = this.updateOf(h)
         if (update && h.def.cli && !this.stopped && !this.targeted(h)) {
@@ -3701,6 +3883,13 @@ export class AgentManager {
     return live
   }
 
+  /** Like `liveCount`, without the session layer's prepared sessions nobody has used yet. */
+  private activeCount(agentId: AgentId): number {
+    let live = (this.hooks.activeSessions ?? this.hooks.liveSessions)(agentId)
+    for (const count of this.liveSources) live += count(agentId)
+    return live
+  }
+
   /** Arms or clears the idle stop after the agent's live session count changed. */
   sessionsChanged(agentId: AgentId): void {
     const slot = this.slots.get(agentId)
@@ -3891,6 +4080,7 @@ export class AgentManager {
         })
       },
       authState: (state) => {
+        const before = accountSnapshot(slot)
         if (state === 'authenticated') slot.signIn = 'signed-in'
         else if (state === 'not_required') slot.signIn = 'signed-in'
         else if (state === 'unauthenticated') {
@@ -3898,6 +4088,10 @@ export class AgentManager {
           slot.account = null
         }
         this.emit(slot)
+        if (accountIdentityChanged(before, accountSnapshot(slot))) {
+          this.resetLimitsBackoff(slot)
+          void this.hooks.accountChanged(slot.id)
+        }
       },
       ignored: (sessionId, what) => diagnostics.ignored(agentId, sessionId, what),
       log: (level, message) => diagnostics.log(level, `${slot.name}: ${message}`),
@@ -3910,6 +4104,7 @@ export class AgentManager {
   }
 
   private setAccount(slot: Slot, account: AgentAccount): void {
+    const beforeSnapshot = accountSnapshot(slot)
     const wasRequired = slot.signIn === 'required'
     const before = slot.account
     // Grok's sign-in names no plan: the one its billing gave the same account stays.
@@ -3923,7 +4118,17 @@ export class AgentManager {
     // A gateway has no plan: windows kept from a sign-in before it would show as its limits.
     if (named.kind === 'gateway') slot.limits.clear()
     slot.signIn = named.kind === 'none' ? 'required' : 'signed-in'
+    // Another way of signing in may read limits the last one could not, or the other way round.
+    if (
+      before?.kind !== slot.account?.kind ||
+      accountIdentityChanged(beforeSnapshot, accountSnapshot(slot))
+    ) {
+      this.resetLimitsBackoff(slot)
+    }
     this.emit(slot)
+    if (accountIdentityChanged(beforeSnapshot, accountSnapshot(slot))) {
+      void this.hooks.accountChanged(slot.id)
+    }
     if (wasRequired && slot.signIn === 'signed-in') this.hooks.signedIn(slot.id)
     if (slot.def.id === 'claude-code' && account.kind === 'account') {
       void this.readTier(slot, slot.account)
@@ -4050,16 +4255,23 @@ export class AgentManager {
     if (!this.hasLimits(agentId)) return
     await this.detectAll()
     const force = options?.force === true
+    if (force) this.resetLimitsBackoff(slot)
     // A forced read is how a finished sign-in clears "required": the last failure must not stick.
     if (!slot.runtime && slot.h.detection?.state !== 'available') return
     if (!force && slot.signIn === 'required') return
     if (slot.limitsRun) return slot.limitsRun
-    if (!force && Date.now() - slot.limitsReadAt < this.timings.limitsMs) return
+    const now = Date.now()
+    if (!force && (slot.limitsUnsupported || now < slot.limitsNextReadAt)) return
+    if (!force && now - slot.limitsReadAt < this.timings.limitsMs) return
     slot.limitsRun = this.afterOpenings(slot)
       .then(() => this.limitedRead(slot, this.readLimits(slot, force)))
       .then(
-        () => this.limitsReadEnded(slot, null),
+        () => {
+          this.resetLimitsBackoff(slot)
+          this.limitsReadEnded(slot, null)
+        },
         (error: unknown) => {
+          this.noteLimitsFailure(slot, error)
           this.limitsReadEnded(slot, agentError(error).message)
           throw error
         },
@@ -4068,6 +4280,27 @@ export class AgentManager {
         slot.limitsRun = null
       })
     return slot.limitsRun
+  }
+
+  private resetLimitsBackoff(slot: Slot): void {
+    slot.limitsFailures = 0
+    slot.limitsNextReadAt = 0
+    slot.limitsUnsupported = false
+  }
+
+  /** A failed read waits twice as long each time before the background reads try again. */
+  private noteLimitsFailure(slot: Slot, error: unknown): void {
+    if (isPermanentLimitsError(error)) {
+      slot.limitsUnsupported = true
+      slot.limitsNextReadAt = 0
+      return
+    }
+    slot.limitsFailures++
+    const wait = Math.min(
+      this.timings.limitsBackgroundMs * 2 ** (slot.limitsFailures - 1),
+      LIMITS_BACKOFF_MAX_MS,
+    )
+    slot.limitsNextReadAt = Date.now() + wait
   }
 
   /**
@@ -4206,6 +4439,17 @@ export class AgentManager {
       return
     }
     if (!connection.readLimits) return
+    if (throughGateway(slot)) {
+      slot.limitsReadAt = Date.now()
+      slot.limitsError = null
+      slot.limits.clear()
+      this.emit(slot)
+      return
+    }
+    if (!force && codexWithoutChatGptAuth(slot)) {
+      slot.limitsUnsupported = true
+      return
+    }
     let limits: PlanLimit[]
     try {
       limits = await connection.readLimits()
@@ -4537,6 +4781,7 @@ export class AgentManager {
 
   /** The agent says it is signed out: its account and the plan it read are gone. */
   private signedOut(slot: Slot): void {
+    const before = accountSnapshot(slot)
     slot.signIn = 'required'
     slot.account = null
     slot.limits.clear()
@@ -4544,10 +4789,16 @@ export class AgentManager {
     slot.resets = null
     slot.resetsError = null
     this.emit(slot)
+    if (accountIdentityChanged(before, accountSnapshot(slot))) {
+      void this.hooks.accountChanged(slot.id)
+    }
   }
 
   private applyVendorUsage(slot: Slot, usage: VendorUsage, now: number): void {
-    slot.balances = usage.balances
+    // A read with neither limits nor balances keeps the balances read before.
+    if (usage.balances.length > 0 || usage.limits.length > 0) {
+      slot.balances = usage.balances
+    }
     if (usage.tier) {
       slot.account = slot.account
         ? { ...slot.account, label: usage.tier }
@@ -4835,15 +5086,52 @@ export class AgentManager {
   async refreshAccount(agentId: AgentId, options?: { force?: boolean }): Promise<void> {
     const slot = this.registeredSlot(agentId)
     if (this.isDisabled(agentId)) return
-    if (slot.def.id === 'opencode') return this.refreshProviders(slot, options?.force === true)
+    const before = accountSnapshot(slot)
+    let failed: unknown
+    let hasError = false
+    try {
+      await this.runRefreshAccount(slot, options?.force === true)
+    } catch (error) {
+      failed = error
+      hasError = true
+    }
+    // The sessions that run under the account read before go with it, to sign in anew.
+    if (accountIdentityChanged(before, accountSnapshot(slot))) {
+      await this.hooks.accountChanged(slot.id)
+    }
+    if (hasError) throw failed
+  }
+
+  private async runRefreshAccount(slot: Slot, force: boolean): Promise<void> {
+    const agentId = slot.id
+    if (slot.def.id === 'opencode') return this.refreshProviders(slot, force)
     if (slot.def.id === 'deepseek') {
       // A model route set up in dsh's own pages tells Sarto nothing.
-      if (options?.force === true && slot.signIn === 'required') await this.checkSignIn(slot)
-      return this.refreshBalance(slot, options?.force === true)
-    }
-    const force = options?.force === true
-    if (!slot.def.reportsAccount) {
       if (force && slot.signIn === 'required') await this.checkSignIn(slot)
+      return this.refreshBalance(slot, force)
+    }
+    const wasRequired = slot.signIn === 'required'
+    // An account switched outside Sarto shows only in a fresh auth/status.
+    if (slot.runtime?.init.capabilities.authStatus && slot.runtime.connection.readAuthStatus) {
+      try {
+        await slot.runtime.connection.readAuthStatus()
+      } catch (error) {
+        this.deps.diagnostics.log(
+          'warn',
+          `${slot.name}: auth/status failed: ${(error as Error).message}`,
+        )
+      }
+    }
+    if (!slot.def.reportsAccount) {
+      if (slot.def.id === 'antigravity') {
+        await this.readSignInMethod(slot)
+        if (force && wasRequired && slot.signIn === 'required') {
+          await this.checkSignIn(slot)
+          await this.readSignInMethod(slot)
+        }
+        return
+      }
+      if (force && wasRequired && slot.signIn === 'required') await this.checkSignIn(slot)
       else if (slot.def.id === 'pi' && slot.modelProviders === null)
         await this.readModelProviders(slot)
       return
@@ -4895,7 +5183,10 @@ export class AgentManager {
       if (error instanceof HostError && error.code === 'auth_required') return
       throw agentError(error)
     }
-    if (slot.signIn === 'signed-in') this.hooks.signedIn(slot.id)
+    if (slot.signIn === 'signed-in') {
+      await this.hooks.accountChanged(slot.id)
+      this.hooks.signedIn(slot.id)
+    }
   }
 
   /**
@@ -4944,15 +5235,22 @@ export class AgentManager {
   }
 
   private async readProviders(slot: Slot): Promise<void> {
+    const before = accountSnapshot(slot)
     try {
       const display = this.display(slot)
       const providers = (await this.openCodeClient(slot).providers()).map((provider) => {
         const previous = slot.providers.find((p) => p.id === provider.id)
-        const sameAccounts =
-          previous && JSON.stringify(previous.accounts) === JSON.stringify(provider.accounts)
+        const sameAccounts = previous
+          ? sameOpenCodeAccounts(previous.accounts, provider.accounts)
+          : false
         if (provider.usage?.state === 'error' && previous?.usage && sameAccounts) {
           return {
             ...provider,
+            accounts: provider.accounts.map((account, index) =>
+              account.active === undefined && previous.accounts[index]?.active !== undefined
+                ? { ...account, active: previous.accounts[index]!.active }
+                : account,
+            ),
             usage: {
               ...provider.usage,
               limits: previous.usage.limits,
@@ -4991,6 +5289,9 @@ export class AgentManager {
       const wasRequired = slot.signIn === 'required'
       // Free and local models work without a connected account.
       slot.signIn = connected.length > 0 ? 'signed-in' : 'unknown'
+      if (accountIdentityChanged(before, accountSnapshot(slot))) {
+        await this.hooks.accountChanged(slot.id)
+      }
       if (wasRequired && connected.length > 0) this.hooks.signedIn(slot.id)
     } catch {
       slot.providersError = t('agent.providersFailed')
@@ -5139,6 +5440,7 @@ export class AgentManager {
         slot.signIn = 'signed-in'
         slot.accountRefused = false
         this.emit(slot)
+        await this.hooks.accountChanged(slot.id)
         this.hooks.signedIn(slot.id)
         void this.readSignInMethod(slot)
         // The plan and limits shown were read under the method agy refused.
@@ -5234,6 +5536,7 @@ export class AgentManager {
     slot.signIn = 'signed-in'
     slot.accountRefused = false
     this.emit(slot)
+    await this.hooks.accountChanged(agentId)
     this.hooks.signedIn(agentId)
     void this.readSignInMethod(slot)
     if (slot.def.id === 'cursor') {
@@ -5262,6 +5565,7 @@ export class AgentManager {
     slot.limits.clear()
     slot.answeredSignIn = null
     this.emit(slot)
+    await this.hooks.accountChanged(agentId)
     void this.readSignInMethod(slot)
   }
 
@@ -5578,16 +5882,18 @@ export class AgentManager {
     if (failure) throw new HostError('agent_error', failure)
   }
 
-  /** The account and limits belong to the old credentials; an idle process goes with them. */
+  /** The account and limits belong to the old credentials; idle sessions and process go with them. */
   private async credentialsChanged(slot: Slot): Promise<void> {
     slot.account = null
     slot.limits.clear()
     slot.limitsReadAt = 0
+    this.resetLimitsBackoff(slot)
     slot.limitsError = null
     slot.resets = null
     slot.resetsError = null
     slot.resetsReadAt = 0
     slot.signIn = 'unknown'
+    await this.hooks.accountChanged(slot.id)
     if (slot.runtime && this.liveCount(slot.id) === 0) await this.stopProcess(slot)
     this.emit(slot)
   }
@@ -5831,8 +6137,15 @@ export class AgentManager {
           ? { set: slot.apiKey, providers: slot.def.id === 'claude-code' }
           : null,
       state: slot.state,
-      // Sarto's own install names its release when the program reports no version of its own.
-      version: init?.version ?? h.binaryVersion ?? installed?.version ?? null,
+      // A running process reports the version it started on; once it stops, the binary's version
+      // on disk takes over, so an upgrade made outside Sarto shows without another start. Sarto's
+      // own install names its release when the program reports no version of its own.
+      version:
+        (this.running(slot) ? init?.version : null) ??
+        h.binaryVersion ??
+        init?.version ??
+        installed?.version ??
+        null,
       // None runs while the user's own program runs in its place.
       package:
         launch.kind === 'package' && !replaces
@@ -6049,8 +6362,20 @@ export class AgentManager {
     return locations.find((location) => location.id === 'folder')?.candidates[0] ?? null
   }
 
+  /** How the agent's current or just-ended run exited, and what it wrote to stderr. */
+  exitContext(agentId: AgentId): { info: ExitInfo | null; stderr: string } {
+    const slot = this.slots.get(agentId)
+    if (!slot) return { info: null, stderr: '' }
+    const stderr = slot.runStderr.toString()
+    if (slot.lastExit) return { info: slot.lastExit.info, stderr }
+    const child =
+      slot.lastChildExit && Date.now() - slot.lastChildExit.at < 10_000 ? slot.lastChildExit : null
+    return { info: child?.info ?? null, stderr }
+  }
+
   private onStderr(slot: Slot, text: string): void {
     this.deps.diagnostics.stderr(slot.id, text)
+    slot.runStderr.push(text)
     if (slot.state === 'starting') this.onProgress(slot, text)
   }
 
@@ -6109,9 +6434,15 @@ export class AgentManager {
    * looks up tools such as brew on PATH, which `status` does not wait for.
    */
   private async refreshCliCommand(h: Harness): Promise<void> {
+    const version = this.cliUpdateVersion(h)
+    if (!version) {
+      this.cliCommandKeys.delete(h)
+      this.cliCommands.delete(h)
+      return
+    }
     const mine = this.userProgram(h)
-    const key = [this.cliUpdateVersion(h), h.cliMethod, h.cliGlobal?.dir, mine?.path].join('\0')
-    if (!this.cliUpdateVersion(h) || this.cliCommandKeys.get(h) === key) return
+    const key = [version, h.cliMethod, h.cliGlobal?.dir, mine?.path].join('\0')
+    if (this.cliCommandKeys.get(h) === key) return
     this.cliCommandKeys.set(h, key)
     const plan = await this.cliUpdatePlan(h).catch(() => null)
     if (this.cliCommandKeys.get(h) !== key) return

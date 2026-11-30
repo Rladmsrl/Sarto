@@ -98,6 +98,7 @@ import { writePullRequestDraft } from './pull-request-draft'
 import { lightTarget } from './light-model'
 import { reportDraftPrompt, writeReportDraft } from './report-draft'
 import { Diagnostics } from './diagnostics'
+import { isDiskFullError } from './disk-full'
 import { HostError } from './errors'
 import { setLocale, t, tSettings, tSettingsEnglish } from './i18n'
 import { FilesService } from './files'
@@ -180,6 +181,7 @@ import { SessionManager, type SessionTimings } from './sessions'
 import { EnvironmentService, type EnvironmentServiceDeps } from './shell-env'
 import {
   agentProcessesFile,
+  observeStorageWrites,
   agentsFile,
   agentUpdatesFile,
   projectsFile,
@@ -531,6 +533,7 @@ export class AgentHost {
   >()
   private nextDaemonUpdateRequest = 1
   private stopping: Promise<void> | null = null
+  private readonly stopStorageWatch: () => void
   private readonly catalog: readonly AgentDefinition[]
 
   private constructor(private readonly options: HostOptions) {
@@ -1175,6 +1178,11 @@ export class AgentHost {
         seen: (sessionId) => options.send({ type: 'host:seen', sessionId }),
         busy: (counts) => options.send({ type: 'host:busy-changed', ...counts }),
       },
+    })
+    // Every state file in the data folder, not only threads.db, says when the disk is full.
+    this.stopStorageWatch = observeStorageWrites(options.userDataPath, (outcome) => {
+      if (outcome.ok) this.sessions.noteDiskWriteSucceeded(outcome.file)
+      else if (isDiskFullError(outcome.error)) this.sessions.reportDiskFull(outcome.file)
     })
     this.remoteClaudeHost = new RemoteClaudeHost({
       userDataPath: options.userDataPath,
@@ -2563,6 +2571,7 @@ export class AgentHost {
         this.usage.close(),
         shutdownAgySqliteWorker(),
       ])
+      this.stopStorageWatch()
       this.hub.closeAll()
       this.failPendingCalls()
       this.options.send({ type: 'host:stopped' })

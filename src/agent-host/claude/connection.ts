@@ -2193,6 +2193,23 @@ export class ClaudeConnection implements AgentConnection {
     const targetId = own ? permission.agentID! : session.id
     const target = this.targets.get(targetId)
     if (!target) return permissionResult(null, input, permission)
+    // A turn or subagent started before the user chose full access still asks: the choice answers
+    // its tools now. Questions and a plan to approve stay the user's.
+    if (
+      session.choices.mode === 'bypassPermissions' &&
+      toolName !== 'AskUserQuestion' &&
+      toolName !== 'ExitPlanMode'
+    ) {
+      target.apply(
+        session.mapper.permissionTool(
+          target.context(),
+          { type: 'tool_use', id: permission.toolUseID, name: toolName, input },
+          targetId,
+        ),
+      )
+      target.apply(session.mapper.toolStatus(target.context(), permission.toolUseID, 'in_progress'))
+      return { behavior: 'allow', updatedInput: input, toolUseID: permission.toolUseID }
+    }
     if (targetId === session.id)
       return this.ask(session, target, targetId, toolName, input, permission)
     // A subagent waits while any of its permissions is open, as its parent's card shows.
