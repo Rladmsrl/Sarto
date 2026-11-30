@@ -78,6 +78,7 @@ import { readSshPort, writeSshPort } from './ssh-port'
 import { CloudAccount } from './cloud-account'
 import { CloudThemeSync } from './cloud-theme'
 import { PriceUpdates } from './prices'
+import { DaemonSelfUpdater } from './self-update'
 import { applyUsageDefault, claimUsageDefault } from './usage-default'
 import { AgentHostLink } from './sync/agent-host-link'
 import { GameLink } from './game/link'
@@ -812,6 +813,21 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
   settings.onChange((_, changed) => {
     if (changed.has('marketplace')) marketKeys.prune()
   })
+  const selfUpdateFetch = proxiedFetch(() => settings.get().proxy, options.env)
+  const selfUpdater = DaemonSelfUpdater.create({
+    version: options.version,
+    channel: options.buildInfo?.channel === 'beta' ? 'beta' : undefined,
+    platform: process.platform,
+    arch: process.arch,
+    bundleDir: options.bundleDir,
+    dataPath: options.dataPath,
+    env: options.env,
+    service: options.env[SERVICE_ENV] === '1',
+    fetch: (input, init) => selfUpdateFetch(String(input), init ?? {}),
+    proxy: () => settings.get().proxy,
+    log: createLogger('self-update'),
+    onStatus: (next) => hosts?.setDaemonUpdateState(next),
+  })
   const running = new Hosts({
     bundleDir: options.bundleDir,
     dataPath: options.dataPath,
@@ -851,6 +867,14 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       admin
         ? admin.answer(deviceId, method, params)
         : { error: { code: 'unavailable', message: t('hostAdmin.starting') } },
+    ...(selfUpdater
+      ? {
+          daemonUpdate: {
+            status: () => selfUpdater.status(),
+            request: (action) => selfUpdater.request(action),
+          },
+        }
+      : {}),
   })
   hosts = running
   {
@@ -1175,6 +1199,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         cloud?.stop()
         agentHostLink.stop()
         const gameStopped = gameLink?.stop()
+        selfUpdater?.stop()
         priceUpdates.stop()
         await syncService?.stop()
         await running.stop()

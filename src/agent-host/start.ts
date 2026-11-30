@@ -256,6 +256,15 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
           withHost((h) => h.setRemoteHosts(hosts))
         }
         break
+      case 'host:daemon-update-state':
+        withHost((h) => h.setDaemonUpdateState(message.status))
+        break
+      case 'host:daemon-update-response':
+        if (Number.isSafeInteger(message.requestId) && message.result) {
+          const { requestId, result } = message
+          withHost((h) => h.daemonUpdateResponded(requestId, result))
+        }
+        break
       case 'host:permission-answer':
         if (
           typeof message.sessionId === 'string' &&

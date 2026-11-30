@@ -16,6 +16,8 @@ import { mkdir } from 'node:fs/promises'
 import type {
   AgentOptions,
   AgentStatus,
+  AppUpdateRequestAction,
+  AppUpdateRequestResult,
   AppUpdateStatus,
   DiagnosticsBundle,
   HostEvent,
@@ -510,6 +512,15 @@ export class AgentHost {
   private shadowsCleared: Promise<void> = Promise.resolve()
   private foldersTimer: ReturnType<typeof setTimeout> | null = null
   private appUpdateState: AppUpdateStatus | null = null
+  /** Local desktop app ports that reported update state (excludes daemon-internal sync links). */
+  private readonly appUpdatePorts = new Set<string>()
+  /** Self-update status reported by the parent standalone daemon when no desktop app runs. */
+  private daemonUpdateState: AppUpdateStatus | null = null
+  private readonly daemonUpdateRequests = new Map<
+    number,
+    (result: AppUpdateRequestResult) => void
+  >()
+  private nextDaemonUpdateRequest = 1
   private stopping: Promise<void> | null = null
   private readonly catalog: readonly AgentDefinition[]
 
@@ -1407,6 +1418,26 @@ export class AgentHost {
     this.gitRetains.dropPort(portId)
     this.git?.releaseAll(portId)
     this.fileWatches.dropPort(portId)
+    if (this.appUpdatePorts.delete(portId) && this.appUpdatePorts.size === 0) {
+      this.appUpdateState = null
+      this.hub.broadcast({ type: 'app.updateState', status: this.resolvedAppUpdateStatus() })
+    }
+  }
+
+  /** `host:daemon-update-state`: standalone daemon self-updater state pushed by parent daemon. */
+  setDaemonUpdateState(status: AppUpdateStatus | null): void {
+    this.daemonUpdateState = status
+    if (this.appUpdatePorts.size === 0) {
+      this.hub.broadcast({ type: 'app.updateState', status: this.resolvedAppUpdateStatus() })
+    }
+  }
+
+  /** `host:daemon-update-response`: resolves a pending `app.requestUpdate` routed to the daemon. */
+  daemonUpdateResponded(requestId: number, result: AppUpdateRequestResult): void {
+    const resolve = this.daemonUpdateRequests.get(requestId)
+    if (!resolve) return
+    this.daemonUpdateRequests.delete(requestId)
+    resolve(result)
   }
 
   /** `host:hosts-socket`: where `remote-host` listens for outbound connections to paired hosts. */
@@ -2419,6 +2450,14 @@ export class AgentHost {
       resolve({ error: 'Sarto stopped before it answered.' })
     }
     this.settingsCalls.clear()
+    for (const resolve of this.daemonUpdateRequests.values()) {
+      resolve({
+        accepted: false,
+        reason: 'app_not_running',
+        status: this.resolvedAppUpdateStatus(),
+      })
+    }
+    this.daemonUpdateRequests.clear()
   }
 
   /** Stops every agent with the documented sequence, flushes the state files, then reports. */
@@ -3149,24 +3188,14 @@ export class AgentHost {
       },
       'devices.forget': ({ deviceId }) => this.deviceAccess.remove(deviceId),
       'app.updateStatus': () => this.resolvedAppUpdateStatus(),
-      'app.reportUpdateState': (status, { device }) => {
+      'app.reportUpdateState': (status, { portId, device }) => {
         if (device)
           throw new HostError('forbidden', 'Only the local desktop app may report update state')
+        this.appUpdatePorts.add(portId)
         this.appUpdateState = status
         this.hub.broadcast({ type: 'app.updateState', status })
       },
-      'app.requestUpdate': ({ action }) => {
-        const local = this.hub.localPorts()
-        const status = this.resolvedAppUpdateStatus()
-        if (local.length === 0) {
-          return { accepted: false, reason: 'app_not_running', status }
-        }
-        if (action === 'install' && this.appUpdateState && !this.appUpdateState.canInstall) {
-          return { accepted: false, reason: 'install_unavailable', status }
-        }
-        this.hub.send(local, { type: 'app.updateCommand', action })
-        return { accepted: true, status }
-      },
+      'app.requestUpdate': ({ action }) => this.requestAppUpdate(action),
       'host.load.watch': (_, { portId }) => this.load.watch(portId),
       'host.load.unwatch': (_, { portId }) => this.load.unwatch(portId),
       'remoteClaude.hosts': () => this.remoteClaudeManager.listAvailableHosts(),
@@ -3240,9 +3269,53 @@ export class AgentHost {
     }
   }
 
+  private async requestAppUpdate(action: AppUpdateRequestAction): Promise<AppUpdateRequestResult> {
+    const status = this.resolvedAppUpdateStatus()
+    if (this.appUpdatePorts.size > 0) {
+      if (action === 'install' && this.appUpdateState && !this.appUpdateState.canInstall) {
+        return { accepted: false, reason: 'install_unavailable', status }
+      }
+      this.hub.send([...this.appUpdatePorts], { type: 'app.updateCommand', action })
+      return { accepted: true, status }
+    }
+    if (this.daemonUpdateState !== null) {
+      if (action === 'install' && !this.daemonUpdateState.canInstall) {
+        return { accepted: false, reason: 'install_unavailable', status }
+      }
+      const requestId = this.nextDaemonUpdateRequest++
+      const result = await new Promise<AppUpdateRequestResult>((resolve) => {
+        const timer = setTimeout(() => {
+          if (!this.daemonUpdateRequests.delete(requestId)) return
+          resolve({
+            accepted: false,
+            reason: 'app_not_running',
+            status: this.resolvedAppUpdateStatus(),
+          })
+        }, 10_000)
+        timer.unref()
+        this.daemonUpdateRequests.set(requestId, (answer) => {
+          clearTimeout(timer)
+          resolve(answer)
+        })
+        this.options.send({ type: 'host:daemon-update-request', requestId, action })
+      })
+      if (
+        this.appUpdatePorts.size === 0 &&
+        (!this.daemonUpdateState || result.status.updatedAt >= this.daemonUpdateState.updatedAt)
+      ) {
+        this.daemonUpdateState = result.status
+      }
+      return result
+    }
+    return { accepted: false, reason: 'app_not_running', status }
+  }
+
   private resolvedAppUpdateStatus(): AppUpdateStatus {
-    if (this.appUpdateState && this.hub.localPorts().length > 0) {
+    if (this.appUpdateState && this.appUpdatePorts.size > 0) {
       return this.appUpdateState
+    }
+    if (this.daemonUpdateState) {
+      return this.daemonUpdateState
     }
     return {
       currentVersion: this.options.appVersion,

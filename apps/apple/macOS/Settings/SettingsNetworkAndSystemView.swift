@@ -17,7 +17,9 @@ struct RemoteCloudSettingsSectionView: View {
     @State private var isSubmittingSync: Bool = false
     @State private var isDisconnectingRemoteClaude: Bool = false
     @State private var busyUpdateHostIDs: Set<String> = []
+    @State private var pendingCheckBaseline: [String: Double] = [:]
     @State private var checkedRemoteHostIDs: Set<String> = []
+    @State private var pendingCheckTimeoutTasks: [String: Task<Void, Never>] = [:]
 
     @Environment(\.prismTokens) private var tokens
     @Environment(\.prismL10n) private var l10n
@@ -123,6 +125,11 @@ struct RemoteCloudSettingsSectionView: View {
         }
         .onDisappear {
             state.endWatchingHostLoads()
+            for task in pendingCheckTimeoutTasks.values { task.cancel() }
+            pendingCheckTimeoutTasks.removeAll()
+        }
+        .onChange(of: state.remoteAppUpdateStatusByHost) { _, statuses in
+            reconcilePendingRemoteChecks(statuses)
         }
         .onChange(of: state.cloudAccountStatus.account.state) { _, newState in
             if newState == "signed-in" {
@@ -1533,7 +1540,10 @@ struct RemoteCloudSettingsSectionView: View {
         case "error":
             return (nil, tokens.mutedForeground, status.error)
         case "idle":
-            if checkedRemoteHostIDs.contains(host.id) {
+            if pendingCheckBaseline[host.id] != nil {
+                return (l10n.tr("settings.remote.updateChecking"), tokens.mutedForeground, nil)
+            }
+            if status.mode != "unavailable", checkedRemoteHostIDs.contains(host.id) {
                 return (l10n.tr("settings.remote.updateUpToDate"), tokens.success, nil)
             }
             return (nil, tokens.mutedForeground, nil)
@@ -1546,7 +1556,7 @@ struct RemoteCloudSettingsSectionView: View {
     private func remoteUpdateControl(for host: UnifiedHostSnapshot) -> some View {
         let status = state.remoteAppUpdateStatusByHost[host.id]
         let isBusy = busyUpdateHostIDs.contains(host.id)
-        if isBusy || status?.state == "checking" {
+        if isBusy || status?.state == "checking" || pendingCheckBaseline[host.id] != nil {
             updateProgressPill(l10n.tr("settings.remote.updateChecking"))
         } else if status?.state == "downloading" {
             updateProgressPill(l10n.tr("settings.remote.updateDownloading", status?.progress ?? 0))
@@ -1587,18 +1597,93 @@ struct RemoteCloudSettingsSectionView: View {
 
     private func triggerRemoteAppUpdate(for host: UnifiedHostSnapshot, action: String) {
         guard busyUpdateHostIDs.insert(host.id).inserted else { return }
+        let priorUpdatedAt = state.remoteAppUpdateStatusByHost[host.id]?.updatedAt ?? 0
         Task {
             defer { busyUpdateHostIDs.remove(host.id) }
             let outcome = await state.requestRemoteAppUpdate(hostId: host.id, action: action)
             if outcome.accepted {
                 if action == "check" {
-                    checkedRemoteHostIDs.insert(host.id)
+                    let current = state.remoteAppUpdateStatusByHost[host.id]
+                    if current?.mode == "unavailable" {
+                        checkedRemoteHostIDs.remove(host.id)
+                        clearPendingRemoteCheck(for: host.id)
+                        store.showError(l10n.tr("settings.remote.updateAppNotRunning"))
+                        return
+                    }
+                    checkedRemoteHostIDs.remove(host.id)
+                    if let current, current.state == "available" || current.state == "ready" || current.state == "error" || current.state == "downloading" || current.state == "restarting" {
+                        clearPendingRemoteCheck(for: host.id)
+                    } else if let current, current.state == "idle", priorUpdatedAt > 0, current.updatedAt > priorUpdatedAt {
+                        clearPendingRemoteCheck(for: host.id)
+                        checkedRemoteHostIDs.insert(host.id)
+                    } else {
+                        let baseline = max(priorUpdatedAt, current?.updatedAt ?? 0)
+                        beginPendingRemoteCheck(for: host.id, baseline: baseline)
+                    }
                     store.showNotice(l10n.tr("settings.remote.updateCheckStarted", host.name))
                 } else {
+                    checkedRemoteHostIDs.remove(host.id)
+                    clearPendingRemoteCheck(for: host.id)
                     store.showNotice(l10n.tr("settings.remote.updateInstallStarted", host.name))
                 }
             } else if let msg = outcome.message {
+                checkedRemoteHostIDs.remove(host.id)
+                clearPendingRemoteCheck(for: host.id)
                 store.showError(msg)
+            }
+        }
+    }
+
+    private func beginPendingRemoteCheck(for hostId: String, baseline: Double) {
+        pendingCheckBaseline[hostId] = baseline
+        pendingCheckTimeoutTasks[hostId]?.cancel()
+        pendingCheckTimeoutTasks[hostId] = Task { @MainActor in
+            // Poll once for hosts without a persistent session (e.g. hidden in sidebar), then clear
+            // the pending badge if the remote never answers so the UI never stays stuck checking.
+            try? await Task.sleep(for: .seconds(3))
+            if !Task.isCancelled, pendingCheckBaseline[hostId] != nil {
+                await state.refreshHostAppUpdateStatus(hostId: hostId)
+                reconcilePendingRemoteChecks(state.remoteAppUpdateStatusByHost)
+            }
+            try? await Task.sleep(for: .seconds(22))
+            guard !Task.isCancelled else { return }
+            if pendingCheckBaseline[hostId] != nil {
+                await state.refreshHostAppUpdateStatus(hostId: hostId)
+                reconcilePendingRemoteChecks(state.remoteAppUpdateStatusByHost)
+            }
+            pendingCheckBaseline.removeValue(forKey: hostId)
+            pendingCheckTimeoutTasks.removeValue(forKey: hostId)
+        }
+    }
+
+    private func clearPendingRemoteCheck(for hostId: String) {
+        pendingCheckBaseline.removeValue(forKey: hostId)
+        pendingCheckTimeoutTasks.removeValue(forKey: hostId)?.cancel()
+    }
+
+    private func reconcilePendingRemoteChecks(_ statuses: [String: AppUpdateStatusInfo]) {
+        for (hostId, baseline) in pendingCheckBaseline {
+            guard let status = statuses[hostId] else { continue }
+            if status.mode == "unavailable" {
+                checkedRemoteHostIDs.remove(hostId)
+                clearPendingRemoteCheck(for: hostId)
+                continue
+            }
+            switch status.state {
+            case "checking":
+                if status.updatedAt > baseline {
+                    pendingCheckBaseline[hostId] = status.updatedAt
+                }
+            case "idle":
+                if status.updatedAt > baseline {
+                    clearPendingRemoteCheck(for: hostId)
+                    checkedRemoteHostIDs.insert(hostId)
+                }
+            case "available", "ready", "downloading", "restarting", "error", "off":
+                checkedRemoteHostIDs.remove(hostId)
+                clearPendingRemoteCheck(for: hostId)
+            default:
+                break
             }
         }
     }

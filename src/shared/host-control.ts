@@ -1,6 +1,7 @@
 // Messages between main and the hosts: over `utilityProcess` messaging in the desktop app, or the
 // IPC of `child_process.fork` when a host runs under Node.js.
 
+import type { AppUpdateRequestAction, AppUpdateRequestResult, AppUpdateStatus } from './agent-host'
 import type { DeviceCall, DeviceCallAnswer } from './device-agent'
 import type { AttachmentGrant } from './attachments'
 import type { BrowserForward, BrowserOriginAnswer, BrowserOriginDecision } from './browser'
@@ -185,6 +186,10 @@ export type MainToHost =
   | { type: 'host:hosts-socket'; socketPath: string | null }
   // The daemon's known remote hosts and their live connection states, for remote Claude discovery.
   | { type: 'host:remote-hosts'; hosts: HostStatus[] }
+  // The standalone daemon's own self-updater status, or null when the daemon is not self-updatable.
+  | { type: 'host:daemon-update-state'; status: AppUpdateStatus | null }
+  // Answer to a host:daemon-update-request from a paired device or local client.
+  | { type: 'host:daemon-update-response'; requestId: number; result: AppUpdateRequestResult }
   | { type: 'host:shutdown' }
 
 /**
@@ -349,6 +354,8 @@ export type HostToMain =
   | { type: 'host:computer-hold'; hold: ComputerHold | null }
   // Null when no session holds a window, or the driver could not find it.
   | { type: 'host:computer-frame'; requestId: number; frame: ComputerFrame | null }
+  // Remote check/install request routed to the parent standalone daemon when no desktop app runs.
+  | { type: 'host:daemon-update-request'; requestId: number; action: AppUpdateRequestAction }
   | { type: 'host:stopped' }
 
 export type MainToTerminalHost =

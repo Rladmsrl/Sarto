@@ -347,31 +347,123 @@ async function latestManifestForSource(
   return { version, channel: 'stable', tag: `v${version}` }
 }
 
+export interface DaemonCheckDeps {
+  /** The version running. */
+  version: string
+  /** Release channel to follow; defaults to beta for beta builds, stable otherwise. */
+  channel?: UpdateChannel
+  /** Current host OS and CPU architecture used to match the release package. */
+  platform?: NodeJS.Platform
+  arch?: string
+  /** The places to try in order, laid out as GitHub's releases. */
+  releases: string[]
+  userAgent: string
+  fetch: typeof fetch
+  write?(text: string): void
+}
+
+export interface DaemonUpdateCheck {
+  available: boolean
+  version: string
+  tag: string
+  files?: DaemonReleaseFile[]
+}
+
+export interface PreparedDaemonUpdate {
+  version: string
+  tag: string
+  script: string
+  pinnedSha256: string[]
+}
+
+function pinnedHashesForPlatform(
+  latest: string,
+  files: readonly DaemonReleaseFile[] | undefined,
+  platform: NodeJS.Platform | undefined,
+  arch: string | undefined,
+): string[] {
+  const expectedName = platform && arch ? `sarto-daemon-${platform}-${arch}.tar.gz` : null
+  const matched = expectedName ? (files ?? []).filter((file) => file.name === expectedName) : []
+  if (expectedName && files && files.length > 0 && matched.length === 0) {
+    throw new UpdateError(`Release ${latest} includes no daemon package for ${platform}-${arch}`)
+  }
+  return [...new Set((matched.length > 0 ? matched : (files ?? [])).map((f) => f.sha256))]
+}
+
 /**
- * The latest release, with its install script when it is newer than the one running, from the
- * first place that answers with both. A place whose latest is older than the one running lags
- * behind, so the next is asked, and only when every place that answered has nothing newer is
- * there no update.
+ * Checks whether a newer signed daemon release is available on `channel`, without downloading the
+ * install script. A source whose latest is older than the running version is skipped as stale.
  */
-async function latestRelease(
-  deps: UpdateDeps,
-  channel: UpdateChannel,
-  releaseKeys: readonly string[],
-): Promise<{ version: string; tag: string; script: string | null; files?: DaemonReleaseFile[] }> {
+export async function checkDaemonUpdate(
+  deps: DaemonCheckDeps,
+  releaseKeys: readonly string[] = RELEASE_KEYS,
+): Promise<DaemonUpdateCheck> {
+  const channel: UpdateChannel = deps.channel ?? (isBetaVersion(deps.version) ? 'beta' : 'stable')
   let failure: unknown = new UpdateError('No place to download releases from')
   let stale: { version: string; tag: string } | null = null
   for (const [index, releases] of deps.releases.entries()) {
     try {
       const candidate = await latestManifestForSource({ ...deps, releases }, channel, releaseKeys)
-      const { version, tag } = candidate
+      const { version, tag, files } = candidate
       if (isNewer(deps.version, version)) {
         stale = { version, tag }
         const next = deps.releases[index + 1]
-        if (next)
-          deps.write(`${releases} offers ${version}, older than ${deps.version}; trying ${next}\n`)
+        if (next) {
+          deps.write?.(
+            `${releases} offers ${version}, older than ${deps.version}; trying ${next}\n`,
+          )
+        }
         continue
       }
-      if (!isNewer(version, deps.version)) return { version, tag, script: null }
+      if (!isNewer(version, deps.version)) {
+        return { available: false, version, tag }
+      }
+      // Verify the newer release ships a package for this host's OS and architecture.
+      pinnedHashesForPlatform(version, files, deps.platform, deps.arch)
+      return { available: true, version, tag, ...(files ? { files } : {}) }
+    } catch (error) {
+      failure = error
+      const next = deps.releases[index + 1]
+      if (next) deps.write?.(`${(error as Error).message}; trying ${next}\n`)
+    }
+  }
+  if (stale) return { available: false, ...stale }
+  throw failure
+}
+
+/**
+ * The latest release, with its verified install script and pinned package hashes when newer than
+ * the running version, or `null` when already up to date. A place whose latest is older than the
+ * one running lags behind, so the next is asked, and only when every place that answered has
+ * nothing newer is there no update.
+ */
+export async function prepareDaemonUpdate(
+  deps: DaemonCheckDeps,
+  releaseKeys: readonly string[] = RELEASE_KEYS,
+): Promise<PreparedDaemonUpdate | null> {
+  const channel: UpdateChannel = deps.channel ?? (isBetaVersion(deps.version) ? 'beta' : 'stable')
+  let failure: unknown = new UpdateError('No place to download releases from')
+  let stale = false
+  for (const [index, releases] of deps.releases.entries()) {
+    try {
+      const candidate = await latestManifestForSource({ ...deps, releases }, channel, releaseKeys)
+      const { version, tag } = candidate
+      if (isNewer(deps.version, version)) {
+        stale = true
+        const next = deps.releases[index + 1]
+        if (next)
+          deps.write?.(
+            `${releases} offers ${version}, older than ${deps.version}; trying ${next}\n`,
+          )
+        continue
+      }
+      if (!isNewer(version, deps.version)) return null
+      const pinnedSha256 = pinnedHashesForPlatform(
+        version,
+        candidate.files,
+        deps.platform,
+        deps.arch,
+      )
       const url = `${releases}/download/${encodeURIComponent(tag)}/install.sh`
       const sigUrl = `${releases}/download/${encodeURIComponent(tag)}/install.sh.sig`
       let scriptBytes: Uint8Array
@@ -404,14 +496,14 @@ async function latestRelease(
       } catch (error) {
         throw new UpdateError(`Invalid UTF-8 in ${url}: ${(error as Error).message}`)
       }
-      return { version, tag, script, ...(candidate.files ? { files: candidate.files } : {}) }
+      return { version, tag, script, pinnedSha256 }
     } catch (error) {
       failure = error
       const next = deps.releases[index + 1]
-      if (next) deps.write(`${(error as Error).message}; trying ${next}\n`)
+      if (next) deps.write?.(`${(error as Error).message}; trying ${next}\n`)
     }
   }
-  if (stale) return { ...stale, script: null }
+  if (stale) return null
   throw failure
 }
 
@@ -426,30 +518,21 @@ export async function update(
         path.dirname(deps.bundleDir),
     )
   }
-  const channel: UpdateChannel = deps.channel ?? (isBetaVersion(deps.version) ? 'beta' : 'stable')
-  const { version: latest, tag, script, files } = await latestRelease(deps, channel, releaseKeys)
-  if (script === null) {
+  const prepared = await prepareDaemonUpdate(deps, releaseKeys)
+  if (!prepared) {
     deps.write(`The Sarto daemon ${deps.version} is up to date.\n`)
     return 0
   }
+  const { version: latest, tag, script, pinnedSha256 } = prepared
   deps.write(`Updating the Sarto daemon from ${deps.version} to ${latest}\n`)
   // The script tries the same places in the same order for the package. The checksums it finds
   // beside the package are not signed, so it is given the ones the signed manifest lists and
   // takes a package only when it matches one of them.
-  const expectedName =
-    deps.platform && deps.arch ? `sarto-daemon-${deps.platform}-${deps.arch}.tar.gz` : null
-  const matched = expectedName ? (files ?? []).filter((file) => file.name === expectedName) : []
-  if (expectedName && files && files.length > 0 && matched.length === 0) {
-    throw new UpdateError(
-      `Release ${latest} includes no daemon package for ${deps.platform}-${deps.arch}`,
-    )
-  }
-  const pinned = [...new Set((matched.length > 0 ? matched : (files ?? [])).map((f) => f.sha256))]
   const args = [
     '--version',
     latest,
     ...(tag !== `v${latest}` ? ['--tag', tag] : []),
-    ...pinned.flatMap((sha256) => ['--sha256', sha256]),
+    ...pinnedSha256.flatMap((sha256) => ['--sha256', sha256]),
     ...(deps.service ? [] : ['--no-service']),
   ]
   const code = await deps.install(script, args)

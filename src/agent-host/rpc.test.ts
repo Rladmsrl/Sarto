@@ -303,4 +303,98 @@ describe('AgentHost authorization boundaries', () => {
       }),
     ).resolves.toBeUndefined()
   })
+
+  it('does not treat an internal local sync port as a running desktop app for app.requestUpdate', async () => {
+    const testHost = await startTestHost()
+    hosts.push(testHost)
+
+    // Simulates daemon's AgentHostLink (unnamed local port that only selects agent.options).
+    const syncLink = testHost.connect()
+    await syncLink.request('events.select', { types: ['agent.options'] })
+    const remote = testHost.connect(DEVICE)
+
+    const status = await remote.request('app.updateStatus', undefined)
+    expect(status.mode).toBe('unavailable')
+    expect(status.canInstall).toBe(false)
+
+    const result = await remote.request('app.requestUpdate', { action: 'check' })
+    expect(result.accepted).toBe(false)
+    expect(result.reason).toBe('app_not_running')
+    expect(syncLink.events.some((e) => e.type === 'app.updateCommand')).toBe(false)
+  })
+
+  it('routes app.requestUpdate only to desktop ports that reported state and clears on disconnect', async () => {
+    const testHost = await startTestHost()
+    hosts.push(testHost)
+
+    const syncLink = testHost.connect()
+    await syncLink.request('events.select', { types: ['agent.options'] })
+    const desktop = testHost.connect()
+    const remote = testHost.connect(DEVICE)
+
+    await desktop.request('app.reportUpdateState', {
+      currentVersion: '0.3.5',
+      state: 'idle',
+      mode: 'install',
+      canInstall: true,
+      updatedAt: 1_000,
+    })
+
+    const accepted = await remote.request('app.requestUpdate', { action: 'check' })
+    expect(accepted.accepted).toBe(true)
+    expect(accepted.status.mode).toBe('install')
+    expect(desktop.events).toContainEqual({ type: 'app.updateCommand', action: 'check' })
+    expect(syncLink.events.some((e) => e.type === 'app.updateCommand')).toBe(false)
+
+    desktop.disconnect()
+    await remote.until(() =>
+      remote.events.some((e) => e.type === 'app.updateState' && e.status.mode === 'unavailable'),
+    )
+    const afterClose = await remote.request('app.requestUpdate', { action: 'check' })
+    expect(afterClose.accepted).toBe(false)
+    expect(afterClose.reason).toBe('app_not_running')
+  })
+
+  it('routes app.requestUpdate to the parent standalone daemon when no desktop app is attached', async () => {
+    const testHost = await startTestHost()
+    hosts.push(testHost)
+
+    const remote = testHost.connect(DEVICE)
+    testHost.host.setDaemonUpdateState({
+      currentVersion: '0.3.4',
+      state: 'idle',
+      mode: 'install',
+      canInstall: true,
+      updatedAt: 1_000,
+    })
+
+    const status = await remote.request('app.updateStatus', undefined)
+    expect(status).toMatchObject({ currentVersion: '0.3.4', mode: 'install', canInstall: true })
+
+    const pending = remote.request('app.requestUpdate', { action: 'check' })
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    const forwarded = testHost.sent.find((m) => m.type === 'host:daemon-update-request')
+    expect(forwarded).toBeDefined()
+    if (forwarded?.type === 'host:daemon-update-request') {
+      expect(forwarded.action).toBe('check')
+      testHost.host.daemonUpdateResponded(forwarded.requestId, {
+        accepted: true,
+        status: {
+          currentVersion: '0.3.4',
+          state: 'checking',
+          mode: 'install',
+          canInstall: true,
+          updatedAt: 2_000,
+        },
+      })
+    }
+
+    const answer = await pending
+    expect(answer.accepted).toBe(true)
+    expect(answer.status.state).toBe('checking')
+    expect(await remote.request('app.updateStatus', undefined)).toMatchObject({
+      state: 'checking',
+      updatedAt: 2_000,
+    })
+  })
 })

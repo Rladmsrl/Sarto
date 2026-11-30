@@ -1320,11 +1320,20 @@ public extension SartoState {
 
         do {
             let result = try await targetSession.requestAppUpdate(action: action)
-            remoteAppUpdateStatusByHost[hostId] = result.status
+            if let existing = remoteAppUpdateStatusByHost[hostId], existing.updatedAt > result.status.updatedAt {
+                // Keep a newer pushed `app.updateState` event that raced ahead of the RPC response.
+            } else {
+                remoteAppUpdateStatusByHost[hostId] = result.status
+            }
             if hostId != activeHostID {
                 publishBackgroundSnapshot(for: hostId)
             }
             if result.accepted {
+                // Older headless daemons (<=0.3.5) could accept `app.requestUpdate` via an internal
+                // sync socket even when no desktop app or self-updater was active (`mode == unavailable`).
+                if result.status.mode == "unavailable" {
+                    return (false, l10n.tr("settings.remote.updateAppNotRunning"))
+                }
                 return (true, nil)
             }
             switch result.reason {

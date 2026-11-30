@@ -3,6 +3,11 @@
 // notifications, tray or browser, so what serves those is not answered; remote access is always on,
 // and so are its direct connections.
 
+import type {
+  AppUpdateRequestAction,
+  AppUpdateRequestResult,
+  AppUpdateStatus,
+} from '@shared/agent-host'
 import type { DeviceCall } from '@shared/device-agent'
 import type { TerminalCall } from '@shared/terminal-agent'
 import path from 'node:path'
@@ -291,6 +296,11 @@ export interface HostsOptions {
   sshPortChanged?(port: number): void
   /** A host's inspector in a debug run, by its name, or null once the host is gone. */
   inspector?(name: string, url: string | null): void
+  /** Standalone daemon self-updater, when this daemon runs from an install-script package. */
+  daemonUpdate?: {
+    status(): AppUpdateStatus | null
+    request(action: AppUpdateRequestAction): AppUpdateRequestResult
+  }
 }
 
 type AnyHost = ForkedHost<unknown, { type: string }>
@@ -400,6 +410,9 @@ export class Hosts {
           : []),
         ...(this.otherHosts
           ? [{ type: 'host:remote-hosts' as const, hosts: this.otherHosts }]
+          : []),
+        ...(options.daemonUpdate
+          ? [{ type: 'host:daemon-update-state' as const, status: options.daemonUpdate.status() }]
           : []),
       ],
       shutdownMessage: { type: 'host:shutdown' },
@@ -679,6 +692,11 @@ export class Hosts {
       this.usageExportRequests.set(requestId, answer)
       if (!this.agent.post({ type: 'host:usage-export-request', requestId })) answer(null)
     })
+  }
+
+  /** Pushes standalone daemon self-updater state changes to the agent host. */
+  setDaemonUpdateState(status: AppUpdateStatus | null): void {
+    this.agent.post({ type: 'host:daemon-update-state', status })
   }
 
   /** Sends other Macs' synced host usage, and this Mac's name in the sync, to agent-host. */
@@ -1381,6 +1399,31 @@ export class Hosts {
         break
       case 'host:usage-changed':
         for (const listener of this.usageChangedListeners) listener()
+        break
+      case 'host:daemon-update-request':
+        if (
+          Number.isSafeInteger(message.requestId) &&
+          (message.action === 'check' || message.action === 'install')
+        ) {
+          const result: AppUpdateRequestResult = this.options.daemonUpdate
+            ? this.options.daemonUpdate.request(message.action)
+            : {
+                accepted: false,
+                reason: 'app_not_running',
+                status: {
+                  currentVersion: this.options.version,
+                  state: 'idle',
+                  mode: 'unavailable',
+                  canInstall: false,
+                  updatedAt: Date.now(),
+                },
+              }
+          this.agent.post({
+            type: 'host:daemon-update-response',
+            requestId: message.requestId,
+            result,
+          })
+        }
         break
       // The app's badge, tray, power saving and media; the answers to requests only main sends.
       case 'host:badge':
