@@ -789,7 +789,7 @@ export class CodexConnection implements AgentConnection {
       approvalPolicy: mode.approvalPolicy,
       approvalsReviewer: mode.approvalsReviewer,
       sandbox: sandboxMode(mode.sandbox),
-      config: sessionConfig(cwd, options, await projectRoots(cwd)),
+      config: sessionConfig(cwd, options, await projectRoots(cwd, this.launch?.platform)),
       ...developerInstructions(options),
       ephemeral: hidden,
       experimentalRawEvents: false,
@@ -819,7 +819,7 @@ export class CodexConnection implements AgentConnection {
             sandbox: sandboxMode(mode.sandbox),
           }
         : {}),
-      config: sessionConfig(cwd, options, await projectRoots(cwd)),
+      config: sessionConfig(cwd, options, await projectRoots(cwd, this.launch?.platform)),
       ...developerInstructions(options),
       excludeTurns: true,
     })
@@ -1033,7 +1033,7 @@ export class CodexConnection implements AgentConnection {
       sandbox: sandboxMode(mode.sandbox),
       // A fork takes the model and effort of the configuration, not of its source.
       ...(source ? { model: source.model } : {}),
-      config: sessionConfig(cwd, options, await projectRoots(cwd)),
+      config: sessionConfig(cwd, options, await projectRoots(cwd, this.launch?.platform)),
       ...developerInstructions(options),
       ephemeral: hidden,
       excludeTurns: true,
@@ -1091,17 +1091,18 @@ export class CodexConnection implements AgentConnection {
   private async turnStartedBy(threadId: string, point: RewindPoint): Promise<string> {
     if (point.ref !== null && (await this.turnIds(threadId)).has(point.ref)) return point.ref
     const text = point.text.trim()
-    const same = text
-      ? (await this.items(threadId)).filter(
-          ({ item }) =>
-            item.type === 'userMessage' &&
-            item.content.some(
-              (input) =>
-                input.type === 'text' && unwrapSubagentNotification(input.text).includes(text),
-            ),
-        )
-      : []
-    const found = same[point.occurrence - 1]
+    const entries = text ? await this.items(threadId) : []
+    const match = (raw: boolean) =>
+      entries.filter(
+        ({ item }) =>
+          item.type === 'userMessage' &&
+          item.content.some(
+            (input) =>
+              input.type === 'text' &&
+              (raw ? input.text : unwrapSubagentNotification(input.text)).includes(text),
+          ),
+      )
+    const found = match(false)[point.occurrence - 1] ?? match(true)[point.occurrence - 1]
     if (found) return found.turnId
     throw new RewindPointMissingError(t('rewind.noPoint'))
   }
@@ -2386,9 +2387,16 @@ export class CodexConnection implements AgentConnection {
   }
 }
 
+function stripPreviewEnvelope(text: string): string {
+  const unwrapped = unwrapSubagentNotification(text)
+  if (unwrapped !== text) return unwrapped
+  // Codex truncates long previews before the closing tag; strip the leading envelope opener too.
+  return text.replace(/^\s*<subagent_notification>(?:\r?\n)?/i, '')
+}
+
 function listedTitle(thread: Thread): string | null {
   for (const title of [thread.name, thread.preview]) {
-    const collapsed = title ? unwrapSubagentNotification(title).replace(/\s+/g, ' ').trim() : ''
+    const collapsed = title ? stripPreviewEnvelope(title).replace(/\s+/g, ' ').trim() : ''
     if (collapsed !== '') return collapsed
   }
   return null

@@ -543,6 +543,10 @@ class Slot {
   /** The configuration folder the running launch got, for an agent whose folder can be chosen. */
   launchConfig: RunningConfig | null = null
   intentionalStop = false
+  /** Account changed while a shared runtime existed; stop it as soon as all sessions are idle. */
+  restartWhenIdle = false
+  /** In-flight hidden option/sign-in reads using the shared runtime. */
+  hiddenReads = 0
   failures: number[] = []
   signIn: AgentStatus['signIn'] = 'unknown'
   account: AgentAccount | null = null
@@ -1420,6 +1424,16 @@ export class AgentManager {
     if (h.installing) await h.installing.catch(() => {})
     this.registeredSlot(agentId)
     this.assertEnabled(agentId)
+    if (
+      slot.runtime &&
+      slot.restartWhenIdle &&
+      this.liveCount(agentId) === 0 &&
+      slot.hiddenReads === 0 &&
+      !slot.signInAbort
+    ) {
+      slot.restartWhenIdle = false
+      await this.stopProcess(slot)
+    }
     if (slot.runtime) return slot.runtime
     if (slot.starting) return slot.starting
     if (slot.state === 'failed') {
@@ -1606,6 +1620,7 @@ export class AgentManager {
     slot.lastExit = null
     slot.lastChildExit = null
     slot.intentionalStop = false
+    slot.restartWhenIdle = false
     slot.launchSpec = spec
     const base = this.deps.env.agentEnv(agentId)
     const launchEnv = this.deps.launchEnv?.(agentId, base) ?? base
@@ -1887,6 +1902,7 @@ export class AgentManager {
     if (slot.launched !== launched) return
     slot.launched = null
     slot.runtime = null
+    slot.restartWhenIdle = false
     this.emitProcesses()
     if (slot.intentionalStop || slot.starting) {
       // A stop we asked for, or a start that failed and reports itself.
@@ -3941,6 +3957,12 @@ export class AgentManager {
       }
       return
     }
+    if (slot.restartWhenIdle && slot.hiddenReads === 0 && !slot.signInAbort) {
+      slot.restartWhenIdle = false
+      this.deps.diagnostics.event(agentId, 'account change stop')
+      void this.stopProcess(slot)
+      return
+    }
     slot.idleTimer ??= setTimeout(() => {
       slot.idleTimer = null
       if (this.liveCount(agentId) === 0 && !slot.signInAbort) {
@@ -3965,29 +3987,38 @@ export class AgentManager {
    * start that has launched its process, up to 30 s of `initialize`: it stops that process now.
    */
   private async stopProcess(slot: Slot): Promise<void> {
+    if (slot.stopping) {
+      await slot.stopping
+      return
+    }
+    slot.restartWhenIdle = false
     for (const timer of [slot.idleTimer, slot.progressTimer]) {
       if (timer) clearTimeout(timer)
     }
     slot.idleTimer = slot.progressTimer = null
-    if (slot.starting && !(this.stopped && slot.launched)) await slot.starting.catch(() => {})
-    // The hidden session that read the options goes before the agent does. Only its removal is
-    // waited for, not a `session/new` still unanswered, whose late answer is removed anyway.
-    if (slot.optionsRemoval) await settledWithin(slot.optionsRemoval, REMOVAL_WAIT_MS)
-    const launched = slot.launched
-    if (!launched) return
-    slot.intentionalStop = true
-    slot.state = 'stopping'
-    this.emit(slot)
-    slot.stopping = this.noteTree(launched)
-      .then(() => launched.stop(this.tools()))
-      .then((info) => {
-        if (!launched.hasExited) this.letGo(slot, launched, info)
-        return this.reapTree(slot, launched)
-      })
+    if (!slot.launched && !slot.starting) return
+    const run = (async () => {
+      if (slot.starting && !(this.stopped && slot.launched)) await slot.starting.catch(() => {})
+      // The hidden session that read the options goes before the agent does. Only its removal is
+      // waited for, not a `session/new` still unanswered, whose late answer is removed anyway.
+      if (slot.optionsRemoval) await settledWithin(slot.optionsRemoval, REMOVAL_WAIT_MS)
+      const launched = slot.launched
+      if (!launched) return
+      slot.intentionalStop = true
+      slot.state = 'stopping'
+      this.emit(slot)
+      await this.noteTree(launched)
+        .then(() => launched.stop(this.tools()))
+        .then((info) => {
+          if (!launched.hasExited) this.letGo(slot, launched, info)
+          return this.reapTree(slot, launched)
+        })
+    })()
+    slot.stopping = run
     try {
-      await slot.stopping
+      await run
     } finally {
-      slot.stopping = null
+      if (slot.stopping === run) slot.stopping = null
     }
   }
 
@@ -4161,8 +4192,21 @@ export class AgentManager {
     }
   }
 
+  /** Releases idle sessions on an account change and stops the shared runtime once idle. */
+  private async notifyAccountChanged(slot: Slot): Promise<void> {
+    if (slot.runtime && !slot.starting) slot.restartWhenIdle = true
+    await this.hooks.accountChanged(slot.id)
+    await this.stopIdleAfterAccountChange(slot)
+  }
+
   /** Notifies the session layer of an account change from a synchronous hook, logging errors. */
   private fireAccountChanged(slot: Slot, onResolved?: () => void): void {
+    // A freshly starting process just read the current account itself and is not stale.
+    if (slot.starting) {
+      onResolved?.()
+      return
+    }
+    if (slot.runtime) slot.restartWhenIdle = true
     let run: Promise<void>
     try {
       run = Promise.resolve(this.hooks.accountChanged(slot.id))
@@ -4187,7 +4231,18 @@ export class AgentManager {
 
   /** Stops a shared runtime once all of its sessions have been released after an account change. */
   private async stopIdleAfterAccountChange(slot: Slot): Promise<void> {
-    if (slot.runtime && this.liveCount(slot.id) === 0 && !slot.signInAbort) {
+    if (slot.stopping) {
+      slot.restartWhenIdle = false
+      await slot.stopping
+      return
+    }
+    if (!slot.runtime || slot.starting) {
+      slot.restartWhenIdle = false
+      return
+    }
+    slot.restartWhenIdle = true
+    if (this.liveCount(slot.id) === 0 && slot.hiddenReads === 0 && !slot.signInAbort) {
+      slot.restartWhenIdle = false
       await this.stopProcess(slot)
     }
   }
@@ -4196,11 +4251,16 @@ export class AgentManager {
     const beforeSnapshot = accountSnapshot(slot)
     const wasRequired = slot.signIn === 'required'
     const before = slot.account
+    // Plan-only updates (such as Antigravity's tier metadata) omit email; preserve the known email.
+    const carried =
+      account.email === null && before?.kind === account.kind && before.email !== null
+        ? { ...account, email: before.email }
+        : account
     // Grok's sign-in names no plan: the one its billing gave the same account stays.
     const named =
-      account.label || before?.kind !== account.kind || before.email !== account.email
-        ? account
-        : { ...account, label: before.label }
+      carried.label || before?.kind !== carried.kind || before.email !== carried.email
+        ? carried
+        : { ...carried, label: before.label }
     const same =
       before?.kind === named.kind && before.label === named.label && before.email === named.email
     slot.account = same && before.tier ? { ...named, tier: before.tier } : named
@@ -5086,45 +5146,58 @@ export class AgentManager {
     log: (message: string) => void,
     folder: string | undefined,
   ): Promise<ConfigOption[] | null> {
-    const agentId = slot.id
-    const remove = (sessionId: string): Promise<void> =>
-      runtime.connection.removeHidden(sessionId, (message) =>
-        log(`could not remove the session its options were read in: ${message}`),
-      )
-    const dir = folder ?? this.deps.reportsDir
-    if (!folder) await mkdir(dir, { recursive: true })
-    const opening = runtime.connection.newSession(dir, { hidden: 'options' })
-    let timer: ReturnType<typeof setTimeout> | null = null
-    const setup = await Promise.race([
-      opening,
-      new Promise<null>((resolve) => {
-        timer = setTimeout(() => resolve(null), this.timings.optionsMs)
-      }),
-    ]).finally(() => {
-      if (timer) clearTimeout(timer)
-    })
-    if (!setup) {
-      log(`gave no options within ${this.timings.optionsMs / 1000} s`)
-      // A late answer still opened a session, which goes like any other.
-      void opening.then(
-        (late) => remove(late.sessionId),
-        () => {},
-      )
-      return null
-    }
+    slot.hiddenReads += 1
     try {
-      if (setup.config.length > 0) this.hooks.optionsSeen(agentId, setup.config, dir)
-      this.signedIn(agentId)
-    } finally {
-      const removing = remove(setup.sessionId)
-      slot.optionsRemoval = removing
+      const agentId = slot.id
+      const remove = (sessionId: string): Promise<void> =>
+        runtime.connection.removeHidden(sessionId, (message) =>
+          log(`could not remove the session its options were read in: ${message}`),
+        )
+      const dir = folder ?? this.deps.reportsDir
+      if (!folder) await mkdir(dir, { recursive: true })
+      const opening = runtime.connection.newSession(dir, { hidden: 'options' })
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const setup = await Promise.race([
+        opening,
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), this.timings.optionsMs)
+        }),
+      ]).finally(() => {
+        if (timer) clearTimeout(timer)
+      })
+      if (!setup) {
+        log(`gave no options within ${this.timings.optionsMs / 1000} s`)
+        // A late answer still opened a session, which goes like any other.
+        void opening.then(
+          (late) => remove(late.sessionId),
+          () => {},
+        )
+        return null
+      }
       try {
-        await removing
+        if (setup.config.length > 0) this.hooks.optionsSeen(agentId, setup.config, dir)
+        this.signedIn(agentId)
       } finally {
-        slot.optionsRemoval = null
+        const removing = remove(setup.sessionId)
+        slot.optionsRemoval = removing
+        try {
+          await removing
+        } finally {
+          slot.optionsRemoval = null
+        }
+      }
+      return setup.config
+    } finally {
+      slot.hiddenReads -= 1
+      if (
+        slot.hiddenReads === 0 &&
+        slot.restartWhenIdle &&
+        this.liveCount(slot.id) === 0 &&
+        !slot.signInAbort
+      ) {
+        this.sessionsChanged(slot.id)
       }
     }
-    return setup.config
   }
 
   /** Where the agent reads its configuration and which CLI its adapter runs, for its page. */
@@ -5217,8 +5290,7 @@ export class AgentManager {
     }
     // The sessions that run under the account read before go with it, to sign in anew.
     if (accountIdentityChanged(before, accountSnapshot(slot))) {
-      await this.hooks.accountChanged(slot.id)
-      await this.stopIdleAfterAccountChange(slot)
+      await this.notifyAccountChanged(slot)
     }
     if (hasError) throw failed
   }
@@ -5305,7 +5377,7 @@ export class AgentManager {
       throw agentError(error)
     }
     if (slot.signIn === 'signed-in') {
-      await this.hooks.accountChanged(slot.id)
+      await this.notifyAccountChanged(slot)
       this.hooks.signedIn(slot.id)
     }
   }
@@ -5413,8 +5485,7 @@ export class AgentManager {
       // Free and local models work without a connected account.
       slot.signIn = connected.length > 0 ? 'signed-in' : 'unknown'
       if (accountIdentityChanged(before, accountSnapshot(slot))) {
-        await this.hooks.accountChanged(slot.id)
-        await this.stopIdleAfterAccountChange(slot)
+        await this.notifyAccountChanged(slot)
       }
       if (wasRequired && connected.length > 0) this.hooks.signedIn(slot.id)
     } catch {
@@ -5564,7 +5635,7 @@ export class AgentManager {
         slot.signIn = 'signed-in'
         slot.accountRefused = false
         this.emit(slot)
-        await this.hooks.accountChanged(slot.id)
+        await this.notifyAccountChanged(slot)
         this.hooks.signedIn(slot.id)
         void this.readSignInMethod(slot)
         // The plan and limits shown were read under the method agy refused.
@@ -5660,8 +5731,7 @@ export class AgentManager {
     slot.signIn = 'signed-in'
     slot.accountRefused = false
     this.emit(slot)
-    await this.hooks.accountChanged(agentId)
-    await this.stopIdleAfterAccountChange(slot)
+    await this.notifyAccountChanged(slot)
     this.hooks.signedIn(agentId)
     void this.readSignInMethod(slot)
     if (slot.def.id === 'cursor') {
@@ -5690,8 +5760,7 @@ export class AgentManager {
     slot.answeredSignIn = null
     this.clearAccountUsage(slot)
     this.emit(slot)
-    await this.hooks.accountChanged(agentId)
-    await this.stopIdleAfterAccountChange(slot)
+    await this.notifyAccountChanged(slot)
     void this.readSignInMethod(slot)
   }
 
@@ -6013,8 +6082,7 @@ export class AgentManager {
     slot.account = null
     this.clearAccountUsage(slot)
     slot.signIn = 'unknown'
-    await this.hooks.accountChanged(slot.id)
-    await this.stopIdleAfterAccountChange(slot)
+    await this.notifyAccountChanged(slot)
     this.emit(slot)
   }
 

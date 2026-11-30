@@ -327,7 +327,7 @@ export function startUsageService(
         answer(() => store.stats())
         return
       case 'sessionTurnUsage':
-        answer(() => store.sessionTurnUsage(request.sessionId))
+        answer(() => store.sessionTurnUsage(request.sessionId, request.turnEntryIds))
         return
       case 'quotas':
         answer(() => ({ ...store.quotas(), activity: store.activity(request.sources) }))

@@ -275,9 +275,11 @@ async function startAgentsHost(options?: { authStatus?: boolean }) {
     other: buildAgentApp(other, options),
   }
 
+  const launchCounts = { primary: 0, other: 0 }
   const launcher: AgentLauncher = {
     launch: (def) => {
       const key = def.id === 'antigravity' ? 'primary' : 'other'
+      launchCounts[key] += 1
       const transport = inProcessTransport(apps[key]!)
       let resolveExit!: (info: ExitInfo) => void
       const exited = new Promise<ExitInfo>((resolve) => (resolveExit = resolve))
@@ -344,7 +346,7 @@ async function startAgentsHost(options?: { authStatus?: boolean }) {
     },
   })
   hosts.push(host)
-  return { host, primary, other }
+  return { host, primary, other, launchCounts }
 }
 
 describe('releasing live sessions on account switch', () => {
@@ -526,7 +528,7 @@ describe('releasing live sessions on account switch', () => {
   })
 
   it('defers release of a busy turn until truly idle, then resumes fresh', async () => {
-    const { host, primary } = await startAgentsHost()
+    const { host, primary, launchCounts } = await startAgentsHost()
     const window = host.connect()
     primary.holdPrompts = true
 
@@ -535,6 +537,7 @@ describe('releasing live sessions on account switch', () => {
       projectPath: host.project,
     })
     await window.open(session.id)
+    expect(launchCounts.primary).toBe(1)
 
     await window.request('sessions.prompt', {
       sessionId: session.id,
@@ -567,13 +570,14 @@ describe('releasing live sessions on account switch', () => {
     expect(primary.cancelledSessions).toEqual([])
     expect(primary.closedSessions).toEqual([])
     expect(window.thread(session.id).session.status).toBe('running')
+    expect(launchCounts.primary).toBe(1)
 
-    // Once the turn ends, the stale session releases automatically.
+    // Once the turn ends, the stale session releases and the shared process stops when idle.
     active.resolve({ stopReason: 'end_turn' })
     await window.until(() => window.thread(session.id).session.status === 'closed')
     expect(primary.closedSessions.map((c) => c.sessionId)).toEqual([session.acpSessionId])
 
-    // The next prompt resumes with a fresh connection on account-b.
+    // The next prompt starts a fresh shared process on account-b.
     primary.holdPrompts = false
     await window.request('sessions.prompt', {
       sessionId: session.id,
@@ -591,10 +595,11 @@ describe('releasing live sessions on account switch', () => {
           ),
     )
     expect(primary.resumedSessions).toHaveLength(1)
+    expect(launchCounts.primary).toBe(2)
   })
 
   it('reattaches on the new account before sending a queued follow-up after a busy turn finishes', async () => {
-    const { host, primary } = await startAgentsHost()
+    const { host, primary, launchCounts } = await startAgentsHost()
     const window = host.connect()
     primary.holdPrompts = true
 
@@ -603,6 +608,7 @@ describe('releasing live sessions on account switch', () => {
       projectPath: host.project,
     })
     await window.open(session.id)
+    expect(launchCounts.primary).toBe(1)
 
     await window.request('sessions.prompt', {
       sessionId: session.id,
@@ -630,7 +636,7 @@ describe('releasing live sessions on account switch', () => {
     })
     expect(primary.closedSessions).toEqual([])
 
-    // Finish the first turn; the queued follow-up must detach the stale session and resume on account-b.
+    // Finish the first turn; the queued follow-up detaches, stops the old shared process, and resumes fresh.
     primary.holdPrompts = false
     first.resolve({ stopReason: 'end_turn' })
     await window.until(
@@ -647,6 +653,7 @@ describe('releasing live sessions on account switch', () => {
     expect(primary.resumedSessions).toEqual([
       { sessionId: session.acpSessionId, generation: 2, account: 'account-b@example.com' },
     ])
+    expect(launchCounts.primary).toBe(2)
   })
 
   it('does not release while awaiting a permission card, and releases once answered and idle', async () => {
@@ -738,6 +745,56 @@ describe('releasing live sessions on account switch', () => {
     expect(primary.resumedSessions).toEqual([
       { sessionId: session.acpSessionId, generation: 2, account: 'account-b@example.com' },
     ])
+  })
+
+  it('restarts the shared process when an asynchronous auth/status_update reports an account switch', async () => {
+    const { host, primary, launchCounts } = await startAgentsHost()
+    const window = host.connect()
+    primary.holdPrompts = true
+
+    const session = await window.request('sessions.create', {
+      agentId: 'antigravity',
+      projectPath: host.project,
+    })
+    await window.open(session.id)
+    expect(launchCounts.primary).toBe(1)
+
+    await window.request('sessions.prompt', {
+      sessionId: session.id,
+      content: [{ type: 'text', text: 'capture client' }],
+    })
+    await window.until(() => primary.prompts.length === 1)
+    const active = primary.prompts[0]!
+    const { client } = active
+    active.resolve({ stopReason: 'end_turn' })
+    await window.until(() => window.thread(session.id).session.status === 'ready')
+
+    // Emit an out-of-band auth/status_update notification (triggers fireAccountChanged).
+    primary.account = 'account-b@example.com'
+    primary.authStatus = {
+      state: 'authenticated',
+      accounts: [{ label: 'Google AI Pro', email: 'account-b@example.com', active: true }],
+    }
+    await client.notify('auth/status_update', primary.authStatus as never)
+
+    await window.until(() => window.thread(session.id).session.status === 'closed')
+    primary.holdPrompts = false
+    await window.request('sessions.prompt', {
+      sessionId: session.id,
+      content: [{ type: 'text', text: 'after status update' }],
+    })
+    await window.until(
+      () =>
+        window.thread(session.id).session.status === 'ready' &&
+        window
+          .entries(session.id)
+          .some(
+            (e) =>
+              e.kind === 'agent' &&
+              e.markdown.includes('[account-b@example.com] after status update'),
+          ),
+    )
+    expect(launchCounts.primary).toBe(2)
   })
 
   it('skips remote modelHost sessions when the local agent account changes', async () => {

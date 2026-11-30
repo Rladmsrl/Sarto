@@ -187,6 +187,7 @@ describe('a push that no longer applies', () => {
       },
       { now: () => (clock += 20_000) },
     )
+    let dropped = 0
     t.sender.send({
       deviceId: 'phone',
       subject: 'activity',
@@ -195,8 +196,41 @@ describe('a push that no longer applies', () => {
       count: 1,
       sessionId: 's1',
       title: 'Fix the login form',
+      onDrop: () => {
+        dropped++
+      },
     })
-    await new Promise((resolve) => setTimeout(resolve, 50))
+    await expect.poll(() => dropped).toBe(1)
+    await new Promise((resolve) => setTimeout(resolve, 20))
     expect(t.requests).toHaveLength(1)
+  })
+
+  it('calls onDrop when shouldSend suppresses a Live Activity start', async () => {
+    const t = await setup(
+      [200],
+      {
+        target: {
+          apns: { token: DEVICE_TOKEN, environment: 'sandbox' },
+          activity: { start: 'b2'.repeat(32) },
+        },
+      },
+      { shouldSend: () => false },
+    )
+    let dropped = 0
+    t.sender.send({
+      deviceId: 'phone',
+      subject: 'activity',
+      type: 'activity',
+      action: 'start',
+      count: 1,
+      sessionId: 's1',
+      title: 'Fix the login form',
+      onDrop: () => {
+        dropped++
+      },
+    })
+    await expect.poll(() => dropped).toBe(1)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(t.requests).toHaveLength(0)
   })
 })

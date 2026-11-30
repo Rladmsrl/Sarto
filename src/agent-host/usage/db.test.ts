@@ -186,6 +186,28 @@ describe('UsageDb.sessionTurnUsage', () => {
       })
       expect(db.sessionTurnUsage('')).toEqual({})
       expect(db.sessionTurnUsage('s2')).toEqual({})
+      // Point-filtering returns only the requested turn entry ids.
+      expect(Object.keys(db.sessionTurnUsage('s1', ['e:4']))).toEqual(['e:4'])
+      expect(db.sessionTurnUsage('s1', [])).toEqual({})
+    } finally {
+      db.close()
+    }
+  })
+
+  it('does not double-count turns whose ids share a colon prefix during point scans', () => {
+    const db = UsageDb.open(tempFile(), () => {})
+    try {
+      db.write([
+        row('ob:s1:e:1:claude-sonnet-4-5', 'claude-sonnet-4-5', 1000, 400),
+        row('ob:s1:e:1:sub:claude-sonnet-4-5', 'claude-sonnet-4-5', 250, 50),
+      ])
+
+      const byTurn = db.sessionTurnUsage('s1', ['e:1', 'e:1:sub'])
+      expect(Object.keys(byTurn).sort()).toEqual(['e:1', 'e:1:sub'])
+      expect(byTurn['e:1']!.models).toHaveLength(1)
+      expect(byTurn['e:1']!.models[0]).toMatchObject({ input: 1000, output: 400 })
+      expect(byTurn['e:1:sub']!.models).toHaveLength(1)
+      expect(byTurn['e:1:sub']!.models[0]).toMatchObject({ input: 250, output: 50 })
     } finally {
       db.close()
     }

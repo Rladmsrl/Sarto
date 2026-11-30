@@ -13,7 +13,9 @@ import {
 } from '../../tools/sarto/build-daemon-package.mjs'
 import KEYS from '../../tools/sarto/update-keys.json'
 import {
+  checkDaemonUpdate,
   DAEMON_MANIFEST_NAME,
+  prepareDaemonUpdate,
   RELEASE_KEYS,
   update,
   UpdateError,
@@ -86,7 +88,7 @@ describe('sarto update signature verification', () => {
     )
   })
 
-  it('verifies a valid Ed25519 signature via legacy /latest fallback', async () => {
+  it('rejects 404 on latest-daemon.json instead of falling back to unsigned /latest without --sha256', async () => {
     const signer = keyPair()
     const signature = `${signer.sign(updateFileMessage('install.sh', SCRIPT_BYTES))}\n`
     const calls: Array<{ url: string; redirect?: RequestInit['redirect'] }> = []
@@ -110,24 +112,62 @@ describe('sarto update signature verification', () => {
       return new Response('not found', { status: 404 })
     }
 
-    const code = await update(makeDeps(fetchImpl, install), [signer.raw])
-    expect(code).toBe(0)
-    expect(install).toHaveBeenCalledWith(SCRIPT, ['--version', '1.1.0'])
-    expect(calls).toEqual([
-      { url: `${ORIGIN}/latest/download/${DAEMON_MANIFEST_NAME.stable}`, redirect: 'follow' },
-      { url: `${ORIGIN}/latest`, redirect: 'manual' },
-      { url: `${ORIGIN}/download/v1.1.0/install.sh`, redirect: 'follow' },
-      { url: `${ORIGIN}/download/v1.1.0/install.sh.sig`, redirect: 'follow' },
-    ])
+    const deps = makeDeps(fetchImpl, install, { platform: 'darwin', arch: 'arm64' })
+    await expect(checkDaemonUpdate(deps, [signer.raw])).rejects.toThrow(UpdateError)
+    await expect(prepareDaemonUpdate(deps, [signer.raw])).rejects.toThrow(UpdateError)
+    await expect(update(deps, [signer.raw])).rejects.toThrow(UpdateError)
+    expect(install).not.toHaveBeenCalled()
+    expect(calls.some((call) => call.url === `${ORIGIN}/latest`)).toBe(false)
+    expect(
+      calls.every(
+        (call) => call.url === `${ORIGIN}/latest/download/${DAEMON_MANIFEST_NAME.stable}`,
+      ),
+    ).toBe(true)
   })
 
-  it('verifies signed latest-daemon.json and passes --tag for decoupled daemon releases', async () => {
+  it('rejects a signed manifest with missing or empty files instead of running install.sh without --sha256', async () => {
     const signer = keyPair()
+    const scriptSig = `${signer.sign(updateFileMessage('install.sh', SCRIPT_BYTES))}\n`
+
+    for (const extra of [{}, { files: [] }]) {
+      const manifestBody = JSON.stringify({
+        version: '1.2.0',
+        channel: 'stable',
+        tag: 'daemon-v1.2.0',
+        ...extra,
+      })
+      const manifestSig = `${signer.sign(updateFileMessage('latest-daemon.json', Buffer.from(manifestBody)))}\n`
+      const install = vi.fn(async () => 0)
+      const fetchImpl: typeof fetch = async (input) => {
+        const url = String(input)
+        if (url === `${ORIGIN}/latest/download/latest-daemon.json`)
+          return new Response(manifestBody)
+        if (url === `${ORIGIN}/latest/download/latest-daemon.json.sig`) {
+          return new Response(manifestSig)
+        }
+        if (url === `${ORIGIN}/download/daemon-v1.2.0/install.sh`) return new Response(SCRIPT)
+        if (url === `${ORIGIN}/download/daemon-v1.2.0/install.sh.sig`)
+          return new Response(scriptSig)
+        return new Response('not found', { status: 404 })
+      }
+
+      const deps = makeDeps(fetchImpl, install, { platform: 'darwin', arch: 'arm64' })
+      await expect(checkDaemonUpdate(deps, [signer.raw])).rejects.toThrow(UpdateError)
+      await expect(prepareDaemonUpdate(deps, [signer.raw])).rejects.toThrow(UpdateError)
+      await expect(update(deps, [signer.raw])).rejects.toThrow(UpdateError)
+      expect(install).not.toHaveBeenCalled()
+    }
+  })
+
+  it('verifies signed latest-daemon.json and passes --tag and --sha256 for decoupled daemon releases', async () => {
+    const signer = keyPair()
+    const darwin = 'a'.repeat(64)
     const manifestBody = JSON.stringify({
       version: '1.2.0',
       channel: 'stable',
       build: '261125143512',
       tag: 'daemon-v1.2.0',
+      files: [{ name: 'sarto-daemon-darwin-arm64.tar.gz', sha256: darwin }],
     })
     const manifestSig = `${signer.sign(updateFileMessage('latest-daemon.json', Buffer.from(manifestBody)))}\n`
     const scriptSig = `${signer.sign(updateFileMessage('install.sh', SCRIPT_BYTES))}\n`
@@ -150,9 +190,18 @@ describe('sarto update signature verification', () => {
       return new Response('not found', { status: 404 })
     }
 
-    const code = await update(makeDeps(fetchImpl, install), [signer.raw])
+    const code = await update(makeDeps(fetchImpl, install, { platform: 'darwin', arch: 'arm64' }), [
+      signer.raw,
+    ])
     expect(code).toBe(0)
-    expect(install).toHaveBeenCalledWith(SCRIPT, ['--version', '1.2.0', '--tag', 'daemon-v1.2.0'])
+    expect(install).toHaveBeenCalledWith(SCRIPT, [
+      '--version',
+      '1.2.0',
+      '--tag',
+      'daemon-v1.2.0',
+      '--sha256',
+      darwin,
+    ])
   })
 
   it('hands the install script the package checksums of the signed manifest', async () => {
@@ -241,10 +290,12 @@ describe('sarto update signature verification', () => {
 
   it('follows redirects of a source laid out as GitHub to its signed daemon manifest and install script', async () => {
     const signer = keyPair()
+    const darwin = 'a'.repeat(64)
     const manifestBody = JSON.stringify({
       version: '1.2.0',
       channel: 'stable',
       tag: 'daemon-v1.2.0',
+      files: [{ name: 'sarto-daemon-darwin-arm64.tar.gz', sha256: darwin }],
     })
     const manifestSig = `${signer.sign(updateFileMessage('latest-daemon.json', Buffer.from(manifestBody)))}\n`
     const scriptSig = `${signer.sign(updateFileMessage('install.sh', SCRIPT_BYTES))}\n`
@@ -267,9 +318,18 @@ describe('sarto update signature verification', () => {
       return new Response('not found', { status: 404 })
     }
 
-    const code = await update(makeDeps(fetchImpl, install), [signer.raw])
+    const code = await update(makeDeps(fetchImpl, install, { platform: 'darwin', arch: 'arm64' }), [
+      signer.raw,
+    ])
     expect(code).toBe(0)
-    expect(install).toHaveBeenCalledWith(SCRIPT, ['--version', '1.2.0', '--tag', 'daemon-v1.2.0'])
+    expect(install).toHaveBeenCalledWith(SCRIPT, [
+      '--version',
+      '1.2.0',
+      '--tag',
+      'daemon-v1.2.0',
+      '--sha256',
+      darwin,
+    ])
   })
 
   it('rejects a beta-signed daemon manifest replayed on the stable channel', async () => {
@@ -299,17 +359,21 @@ describe('sarto update signature verification', () => {
 
   it('graduates a beta daemon to a newer stable release when checking the beta channel', async () => {
     const signer = keyPair()
+    const betaSha = 'a'.repeat(64)
+    const stableSha = 'b'.repeat(64)
     const betaManifest = JSON.stringify({
       version: '1.2.0-beta.261125143512',
       channel: 'beta',
       build: '261125143512',
       tag: 'daemon-v1.2.0-beta.261125143512',
+      files: [{ name: 'sarto-daemon-darwin-arm64.tar.gz', sha256: betaSha }],
     })
     const stableManifest = JSON.stringify({
       version: '1.2.0',
       channel: 'stable',
       build: '261125160000',
       tag: 'daemon-v1.2.0',
+      files: [{ name: 'sarto-daemon-darwin-arm64.tar.gz', sha256: stableSha }],
     })
     const betaSig = `${signer.sign(updateFileMessage('beta-daemon.json', Buffer.from(betaManifest)))}\n`
     const stableSig = `${signer.sign(updateFileMessage('latest-daemon.json', Buffer.from(stableManifest)))}\n`
@@ -343,11 +407,20 @@ describe('sarto update signature verification', () => {
       makeDeps(fetchImpl, install, {
         version: '1.2.0-beta.261125140000',
         channel: 'beta',
+        platform: 'darwin',
+        arch: 'arm64',
       }),
       [signer.raw],
     )
     expect(code).toBe(0)
-    expect(install).toHaveBeenCalledWith(SCRIPT, ['--version', '1.2.0', '--tag', 'daemon-v1.2.0'])
+    expect(install).toHaveBeenCalledWith(SCRIPT, [
+      '--version',
+      '1.2.0',
+      '--tag',
+      'daemon-v1.2.0',
+      '--sha256',
+      stableSha,
+    ])
   })
 
   it('rejects a daemon manifest whose tag attempts path traversal', async () => {
@@ -377,13 +450,23 @@ describe('sarto update signature verification', () => {
 
   it('rejects a tampered install script without executing it', async () => {
     const signer = keyPair()
+    const manifestBody = JSON.stringify({
+      version: '1.1.0',
+      channel: 'stable',
+      tag: 'v1.1.0',
+      files: [{ name: 'sarto-daemon-darwin-arm64.tar.gz', sha256: 'a'.repeat(64) }],
+    })
+    const manifestSig = `${signer.sign(updateFileMessage('latest-daemon.json', Buffer.from(manifestBody)))}\n`
     const signature = `${signer.sign(updateFileMessage('install.sh', SCRIPT_BYTES))}\n`
     const install = vi.fn(async () => 0)
 
     const fetchImpl: typeof fetch = async (input) => {
       const url = String(input)
-      if (url === `${ORIGIN}/latest`) {
-        return new Response(null, { status: 302, headers: { location: `${ORIGIN}/tag/v1.1.0` } })
+      if (url === `${ORIGIN}/latest/download/latest-daemon.json`) {
+        return new Response(manifestBody, { status: 200 })
+      }
+      if (url === `${ORIGIN}/latest/download/latest-daemon.json.sig`) {
+        return new Response(manifestSig, { status: 200 })
       }
       if (url === `${ORIGIN}/download/v1.1.0/install.sh`) {
         return new Response(`${SCRIPT}# tampered\n`, { status: 200 })
@@ -394,18 +477,30 @@ describe('sarto update signature verification', () => {
       return new Response('not found', { status: 404 })
     }
 
-    await expect(update(makeDeps(fetchImpl, install), [signer.raw])).rejects.toThrow(UpdateError)
+    await expect(
+      update(makeDeps(fetchImpl, install, { platform: 'darwin', arch: 'arm64' }), [signer.raw]),
+    ).rejects.toThrow('Signature verification failed')
     expect(install).not.toHaveBeenCalled()
   })
 
   it('rejects when install.sh.sig is missing', async () => {
     const signer = keyPair()
+    const manifestBody = JSON.stringify({
+      version: '1.1.0',
+      channel: 'stable',
+      tag: 'v1.1.0',
+      files: [{ name: 'sarto-daemon-darwin-arm64.tar.gz', sha256: 'a'.repeat(64) }],
+    })
+    const manifestSig = `${signer.sign(updateFileMessage('latest-daemon.json', Buffer.from(manifestBody)))}\n`
     const install = vi.fn(async () => 0)
 
     const fetchImpl: typeof fetch = async (input) => {
       const url = String(input)
-      if (url === `${ORIGIN}/latest`) {
-        return new Response(null, { status: 302, headers: { location: `${ORIGIN}/tag/v1.1.0` } })
+      if (url === `${ORIGIN}/latest/download/latest-daemon.json`) {
+        return new Response(manifestBody, { status: 200 })
+      }
+      if (url === `${ORIGIN}/latest/download/latest-daemon.json.sig`) {
+        return new Response(manifestSig, { status: 200 })
       }
       if (url === `${ORIGIN}/download/v1.1.0/install.sh`) {
         return new Response(SCRIPT, { status: 200 })
@@ -413,7 +508,9 @@ describe('sarto update signature verification', () => {
       return new Response('not found', { status: 404 })
     }
 
-    await expect(update(makeDeps(fetchImpl, install), [signer.raw])).rejects.toThrow(UpdateError)
+    await expect(
+      update(makeDeps(fetchImpl, install, { platform: 'darwin', arch: 'arm64' }), [signer.raw]),
+    ).rejects.toThrow('install.sh.sig')
     expect(install).not.toHaveBeenCalled()
   })
 

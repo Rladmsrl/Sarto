@@ -55,7 +55,10 @@ async function setupSession(options: {
   initialModel?: string
   turns?: PromptResult[]
   storedPage?: ThreadPage | null
-  sessionTurnUsage?: (sessionId: string) => Promise<Record<string, TurnUsage>>
+  sessionTurnUsage?: (
+    sessionId: string,
+    turnEntryIds?: readonly string[],
+  ) => Promise<Record<string, TurnUsage>>
 }) {
   const repo = path.join(dir, 'repo')
   await mkdir(repo, { recursive: true })
@@ -342,16 +345,18 @@ describe('SessionManager turn_end usage', () => {
     return { ...setup, storedPage }
   }
 
-  it('fills stored turn_end entries without usage from the record, and asks only when one lacks it', async () => {
+  it('fills stored turn_end entries without usage from the record, and asks only for missing page ids', async () => {
     const { sessions, sessionTurnUsage, storedPage } = await legacySession()
 
     const snap = await sessions.snapshot('legacy-session')
     expect(sessionTurnUsage).toHaveBeenCalledTimes(1)
-    expect(sessionTurnUsage).toHaveBeenCalledWith('legacy-session')
+    expect(sessionTurnUsage).toHaveBeenCalledWith('legacy-session', ['e:3'])
     const end = snap.entries.find((entry): entry is TurnEnd => entry.kind === 'turn_end')
     expect(end?.usage).toEqual(hydratedUsage)
 
+    sessionTurnUsage.mockClear()
     const older = await sessions.page('legacy-session', 10)
+    expect(sessionTurnUsage).toHaveBeenCalledWith('legacy-session', ['e:3'])
     expect(older.entries.find((entry) => entry.kind === 'turn_end')).toMatchObject({
       usage: hydratedUsage,
     })

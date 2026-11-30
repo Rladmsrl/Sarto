@@ -69,7 +69,7 @@ export type UsageRequest =
     }
   | { id: number; op: 'stats' }
   /** Answers each recorded turn's `TurnUsage` by its `turn_end` entry id. */
-  | { id: number; op: 'sessionTurnUsage'; sessionId: string }
+  | { id: number; op: 'sessionTurnUsage'; sessionId: string; turnEntryIds?: readonly string[] }
   /** Answers a turn's `TurnUsage` at the prices usage is valued at, or null for no tokens. */
   | { id: number; op: 'priceTurn'; rows: TurnRow[]; subscription?: boolean }
   /** Each agent's quota reading and history, and the latest request of each counted agent. */

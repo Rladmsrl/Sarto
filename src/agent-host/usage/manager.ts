@@ -330,11 +330,14 @@ export class UsageManager {
   }
 
   /** The usage of each of a session's recorded turns, by `turn_end` entry id; empty on failure. */
-  async sessionTurnUsage(sessionId: string): Promise<Record<string, TurnUsage>> {
+  async sessionTurnUsage(
+    sessionId: string,
+    turnEntryIds?: readonly string[],
+  ): Promise<Record<string, TurnUsage>> {
     const { store } = this.deps
     if (!store || this.unavailable) return {}
     try {
-      return await store.sessionTurnUsage(sessionId)
+      return await store.sessionTurnUsage(sessionId, turnEntryIds)
     } catch (error) {
       this.deps.log(
         'warn',

@@ -4646,4 +4646,112 @@ describe('the connection', () => {
     a.connection.close()
     b.connection.close()
   })
+
+  it('serializes concurrent ready() reopens per sessionId and stops a query closed mid-open', async () => {
+    const s = await setup()
+    const { sessionId } = await s.connection.newSession('/repo', {
+      mcpServers: [
+        {
+          type: 'http',
+          name: 'srv',
+          url: 'http://127.0.0.1:9/mcp',
+          headers: [{ name: 'Authorization', value: 'Bearer secret-token' }],
+        },
+      ],
+    })
+    // End the first query so the session becomes stale and must reopen on the next call.
+    s.sdk.last.close()
+    await settle()
+
+    let releaseInit!: () => void
+    const holdInit = new Promise<void>((resolve) => {
+      releaseInit = resolve
+    })
+    const originalQuery = s.sdk.query.bind(s.sdk)
+    let delayedQueries = 0
+    s.sdk.query = (input) => {
+      const q = originalQuery(input)
+      delayedQueries++
+      const originalInit = q.initializationResult.bind(q)
+      q.initializationResult = async () => {
+        await holdInit
+        return originalInit()
+      }
+      return q
+    }
+
+    const queriesBefore = s.sdk.queries.length
+    const setOpt = s.connection.setConfigOption(sessionId, 'model', 'haiku')
+    const turn = s.connection.prompt(sessionId, [{ type: 'text', text: 'hello' }])
+    await vi.waitFor(() => expect(delayedQueries).toBe(1))
+    await settle()
+    expect(delayedQueries).toBe(1)
+
+    releaseInit()
+    await Promise.all([setOpt, turn])
+    expect(s.sdk.queries.length).toBe(queriesBefore + 1)
+
+    // Closing a session while a reopen is awaiting initializationResult stops the leaked query.
+    s.sdk.last.close()
+    await settle()
+    let releaseSecond!: () => void
+    const holdSecond = new Promise<void>((resolve) => {
+      releaseSecond = resolve
+    })
+    s.sdk.query = (input) => {
+      const q = originalQuery(input)
+      const originalInit = q.initializationResult.bind(q)
+      q.initializationResult = async () => {
+        await holdSecond
+        return originalInit()
+      }
+      return q
+    }
+    const reopening = s.connection.prompt(sessionId, [{ type: 'text', text: 'after close' }])
+    await vi.waitFor(() => expect(s.sdk.queries.length).toBe(queriesBefore + 2))
+    const midOpenQuery = s.sdk.last
+    await s.connection.closeSession(sessionId)
+    expect(midOpenQuery.closed).toBe(true)
+    releaseSecond()
+    await expect(reopening).rejects.toBeInstanceOf(AgentRequestError)
+    s.connection.close()
+  })
+
+  it('rejects reopenSession when closeSession races with restoreChoices', async () => {
+    const s = await setup()
+    const { sessionId } = await s.connection.newSession('/repo')
+    await s.connection.setConfigOption(sessionId, 'model', 'haiku')
+    // End the first query so the session becomes stale and must reopen on the next prompt.
+    s.sdk.last.close()
+    await settle()
+
+    let restoreEntered!: () => void
+    const enteredRestore = new Promise<void>((resolve) => {
+      restoreEntered = resolve
+    })
+    let releaseRestore!: () => void
+    const holdRestore = new Promise<void>((resolve) => {
+      releaseRestore = resolve
+    })
+    const originalQuery = s.sdk.query.bind(s.sdk)
+    s.sdk.query = (input) => {
+      const q = originalQuery(input)
+      const originalSetModel = q.setModel.bind(q)
+      q.setModel = async (model) => {
+        restoreEntered()
+        await holdRestore
+        return originalSetModel(model)
+      }
+      return q
+    }
+
+    const reopening = s.connection.prompt(sessionId, [{ type: 'text', text: 'during restore' }])
+    await enteredRestore
+    const reopenedQuery = s.sdk.last
+    await s.connection.closeSession(sessionId)
+    expect(reopenedQuery.closed).toBe(true)
+    releaseRestore()
+    await expect(reopening).rejects.toBeInstanceOf(AgentRequestError)
+    s.connection.close()
+  })
 })

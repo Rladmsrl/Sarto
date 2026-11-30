@@ -318,4 +318,83 @@ describe('DaemonSelfUpdater', () => {
     expect(handoffRestart).not.toHaveBeenCalled()
     updater.stop()
   })
+
+  it('rejects 404 on latest-daemon.json instead of running install.sh without --sha256', async () => {
+    const signer = keyPair()
+    const runInstall = vi.fn(async () => ({ code: 0, diagnostic: '' }))
+    const handoffRestart = vi.fn(async () => {})
+    const urls: string[] = []
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = String(input)
+      urls.push(url)
+      if (url === `${ORIGIN}/latest`) {
+        return new Response(null, { status: 302, headers: { location: `${ORIGIN}/tag/v0.3.6` } })
+      }
+      if (url === `${ORIGIN}/download/v0.3.6/install.sh`) return new Response(SCRIPT)
+      if (url === `${ORIGIN}/download/v0.3.6/install.sh.sig`) {
+        return new Response(`${signer.sign(updateFileMessage('install.sh', SCRIPT_BYTES))}\n`)
+      }
+      return new Response('not found', { status: 404 })
+    }
+
+    const updater = DaemonSelfUpdater.create({
+      version: '0.3.4',
+      platform: 'linux',
+      arch: 'x64',
+      bundleDir: INSTALLED_BUNDLE,
+      dataPath: '/tmp/sarto-data',
+      env: { SARTO_RELEASES_URL: ORIGIN },
+      service: true,
+      fetch: fetchImpl,
+      log: createLogger('test-self-update'),
+      releaseKeys: [signer.raw],
+      flushMs: 0,
+      runInstall,
+      handoffRestart,
+      onStatus: vi.fn(),
+    })!
+
+    updater.request('check')
+    await waitFor(() => updater.status().state === 'error')
+    expect(urls).toEqual([`${ORIGIN}/latest/download/latest-daemon.json`])
+
+    updater.request('install')
+    await waitFor(() => updater.status().state === 'error')
+    expect(runInstall).not.toHaveBeenCalled()
+    expect(handoffRestart).not.toHaveBeenCalled()
+    expect(urls.some((url) => url === `${ORIGIN}/latest`)).toBe(false)
+    updater.stop()
+  })
+
+  it('refuses to run install.sh when prepared release has no pinned checksums', async () => {
+    const runInstall = vi.fn(async () => ({ code: 0, diagnostic: '' }))
+    const handoffRestart = vi.fn(async () => {})
+    const updater = DaemonSelfUpdater.create({
+      version: '0.3.4',
+      platform: 'linux',
+      arch: 'x64',
+      bundleDir: INSTALLED_BUNDLE,
+      dataPath: '/tmp/sarto-data',
+      env: {},
+      service: true,
+      fetch: vi.fn<typeof fetch>(),
+      log: createLogger('test-self-update'),
+      flushMs: 0,
+      prepareRelease: async () => ({
+        version: '0.3.6',
+        tag: 'v0.3.6',
+        script: SCRIPT,
+        pinnedSha256: [],
+      }),
+      runInstall,
+      handoffRestart,
+      onStatus: vi.fn(),
+    })!
+
+    updater.request('install')
+    await waitFor(() => updater.status().state === 'error')
+    expect(runInstall).not.toHaveBeenCalled()
+    expect(handoffRestart).not.toHaveBeenCalled()
+    updater.stop()
+  })
 })

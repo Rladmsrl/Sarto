@@ -12,6 +12,7 @@ const BEARER = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/g
 const AUTH_HEADER =
   /\b((?:proxy-)?authorization\b["']?\s*[:=]\s*["']?)(?!Bearer\b|Basic\b)[^\s"',;]+/gi
 const API_KEY = /\bsk-[A-Za-z0-9_-]{16,}/g
+const GOOGLE_API_KEY = /\bAIza[0-9A-Za-z_-]{35}/g
 const GITHUB_TOKEN = /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g
 const AWS_KEY = /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g
 const JWT = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g
@@ -55,6 +56,7 @@ export function createRedactor(options: RedactorOptions = {}): Redactor {
       .replace(BEARER, (_, scheme: string) => `${scheme} ${REDACTED}`)
       .replace(AUTH_HEADER, (_, name: string) => `${name}${REDACTED}`)
       .replace(API_KEY, REDACTED)
+      .replace(GOOGLE_API_KEY, REDACTED)
       .replace(GITHUB_TOKEN, REDACTED)
       .replace(AWS_KEY, REDACTED)
       .replace(JWT, REDACTED)

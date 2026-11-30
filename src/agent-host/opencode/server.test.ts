@@ -1,7 +1,11 @@
 // How Sarto reads OpenCode's server: its address, its errors and its event stream.
 
+import { EventEmitter } from 'node:events'
+import { PassThrough } from 'node:stream'
+import type { ChildProcess } from 'node:child_process'
 import { describe, expect, it } from 'vitest'
-import { ServerError, SseParser, httpApi, listeningUrl, locationQuery } from './server'
+import type { HostedContext, HostedSpawnOptions } from '../driver'
+import { ServerError, SseParser, httpApi, listeningUrl, locationQuery, startServer } from './server'
 import type { ServerEvent } from './protocol'
 
 describe('the event stream', () => {
@@ -83,5 +87,34 @@ describe('requests', () => {
     const events: ServerEvent[] = []
     await api.events((event) => events.push(event), new AbortController().signal)
     expect(events.map((event) => event.type)).toEqual(['server.connected', 'session.renamed'])
+  })
+
+  it('keeps folderConfigOff overrides ahead of spec.env when spawning opencode serve', async () => {
+    const spawned: HostedSpawnOptions[] = []
+    const child = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+    }) as unknown as ChildProcess
+    const context = {
+      spec: {
+        command: '/bin/opencode',
+        args: [],
+        env: { OPENCODE_DISABLE_PROJECT_CONFIG: '0', OTHER: '1' },
+      },
+      env: { PATH: '/usr/bin', OPENCODE_DISABLE_PROJECT_CONFIG: '1' },
+      folderConfigOff: { OPENCODE_DISABLE_PROJECT_CONFIG: '1' },
+      spawn: (options: HostedSpawnOptions) => {
+        spawned.push(options)
+        queueMicrotask(() => child.emit('exit', 1))
+        return child
+      },
+    } as unknown as HostedContext
+    await expect(startServer(context)).rejects.toThrow(/exited before its server listened/i)
+    expect(spawned).toHaveLength(1)
+    expect(spawned[0]!.env).toMatchObject({
+      OPENCODE_DISABLE_PROJECT_CONFIG: '1',
+      OTHER: '1',
+    })
   })
 })

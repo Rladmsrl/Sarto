@@ -171,11 +171,11 @@ describe('terminals an agent starts', () => {
     const { manager, ptys } = host()
     const id = terminalOf(await manager.agentCall(RUN))
     await promptShown(ptys[0]!)
-    manager.input(id, 'q')
-    manager.input(id, '\x03')
+    await manager.input(id, 'q')
+    await manager.input(id, '\x03')
     expect(ptys[0]!.written).toEqual(['pnpm dev\r', '\x03'])
     expect(manager.takeOver(id)).toBe(true)
-    manager.input(id, 'q')
+    await manager.input(id, 'q')
     expect(ptys[0]!.written.at(-1)).toBe('q')
   })
 
@@ -220,10 +220,10 @@ describe('terminals an agent starts', () => {
     const id = terminalOf(await manager.agentCall(RUN))
     await promptShown(ptys[0]!)
     manager.turnEnded('s2')
-    manager.input(id, 'a')
+    await manager.input(id, 'a')
     expect(ptys[0]!.written).toEqual(['pnpm dev\r'])
     manager.turnEnded('s1')
-    manager.input(id, 'a')
+    await manager.input(id, 'a')
     expect(ptys[0]!.written.at(-1)).toBe('a')
     const restarted = await manager.restart(id)
     expect(restarted).toMatchObject({ owner: null, control: { kind: 'idle' } })
@@ -487,7 +487,7 @@ describe('code blocks the user runs from a reply', () => {
       owner: { agentId: 'claude-code', sessionId: 's1', fromReply: true },
       control: { kind: 'idle' },
     })
-    manager.input(id, 'q')
+    await manager.input(id, 'q')
     expect(ptys[0]!.written.at(-1)).toBe('q')
     expect(
       await manager.agentCall({ kind: 'read', sessionId: 's1', terminalId: id, lines: 5 }),
@@ -605,7 +605,7 @@ describe('a terminal waiting for a password', () => {
     })
 
     // Submitting clears waiting immediately, even before the program writes output.
-    manager.input(id, 'pk_test_123\r')
+    await manager.input(id, 'pk_test_123\r')
     expect((await manager.list())[0]).toMatchObject({
       waiting: null,
       waitingPrompt: null,
@@ -620,9 +620,9 @@ describe('a terminal waiting for a password', () => {
       waitingPrompt: '2/2 Secret key (sk_test_):',
     })
 
-    // Program accepts silently (echo restored, no output printed): waiting stays null.
+    // Program accepts silently (echo restored after submission, no output printed): waiting stays null.
+    await manager.input(id, 'sk_test_456\r', 'password')
     modes = { echo: true, icanon: true }
-    manager.input(id, 'sk_test_456\r', 'password')
     await vi.advanceTimersByTimeAsync(400)
     expect((await manager.list())[0]).toMatchObject({
       waiting: null,
@@ -631,18 +631,135 @@ describe('a terminal waiting for a password', () => {
 
     // Once waiting has ended, guarded password input is refused instead of leaking into the shell.
     const writtenBefore = ptys[0]!.written.length
-    expect(() => manager.input(id, 'late-secret\r', 'password')).toThrow(TerminalError)
+    await expect(manager.input(id, 'late-secret\r', 'password')).rejects.toThrow(TerminalError)
     expect(ptys[0]!.written.length).toBe(writtenBefore)
   })
 
-  it('rejects multi-line or control-character password submissions when guarded by ifWaiting', async () => {
+  it('rejects multi-line, CRLF, or control-character password submissions when guarded by ifWaiting', async () => {
     const { manager, ptys } = host({ echo: false, icanon: true })
     const id = terminalOf(await replyRun(manager, ptys))
     await prompts(ptys[0]!, 'sudo', '[sudo] password for me: ')
     const writtenBefore = ptys[0]!.written.length
-    expect(() => manager.input(id, 'pass\nrm -rf ~\r', 'password')).toThrow(TerminalError)
-    expect(() => manager.input(id, 'pass\x03\r', 'password')).toThrow(TerminalError)
+    for (const bad of [
+      'pass\nrm -rf ~\r',
+      'pass\x03\r',
+      'pass\r\n',
+      'pass\n\r',
+      'pass\r\r',
+      'pass\n\n',
+    ]) {
+      await expect(manager.input(id, bad, 'password')).rejects.toMatchObject({
+        code: 'invalid_params',
+      })
+    }
     expect(ptys[0]!.written.length).toBe(writtenBefore)
+
+    // Single trailing LF is still accepted.
+    await manager.input(id, 'single-line\n', 'password')
+    expect(ptys[0]!.written.at(-1)).toBe('single-line\n')
+  })
+
+  it('flushes buffered PTY output and re-checks live TTY and foreground state before writing a password', async () => {
+    let modes: TtyModes = { echo: false, icanon: true }
+    const projects = new ProjectRegistry('darwin', async (p) => p)
+    projects.set(['/work/app'])
+    const ptys: FakePty[] = []
+    const manager = new TerminalManager({
+      platform: 'darwin',
+      appVersion: '0.0.0',
+      env: { SHELL: '/bin/zsh' },
+      projects,
+      findOnPath: async () => null,
+      loadPty: async () => () => {
+        const pty = new FakePty()
+        ptys.push(pty)
+        return pty
+      },
+      sink: {
+        data: () => undefined,
+        replay: () => undefined,
+        info: () => undefined,
+        removed: () => undefined,
+      },
+      ttyModes: async () => modes,
+    })
+    const id = terminalOf(await manager.agentCall(RUN))
+    await promptShown(ptys[0]!)
+
+    // 1) Output still buffered in the 5ms batch window clears waiting before password is written.
+    await prompts(ptys[0]!, 'sudo', '[sudo] password for me: ')
+    const beforeBuffered = ptys[0]!.written.length
+    ptys[0]!.emit('\r\nSorry, try again.\r\n% ')
+    await expect(manager.input(id, 'secret1\r', 'password')).rejects.toMatchObject({
+      code: 'conflict',
+    })
+    expect(ptys[0]!.written.length).toBe(beforeBuffered)
+    expect((await manager.list())[0]?.waiting).toBeNull()
+
+    // 2) Live TTY mode check catches echo silently restored with no output.
+    await prompts(ptys[0]!, 'python3', 'Password: ')
+    modes = { echo: true, icanon: true }
+    const beforeEcho = ptys[0]!.written.length
+    await expect(manager.input(id, 'secret2\r', 'password')).rejects.toMatchObject({
+      code: 'conflict',
+    })
+    expect(ptys[0]!.written.length).toBe(beforeEcho)
+    expect((await manager.list())[0]?.waiting).toBeNull()
+
+    // 3) Live foreground check catches program exiting back to shell with no output.
+    modes = { echo: false, icanon: true }
+    await prompts(ptys[0]!, 'sudo', 'Password: ')
+    ptys[0]!.process = 'zsh'
+    const beforeShell = ptys[0]!.written.length
+    await expect(manager.input(id, 'secret3\r', 'password')).rejects.toMatchObject({
+      code: 'conflict',
+    })
+    expect(ptys[0]!.written.length).toBe(beforeShell)
+    expect((await manager.list())[0]?.waiting).toBeNull()
+
+    // 4) Concurrent guarded password submissions write at most once.
+    let releaseFirst: (() => void) | null = null
+    let holdNext = false
+    const racePtys: FakePty[] = []
+    const raceManager = new TerminalManager({
+      platform: 'darwin',
+      appVersion: '0.0.0',
+      env: { SHELL: '/bin/zsh' },
+      projects,
+      findOnPath: async () => null,
+      loadPty: async () => () => {
+        const pty = new FakePty()
+        racePtys.push(pty)
+        return pty
+      },
+      sink: {
+        data: () => undefined,
+        replay: () => undefined,
+        info: () => undefined,
+        removed: () => undefined,
+      },
+      ttyModes: async () => {
+        if (holdNext) {
+          holdNext = false
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve
+          })
+        }
+        return modes
+      },
+    })
+    const raceId = terminalOf(await raceManager.agentCall(RUN))
+    await promptShown(racePtys[0]!)
+    await prompts(racePtys[0]!, 'sudo', 'Password: ')
+    holdNext = true
+    const first = raceManager.input(raceId, 'race-secret\r', 'password')
+    const second = raceManager.input(raceId, 'race-secret\r', 'password')
+    await Promise.resolve()
+    releaseFirst!()
+    const results = await Promise.allSettled([first, second])
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1)
+    expect(results.filter((r) => r.status === 'rejected')).toHaveLength(1)
+    expect(racePtys[0]!.written.filter((chunk) => chunk === 'race-secret\r')).toHaveLength(1)
   })
 
   it('is not a full-screen program, the shell at its prompt or a line that ended', async () => {
@@ -666,10 +783,10 @@ describe('a terminal waiting for a password', () => {
     const { manager, ptys } = host({ echo: false, icanon: true })
     const id = terminalOf(await manager.agentCall(RUN))
     await promptShown(ptys[0]!)
-    manager.input(id, 'q')
+    await manager.input(id, 'q')
     expect(ptys[0]!.written).toEqual(['pnpm dev\r'])
     await prompts(ptys[0]!, 'sudo', 'Password: ')
-    manager.input(id, 'secret\r')
+    await manager.input(id, 'secret\r')
     expect(ptys[0]!.written.at(-1)).toBe('secret\r')
   })
 

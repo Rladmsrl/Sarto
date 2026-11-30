@@ -236,8 +236,8 @@ function failed(message: string): CallToolResult {
 }
 
 function fields(input: unknown, allowed: readonly string[]): Record<string, unknown> {
-  if (input === undefined) return {}
-  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+  if (input === undefined || input === null) return {}
+  if (typeof input !== 'object' || Array.isArray(input)) {
     throw new Refusal('The arguments must be an object.')
   }
   const o = input as Record<string, unknown>

@@ -332,7 +332,10 @@ export class Outbox {
   }
 
   private enqueue(entry: Entry): void {
-    if (entry.batch && this.merge(entry.batch, entry.size, entry.trace)) return this.pump()
+    if (entry.batch && this.merge(entry.batch, entry.size, entry.trace)) {
+      if (this.queuedBytes > this.overflowBytesAt) this.overflow()
+      return this.pump()
+    }
     if (!entry.batch && this.paceMs > 0 && pacedEvent(entry.message)) {
       entry.paced = true
       // A session's newer summary or its removal makes the summary waiting for it worthless; the

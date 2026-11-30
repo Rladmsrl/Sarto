@@ -2,9 +2,9 @@
 
 import type { AgentTransport, DriverContext, HostedDriver, ProcessDriver } from '../driver'
 import { FolderConnections } from '../folder-connections'
-import { AcpConnection } from './connection'
+import { AcpConnection, processTransport, type AcpTransport } from './connection'
 
-function connect(transport: AgentTransport, context: DriverContext): AcpConnection {
+function connect(transport: AcpTransport | AgentTransport, context: DriverContext): AcpConnection {
   const { def, hooks, spec, env, home } = context
   return AcpConnection.connect(transport, {
     ...hooks,
@@ -30,19 +30,36 @@ export const ACP_FOLDERS_DRIVER: HostedDriver = {
     const off = context.folderConfigOff ?? {}
     return new FolderConnections({
       make: (held) => {
-        const env = held ? { ...context.env, ...off } : context.env
+        const abort = new AbortController()
+        const baseEnv = { ...context.env, ...context.spec.env }
+        const env = held ? { ...baseEnv, ...off } : baseEnv
         const child = context.spawn({
           command: context.spec.command,
           args: context.spec.args,
-          env: { ...env, ...context.spec.env },
+          env,
+          signal: abort.signal,
         })
-        return connect(
-          { kind: 'stdio', stdin: child.stdin!, stdout: child.stdout! },
-          {
-            ...context,
-            env,
-          },
-        )
+        try {
+          const stdio = processTransport(child.stdin!, child.stdout!)
+          const connection = connect(
+            {
+              stream: stdio.stream,
+              close: () => {
+                stdio.close()
+                abort.abort()
+              },
+            },
+            {
+              ...context,
+              env,
+            },
+          )
+          void connection.closed.then(() => abort.abort())
+          return connection
+        } catch (error) {
+          abort.abort()
+          throw error
+        }
       },
     })
   },

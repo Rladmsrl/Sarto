@@ -204,8 +204,15 @@ export class UsageStore {
     return this.request({ op: 'stats' })
   }
 
-  sessionTurnUsage(sessionId: string): Promise<Record<string, TurnUsage>> {
-    return this.request({ op: 'sessionTurnUsage', sessionId })
+  sessionTurnUsage(
+    sessionId: string,
+    turnEntryIds?: readonly string[],
+  ): Promise<Record<string, TurnUsage>> {
+    return this.request({
+      op: 'sessionTurnUsage',
+      sessionId,
+      ...(turnEntryIds !== undefined ? { turnEntryIds } : {}),
+    })
   }
 
   priceTurn(rows: TurnRow[], subscription: boolean | undefined): Promise<TurnUsage | null> {

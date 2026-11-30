@@ -4,17 +4,22 @@ import { createRedactor, REDACTED } from './redact'
 describe('createRedactor', () => {
   const redact = createRedactor({ home: '/Users/ann', platform: 'darwin' })
 
-  it('masks API keys, GitHub tokens, AWS keys and JWTs', () => {
+  it('masks API keys, Google API keys, GitHub tokens, AWS keys and JWTs', () => {
+    const googleA = ['AIza', 'SyA1234567890abcdefghijklmnopqrstuv-'].join('')
+    const googleB = ['AIza', 'SyB1234567890abcdefghijklmnopqrstuvw'].join('')
+    const awsKey = ['AKIA', 'ABCDEFGHIJKLMNOP'].join('')
     const text = [
       'key sk-ant-api03-abcdefghijklmnopqrstuv',
+      `google ${googleA}`,
+      `url https://example.com?key=${googleB}&v=1`,
       'gh ghp_abcdefghijklmnopqrstuvwxyz0123',
       'pat github_pat_11ABCDEFG0123456789_abcdefghij',
-      'aws AKIAABCDEFGHIJKLMNOP',
+      `aws ${awsKey}`,
       'jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.abcdefghijklmnop',
     ].join('\n')
     const out = redact(text)
-    expect(out).not.toMatch(/sk-ant|ghp_|github_pat_|AKIA|eyJ/)
-    expect(out.split(REDACTED)).toHaveLength(6)
+    expect(out).not.toMatch(/sk-ant|AIza|ghp_|github_pat_|AKIA|eyJ/)
+    expect(out.split(REDACTED)).toHaveLength(8)
   })
 
   it('masks authorization headers and bearer tokens', () => {

@@ -6,7 +6,7 @@ import { stat } from 'node:fs/promises'
 import path from 'node:path'
 import type { AdminAnswer, HostToMain } from '@shared/host-control'
 import type { Platform } from '@shared/platform'
-import type { MarketKeyState, MarketServer } from '@shared/marketplace'
+import type { MarketKeyState } from '@shared/marketplace'
 import type { PortErrorCode } from '@shared/port-rpc'
 import type { DeviceActivity } from '@shared/remote/activity'
 import { DEVICE_ID, normalizeDeviceName } from '@shared/remote/device'
@@ -34,6 +34,7 @@ import { isExecutableFile } from './executable'
 import { t } from './i18n'
 import { MarketKeysError } from './market-keys'
 import type { SettingsStore } from './settings'
+import { modifiesStdioMcp } from './settings-call'
 import { SettingsError } from './settings-schema'
 import { checkThemeText, type ThemeReadResult, type ThemeSelect } from './themes'
 
@@ -54,33 +55,6 @@ export class AdminError extends Error {
 
 const invalid = (message: string): AdminError => new AdminError('invalid_params', message)
 const forbidden = (message: string): AdminError => new AdminError('forbidden', message)
-
-function modifiesStdioMcp(current: readonly MarketServer[], patch: SettingsPatch): boolean {
-  const marketplace: unknown = patch.marketplace
-  if (
-    typeof marketplace !== 'object' ||
-    marketplace === null ||
-    !Object.hasOwn(marketplace, 'mcp')
-  ) {
-    return false
-  }
-  const next = (marketplace as { mcp?: unknown }).mcp
-  if (!Array.isArray(next)) return false
-  const existingStdio = new Map<string, MarketServer>()
-  for (const server of current) {
-    if (server.spec.type === 'stdio') existingStdio.set(server.id, server)
-  }
-  for (const entry of next) {
-    if (typeof entry !== 'object' || entry === null) continue
-    const { id, spec } = entry as { id?: unknown; spec?: unknown }
-    if (typeof spec !== 'object' || spec === null) continue
-    const { type, transport } = spec as { type?: unknown; transport?: unknown }
-    if (type !== 'stdio' && transport !== 'stdio') continue
-    const prev = typeof id === 'string' ? existingStdio.get(id) : undefined
-    if (!prev || JSON.stringify(prev.spec) !== JSON.stringify(spec)) return true
-  }
-  return false
-}
 
 /** A paired device's id: untrusted input from a window or a device. */
 export function deviceIdArg(value: unknown): string {

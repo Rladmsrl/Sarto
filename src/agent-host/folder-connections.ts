@@ -12,6 +12,7 @@ import type {
   ListedSession,
   OpenedSession,
   PromptBlock,
+  PromptOptions,
   PromptResult,
   SessionOptions,
   SessionSetup,
@@ -19,11 +20,15 @@ import type {
   SignInClient,
 } from './connection'
 
+const DEFAULT_INITIALIZE_MS = 30_000
+
 export interface FolderConnectionsOptions<C extends AgentConnection> {
   /** A connection that loads no folder's own config (`held`), or one that does. */
   make(held: boolean): C
   /** Whether a connection runs a session, for ids the host never attached, such as a subagent's. */
   has?(connection: C, sessionId: string): boolean
+  /** How long the lazily opened trusted connection's `initialize` may take; defaults to 30 s. */
+  initializeMs?: number
 }
 
 type Optional<K extends keyof AgentConnection> = NonNullable<AgentConnection[K]>
@@ -49,6 +54,8 @@ export class FolderConnections<C extends AgentConnection> implements AgentConnec
   protected readonly held: C
   private open: C | null = null
   private opening: Promise<C> | null = null
+  private openingAbort: AbortController | null = null
+  private openingConn: C | null = null
   private closedFlag = false
   private appVersion = ''
   /** Which connection runs each session the host opened through this one. */
@@ -99,6 +106,8 @@ export class FolderConnections<C extends AgentConnection> implements AgentConnec
 
   close(): void {
     this.closedFlag = true
+    this.openingAbort?.abort(new Error('Folder connection is closed'))
+    this.openingConn?.close()
     this.open?.close()
     this.held.close()
   }
@@ -126,14 +135,39 @@ export class FolderConnections<C extends AgentConnection> implements AgentConnec
     if (this.open && !this.open.isClosed) return this.open
     this.opening ??= (async () => {
       const open = this.options.make(false)
+      const controller = new AbortController()
+      this.openingConn = open
+      this.openingAbort = controller
+      const timeoutMs = this.options.initializeMs ?? DEFAULT_INITIALIZE_MS
+      const timer = setTimeout(() => {
+        controller.abort(new Error('Timed out initializing trusted folder connection'))
+        open.close()
+      }, timeoutMs)
+      timer.unref?.()
+      const aborted = new Promise<never>((_, reject) => {
+        const onAbort = (): void => {
+          reject(
+            controller.signal.reason instanceof Error
+              ? controller.signal.reason
+              : new Error('Folder connection initialization aborted'),
+          )
+        }
+        if (controller.signal.aborted) onAbort()
+        else controller.signal.addEventListener('abort', onAbort, { once: true })
+      })
+      aborted.catch(() => {})
       try {
-        await open.initialize(this.appVersion)
+        await Promise.race([open.initialize(this.appVersion, controller.signal), aborted])
         if (this.closedFlag || this.held.isClosed) {
           throw new Error('Folder connection is closed')
         }
       } catch (error) {
         open.close()
         throw error
+      } finally {
+        clearTimeout(timer)
+        if (this.openingConn === open) this.openingConn = null
+        if (this.openingAbort === controller) this.openingAbort = null
       }
       for (const [id, target] of this.targets) open.register(id, target)
       // Its sessions end with it, as they do when the first one stops.
@@ -266,16 +300,21 @@ export class FolderConnections<C extends AgentConnection> implements AgentConnec
     sessionId: string,
     prompt: readonly PromptBlock[],
     heard?: (ref: string) => void,
+    options?: PromptOptions,
   ): Promise<PromptResult> {
-    return this.of(sessionId).prompt(sessionId, prompt, heard)
+    return this.of(sessionId).prompt(sessionId, prompt, heard, options)
   }
 
   collect(sessionId: string, text: string): Promise<string[]> {
     return this.of(sessionId).collect(sessionId, text)
   }
 
-  steer(sessionId: string, prompt: readonly PromptBlock[]): Promise<'injected' | 'promptRequired'> {
-    return this.of(sessionId).steer(sessionId, prompt)
+  steer(
+    sessionId: string,
+    prompt: readonly PromptBlock[],
+    options?: PromptOptions,
+  ): Promise<'injected' | 'promptRequired'> {
+    return this.of(sessionId).steer(sessionId, prompt, options)
   }
 
   cancel(sessionId: string): Promise<void> {

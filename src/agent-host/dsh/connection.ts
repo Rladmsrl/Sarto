@@ -71,6 +71,7 @@ import { NO_ROUTES, readRoutes, type Routes } from './routes'
 const PENDING_EVENTS = 2_000
 const INITIALIZE_TIMEOUT_MS = 60_000
 const SHUTDOWN_WAIT_MS = 5_000
+const KILL_WAIT_MS = 2_000
 /** How long dsh's list of its models is kept, as dsh keeps what DeepSeek publishes. */
 const LISTING_MAX_AGE_MS = 600_000
 /** When a listing that gave no answer is tried again. */
@@ -1063,23 +1064,29 @@ export class DshConnection implements AgentConnection {
     const rows = `${this.routes.yaml}${patch.yaml}`
     let folder: string | null = null
     const args = [...spec.args, '--profile', 'sdk']
-    if (rows) {
-      folder = await mkdtemp(path.join(os.tmpdir(), 'sarto-dsh-'))
-      const file = path.join(folder, 'sarto.patch.yml')
-      await writeFile(file, rows, { mode: 0o600 })
-      args.push('--patch', file)
+    let child: ChildProcess
+    try {
+      if (rows) {
+        folder = await mkdtemp(path.join(os.tmpdir(), 'sarto-dsh-'))
+        const file = path.join(folder, 'sarto.patch.yml')
+        await writeFile(file, rows, { mode: 0o600 })
+        args.push('--patch', file)
+      }
+      child = this.context.spawn({
+        command: spec.command,
+        args,
+        cwd: session.cwd,
+        env: {
+          ...env,
+          ...spec.env,
+          ...patch.env,
+          DSH_PERMISSION_MODE: session.preset,
+        },
+      })
+    } catch (error) {
+      if (folder) void rm(folder, { recursive: true, force: true }).catch(() => {})
+      throw error
     }
-    const child = this.context.spawn({
-      command: spec.command,
-      args,
-      cwd: session.cwd,
-      env: {
-        ...env,
-        ...spec.env,
-        ...patch.env,
-        DSH_PERMISSION_MODE: session.preset,
-      },
-    })
     const { stream, close } = messageStream({
       kind: 'stdio',
       stdin: child.stdin!,
@@ -1166,20 +1173,53 @@ export class DshConnection implements AgentConnection {
     proc.stopping = true
     for (const abort of session.questions.values()) abort.abort(new Error('The session stopped'))
     session.questions.clear()
+    let shutdownTimer: ReturnType<typeof setTimeout> | null = null
     try {
       await Promise.race([
         proc.rpc.request('shutdown'),
-        new Promise((resolve) => setTimeout(resolve, SHUTDOWN_WAIT_MS).unref()),
+        new Promise((resolve) => {
+          shutdownTimer = setTimeout(resolve, SHUTDOWN_WAIT_MS)
+          shutdownTimer.unref()
+        }),
       ])
     } catch {
       // Gone already.
+    } finally {
+      if (shutdownTimer) clearTimeout(shutdownTimer)
     }
-    if (proc.child.exitCode === null && proc.child.signalCode === null) proc.child.kill()
-    await proc.rpc.closed
+    let killTimer: ReturnType<typeof setTimeout> | null = null
+    if (proc.child.exitCode === null && proc.child.signalCode === null) {
+      try {
+        proc.child.kill('SIGTERM')
+      } catch {
+        // Gone already.
+      }
+      killTimer = setTimeout(() => {
+        if (proc.child.exitCode !== null || proc.child.signalCode !== null) return
+        try {
+          proc.child.kill('SIGKILL')
+        } catch {
+          // Gone already.
+        }
+      }, KILL_WAIT_MS)
+      killTimer.unref()
+      proc.child.once('exit', () => {
+        if (killTimer) clearTimeout(killTimer)
+        killTimer = null
+      })
+    }
+    try {
+      await proc.rpc.closed
+    } finally {
+      if (killTimer && (proc.child.exitCode !== null || proc.child.signalCode !== null)) {
+        clearTimeout(killTimer)
+        killTimer = null
+      }
+    }
   }
 
   private exited(session: Session, proc: Proc): void {
-    if (proc.folder) void rm(proc.folder, { recursive: true, force: true })
+    if (proc.folder) void rm(proc.folder, { recursive: true, force: true }).catch(() => {})
     if (session.proc === proc) {
       session.proc = null
       session.syncedMode = null

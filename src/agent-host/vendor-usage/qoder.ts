@@ -3,7 +3,7 @@ import { StringDecoder } from 'node:string_decoder'
 import type { PlanLimit } from '@shared/agent-host'
 import { t } from '../i18n'
 import { amountLimit, balance, number, object, type VendorUsage } from './common'
-import { requestOverStdio } from './stdio-rpc'
+import { requestOverStdio, terminateChild } from './stdio-rpc'
 
 const DEFAULT_TIMEOUT_MS = 20_000
 const MAX_STDOUT_BUFFER_BYTES = 1024 * 1024
@@ -221,6 +221,7 @@ async function requestQoderControlUsage(
 
   // Suppress EPIPE when the child exits before stdin finishes flushing; the close event reports it.
   child.stdin.on('error', () => {})
+  child.stdout.on('error', () => {})
   child.stdout.on('data', (chunk: Buffer) => {
     if (failure) return
     if (buffer.length + chunk.length > MAX_STDOUT_BUFFER_BYTES) {
@@ -275,8 +276,9 @@ async function requestQoderControlUsage(
   } finally {
     clearTimer()
     child.stdin.end()
+    child.stdin.destroy()
     child.stdout.destroy()
-    if (child.exitCode === null && child.signalCode === null) child.kill()
+    terminateChild(child)
   }
 }
 

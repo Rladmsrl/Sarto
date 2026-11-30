@@ -102,11 +102,14 @@ describe('find_settings', () => {
     expect(text(zh)).toContain('释放空闲会话的智能体 (Release idle sessions’ agents)')
   })
 
-  it('lists the rows of each agent by its id', async () => {
+  it('lists the rows of each agent by its id, including with null input', async () => {
     const { tools } = harness()
     const all = text(await tools.call(CALLER, FIND_SETTINGS, {}))
     expect(all).toContain('agents.start-mode:codex')
     expect(all).toContain('harnesses.auto-update:codex')
+    const fromNull = await tools.call(CALLER, FIND_SETTINGS, null)
+    expect(fromNull.isError).toBeFalsy()
+    expect(text(fromNull)).toContain('agents.start-mode:codex')
   })
 
   it('never gives a secret’s value, only whether it is set', async () => {

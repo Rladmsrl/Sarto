@@ -1257,6 +1257,45 @@ describe("agy's full access", () => {
     await turn
     connection.close()
   })
+
+  it('keeps pending full access intact when switching to another non-full mode fails RPC', async () => {
+    const agy = flaggedAgy('1.5.18', '--dangerously-skip-permissions')
+    const { connection } = agy
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo')
+    const { target } = threadTarget()
+    const initial = await connection.setConfigOption(sessionId, 'mode', 'default')
+    target.apply({ patches: [{ op: 'session.update', changes: { config: initial } }], effects: [] })
+    connection.register(sessionId, target)
+
+    const releaseTurn = agy.hold()
+    const turn = connection.prompt(sessionId, [{ type: 'text', text: 'work' }])
+    await vi.waitFor(() => expect(agy.methods()).toContain('prompt'))
+
+    const queued = await connection.setConfigOption(sessionId, 'mode', FULL)
+    expect(queued.find((o) => o.id === 'mode')?.pending).toEqual({ value: FULL, wait: 'turn' })
+
+    // Switching to another non-full mode fails RPC: pending Full access must NOT be dropped silently.
+    agy.onSetConfig(async (configId, value) => {
+      if (configId === 'mode' && value === 'plan') {
+        throw new RequestError(-32603, 'plan switch failed')
+      }
+    })
+    await expect(connection.setConfigOption(sessionId, 'mode', 'plan')).rejects.toThrow(
+      /plan switch failed/,
+    )
+
+    // When the turn finishes, the still-pending Full access switch completes instead of leaving stale UI.
+    agy.onSetConfig(async () => {})
+    releaseTurn()
+    await turn
+    await vi.waitFor(() => {
+      const cfg = target.context().thread.session.config
+      expect(valueOf(cfg, 'mode')).toBe(FULL)
+      expect(cfg.find((o) => o.id === 'mode')?.pending).toBeUndefined()
+    })
+    connection.close()
+  })
 })
 
 describe("agy's system prompt", () => {

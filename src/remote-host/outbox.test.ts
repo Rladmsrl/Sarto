@@ -320,4 +320,36 @@ describe('a device behind on its acknowledgements', () => {
     t.outbox.ack(1)
     expect(sent).toEqual(['response', 'projects.changed', 'resync'])
   })
+
+  it('triggers overflow when merging patches pushes queuedBytes past queuedBytes limit', () => {
+    const dropped: number[] = []
+    const t = setup({
+      dropped: (count) => dropped.push(count),
+      limits: {
+        inFlight: 1,
+        queuedBytes: 300,
+        mergedBytes: 1000,
+      },
+    })
+    void t.outbox.push(summary('z', 1))
+    expect(t.sent).toEqual(['summary:z:1'])
+
+    void t.outbox.push(patches('a', 1))
+    expect(dropped).toEqual([])
+
+    void t.outbox.push(
+      event({
+        type: 'session.patches',
+        batch: {
+          sessionId: 'a',
+          seq: 2,
+          patches: [{ op: 'entry.appendText', id: 'e', text: 'x'.repeat(250) }],
+        },
+      }),
+    )
+    expect(dropped).toEqual([1])
+
+    t.outbox.ack(1)
+    expect(t.sent).toEqual(['summary:z:1', 'resync'])
+  })
 })

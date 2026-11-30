@@ -1,6 +1,6 @@
 // `sarto update`: moves a daemon the install script installed to the latest release on its channel
-// by verifying a signed daemon manifest (or falling back to the legacy `/latest` redirect on
-// older release servers) and running that release's signed install script.
+// by verifying a signed daemon manifest and running that release's signed install script with
+// pinned package checksums from the manifest.
 
 import path from 'node:path'
 import { verifySignature } from '../core/signature'
@@ -52,8 +52,8 @@ export interface DaemonReleaseManifest {
   build?: string
   tag: string
   /**
-   * The release's packages. The install script takes its package only when it is one of these, so
-   * the signature on the manifest covers the package too; absent from manifests that list none.
+   * The release's packages. The install script takes its package only when it matches one of these
+   * pinned checksums, so the signature on the manifest covers the package too.
    */
   files?: DaemonReleaseFile[]
 }
@@ -202,11 +202,6 @@ export function installedVersions(bundleDir: string): string | null {
     : null
 }
 
-/** The version of the release page an address names, as GitHub's latest release redirects. */
-export function releaseVersion(location: string): string | null {
-  return /\/tag\/v(\d+\.\d+\.\d+)\/?$/.exec(location)?.[1] ?? null
-}
-
 /** Whether version `a` comes after `b` according to SemVer 2.0.0 precedence. */
 export function isNewer(a: string, b: string): boolean {
   const order = compareVersions(a, b)
@@ -254,22 +249,9 @@ function request(deps: Requests, url: string, init: RequestInit = {}): Promise<R
   })
 }
 
-export async function latestVersion(deps: Releases) {
-  const url = `${deps.releases}/latest`
-  let location: string | null
-  try {
-    location = (await request(deps, url, { redirect: 'manual' })).headers.get('location')
-  } catch (error) {
-    throw new UpdateError(`Could not reach ${url}: ${(error as Error).message}`)
-  }
-  const version = location ? releaseVersion(location) : null
-  if (!version) throw new UpdateError(`${url} names no release`)
-  return version
-}
-
 /**
  * Downloads and verifies a signed daemon channel manifest from `<releases>/latest/download/<name>`.
- * Returns `null` only when the server returns 404 (e.g. channel not published yet or legacy server).
+ * Returns `null` only when the server returns 404 (e.g. channel not published yet).
  * The manifest and its signature follow redirects, as a place laid out as GitHub's sends
  * `latest/download` to the release's own folder; the signature over the file's name and bytes is
  * what makes them trusted, wherever they came from.
@@ -313,10 +295,10 @@ async function fetchSignedManifest(
 }
 
 /**
- * Resolves the latest release candidate on `channel` from one release source.
+ * Resolves the latest signed release candidate on `channel` from one release source.
  * On `beta`, checks both `beta-daemon.json` and `latest-daemon.json` and chooses the newer SemVer
- * so beta installations naturally graduate onto stable releases. On `stable`, checks
- * `latest-daemon.json` first and falls back to the legacy `/latest` redirect when 404.
+ * so beta installations naturally graduate onto stable releases. Unsigned `/latest` redirects are
+ * never trusted.
  */
 async function latestManifestForSource(
   deps: Releases,
@@ -342,9 +324,10 @@ async function latestManifestForSource(
   }
 
   const signed = await fetchSignedManifest(deps, 'stable', releaseKeys)
-  if (signed) return signed
-  const version = await latestVersion(deps)
-  return { version, channel: 'stable', tag: `v${version}` }
+  if (!signed) {
+    throw new UpdateError(`${deps.releases} offers no signed daemon release for stable`)
+  }
+  return signed
 }
 
 export interface DaemonCheckDeps {
@@ -382,12 +365,21 @@ function pinnedHashesForPlatform(
   platform: NodeJS.Platform | undefined,
   arch: string | undefined,
 ): string[] {
-  const expectedName = platform && arch ? `sarto-daemon-${platform}-${arch}.tar.gz` : null
-  const matched = expectedName ? (files ?? []).filter((file) => file.name === expectedName) : []
-  if (expectedName && files && files.length > 0 && matched.length === 0) {
-    throw new UpdateError(`Release ${latest} includes no daemon package for ${platform}-${arch}`)
+  if (!files || files.length === 0) {
+    throw new UpdateError(`Release ${latest} lists no signed daemon package checksums`)
   }
-  return [...new Set((matched.length > 0 ? matched : (files ?? [])).map((f) => f.sha256))]
+  if (platform || arch) {
+    if (!platform || !arch) {
+      throw new UpdateError(`Release ${latest} requires both platform and arch to pin checksums`)
+    }
+    const expectedName = `sarto-daemon-${platform}-${arch}.tar.gz`
+    const matched = files.filter((file) => file.name === expectedName)
+    if (matched.length === 0) {
+      throw new UpdateError(`Release ${latest} includes no daemon package for ${platform}-${arch}`)
+    }
+    return [...new Set(matched.map((f) => f.sha256))]
+  }
+  return [...new Set(files.map((f) => f.sha256))]
 }
 
 /**

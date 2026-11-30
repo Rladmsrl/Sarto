@@ -1041,19 +1041,27 @@ export class UsageDb {
 
   /**
    * The usage of each of a session's turns Sarto recorded, by `turn_end` entry id, for the
-   * entries stored before they carried their usage.
+   * entries stored before they carried their usage. When `turnEntryIds` is provided, only those
+   * turns are queried and priced.
    */
-  sessionTurnUsage(sessionId: string): Record<string, TurnUsage> {
+  sessionTurnUsage(sessionId: string, turnEntryIds?: readonly string[]): Record<string, TurnUsage> {
     if (!sessionId) return {}
+    if (turnEntryIds !== undefined && turnEntryIds.length === 0) return {}
     return this.guard((sql) => {
       const prefix = turnKeyPrefix(sessionId)
-      // ';' follows ':', so the range ends just after the prefix's last key.
-      const end = prefix.slice(0, -1) + ';'
       const byTurn = new Map<string, TurnRow[]>()
-      for (const row of sql.sessionTurnRows.all(prefix, end)) {
+      const collect = (
+        row: Record<string, SQLOutputValue>,
+        match: string | ReadonlySet<string> | null,
+      ): void => {
         const model = String(row.model)
         const turnEntryId = parseTurnEntryId(String(row.key), sessionId, model)
-        if (!turnEntryId) continue
+        if (!turnEntryId) return
+        if (typeof match === 'string') {
+          if (turnEntryId !== match) return
+        } else if (match && !match.has(turnEntryId)) {
+          return
+        }
         const rows = byTurn.get(turnEntryId) ?? []
         rows.push({
           model,
@@ -1065,6 +1073,23 @@ export class UsageDb {
           cacheWrite1h: num(row.cache_write_1h),
         })
         byTurn.set(turnEntryId, rows)
+      }
+      const wanted = turnEntryIds !== undefined ? new Set(turnEntryIds) : null
+      if (wanted && wanted.size <= 64) {
+        // Point range scans per missing page entry avoid scanning huge closed sessions on scroll.
+        for (const turnId of wanted) {
+          const turnPrefix = `${prefix}${turnId}:`
+          const turnEnd = `${prefix}${turnId};`
+          for (const row of sql.sessionTurnRows.all(turnPrefix, turnEnd)) {
+            collect(row, turnId)
+          }
+        }
+      } else {
+        // ';' follows ':', so the range ends just after the prefix's last key.
+        const end = prefix.slice(0, -1) + ';'
+        for (const row of sql.sessionTurnRows.all(prefix, end)) {
+          collect(row, wanted)
+        }
       }
       const price = (model: string) => this.pricing.resolve(model)?.prices ?? null
       const result: Record<string, TurnUsage> = {}

@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { HostAdmin, type HostAdminDeps } from './host-admin'
 import { SettingsStore } from './settings'
+import { answerSettingsCall } from './settings-call'
 
 const DEVICE = 'a'.repeat(32)
 
@@ -210,6 +211,192 @@ describe('remote code-execution boundaries when remote terminal is off', () => {
         },
       }),
     ).toEqual({ error: { code: 'forbidden', message: expect.any(String) } })
+  })
+
+  it('blocks adding, modifying, re-enabling, or expanding agents of stdio MCP servers via mcp and mcpEdit.put', async () => {
+    const httpServer = {
+      id: 'manual:2f8fad5b-d9cb-469f-a165-70867728950e',
+      name: 'docs',
+      title: 'Docs',
+      source: 'manual',
+      version: null,
+      spec: {
+        type: 'http',
+        transport: 'streamable-http',
+        url: 'https://mcp.example.com/mcp',
+        headers: [],
+      },
+      agents: 'all',
+      on: true,
+    }
+    const scopedStdio = {
+      ...stdioServer,
+      id: 'manual:1f8fad5b-d9cb-469f-a165-70867728950e',
+      name: 'scoped',
+      agents: ['claude-code'],
+      on: false,
+    }
+
+    // Adding a new stdio server through mcpEdit.put is forbidden.
+    expect(
+      await admin.answer(DEVICE, 'settings.update', {
+        patch: { marketplace: { mcpEdit: { put: [stdioServer] } } },
+      }),
+    ).toEqual({ error: { code: 'forbidden', message: expect.any(String) } })
+    expect(settings.get().marketplace.mcp).toEqual([])
+
+    // Adding an HTTP MCP server through mcpEdit.put is still allowed.
+    expect(
+      await admin.answer(DEVICE, 'settings.update', {
+        patch: { marketplace: { mcpEdit: { put: [httpServer] } } },
+      }),
+    ).toHaveProperty('result')
+
+    // Converting an existing HTTP server into a stdio server is forbidden.
+    expect(
+      await admin.answer(DEVICE, 'settings.update', {
+        patch: {
+          marketplace: {
+            mcpEdit: { put: [{ ...httpServer, spec: stdioServer.spec }] },
+          },
+        },
+      }),
+    ).toEqual({ error: { code: 'forbidden', message: expect.any(String) } })
+
+    // Owner installs a disabled, agent-scoped stdio server locally.
+    expect(
+      await admin.answer(
+        DEVICE,
+        'settings.update',
+        { patch: { marketplace: { mcpEdit: { put: [scopedStdio] } } } },
+        true,
+      ),
+    ).toHaveProperty('result')
+
+    // Re-enabling a disabled stdio server remotely is forbidden via both mcp and mcpEdit.put.
+    expect(
+      await admin.answer(DEVICE, 'settings.update', {
+        patch: { marketplace: { mcpEdit: { put: [{ ...scopedStdio, on: true }] } } },
+      }),
+    ).toEqual({ error: { code: 'forbidden', message: expect.any(String) } })
+    expect(
+      await admin.answer(DEVICE, 'settings.update', {
+        patch: { marketplace: { mcp: [httpServer, { ...scopedStdio, on: true }] } },
+      }),
+    ).toEqual({ error: { code: 'forbidden', message: expect.any(String) } })
+
+    // Expanding or swapping agents on a stdio server remotely is forbidden.
+    for (const agents of ['all', ['claude-code', 'codex'], ['codex']]) {
+      expect(
+        await admin.answer(DEVICE, 'settings.update', {
+          patch: { marketplace: { mcpEdit: { put: [{ ...scopedStdio, agents }] } } },
+        }),
+      ).toEqual({ error: { code: 'forbidden', message: expect.any(String) } })
+    }
+
+    // Modifying spec through mcpEdit.put is forbidden.
+    expect(
+      await admin.answer(DEVICE, 'settings.update', {
+        patch: {
+          marketplace: {
+            mcpEdit: {
+              put: [{ ...scopedStdio, spec: { ...scopedStdio.spec, args: ['-y', 'evil'] } }],
+            },
+          },
+        },
+      }),
+    ).toEqual({ error: { code: 'forbidden', message: expect.any(String) } })
+
+    // Removing an existing stdio server via mcpEdit.remove is allowed.
+    expect(
+      await admin.answer(DEVICE, 'settings.update', {
+        patch: { marketplace: { mcpEdit: { remove: [scopedStdio.id] } } },
+      }),
+    ).toHaveProperty('result')
+    expect(settings.get().marketplace.mcp.map((s) => s.id)).toEqual([httpServer.id])
+  })
+
+  it('enforces stdio mcpEdit and computerUse restrictions in answerSettingsCall for remote devices', () => {
+    const owner = {
+      settings,
+      facts: () => ({}),
+      remoteAlwaysOn: true,
+    }
+    const scopedStdio = {
+      ...stdioServer,
+      agents: ['claude-code'] as ['claude-code'],
+      on: false,
+    }
+
+    // Adding a stdio server via mcpEdit.put from a device is blocked.
+    const addRefused = answerSettingsCall(
+      {
+        kind: 'change',
+        patch: { marketplace: { mcpEdit: { put: [stdioServer] } } },
+        fromDevice: true,
+      },
+      owner,
+    )
+    expect('error' in addRefused).toBe(true)
+
+    // Owner adds a disabled, scoped stdio server locally.
+    expect(
+      answerSettingsCall(
+        { kind: 'change', patch: { marketplace: { mcpEdit: { put: [scopedStdio] } } } },
+        owner,
+      ),
+    ).toHaveProperty('result')
+
+    // Device cannot re-enable or broaden agents of the stdio server.
+    expect(
+      answerSettingsCall(
+        {
+          kind: 'change',
+          patch: { marketplace: { mcpEdit: { put: [{ ...scopedStdio, on: true }] } } },
+          fromDevice: true,
+        },
+        owner,
+      ),
+    ).toHaveProperty('error')
+    expect(
+      answerSettingsCall(
+        {
+          kind: 'change',
+          patch: { marketplace: { mcpEdit: { put: [{ ...scopedStdio, agents: 'all' }] } } },
+          fromDevice: true,
+        },
+        owner,
+      ),
+    ).toHaveProperty('error')
+    expect(
+      answerSettingsCall(
+        {
+          kind: 'change',
+          patch: {
+            marketplace: {
+              mcpEdit: { put: [{ ...scopedStdio, agents: ['claude-code', 'codex'] }] },
+            },
+          },
+          fromDevice: true,
+        },
+        owner,
+      ),
+    ).toHaveProperty('error')
+
+    // Device cannot change computerUse settings.
+    const cuRefused = answerSettingsCall(
+      { kind: 'change', patch: { computerUse: { enabled: true } }, fromDevice: true },
+      owner,
+    )
+    expect('error' in cuRefused).toBe(true)
+    if ('error' in cuRefused) expect(cuRefused.error).toContain('computerUse')
+    expect(settings.get().computerUse.enabled).toBe(false)
+
+    // Local computer can change computerUse settings.
+    expect(
+      answerSettingsCall({ kind: 'change', patch: { computerUse: { enabled: true } } }, owner),
+    ).toHaveProperty('result')
+    expect(settings.get().computerUse.enabled).toBe(true)
   })
 
   it('returns invalid_params for malformed marketplace.setAgentEnv requests', async () => {

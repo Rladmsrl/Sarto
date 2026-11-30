@@ -123,7 +123,10 @@ export class PushSender {
     if (this.stopped) return
     const device = this.options.device(job.deviceId)
     const token = device && tokenOf(device.push, job)
-    if (!token) return
+    if (!token) {
+      if (job.type === 'activity' && job.action === 'start') job.onDrop?.()
+      return
+    }
     if (!this.options.token()) {
       if (!this.signedOutLogged) {
         this.options.log(
@@ -132,6 +135,7 @@ export class PushSender {
         )
         this.signedOutLogged = true
       }
+      if (job.type === 'activity' && job.action === 'start') job.onDrop?.()
       return
     }
     this.signedOutLogged = false
@@ -202,9 +206,13 @@ export class PushSender {
           job.action !== 'end' &&
           ageMs > MAX_TRANSIENT_ACTIVITY_AGE_MS
         ) {
+          if (job.action === 'start') job.onDrop?.()
           return
         }
-        if (this.options.shouldSend && !this.options.shouldSend(job, ageMs)) return
+        if (this.options.shouldSend && !this.options.shouldSend(job, ageMs)) {
+          if (job.type === 'activity' && job.action === 'start') job.onDrop?.()
+          return
+        }
         const failure = await this.attempt(deviceId, entry).catch((error: unknown): Failure => {
           if (entry.cancelled || this.stopped) return { retry: false }
           return {
@@ -214,12 +222,17 @@ export class PushSender {
           }
         })
         if (!failure) return
-        if (!failure.retry || entry.cancelled || this.stopped) return
+        if (entry.cancelled || this.stopped) return
+        if (!failure.retry) {
+          if (job.type === 'activity' && job.action === 'start') job.onDrop?.()
+          return
+        }
         if (attempt >= this.retry.attempts) {
           this.options.log(
             'warn',
             `Gave up a notification for device ${deviceId} after ${attempt} tries: ${failure.reason}`,
           )
+          if (job.type === 'activity' && job.action === 'start') job.onDrop?.()
           return
         }
         const backoff = Math.min(this.retry.maxMs, this.retry.firstMs * 2 ** (attempt - 1))

@@ -1632,6 +1632,9 @@ export class AcpConnection implements AgentConnection {
       }
       const config = await this.requestConfig(sessionId, optionId, value)
       if (!access) return config
+      if (optionId === MODE_OPTION && typeof value === 'string' && access.pending !== null) {
+        access.pending = null
+      }
       access.config = withFullAccess(config, access.full, this.pendingState(sessionId, access))
       return access.config
     })
@@ -1730,14 +1733,14 @@ export class AcpConnection implements AgentConnection {
   ): Promise<ConfigOption[] | null> {
     const full = mode === FULL_ACCESS
     if (full === access.full) {
-      const hadPending = access.pending !== null
-      access.pending = null
       if (full) {
+        access.pending = null
         access.config = withFullAccess(access.config, true)
         return access.config
       }
       // Cancelling a pending switch by re-selecting the active mode clears pending without an RPC.
-      if (hadPending && currentMode(access.config) === mode) {
+      if (access.pending !== null && currentMode(access.config) === mode) {
+        access.pending = null
         access.config = withFullAccess(access.config, false)
         return access.config
       }

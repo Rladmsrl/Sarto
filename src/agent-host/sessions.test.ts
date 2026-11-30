@@ -3139,6 +3139,236 @@ describe('folder trust cards, reattachFolder, untrusted folders and file replace
     expect(after.items).toEqual([{ kind: 'setting', target: 'sandbox_mode' }])
     expect(after.files).toEqual(['.codex/config.toml'])
   })
+
+  it('emits folder trust cards on fork after live registration and never leaks pendingInterSession', async () => {
+    const repo = path.join(dir, 'repo-fork')
+    await mkdir(repo, { recursive: true })
+    const projectMcp = new ProjectMcpAnswers(projectMcpFile(dir, log))
+    const projectHooks = new ProjectHooksAnswers(projectHooksFile(dir, log))
+    const targets = new Map<string, SessionTarget>()
+    let msgSeq = 0
+    const connection = {
+      isClosed: false,
+      closed: new Promise<void>(() => {}),
+      register: (id: string, target: SessionTarget) => targets.set(id, target),
+      unregister: (id: string) => targets.delete(id),
+      reopen: () => {},
+      newSession: async () => ({ sessionId: `acp-src-${++msgSeq}`, config: [] }),
+      forkSession: async () => ({ sessionId: `acp-fork-${++msgSeq}`, config: [] }),
+      prompt: async (id: string) => {
+        const target = targets.get(id)
+        if (target) {
+          target.apply({
+            patches: [
+              {
+                op: 'entry.add',
+                entry: {
+                  kind: 'agent',
+                  id: `m:reply-${++msgSeq}`,
+                  markdown: 'Reply from source',
+                  attachments: [],
+                  streaming: false,
+                  at: 200,
+                },
+              },
+            ],
+            effects: [],
+          })
+        }
+        return { stopReason: 'end_turn' as StopReason, tokens: null, models: [] }
+      },
+      closeSession: async () => {},
+    }
+    const caps = {
+      forkSession: true,
+      forkAtMessage: true,
+      resumeSession: true,
+      closeSession: true,
+      prompt: { image: false, audio: false, embeddedContext: false },
+    }
+    let askInFork = false
+    const runtime = (agentId: string) => ({
+      agentId,
+      sarto: false,
+      init: { capabilities: caps },
+      connection,
+    })
+    const agents = {
+      name: (id: string) => (id === 'codex' ? 'Codex' : 'Claude Code'),
+      isDisabled: () => false,
+      signedIn: () => {},
+      status: () => ({ capabilities: caps, limits: [] }),
+      runtime,
+      ensureReady: async (id: string) => runtime(id),
+      hasContext: () => false,
+      refreshLimits: async () => {},
+    }
+    const { sessions } = manager(
+      {},
+      {
+        agents,
+        projectMcp,
+        projectHooks,
+        folderDeclared: async () =>
+          askInFork
+            ? {
+                servers: [],
+                settings: {
+                  harness: 'codex',
+                  digest: 'codex-fork-digest',
+                  files: ['.codex/config.toml'],
+                  items: [{ kind: 'setting', target: 'model' }],
+                },
+                turnsOff: true,
+              }
+            : { servers: [], settings: null, turnsOff: true },
+      },
+    )
+    await sessions.load()
+
+    const source = await sessions.create({ agentId: 'codex', projectPath: repo })
+    await sessions.prompt(source.id, [{ type: 'text', text: 'First question' }])
+    await vi.waitFor(() => expect(sessions.summary(source.id).status).toBe('ready'))
+
+    // Seed a pending inter-session item on the source record, then fork while folder declares settings.
+    const sourceRecord = (
+      sessions as unknown as { records: Map<string, SessionRecord> }
+    ).records.get(source.id)!
+    sourceRecord.pendingInterSession = [
+      { id: 'inter-1', content: [{ type: 'text', text: 'do not leak' }], at: 300 },
+    ]
+    askInFork = true
+
+    const forked = await sessions.fork(source.id)
+    expect(sessions.pendingInterSessionOf(forked.id)).toEqual([])
+    const forkSnap = await sessions.open(forked.id)
+    const cards = forkSnap.entries.filter((e) => e.kind === 'project_mcp')
+    expect(cards).toHaveLength(1)
+    expect(cards[0]).toMatchObject({
+      items: [{ kind: 'setting', target: 'model' }],
+      files: ['.codex/config.toml'],
+      decision: null,
+    })
+    // The trust card must appear after the copied conversation entries with a distinct id.
+    expect(forkSnap.entries.at(-1)?.kind).toBe('project_mcp')
+
+    // Forking to an earlier agent (forkToEarlier) must also clear pendingInterSession.
+    const sourceReply = forkSnap.entries.find((e) => e.kind === 'agent')!
+    await sessions.switchAgent({
+      sessionId: source.id,
+      agentId: 'claude-code',
+      content: [{ type: 'text', text: 'Second turn on claude' }],
+    })
+    await vi.waitFor(() => expect(sessions.summary(source.id).status).toBe('ready'))
+    sourceRecord.pendingInterSession = [
+      { id: 'inter-2', content: [{ type: 'text', text: 'do not leak either' }], at: 400 },
+    ]
+    const earlierFork = await sessions.fork(source.id, sourceReply.id)
+    expect(sessions.pendingInterSessionOf(earlierFork.id)).toEqual([])
+  })
+
+  it('does not broadcast a premature starting summary or leave ghost state when fork fails on a session with a plan', async () => {
+    const repo = path.join(dir, 'repo-fork-fail')
+    await mkdir(repo, { recursive: true })
+    const targets = new Map<string, SessionTarget>()
+    const summaries: { id: string; status: string }[] = []
+    const removed: string[] = []
+    let msgSeq = 0
+    const connection = {
+      isClosed: false,
+      closed: new Promise<void>(() => {}),
+      register: (id: string, target: SessionTarget) => targets.set(id, target),
+      unregister: (id: string) => targets.delete(id),
+      reopen: () => {},
+      newSession: async () => ({ sessionId: `acp-plan-${++msgSeq}`, config: [] }),
+      forkSession: async () => {
+        throw new Error('fork rejected')
+      },
+      prompt: async (id: string) => {
+        const target = targets.get(id)
+        if (target) {
+          target.apply({
+            patches: [
+              {
+                op: 'entry.add',
+                entry: {
+                  kind: 'plan',
+                  id: `p:${++msgSeq}`,
+                  items: [{ content: 'Run checks', status: 'in_progress', priority: 'medium' }],
+                },
+              },
+              {
+                op: 'entry.add',
+                entry: {
+                  kind: 'agent',
+                  id: `m:${++msgSeq}`,
+                  markdown: 'Planned reply',
+                  attachments: [],
+                  streaming: false,
+                  at: 200,
+                },
+              },
+            ],
+            effects: [],
+          })
+        }
+        return { stopReason: 'end_turn' as StopReason, tokens: null, models: [] }
+      },
+      closeSession: async () => {},
+    }
+    const caps = {
+      forkSession: true,
+      forkAtMessage: true,
+      resumeSession: true,
+      closeSession: true,
+      prompt: { image: false, audio: false, embeddedContext: false },
+    }
+    const runtime = {
+      agentId: 'codex' as const,
+      sarto: false,
+      init: { capabilities: caps },
+      connection,
+    }
+    const agents = {
+      name: () => 'Codex',
+      isDisabled: () => false,
+      signedIn: () => {},
+      status: () => ({ capabilities: caps, limits: [] }),
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+      hasContext: () => false,
+      refreshLimits: async () => {},
+    }
+    const { sessions } = manager(
+      {},
+      {
+        agents,
+        events: {
+          summary: (s) => summaries.push({ id: s.id, status: s.status }),
+          removed: (id) => removed.push(id),
+        },
+      },
+    )
+    await sessions.load()
+
+    const source = await sessions.create({ agentId: 'codex', projectPath: repo })
+    await sessions.prompt(source.id, [{ type: 'text', text: 'Make a plan' }])
+    await vi.waitFor(() => expect(sessions.summary(source.id).status).toBe('ready'))
+
+    summaries.length = 0
+    removed.length = 0
+    await expect(sessions.fork(source.id)).rejects.toThrow(/fork rejected/)
+
+    expect(summaries).toEqual([])
+    expect(removed).toEqual([])
+    expect(sessions.list().map((s) => s.id)).toEqual([source.id])
+    const internals = sessions as unknown as {
+      lastSummaries: Map<string, string>
+      summaryRevs: Map<string, number>
+    }
+    expect([...internals.lastSummaries.keys()]).toEqual([source.id])
+    expect([...internals.summaryRevs.keys()]).toEqual([source.id])
+  })
 })
 
 describe('empty agent turns, post-shutdown timers, config serialization and turnUsage modelId', () => {

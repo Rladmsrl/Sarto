@@ -43,6 +43,8 @@ export type PushJob = {
       count: number
       sessionId: string | null
       title: string | null
+      /** Called when the sender drops this push without delivering it (e.g. stale start). */
+      onDrop?: () => void
     }
 )
 
@@ -86,6 +88,8 @@ interface Activity {
   running: boolean
   count: number
   sessionId: string | null
+  /** Identifies the in-flight `start` push; cleared once an `update` supersedes it. */
+  pendingStartId: number | null
 }
 
 /** What still needs the user of a subject, and when it happened. */
@@ -148,6 +152,7 @@ export class Notifier {
   >()
   private readonly activities = new Map<string, Activity>()
   private readonly activityTimers = new Map<string, NodeJS.Timeout>()
+  private nextActivityStartId = 0
   private readonly mergeMs: number
   private readonly now: () => number
 
@@ -423,9 +428,20 @@ export class Notifier {
     }
   }
 
+  private activityStartDropped(deviceId: string, startId: number): void {
+    const current = this.activities.get(deviceId)
+    if (!current || current.pendingStartId !== startId) return
+    this.activities.delete(deviceId)
+  }
+
   private updateActivity(deviceId: string): void {
     const device = this.options.devices().find((entry) => entry.id === deviceId)
-    const state = this.activities.get(deviceId) ?? { running: false, count: 0, sessionId: null }
+    const state = this.activities.get(deviceId) ?? {
+      running: false,
+      count: 0,
+      sessionId: null,
+      pendingStartId: null,
+    }
     const target = device?.push.target
     const tokens = target?.activity
     const choices = device?.push.choices
@@ -439,7 +455,7 @@ export class Notifier {
       latest = this.order.findLast((sessionId) => !choices.muted.includes(sessionId)) ?? null
     }
     const title = latest ? (this.open.get(latest)?.attention.title ?? null) : null
-    const send = (action: 'start' | 'update' | 'end'): void =>
+    const send = (action: 'start' | 'update' | 'end', onDrop?: () => void): void =>
       this.options.send({
         deviceId,
         subject: ACTIVITY_SUBJECT,
@@ -448,23 +464,37 @@ export class Notifier {
         count,
         sessionId: latest,
         title,
+        ...(onDrop ? { onDrop } : {}),
       })
     if (count > 0) {
       if (!state.running) {
         if (!tokens?.start || this.held(choices!)) return
-        send('start')
-      } else {
-        if (count === state.count && latest === state.sessionId) return
-        // The activity's own token comes from the device after it starts; the update waits for it.
-        if (!tokens?.update) return
-        send('update')
+        const startId = ++this.nextActivityStartId
+        // Update state before sending so synchronous `shouldSend` and `onDrop` checks see it.
+        this.activities.set(deviceId, {
+          running: true,
+          count,
+          sessionId: latest,
+          pendingStartId: startId,
+        })
+        send('start', () => this.activityStartDropped(deviceId, startId))
+        return
       }
-      this.activities.set(deviceId, { running: true, count, sessionId: latest })
+      if (count === state.count && latest === state.sessionId) return
+      // The activity's own token comes from the device after it starts; the update waits for it.
+      if (!tokens?.update) return
+      this.activities.set(deviceId, {
+        running: true,
+        count,
+        sessionId: latest,
+        pendingStartId: null,
+      })
+      send('update')
       return
     }
     if (!state.running) return
+    this.activities.delete(deviceId)
     // Without the activity's own token it cannot be ended by push; the app ends it when it opens.
     if (tokens?.update) send('end')
-    this.activities.delete(deviceId)
   }
 }

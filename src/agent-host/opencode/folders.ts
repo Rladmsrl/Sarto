@@ -13,10 +13,17 @@ export const HELD_ENV = { OPENCODE_DISABLE_PROJECT_CONFIG: '1' } as const
 
 export class OpenCodeFolders extends FolderConnections<OpenCodeConnection> {
   constructor(context: HostedContext, start: StartServer = startServer) {
+    const { folderConfigOff, ...openContext } = context
     super({
       make: (held) =>
         new OpenCodeConnection(
-          held ? { ...context, env: { ...context.env, ...HELD_ENV } } : context,
+          held
+            ? {
+                ...openContext,
+                env: { ...context.env, ...HELD_ENV },
+                folderConfigOff: { ...folderConfigOff, ...HELD_ENV },
+              }
+            : openContext,
           start,
         ),
       has: (connection, sessionId) => connection.has(sessionId),

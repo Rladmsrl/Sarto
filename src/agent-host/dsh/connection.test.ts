@@ -2,9 +2,10 @@
 // and the errors a turn ends with.
 
 import { EventEmitter } from 'node:events'
+import { access } from 'node:fs/promises'
 import { PassThrough } from 'node:stream'
 import type { ChildProcess } from 'node:child_process'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { DEEPSEEK } from '../agents/deepseek'
 import { AgentRequestError, type PermissionRequest, type SessionTarget } from '../connection'
 import {
@@ -180,6 +181,8 @@ describe('dsh full-access permission upgrades', () => {
       text: string,
       reply: (res: { result?: unknown; error?: { code: number; message: string } }) => void,
     ) => void
+    ignoreShutdown?: boolean
+    onPrompt?: () => void
   }) {
     const stdin = new PassThrough()
     const stdout = new PassThrough()
@@ -221,6 +224,8 @@ describe('dsh full-access permission upgrades', () => {
           continue
         }
         if (msg.id !== undefined) {
+          if (msg.method === 'shutdown' && options?.ignoreShutdown) continue
+          if (msg.method === 'session/prompt') options?.onPrompt?.()
           if (msg.method === 'session/query') {
             const text = msg.params?.contentBlocks?.[0]?.text ?? ''
             queries.push(text)
@@ -509,5 +514,169 @@ describe('dsh full-access permission upgrades', () => {
     })
     await running
     connection.close()
+  })
+
+  it('cleans up sarto-dsh temp dir when context.spawn throws synchronously', async () => {
+    let patchFile: string | null = null
+    const connection = new DshConnection({
+      def: DEEPSEEK,
+      spec: {
+        command: 'dsh',
+        args: ['acp'],
+        env: {},
+        shell: false,
+        display: { command: 'dsh', args: ['acp'], env: {} },
+      },
+      env: { DSH_HOME: '/nonexistent-dsh-home' },
+      spawn: (options) => {
+        const idx = options.args.indexOf('--patch')
+        if (idx >= 0) patchFile = options.args[idx + 1] ?? null
+        throw new Error('spawn ENOENT')
+      },
+      hooks: { log: () => {}, traffic: () => {}, ignored: () => {}, account: () => {} },
+    })
+    const opened = await connection.newSession('/repo', {
+      mcpServers: [
+        {
+          type: 'http',
+          name: 'sarto',
+          url: 'http://127.0.0.1:9/mcp',
+          headers: [],
+        },
+      ],
+    })
+    await expect(
+      connection.prompt(opened.sessionId, [{ type: 'text', text: 'hi' }]),
+    ).rejects.toThrow(/spawn ENOENT/)
+    expect(patchFile).not.toBeNull()
+    await vi.waitFor(async () => {
+      await expect(access(patchFile!)).rejects.toThrow()
+    })
+    connection.close()
+  })
+
+  it('escalates from SIGTERM to SIGKILL when a dsh child ignores stop', async () => {
+    const signals: (NodeJS.Signals | undefined)[] = []
+    let prompted!: () => void
+    const promptSeen = new Promise<void>((resolve) => {
+      prompted = resolve
+    })
+    const proc = fakeDsh({ ignoreShutdown: true, onPrompt: () => prompted() })
+    const child = proc.child as EventEmitter & {
+      exitCode: number | null
+      signalCode: NodeJS.Signals | null
+      kill: (signal?: NodeJS.Signals) => boolean
+    }
+    child.exitCode = null
+    child.signalCode = null
+    child.kill = (signal?: NodeJS.Signals) => {
+      signals.push(signal)
+      if (signal === 'SIGKILL') {
+        child.signalCode = 'SIGKILL'
+        child.emit('exit', null, 'SIGKILL')
+      }
+      return true
+    }
+    const connection = new DshConnection({
+      def: DEEPSEEK,
+      spec: {
+        command: 'dsh',
+        args: ['acp'],
+        env: {},
+        shell: false,
+        display: { command: 'dsh', args: ['acp'], env: {} },
+      },
+      env: { DSH_HOME: '/nonexistent-dsh-home' },
+      spawn: (opts) => {
+        const profile = opts.args[opts.args.indexOf('--profile') + 1]
+        if (profile === 'acp') {
+          throw new Error('skip listing')
+        }
+        return proc.child
+      },
+      hooks: { log: () => {}, traffic: () => {}, ignored: () => {}, account: () => {} },
+    })
+    const opened = await connection.newSession('/repo')
+    const running = connection.prompt(opened.sessionId, [{ type: 'text', text: 'start' }])
+    const runningError = running.catch((error: unknown) => error)
+    await promptSeen
+
+    vi.useFakeTimers()
+    try {
+      const closing = connection.closeSession(opened.sessionId)
+      // Advance past shutdown wait (5 s) to trigger SIGTERM, then past kill wait (2 s) for SIGKILL.
+      await vi.advanceTimersByTimeAsync(5_100)
+      expect(signals).toEqual(['SIGTERM'])
+      await vi.advanceTimersByTimeAsync(2_100)
+      await closing
+      expect(signals).toEqual(['SIGTERM', 'SIGKILL'])
+      expect(await runningError).toBeInstanceOf(Error)
+      connection.close()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps the SIGKILL escalation armed when stdout closes before the child exits', async () => {
+    const signals: (NodeJS.Signals | undefined)[] = []
+    let prompted!: () => void
+    const promptSeen = new Promise<void>((resolve) => {
+      prompted = resolve
+    })
+    const proc = fakeDsh({ ignoreShutdown: true, onPrompt: () => prompted() })
+    const child = proc.child as EventEmitter & {
+      exitCode: number | null
+      signalCode: NodeJS.Signals | null
+      kill: (signal?: NodeJS.Signals) => boolean
+    }
+    const stdout = proc.child.stdout as PassThrough
+    child.exitCode = null
+    child.signalCode = null
+    child.kill = (signal?: NodeJS.Signals) => {
+      signals.push(signal)
+      if (signal === 'SIGTERM') {
+        // Close stdout so rpc.closed resolves while the process is still running.
+        stdout.end()
+      } else if (signal === 'SIGKILL') {
+        child.signalCode = 'SIGKILL'
+        child.emit('exit', null, 'SIGKILL')
+      }
+      return true
+    }
+    const connection = new DshConnection({
+      def: DEEPSEEK,
+      spec: {
+        command: 'dsh',
+        args: ['acp'],
+        env: {},
+        shell: false,
+        display: { command: 'dsh', args: ['acp'], env: {} },
+      },
+      env: { DSH_HOME: '/nonexistent-dsh-home' },
+      spawn: (opts) => {
+        const profile = opts.args[opts.args.indexOf('--profile') + 1]
+        if (profile === 'acp') throw new Error('skip listing')
+        return proc.child
+      },
+      hooks: { log: () => {}, traffic: () => {}, ignored: () => {}, account: () => {} },
+    })
+    const opened = await connection.newSession('/repo')
+    const running = connection.prompt(opened.sessionId, [{ type: 'text', text: 'start' }])
+    const runningError = running.catch((error: unknown) => error)
+    await promptSeen
+
+    vi.useFakeTimers()
+    try {
+      const closing = connection.closeSession(opened.sessionId)
+      await vi.advanceTimersByTimeAsync(5_100)
+      await closing
+      expect(signals).toEqual(['SIGTERM'])
+      await vi.advanceTimersByTimeAsync(2_100)
+      expect(signals).toEqual(['SIGTERM', 'SIGKILL'])
+      expect(await runningError).toBeInstanceOf(Error)
+      connection.close()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

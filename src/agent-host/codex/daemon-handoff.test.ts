@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
@@ -107,6 +107,9 @@ describe('codexControlSocketPath', () => {
     expect(codexControlSocketPath({ HOME: '/u' }, 'linux')).toBe(
       path.join('/u', '.codex', 'app-server-control', 'app-server-control.sock'),
     )
+    expect(codexControlSocketPath({ HOME: '   ' }, 'darwin')).toBe(
+      path.join(os.homedir(), '.codex', 'app-server-control', 'app-server-control.sock'),
+    )
     expect(codexControlSocketPath({ CODEX_HOME: 'C:\\codex' }, 'win32')).toBeNull()
   })
 })
@@ -136,6 +139,15 @@ describe('resolveOwnedControlSocket', () => {
     expect(
       await resolveOwnedControlSocket(path.join(linkDir, 'app-server-control.sock')),
     ).toBeNull()
+
+    // Reject a socket in a world-writable directory.
+    const controlDir = path.join(home, 'app-server-control')
+    await chmod(controlDir, 0o777)
+    try {
+      expect(await resolveOwnedControlSocket(socketPath)).toBeNull()
+    } finally {
+      await chmod(controlDir, 0o700)
+    }
   })
 })
 
@@ -306,5 +318,93 @@ describe('releaseOrphanDaemonThread', () => {
       appVersion: '0.3.2',
     })
     expect(result).toBe('not_held_by_daemon')
+  })
+
+  it('treats notLoaded as released, unloads systemError, and rejects unknown statuses', async () => {
+    const home = await tempCodexHome()
+    let statusType: string = 'notLoaded'
+    const loaded = new Set(['t-1'])
+    const mock = await startMockDaemon(home, {
+      onRequest(method, params) {
+        if (method === 'initialize') return { userAgent: 'Sarto/0.172.0' }
+        if (method === 'thread/loaded/list') return { data: [...loaded], nextCursor: null }
+        if (method === 'thread/read') return { thread: { id: 't-1', status: { type: statusType } } }
+        if (method === 'thread/resume') return { thread: { id: 't-1' } }
+        if (method === 'thread/unsubscribe') {
+          loaded.delete(String(params?.threadId))
+          return { status: 'unsubscribed' }
+        }
+        return {}
+      },
+    })
+
+    expect(
+      await releaseOrphanDaemonThread({
+        threadId: 't-1',
+        env: { CODEX_HOME: home },
+        platform: 'darwin',
+        appVersion: '0.3.2',
+      }),
+    ).toBe('released')
+    expect(mock.requests.map((r) => r.method)).not.toContain('thread/resume')
+
+    statusType = 'futureUnknown'
+    expect(
+      await releaseOrphanDaemonThread({
+        threadId: 't-1',
+        env: { CODEX_HOME: home },
+        platform: 'darwin',
+        appVersion: '0.3.2',
+      }),
+    ).toBe('held_by_daemon')
+    expect(mock.requests.map((r) => r.method)).not.toContain('thread/resume')
+
+    statusType = 'systemError'
+    expect(
+      await releaseOrphanDaemonThread({
+        threadId: 't-1',
+        env: { CODEX_HOME: home },
+        platform: 'darwin',
+        appVersion: '0.3.2',
+        unloadWaitMs: 200,
+        pollMs: 10,
+      }),
+    ).toBe('released')
+    expect(mock.requests.map((r) => r.method)).toContain('thread/resume')
+  })
+
+  it('propagates remaining deadline timeout across multi-step RPCs', async () => {
+    const home = await tempCodexHome()
+    const observedTimeouts: number[] = []
+    const result = await releaseOrphanDaemonThread({
+      threadId: 't-slow',
+      env: { CODEX_HOME: home },
+      platform: 'darwin',
+      appVersion: '0.3.2',
+      timeoutMs: 120,
+      connect: async (_socket, connectMs) => {
+        observedTimeouts.push(connectMs)
+        return {
+          request: async <T>(method: string, _params?: unknown, reqTimeoutMs?: number) => {
+            if (reqTimeoutMs !== undefined) observedTimeouts.push(reqTimeoutMs)
+            if (method === 'initialize') {
+              await new Promise((r) => setTimeout(r, 40))
+              return {} as T
+            }
+            if (method === 'thread/loaded/list') {
+              await new Promise((r) => setTimeout(r, 150))
+              return { data: ['t-slow'], nextCursor: null } as T
+            }
+            return {} as T
+          },
+          notify: () => {},
+          close: () => {},
+        }
+      },
+    })
+    expect(result).toBe('not_held_by_daemon')
+    // Remaining timeout passed to thread/loaded/list was strictly less than the original 120 ms.
+    expect(observedTimeouts.length).toBeGreaterThanOrEqual(3)
+    expect(observedTimeouts[2]!).toBeLessThan(observedTimeouts[0]!)
   })
 })

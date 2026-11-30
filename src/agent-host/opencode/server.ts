@@ -167,13 +167,13 @@ export function listeningUrl(line: string): string | null {
  * its address and exits once its stdin closes, so it never outlives the agent host.
  */
 export const startServer: StartServer = async (context, signal) => {
-  const { spec, env } = context
+  const { spec, env, folderConfigOff } = context
   const password = randomBytes(32).toString('base64url')
   addLogSecret(password)
   const child = context.spawn({
     command: spec.command,
     args: ['serve', '--stdio', '--hostname', '127.0.0.1', '--port', '0'],
-    env: { ...env, ...spec.env, OPENCODE_PASSWORD: password },
+    env: { ...env, ...spec.env, ...folderConfigOff, OPENCODE_PASSWORD: password },
     ...(signal ? { signal } : {}),
   })
   const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()))

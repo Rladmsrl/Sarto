@@ -527,7 +527,10 @@ export interface SessionManagerDeps {
     /** A turn's usage at the prices usage is valued at, for its `turn_end`. */
     priceTurn?(rows: TurnRow[], subscription: boolean | undefined): Promise<TurnUsage | null>
     /** The recorded usage of a session's turns, for `turn_end` entries stored without it. */
-    sessionTurnUsage?(sessionId: string): Promise<Record<string, TurnUsage>>
+    sessionTurnUsage?(
+      sessionId: string,
+      turnEntryIds?: readonly string[],
+    ): Promise<Record<string, TurnUsage>>
   }
   /** Reads how long a session's prompt cache lasts from the agent's own transcript. */
   cacheTtl?: CacheTtlReader
@@ -1603,10 +1606,15 @@ export class SessionManager {
     let count = 0
     for (const live of this.live.values()) {
       if (!includePrepared && live.prepared) continue
+      const { status } = live.thread.session
       if (
         live.record.agentId === agentId &&
         !live.record.modelHost &&
-        CONNECTED.has(live.thread.session.status)
+        CONNECTED.has(status) &&
+        (status === 'starting' ||
+          live.connection !== null ||
+          live.opening !== null ||
+          live.attaching !== null)
       ) {
         count++
       }
@@ -3272,9 +3280,13 @@ export class SessionManager {
   ): Promise<Record<string, TurnUsage> | null> {
     const usage = this.deps.usage
     if (!usage?.sessionTurnUsage) return null
-    if (!entries.some((entry) => entry.kind === 'turn_end' && !entry.usage)) return null
+    const missingIds: string[] = []
+    for (const entry of entries) {
+      if (entry.kind === 'turn_end' && !entry.usage) missingIds.push(entry.id)
+    }
+    if (missingIds.length === 0) return null
     const byTurn: Record<string, TurnUsage> = await usage
-      .sessionTurnUsage(sessionId)
+      .sessionTurnUsage(sessionId, missingIds)
       .catch(() => ({}))
     if (Object.keys(byTurn).length === 0) return null
     const agentId = this.records.get(sessionId)?.agentId
@@ -9091,20 +9103,6 @@ export class SessionManager {
     )
     const forkId = randomUUID()
     const own = await this.forkWorktree(source.record, worktree)
-    let setup
-    try {
-      setup = await runtime.connection.forkSession(
-        source.record.acpSessionId,
-        own?.path ?? workDir(source.record),
-        await this.attachOptions(forkId, source.record, runtime),
-        cut?.point,
-      )
-    } catch (error) {
-      this.deps.mcp?.detached(forkId)
-      if (own) void this.discardWorktree(source.record.projectPath, own)
-      throw agentError(error)
-    }
-    const blobs = (await reading).filter((blob) => blob !== null)
     const now = this.now()
     const sourceTitle = source.record.customTitle ?? source.thread.session.title
     const title =
@@ -9115,7 +9113,7 @@ export class SessionManager {
       ...source.record,
       origin: 'user',
       id: forkId,
-      acpSessionId: setup.sessionId,
+      acpSessionId: '',
       title,
       createdAt: now,
       updatedAt: now,
@@ -9123,8 +9121,10 @@ export class SessionManager {
       branch: null,
       ...(own ? { worktree: own } : {}),
     }
-    // A queued prompt, the attachments it holds, and the source's pin or archive stay with it.
+    // A queued prompt, pending inter-session work, the attachments it holds, and the source's pin
+    // or archive stay with it.
     delete record.queue
+    delete record.pendingInterSession
     delete record.rewound
     delete record.carried
     delete record.pinnedAt
@@ -9134,24 +9134,73 @@ export class SessionManager {
     if (title === null) delete record.customTitle
     else record.customTitle = title
     this.stampConfig(record)
+    // Register the live session before attachOptions/forkSession so any project trust card or
+    // notice issued during attach attaches after the copied history instead of being dropped.
     const live = this.makeLive(record, false, 'starting')
     live.unread = false
     live.used = true
+    for (const entry of entries) live.counter = Math.max(live.counter, idNumber(entry.id))
+    live.replaying = true
+    try {
+      this.emit(
+        live,
+        entries.map((entry) => ({ op: 'entry.add', entry })),
+      )
+    } finally {
+      live.replaying = false
+    }
+    let setup
+    try {
+      setup = await runtime.connection.forkSession(
+        source.record.acpSessionId,
+        workDir(record),
+        await this.attachOptions(forkId, record, runtime),
+        cut?.point,
+      )
+    } catch (error) {
+      live.closing = true
+      if (live.timer) {
+        clearTimeout(live.timer)
+        live.timer = null
+      }
+      if (live.checkpointTimer) {
+        clearTimeout(live.checkpointTimer)
+        live.checkpointTimer = null
+      }
+      this.live.delete(forkId)
+      this.projectCards.delete(forkId)
+      this.projectNotices.delete(forkId)
+      const wasKnown = this.lastSummaries.has(forkId)
+      this.lastSummaries.delete(forkId)
+      this.summaryRevs.delete(forkId)
+      this.watchers.delete(forkId)
+      this.seqs.delete(forkId)
+      this.updateBusy()
+      if (wasKnown) this.deps.events.removed(forkId)
+      this.deps.mcp?.detached(forkId)
+      this.deps.agents.sessionsChanged(record.agentId)
+      if (own) void this.discardWorktree(source.record.projectPath, own)
+      throw agentError(error)
+    }
+    const blobs = (await reading).filter((blob) => blob !== null)
+    record.acpSessionId = setup.sessionId
     live.blobs = new Map(blobs.map((blob) => [blob.hash, blob]))
     const forkRefs = setup.refs ? new Map(Object.entries(setup.refs)) : null
-    const forkedEntries =
-      forkRefs && forkRefs.size > 0
-        ? entries.map((entry) => {
-            if (entry.kind !== 'user' || !entry.agentRef) return entry
-            const ref = forkRefs.get(entry.agentRef)
-            return ref ? { ...entry, agentRef: ref } : entry
-          })
-        : entries
-    for (const entry of forkedEntries) live.counter = Math.max(live.counter, idNumber(entry.id))
-    this.emit(
-      live,
-      forkedEntries.map((entry) => ({ op: 'entry.add', entry })),
-    )
+    if (forkRefs && forkRefs.size > 0) {
+      const updates: Patch[] = []
+      for (const entry of entries) {
+        if (entry.kind !== 'user' || !entry.agentRef) continue
+        const ref = forkRefs.get(entry.agentRef)
+        if (ref) updates.push({ op: 'entry.update', id: entry.id, changes: { agentRef: ref } })
+      }
+      if (updates.length > 0) this.emit(live, updates)
+    }
+    const gone = (): boolean => live.closing || this.live.get(live.id) !== live
+    if (gone()) {
+      await this.closeUnseen(live, runtime)
+      if (own) void this.discardWorktree(source.record.projectPath, own)
+      throw removedWhileStarting()
+    }
     // Until its values are set, the fork shows and stores the source's, so one closed or stopped
     // meanwhile gets them from its next attach. It takes its connection only then, as an attach
     // does, so what the agent sends meanwhile waits rather than change them.
@@ -9167,7 +9216,6 @@ export class SessionManager {
     // Not every agent carries the source's settings over to a fork, such as its model.
     const carried = source.thread.session.config
     const { connection } = runtime
-    const gone = (): boolean => live.closing || this.live.get(live.id) !== live
     const config = await this.applyStartOptions(live, connection, agentValues(carried), {
       restore: true,
       from: mergeConfig(source.thread.session.config, setup.config),
@@ -9244,6 +9292,7 @@ export class SessionManager {
     }
     for (const key of [
       'queue',
+      'pendingInterSession',
       'rewound',
       'carried',
       'pinnedAt',

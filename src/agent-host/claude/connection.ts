@@ -479,6 +479,12 @@ export class ClaudeConnection implements AgentConnection {
   private sdk: ClaudeSdk | null = null
   private cli: string | null = null
   private readonly sessions = new Map<string, Session>()
+  /** In-flight open/reopen promises keyed by sessionId so concurrent callers share one process. */
+  private readonly opening = new Map<string, Promise<Session>>()
+  /** Latest open attempt token per sessionId; cleared on close/delete to cancel superseded opens. */
+  private readonly openTokens = new Map<string, object>()
+  /** Sessions currently awaiting initializationResult, so close/delete stops them promptly. */
+  private readonly openingSessions = new Map<string, Session>()
   private readonly targets = new Map<string, SessionTarget>()
   private readonly pending = new Map<string, Pending>()
   private readonly unregistered = new Set<string>()
@@ -524,13 +530,17 @@ export class ClaudeConnection implements AgentConnection {
   close(): void {
     if (this.done) return
     this.done = true
-    for (const session of this.sessions.values()) {
+    this.openTokens.clear()
+    this.opening.clear()
+    const all = new Set<Session>([...this.sessions.values(), ...this.openingSessions.values()])
+    this.sessions.clear()
+    this.openingSessions.clear()
+    for (const session of all) {
       const turn = session.turn
       session.turn = null
       turn?.reject(this.closedError())
       void this.stop(session)
     }
-    this.sessions.clear()
     void this.terminalCommands.flush()
     this.resolveClosed()
   }
@@ -772,10 +782,15 @@ export class ClaudeConnection implements AgentConnection {
     cwd: string,
     options: SessionOptions = {},
   ): Promise<SessionSetup> {
+    const inflight = this.opening.get(sessionId)
+    if (inflight) return setupOf(await inflight)
     const open = this.sessions.get(sessionId)
     if (open?.query && !open.stale) return setupOf(open)
-    const session = await this.open(sessionId, cwd, options, { resume: true })
-    return setupOf(session)
+    const run = this.open(sessionId, cwd, options, { resume: true }).finally(() => {
+      if (this.opening.get(sessionId) === run) this.opening.delete(sessionId)
+    })
+    this.opening.set(sessionId, run)
+    return setupOf(await run)
   }
 
   async forkSession(
@@ -846,23 +861,33 @@ export class ClaudeConnection implements AgentConnection {
   }
 
   async closeSession(sessionId: string): Promise<void> {
+    this.openTokens.delete(sessionId)
+    this.opening.delete(sessionId)
     const session = this.sessions.get(sessionId)
-    if (!session) return
+    const opening = this.openingSessions.get(sessionId)
     this.sessions.delete(sessionId)
-    await this.stop(session)
+    this.openingSessions.delete(sessionId)
+    const stops: Promise<void>[] = []
+    if (session) stops.push(this.stop(session))
+    if (opening && opening !== session) stops.push(this.stop(opening))
+    if (stops.length > 0) await Promise.all(stops)
   }
 
   async deleteSession(sessionId: string): Promise<void> {
+    this.openTokens.delete(sessionId)
+    this.opening.delete(sessionId)
     const session = this.sessions.get(sessionId)
-    if (session) {
-      this.sessions.delete(sessionId)
-      // Claude Code writes the session's title and costs as it exits, which would list it again.
-      await this.stop(session)
-    }
+    const opening = this.openingSessions.get(sessionId)
+    this.sessions.delete(sessionId)
+    this.openingSessions.delete(sessionId)
+    const stops: Promise<void>[] = []
+    // Claude Code writes the session's title and costs as it exits, which would list it again.
+    if (session) stops.push(this.stop(session))
+    if (opening && opening !== session) stops.push(this.stop(opening))
+    if (stops.length > 0) await Promise.all(stops)
     const sdk = this.requireSdk()
-    await this.withConfigDir(() =>
-      sdk.deleteSession(sessionId, session ? { dir: session.cwd } : {}),
-    )
+    const cwd = session?.cwd ?? opening?.cwd
+    await this.withConfigDir(() => sdk.deleteSession(sessionId, cwd ? { dir: cwd } : {}))
   }
 
   async listSessions(
@@ -1000,8 +1025,40 @@ export class ClaudeConnection implements AgentConnection {
     how: { resume: boolean; from?: string; at?: string; quiet?: boolean },
   ): Promise<Session> {
     const sdk = this.requireSdk()
+    const token = {}
+    this.openTokens.set(sessionId, token)
+    const isStale = (): boolean => this.done || this.openTokens.get(sessionId) !== token
+    const staleError = (): AgentRequestError =>
+      this.done
+        ? this.closedError()
+        : new AgentRequestError(
+            'closed',
+            t('agentRun.notOpen', { id: sessionId }),
+            RESOURCE_NOT_FOUND,
+          )
     const previous = this.sessions.get(sessionId)
     if (previous) void this.stop(previous)
+    const previousOpening = this.openingSessions.get(sessionId)
+    if (previousOpening && previousOpening !== previous) {
+      this.openingSessions.delete(sessionId)
+      void this.stop(previousOpening)
+    }
+    try {
+      return await this.openWithToken(sdk, sessionId, cwd, options, how, isStale, staleError)
+    } finally {
+      if (this.openTokens.get(sessionId) === token) this.openTokens.delete(sessionId)
+    }
+  }
+
+  private async openWithToken(
+    sdk: ClaudeSdk,
+    sessionId: string,
+    cwd: string,
+    options: SessionOptions,
+    how: { resume: boolean; from?: string; at?: string; quiet?: boolean },
+    isStale: () => boolean,
+    staleError: () => AgentRequestError,
+  ): Promise<Session> {
     const hidden = options.hidden
     const hosted = options.hosted
     const sources: SettingSource[] = hosted
@@ -1132,6 +1189,7 @@ export class ClaudeConnection implements AgentConnection {
           ...(hosted?.systemPromptAppend ? [hosted.systemPromptAppend] : []),
         ]
     const cli = await this.runnableCli()
+    if (isStale()) throw staleError()
     // Written last, so nothing that could still fail leaves them behind.
     const launchFiles: string[] = []
     let settingsFile: string | null = null
@@ -1267,6 +1325,10 @@ export class ClaudeConnection implements AgentConnection {
           ? { resume: sessionId }
           : { sessionId }),
     }
+    if (isStale()) {
+      for (const file of launchFiles) this.removeFlags(file)
+      throw staleError()
+    }
     let query: Query
     try {
       query = sdk.query({ prompt: input, options: queryOptions })
@@ -1275,6 +1337,12 @@ export class ClaudeConnection implements AgentConnection {
       throw error
     }
     session.query = query
+    if (isStale()) {
+      void this.stop(session)
+      if (!spawned) for (const file of launchFiles) this.removeFlags(file)
+      throw staleError()
+    }
+    this.openingSessions.set(sessionId, session)
     this.context.hooks.traffic('out', { method: 'query', sessionId, resume: how.resume })
     const reading = this.read(session, query)
     let init
@@ -1295,11 +1363,12 @@ export class ClaudeConnection implements AgentConnection {
       }
       throw new AgentRequestError('agent_error', message)
     } finally {
+      if (this.openingSessions.get(sessionId) === session) this.openingSessions.delete(sessionId)
       for (const off of stderrCleanup.splice(0)) off()
     }
-    if (this.done) {
-      query.close()
-      throw this.closedError()
+    if (isStale()) {
+      void this.stop(session)
+      throw staleError()
     }
     this.reportAccount(init.account)
     session.models = init.models ?? []
@@ -1322,6 +1391,8 @@ export class ClaudeConnection implements AgentConnection {
       session.ultracodeDefault,
       session.inheritedEffort,
     )
+    const current = this.sessions.get(sessionId)
+    if (current && current !== session) void this.stop(current)
     this.sessions.set(sessionId, session)
     if (!session.quiet) {
       this.unregistered.delete(sessionId)
@@ -1746,6 +1817,8 @@ export class ClaudeConnection implements AgentConnection {
   /** The session, its query opened again when it ended or its sign-in failed. */
   private async ready(sessionId: string): Promise<Session> {
     if (this.done) throw this.closedError()
+    const inflight = this.opening.get(sessionId)
+    if (inflight) return inflight
     const session = this.sessions.get(sessionId)
     if (!session) {
       throw new AgentRequestError(
@@ -1754,31 +1827,87 @@ export class ClaudeConnection implements AgentConnection {
         RESOURCE_NOT_FOUND,
       )
     }
-    if (session.query && !session.stale && (session.turn || !(await this.released(session)))) {
-      return session
+    if (session.query && !session.stale) {
+      if (session.turn || !(await this.released(session))) {
+        if (this.done) throw this.closedError()
+        const concurrent = this.opening.get(sessionId)
+        if (concurrent) return concurrent
+        const live = this.sessions.get(sessionId)
+        if (!live) {
+          throw new AgentRequestError(
+            'agent_error',
+            t('agentRun.notOpen', { id: sessionId }),
+            RESOURCE_NOT_FOUND,
+          )
+        }
+        if (live.query && !live.stale) return live
+      }
     }
-    if (session.options.hidden) {
+    const concurrent = this.opening.get(sessionId)
+    if (concurrent) return concurrent
+    if (this.done) throw this.closedError()
+    const current = this.sessions.get(sessionId)
+    if (!current) {
+      throw new AgentRequestError(
+        'agent_error',
+        t('agentRun.notOpen', { id: sessionId }),
+        RESOURCE_NOT_FOUND,
+      )
+    }
+    if (current.query && !current.stale && current !== session) return current
+    if (current.options.hidden) {
       throw new AgentRequestError('agent_error', t('agentRun.ended', { id: sessionId }))
     }
+    const run = this.reopenSession(sessionId, current).finally(() => {
+      if (this.opening.get(sessionId) === run) this.opening.delete(sessionId)
+    })
+    this.opening.set(sessionId, run)
+    return run
+  }
+
+  private async reopenSession(sessionId: string, previous: Session): Promise<Session> {
     let reopened: Session
     try {
-      reopened = await this.open(sessionId, session.cwd, session.options, { resume: true })
+      reopened = await this.open(sessionId, previous.cwd, previous.options, { resume: true })
     } catch (error) {
       // Claude Code keeps no history for a session never prompted, so it starts again as new.
       if (
-        session.hasHistory ||
+        this.done ||
+        previous.hasHistory ||
         !(error instanceof AgentRequestError) ||
-        error.code !== RESOURCE_NOT_FOUND
+        error.code !== RESOURCE_NOT_FOUND ||
+        !this.sessions.has(sessionId)
       ) {
         throw error
       }
-      reopened = await this.open(sessionId, session.cwd, session.options, { resume: false })
+      reopened = await this.open(sessionId, previous.cwd, previous.options, { resume: false })
+    }
+    const closed = (): AgentRequestError =>
+      this.done
+        ? this.closedError()
+        : new AgentRequestError(
+            'closed',
+            t('agentRun.notOpen', { id: sessionId }),
+            RESOURCE_NOT_FOUND,
+          )
+    if (this.done || this.sessions.get(sessionId) !== reopened) {
+      void this.stop(reopened)
+      throw closed()
     }
     // What the user chose before goes back to the reopened query.
-    await this.restoreChoices(reopened, session.choices)
-    reopened.buildMode = session.buildMode
-    reopened.titleText = session.titleText
-    reopened.hasHistory = session.hasHistory
+    await this.restoreChoices(reopened, previous.choices)
+    if (
+      this.done ||
+      this.sessions.get(sessionId) !== reopened ||
+      !reopened.query ||
+      !reopened.input
+    ) {
+      void this.stop(reopened)
+      throw closed()
+    }
+    reopened.buildMode = previous.buildMode
+    reopened.titleText = previous.titleText
+    reopened.hasHistory = previous.hasHistory
     return reopened
   }
 
@@ -1860,6 +1989,7 @@ export class ClaudeConnection implements AgentConnection {
       [OPTION_IDS.ultracode, 'ultracode'],
     ]
     for (const [id, key] of options) {
+      if (this.done || !session.query) return
       const value = choices[key]
       const option = session.config.find((item) => item.id === id)
       // The choices, not the option values: an effort left at its default shows the level it runs at.

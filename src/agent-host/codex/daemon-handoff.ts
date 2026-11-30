@@ -2,7 +2,7 @@
 // own `codex app-server` can resume it with Sarto's MCP servers, folder trust and environment.
 // Codex's control socket speaks JSON-RPC over WebSocket on a Unix domain socket.
 
-import { lstat, realpath, stat } from 'node:fs/promises'
+import { lstat, realpath } from 'node:fs/promises'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
@@ -14,7 +14,7 @@ import type { RequestId, ThreadLoadedListResponse, ThreadReadResponse } from './
 export type DaemonHandoffResult = 'released' | 'held_by_daemon' | 'not_held_by_daemon'
 
 export interface DaemonRpcClient {
-  request<T>(method: string, params?: unknown): Promise<T>
+  request<T>(method: string, params?: unknown, timeoutMs?: number): Promise<T>
   notify(method: string, params?: unknown): void
   close(): void
 }
@@ -47,7 +47,7 @@ function delay(ms: number): Promise<void> {
 export function codexControlSocketPath(env: Env, platform: Platform, home?: string): string | null {
   if (platform === 'win32') return null
   const custom = getEnv(env, 'CODEX_HOME', platform)?.trim()
-  const baseHome = home ?? getEnv(env, 'HOME', platform)?.trim() ?? os.homedir()
+  const baseHome = home?.trim() || getEnv(env, 'HOME', platform)?.trim() || os.homedir()
   const codexHome = custom || path.join(baseHome, '.codex')
   return path.join(codexHome, 'app-server-control', 'app-server-control.sock')
 }
@@ -56,8 +56,8 @@ export function codexControlSocketPath(env: Env, platform: Platform, home?: stri
  * Verifies the control socket entry under `CODEX_HOME` and returns its resolved Unix socket path.
  * Codex commonly symlinks `app-server-control.sock` to a shorter socket path (such as
  * `/tmp/codex-daemon-<uid>/<hash>`) to stay within macOS's 104-byte `sun_path` limit, so a
- * current-user-owned symlink to a current-user-owned socket in a current-user-owned directory is
- * accepted while foreign or non-socket targets are rejected.
+ * current-user-owned symlink to a current-user-owned socket in a current-user-owned, non-world-
+ * writable directory is accepted while foreign, world-writable, or non-socket targets are rejected.
  */
 export async function resolveOwnedControlSocket(socketPath: string): Promise<string | null> {
   try {
@@ -65,7 +65,7 @@ export async function resolveOwnedControlSocket(socketPath: string): Promise<str
       lstat(path.dirname(socketPath)),
       lstat(socketPath),
     ])
-    if (!dirStats.isDirectory()) return null
+    if (!dirStats.isDirectory() || (dirStats.mode & 0o002) !== 0) return null
     if (!entryStats.isSocket() && !entryStats.isSymbolicLink()) return null
     const uid = typeof process.getuid === 'function' ? process.getuid() : null
     if (uid !== null && (dirStats.uid !== uid || entryStats.uid !== uid)) return null
@@ -73,9 +73,15 @@ export async function resolveOwnedControlSocket(socketPath: string): Promise<str
     const resolved = await realpath(socketPath)
     const [targetDirStats, targetStats] = await Promise.all([
       lstat(path.dirname(resolved)),
-      stat(resolved),
+      lstat(resolved),
     ])
-    if (!targetDirStats.isDirectory() || !targetStats.isSocket()) return null
+    if (
+      !targetDirStats.isDirectory() ||
+      (targetDirStats.mode & 0o002) !== 0 ||
+      !targetStats.isSocket()
+    ) {
+      return null
+    }
     if (uid !== null && (targetDirStats.uid !== uid || targetStats.uid !== uid)) return null
     return resolved
   } catch {
@@ -133,16 +139,19 @@ export function connectDaemonSocket(
     }, timeoutMs)
 
     const client: DaemonRpcClient = {
-      request<T>(method: string, params?: unknown): Promise<T> {
+      request<T>(method: string, params?: unknown, requestTimeoutMs = timeoutMs): Promise<T> {
         if (closed || ws.readyState !== WebSocket.OPEN) {
           return Promise.reject(new Error('Codex daemon control connection is closed'))
+        }
+        if (requestTimeoutMs <= 0) {
+          return Promise.reject(new Error(`Timed out waiting for Codex daemon ${method}`))
         }
         const id = nextId++
         return new Promise<T>((res, rej) => {
           const timer = setTimeout(() => {
             if (!pending.delete(id)) return
             rej(new Error(`Timed out waiting for Codex daemon ${method}`))
-          }, timeoutMs)
+          }, requestTimeoutMs)
           pending.set(id, {
             resolve: res as (value: unknown) => void,
             reject: rej,
@@ -253,11 +262,14 @@ export function connectDaemonSocket(
   })
 }
 
-async function isThreadLoaded(client: DaemonRpcClient, threadId: string): Promise<boolean> {
+async function isThreadLoaded(
+  call: <T>(method: string, params?: unknown) => Promise<T>,
+  threadId: string,
+): Promise<boolean> {
   let cursor: string | null = null
   const seen = new Set<string>()
   for (let page = 0; page < MAX_LOADED_PAGES; page++) {
-    const response: ThreadLoadedListResponse = await client.request<ThreadLoadedListResponse>(
+    const response: ThreadLoadedListResponse = await call<ThreadLoadedListResponse>(
       'thread/loaded/list',
       { ...(cursor ? { cursor } : {}) },
     )
@@ -291,31 +303,54 @@ export async function releaseOrphanDaemonThread(
 
   let client: DaemonRpcClient
   try {
-    client = await connect(resolvedSocket, timeoutMs)
+    const connectMs = deadline - Date.now()
+    if (connectMs <= 0) return 'not_held_by_daemon'
+    client = await connect(resolvedSocket, connectMs)
   } catch {
     return 'not_held_by_daemon'
   }
 
+  const call = async <T>(method: string, params?: unknown): Promise<T> => {
+    const left = deadline - Date.now()
+    if (left <= 0) throw new Error(`Timed out waiting for Codex daemon ${method}`)
+    let timer: ReturnType<typeof setTimeout> | null = null
+    try {
+      return await Promise.race([
+        client.request<T>(method, params, left),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error(`Timed out waiting for Codex daemon ${method}`)),
+            left,
+          )
+        }),
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
+
   let confirmedInDaemon = false
   try {
-    await client.request('initialize', {
+    await call('initialize', {
       clientInfo: { name: 'Sarto', title: 'Sarto', version: options.appVersion || '0.0.0' },
       capabilities: { experimentalApi: true, requestAttestation: false },
     })
     client.notify('initialized')
 
-    if (!(await isThreadLoaded(client, options.threadId))) return 'not_held_by_daemon'
+    if (!(await isThreadLoaded(call, options.threadId))) return 'not_held_by_daemon'
     confirmedInDaemon = true
 
-    const read = await client.request<ThreadReadResponse>('thread/read', {
+    const read = await call<ThreadReadResponse>('thread/read', {
       threadId: options.threadId,
       includeTurns: false,
     })
-    if (read?.thread?.status?.type === 'active') return 'held_by_daemon'
+    const statusType = read?.thread?.status?.type
+    if (statusType === 'notLoaded') return 'released'
+    if (statusType !== 'idle' && statusType !== 'systemError') return 'held_by_daemon'
 
     let subscribed = false
     try {
-      await client.request('thread/resume', {
+      await call('thread/resume', {
         threadId: options.threadId,
         config: { thread_unload_delay_secs: 0 },
         excludeTurns: true,
@@ -324,14 +359,14 @@ export async function releaseOrphanDaemonThread(
     } catch {
       return 'held_by_daemon'
     } finally {
-      if (subscribed) {
-        await client.request('thread/unsubscribe', { threadId: options.threadId }).catch(() => {})
+      if (subscribed && deadline - Date.now() > 0) {
+        await call('thread/unsubscribe', { threadId: options.threadId }).catch(() => {})
       }
     }
 
     const unloadUntil = Math.min(deadline, Date.now() + unloadWaitMs)
     for (;;) {
-      if (!(await isThreadLoaded(client, options.threadId))) return 'released'
+      if (!(await isThreadLoaded(call, options.threadId))) return 'released'
       const remaining = unloadUntil - Date.now()
       if (remaining <= 0) return 'held_by_daemon'
       await delay(Math.min(pollMs, remaining))

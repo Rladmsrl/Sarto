@@ -402,17 +402,20 @@ export class TerminalManager {
    * `'password'`, refuses to write unless the terminal is still waiting for a password and rejects
    * multi-line or control-character payloads so a secret never leaks into a live shell prompt.
    */
-  input(id: string, data: string, ifWaiting?: 'password'): void {
+  async input(id: string, data: string, ifWaiting?: 'password'): Promise<void> {
     const terminal = this.get(id)
     if (ifWaiting === 'password') {
-      if (terminal.info.waiting !== 'password') {
-        throw new TerminalError(
+      const notWaiting = (): TerminalError =>
+        new TerminalError(
           'conflict',
           t('terminal.notWaitingForPassword'),
           'Terminal is no longer waiting for password input',
         )
-      }
-      const body = data.replace(/(?:\r\n|\r|\n)$/, '')
+      // Flush any buffered PTY output in the batch window before inspecting waiting state.
+      this.flush(terminal)
+      if (terminal.info.waiting !== 'password') throw notWaiting()
+      // Allow at most one trailing CR or LF; reject CRLF so ICRNL cannot double-submit.
+      const body = data.replace(/[\r\n]$/, '')
       // eslint-disable-next-line no-control-regex
       if (/[\x00-\x08\x0a-\x1f\x7f]/.test(body)) {
         throw new TerminalError(
@@ -420,6 +423,35 @@ export class TerminalManager {
           t('terminal.invalidPasswordInput'),
           'Password input must be a single line without control characters',
         )
+      }
+      const { pty, generation } = terminal
+      if (!pty || terminal.info.exitCode !== null || !this.options.ttyModes) {
+        this.clearWaiting(terminal)
+        throw notWaiting()
+      }
+      this.refreshInfo(terminal)
+      if (!terminal.info.busy) {
+        this.clearWaiting(terminal)
+        throw notWaiting()
+      }
+      const seq = terminal.quietSeq
+      const modes = await this.options.ttyModes(pty)
+      if (this.terminals.get(id) !== terminal || terminal.generation !== generation) {
+        throw notWaiting()
+      }
+      this.flush(terminal)
+      this.refreshInfo(terminal)
+      if (
+        terminal.pty !== pty ||
+        terminal.info.exitCode !== null ||
+        terminal.quietSeq !== seq ||
+        terminal.info.waiting !== 'password' ||
+        !terminal.info.busy ||
+        modes === null ||
+        !readsPassword(modes)
+      ) {
+        this.clearWaiting(terminal)
+        throw notWaiting()
       }
     }
     if (this.controls.holdsInput(id) && data !== CTRL_C && terminal.info.waiting !== 'password') {

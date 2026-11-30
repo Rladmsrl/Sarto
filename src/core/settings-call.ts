@@ -22,21 +22,59 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function modifiesStdioMcp(current: readonly MarketServer[], patch: SettingsPatch): boolean {
+function sameJsonValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
+    return a.every((item, index) => sameJsonValue(item, b[index]))
+  }
+  if (!isRecord(a) || !isRecord(b)) return false
+  const keysA = Object.keys(a)
+  const keysB = Object.keys(b)
+  if (keysA.length !== keysB.length) return false
+  return keysA.every((key) => Object.hasOwn(b, key) && sameJsonValue(a[key], b[key]))
+}
+
+function broadensAgents(prev: MarketServer['agents'], next: unknown): boolean {
+  if (next === 'all') return prev !== 'all'
+  if (!Array.isArray(next)) return true
+  if (prev === 'all') return !next.every((id) => typeof id === 'string')
+  const allowed = new Set<string>(prev)
+  return next.some((id) => typeof id !== 'string' || !allowed.has(id))
+}
+
+function isStdioSpec(spec: unknown): spec is Record<string, unknown> {
+  return isRecord(spec) && (spec.type === 'stdio' || spec.transport === 'stdio')
+}
+
+/**
+ * Whether `patch` adds a stdio MCP server, changes its command/spec, re-enables a disabled one,
+ * or widens which agents run it, via either `marketplace.mcp` or `marketplace.mcpEdit.put`.
+ */
+export function modifiesStdioMcp(current: readonly MarketServer[], patch: SettingsPatch): boolean {
   const marketplace: unknown = patch.marketplace
-  if (!isRecord(marketplace) || !Object.hasOwn(marketplace, 'mcp')) return false
-  const next = marketplace.mcp
-  if (!Array.isArray(next)) return false
+  if (!isRecord(marketplace)) return false
+  const candidates: unknown[] = []
+  if (Object.hasOwn(marketplace, 'mcp') && Array.isArray(marketplace.mcp)) {
+    candidates.push(...marketplace.mcp)
+  }
+  if (Object.hasOwn(marketplace, 'mcpEdit') && isRecord(marketplace.mcpEdit)) {
+    if (Object.hasOwn(marketplace.mcpEdit, 'put') && Array.isArray(marketplace.mcpEdit.put)) {
+      candidates.push(...marketplace.mcpEdit.put)
+    }
+  }
+  if (candidates.length === 0) return false
   const existingStdio = new Map<string, MarketServer>()
   for (const server of current) {
     if (server.spec.type === 'stdio') existingStdio.set(server.id, server)
   }
-  for (const entry of next) {
-    if (!isRecord(entry) || !isRecord(entry.spec)) continue
-    const { id, spec } = entry
-    if (spec.type !== 'stdio' && spec.transport !== 'stdio') continue
-    const prev = typeof id === 'string' ? existingStdio.get(id) : undefined
-    if (!prev || JSON.stringify(prev.spec) !== JSON.stringify(spec)) return true
+  for (const entry of candidates) {
+    if (!isRecord(entry) || !isStdioSpec(entry.spec)) continue
+    const prev = typeof entry.id === 'string' ? existingStdio.get(entry.id) : undefined
+    if (!prev) return true
+    if (!sameJsonValue(prev.spec, entry.spec)) return true
+    if (!prev.on && entry.on !== false) return true
+    if (broadensAgents(prev.agents, entry.agents)) return true
   }
   return false
 }
@@ -52,6 +90,11 @@ export function answerSettingsCall(call: unknown, owner: SettingsOwner): Setting
     if (isRecord(call.patch)) {
       const patch = call.patch as SettingsPatch
       if (call.fromDevice === true) {
+        if (Object.hasOwn(patch, 'computerUse')) {
+          return {
+            error: 'A device cannot change computerUse; its owner changes it on that computer',
+          }
+        }
         const ownerOnly = ownerOnlySetting(patch)
         if (ownerOnly) {
           return {

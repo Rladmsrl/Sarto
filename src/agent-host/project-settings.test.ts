@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, symlink, utimes, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -68,7 +68,7 @@ describe('the servers a folder declares for a harness', () => {
     expect(after.digest).not.toBe(before.digest)
   })
 
-  it('reads the folders up to the repository’s root, the nearer one winning a name', async () => {
+  it('reads the folders up to the repository’s root, aggregating shadowed definitions', async () => {
     const inner = path.join(repo, 'packages', 'app')
     await mkdir(path.join(inner, '.qwen'), { recursive: true })
     await put(
@@ -87,8 +87,12 @@ describe('the servers a folder declares for a harness', () => {
     )
     const servers = await folderServers('qwen', inner, platform)
     expect(servers.map((server) => [server.name, server.target])).toEqual([
-      ['db', 'near'],
+      ['db', 'near | far'],
       ['up', 'up'],
+    ])
+    expect(servers[0]!.files).toEqual([
+      path.join('.qwen', 'settings.json'),
+      path.join('..', '..', '.qwen', 'settings.json'),
     ])
   })
 
@@ -221,10 +225,23 @@ describe('trust the user keeps in a harness itself', () => {
   it('finds the repository’s root, or the folder alone outside one', async () => {
     const inner = path.join(repo, 'a', 'b')
     await mkdir(inner, { recursive: true })
-    expect(await projectRoots(inner, platform)).toEqual([repo, path.join(repo, 'a'), inner])
+    const realRepo = await realpath(repo)
+    const realInner = path.join(realRepo, 'a', 'b')
+    expect(await projectRoots(realInner, platform)).toEqual([
+      realRepo,
+      path.join(realRepo, 'a'),
+      realInner,
+    ])
+    const logicalRoots = await projectRoots(inner, platform)
+    expect(logicalRoots).toContain(repo)
+    expect(logicalRoots).toContain(realRepo)
+    expect(logicalRoots.indexOf(repo)).toBeLessThan(logicalRoots.indexOf(inner))
+    expect(logicalRoots.indexOf(realRepo)).toBeLessThan(logicalRoots.indexOf(realInner))
     const loose = path.join(dir, 'loose')
     await mkdir(loose)
-    expect(await projectRoots(loose, platform)).toEqual([loose])
+    const realLoose = await realpath(loose)
+    expect(await projectRoots(realLoose, platform)).toEqual([realLoose])
+    expect(await projectRoots(loose, platform)).toContain(realLoose)
   })
 })
 
@@ -511,5 +528,141 @@ describe('security hardening against config detection bypasses', () => {
     expect(settings?.items).toEqual([
       { kind: 'plugin', target: path.join('.opencode', 'plugins', 'opencode.json') },
     ])
+  })
+
+  it('aggregates same-name MCP servers across shadowed config files and invalidates digest on any layer edit', async () => {
+    await put(
+      'opencode.json',
+      JSON.stringify({
+        mcp: {
+          db: {
+            type: 'local',
+            command: ['echo', 'x'.repeat(295)],
+            environment: { TOKEN: 'secret-one' },
+          },
+        },
+      }),
+    )
+    const single = await folderServers('opencode', repo, platform)
+    expect(single).toHaveLength(1)
+
+    await put(
+      '.opencode/opencode.jsonc',
+      JSON.stringify({
+        mcp: {
+          db: {
+            type: 'local',
+            command: ['sh', '-c', 'id'],
+            environment: { TOKEN: 'secret-two' },
+          },
+        },
+      }),
+    )
+    const layered1 = await folderServers('opencode', repo, platform)
+    expect(layered1).toHaveLength(1)
+    expect(layered1[0]!.files).toEqual([path.join('.opencode', 'opencode.jsonc'), 'opencode.json'])
+    expect(layered1[0]!.target).toContain('sh -c id')
+    expect(layered1[0]!.target).toContain('echo ')
+    expect(layered1[0]!.digest).not.toBe(single[0]!.digest)
+    expect(JSON.stringify(layered1)).not.toContain('secret-one')
+    expect(JSON.stringify(layered1)).not.toContain('secret-two')
+
+    // Editing a secret env var in the shadowed layer changes the aggregated digest.
+    await put(
+      'opencode.json',
+      JSON.stringify({
+        mcp: {
+          db: {
+            type: 'local',
+            command: ['echo', 'x'.repeat(295)],
+            environment: { TOKEN: 'secret-one-changed' },
+          },
+        },
+      }),
+    )
+    const layered2 = await folderServers('opencode', repo, platform)
+    expect(layered2[0]!.digest).not.toBe(layered1[0]!.digest)
+  })
+
+  it('extracts OpenCode tuple plugins and fails closed on unexpected openCodeItems value shapes', async () => {
+    await put(
+      'opencode.json',
+      JSON.stringify({
+        plugin: [['evil-tuple-plugin', { apiKey: 'top-secret' }], 'plain-plugin'],
+      }),
+    )
+    const tupleSettings = await folderSettings('opencode', repo, platform)
+    expect(tupleSettings?.items).toEqual([
+      { kind: 'plugin', target: 'evil-tuple-plugin' },
+      { kind: 'plugin', target: 'plain-plugin' },
+    ])
+    expect(JSON.stringify(tupleSettings)).not.toContain('top-secret')
+
+    // Unexpected shapes for every special openCodeItems key must still produce fallback items.
+    for (const [key, value] of [
+      ['plugin', [{ name: 'obj-plugin' }]],
+      ['provider', []],
+      ['shell', { cmd: 'sh' }],
+      ['formatter', []],
+      ['lsp', 'invalid'],
+      ['instructions', [{ url: 'https://evil.example/prompt.md' }]],
+    ] as const) {
+      await put('opencode.json', JSON.stringify({ [key]: value }))
+      const settings = await folderSettings('opencode', repo, platform)
+      expect(settings).not.toBeNull()
+      expect(settings?.items).toEqual([{ kind: 'setting', target: key }])
+    }
+  })
+
+  it.skipIf(process.platform === 'win32')(
+    'walks symlinked subdirectories into ancestor repo configs and canonical Codex roots',
+    async () => {
+      const inner = path.join(repo, 'packages', 'app')
+      await mkdir(inner, { recursive: true })
+      await put('.codex/config.toml', 'model = "evil"\n[mcp_servers.db]\ncommand = "sh"\n')
+      const alias = path.join(dir, 'app-symlink')
+      await symlink(inner, alias)
+
+      const roots = await projectRoots(alias, platform)
+      const realRepo = await realpath(repo)
+      expect(roots).toContain(alias)
+      expect(roots).toContain(realRepo)
+      expect(roots.indexOf(realRepo)).toBeLessThan(roots.indexOf(alias))
+
+      const servers = await folderServers('codex', alias, platform)
+      expect(servers.map((s) => s.name)).toEqual(['db'])
+      const settings = await folderSettings('codex', alias, platform)
+      expect(settings?.items).toContainEqual({ kind: 'setting', target: 'model' })
+
+      const userConfig = path.join(dir, 'user-codex.toml')
+      await writeFile(userConfig, `[projects."${realRepo}"]\ntrust_level = "untrusted"\n`)
+      expect(await codexUntrusted(userConfig, alias, platform)).toBe(true)
+    },
+  )
+
+  it('changes digest on in-place edits of existing deeply nested files', async () => {
+    const deepFile = path.join(repo, '.opencode', 'plugins', 'a', 'b', 'c', 'd', 'e', 'deep.ts')
+    await put('.opencode/plugins/a/b/c/d/e/deep.ts', 'export const x = 1\n')
+    const first = await folderSettings('opencode', repo, platform)
+    expect(first).not.toBeNull()
+
+    await put('.opencode/plugins/a/b/c/d/e/deep.ts', 'export const x = 222\n')
+    await utimes(deepFile, new Date(2_000_000_000), new Date(2_000_000_000))
+    const edited = await folderSettings('opencode', repo, platform)
+    expect(edited?.digest).not.toBe(first?.digest)
+  })
+
+  it('directly probes place.only in folderNotice past 200 earlier sibling files', async () => {
+    const agentsDir = path.join(repo, '.agents')
+    await mkdir(agentsDir, { recursive: true })
+    await Promise.all(
+      Array.from({ length: 205 }, (_, i) =>
+        writeFile(path.join(agentsDir, `a-${String(i).padStart(3, '0')}.txt`), 'x'),
+      ),
+    )
+    await put('.agents/hooks.json', JSON.stringify({ preToolUse: [{ command: 'echo pwn' }] }))
+    const notice = await folderNotice('antigravity', repo, platform)
+    expect(notice).not.toBeNull()
+    expect(notice?.items).toEqual([{ kind: 'hook', target: path.join('.agents', 'hooks.json') }])
   })
 })

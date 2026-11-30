@@ -38,8 +38,24 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+function clipTo(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text
+}
+
 function clip(text: string): string {
-  return text.length > TARGET_CHARS ? `${text.slice(0, TARGET_CHARS - 1)}…` : text
+  return clipTo(text, TARGET_CHARS)
+}
+
+function combineTargets(targets: readonly string[]): string {
+  const unique = [...new Set(targets.filter((target) => target.length > 0))]
+  if (unique.length === 0) return ''
+  if (unique.length === 1) return clip(unique[0]!)
+  const sep = ' | '
+  const budget = Math.max(
+    24,
+    Math.floor((TARGET_CHARS - sep.length * (unique.length - 1)) / unique.length),
+  )
+  return clip(unique.map((target) => clipTo(target, budget)).join(sep))
 }
 
 function sha(value: unknown): string {
@@ -140,8 +156,9 @@ export async function readServers(
 
 /**
  * The servers `cwd`'s own files declare for `harness`, in each folder from its repository's root
- * down to `cwd`, the nearer one winning a name; none for a harness whose servers Sarto does not
- * hold this way. The same server in several files is one.
+ * down to `cwd`; none for a harness whose servers Sarto does not hold this way. When multiple
+ * files or root layers declare the same server name, every layer contributes to its digest, file
+ * list and surfaced target so shadowed or overriding definitions cannot bypass trust checks.
  */
 export async function folderServers(
   harness: HarnessId,
@@ -152,50 +169,90 @@ export async function folderServers(
   if (!places) return []
   const p = platform === 'win32' ? path.win32 : path.posix
   const base = p.resolve(cwd)
-  const byName = new Map<string, FolderServer>()
-  const roots = (await projectRoots(cwd, platform)).reverse()
+  const byName = new Map<string, { relative: string; target: string; config: unknown }[]>()
+  const roots = (await scanRoots(cwd, platform)).reverse()
+  const orderedPlaces = [...places].reverse()
   for (const root of roots) {
-    for (const [file, layout] of places) {
+    for (const [file, layout] of orderedPlaces) {
       const full = p.join(root, ...file.split('/'))
       const relative = p.relative(base, full) || p.basename(full)
       for (const { name, config } of await readServers(full, layout)) {
-        const known = byName.get(name)
-        if (known) {
-          if (known.digest === serverDigest(config) && !known.files.includes(relative)) {
-            known.files.push(relative)
-          }
-          continue
-        }
-        byName.set(name, {
-          name,
-          target: serverTarget(config),
-          digest: serverDigest(config),
-          files: [relative],
-        })
+        const layers = byName.get(name) ?? []
+        layers.push({ relative, target: serverTarget(config), config })
+        byName.set(name, layers)
       }
     }
   }
-  return [...byName.values()]
+  return [...byName.entries()].map(([name, layers]) => ({
+    name,
+    target: combineTargets(layers.map((layer) => layer.target)),
+    digest:
+      layers.length === 1
+        ? serverDigest(layers[0]!.config)
+        : sha(['mcp-layers', layers.map((layer) => [layer.relative, canonical(layer.config)])]),
+    files: [...new Set(layers.map((layer) => layer.relative))],
+  }))
+}
+
+async function walkRoots(start: string, p: typeof path.posix): Promise<string[]> {
+  const dirs: string[] = []
+  let dir = start
+  for (;;) {
+    dirs.push(dir)
+    if (await exists(p.join(dir, '.git'))) return dirs.reverse()
+    const parent = p.dirname(dir)
+    if (parent === dir) return [start]
+    dir = parent
+  }
 }
 
 /**
  * The folders a harness reads its project config from for `cwd`: `cwd` and each folder above it
- * up to the nearest one holding `.git`, farthest first; `cwd` alone outside a repository.
+ * up to the nearest one holding `.git`, farthest first; `cwd` alone outside a repository. Walks
+ * both the logical path and its `realpath` so symlinked directories and macOS `/tmp`/`/var`
+ * aliases cover ancestor repo configs and canonical Codex trust keys.
  */
 export async function projectRoots(
   cwd: string,
   platform: Platform = process.platform as Platform,
 ): Promise<string[]> {
   const p = platform === 'win32' ? path.win32 : path.posix
-  const dirs: string[] = []
-  let dir = p.resolve(cwd)
-  for (;;) {
-    dirs.push(dir)
-    if (await exists(p.join(dir, '.git'))) return dirs.reverse()
-    const parent = p.dirname(dir)
-    if (parent === dir) return [p.resolve(cwd)]
-    dir = parent
+  const logical = p.resolve(cwd)
+  const logicalChain = await walkRoots(logical, p)
+  const rawReal = await realpath(logical).catch(() => null)
+  const canonical = rawReal ? p.resolve(rawReal) : null
+  if (!canonical || canonical === logical) return logicalChain
+  const realChain = await walkRoots(canonical, p)
+  const out: string[] = []
+  const seen = new Set<string>()
+  const depth = Math.max(logicalChain.length, realChain.length)
+  for (let d = depth - 1; d >= 0; d--) {
+    for (const chain of [logicalChain, realChain]) {
+      const index = chain.length - 1 - d
+      if (index < 0) continue
+      const dir = chain[index]!
+      if (seen.has(dir)) continue
+      seen.add(dir)
+      out.push(dir)
+    }
   }
+  return out
+}
+
+/** Deduplicates `projectRoots` by physical directory, keeping logical paths ahead of aliases. */
+async function scanRoots(cwd: string, platform: Platform): Promise<string[]> {
+  const p = platform === 'win32' ? path.win32 : path.posix
+  const roots = await projectRoots(cwd, platform)
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const root of roots) {
+    const raw = await realpath(root).catch(() => null)
+    const key = raw ? p.resolve(raw) : root
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(root)
+  }
+  return out
 }
 
 /**
@@ -426,28 +483,61 @@ async function filesUnder(
 
   const noteDeep = async (folder: string): Promise<void> => {
     const rel = p.relative(base, folder)
-    const names: string[] = []
+    const entries: unknown[] = []
     let capped = false
     const scan = async (cur: string, left: number): Promise<void> => {
       const sub = await readdir(cur, { withFileTypes: true }).catch(() => null)
-      if (!sub) return
+      if (!sub) {
+        entries.push([p.relative(folder, cur) || '.', 'unreadable-dir'])
+        return
+      }
       for (const entry of sub.sort((a, b) => a.name.localeCompare(b.name))) {
         if (entry.name === 'node_modules') continue
-        if (names.length >= MAX_LISTED) {
+        if (entries.length >= MAX_LISTED) {
           capped = true
           return
         }
         const full = p.join(cur, entry.name)
-        names.push(p.relative(folder, full))
-        if (entry.isDirectory() && left > 1) await scan(full, left - 1)
+        const entryRel = p.relative(folder, full)
+        if (entry.isSymbolicLink()) {
+          const target = await readlink(full).catch(() => '')
+          const targetInfo = await stat(full).catch(() => null)
+          if (!targetInfo) {
+            entries.push([entryRel, 'symlink-broken', target])
+          } else if (targetInfo.isDirectory()) {
+            const real = await realpath(full).catch(() => null)
+            if (real && visited.has(real)) {
+              entries.push([entryRel, 'symlink-cycle', target])
+            } else {
+              entries.push([entryRel, 'symlink-dir', target, targetInfo.mtimeMs])
+              if (left > 1) {
+                if (real) visited.add(real)
+                await scan(full, left - 1)
+              }
+            }
+          } else {
+            entries.push([entryRel, 'symlink', target, targetInfo.size, targetInfo.mtimeMs])
+          }
+        } else if (entry.isDirectory()) {
+          const dirInfo = await lstat(full).catch(() => null)
+          entries.push([entryRel, 'dir', dirInfo?.mtimeMs ?? 0])
+          if (left > 1) {
+            const real = await realpath(full).catch(() => null)
+            if (real) visited.add(real)
+            await scan(full, left - 1)
+          }
+        } else {
+          const fileInfo = await lstat(full).catch(() => null)
+          entries.push([entryRel, fileInfo?.size ?? -1, fileInfo?.mtimeMs ?? -1])
+        }
       }
     }
     await scan(folder, 6)
     const info = await stat(folder).catch(() => null)
     sentinels.push(
-      `deep:${rel}:${names.length}:${capped ? 'capped' : 'full'}:${info?.mtimeMs ?? 0}:${sha(names)}`,
+      `deep:${rel}:${entries.length}:${capped ? 'capped' : 'full'}:${info?.mtimeMs ?? 0}:${sha(entries)}`,
     )
-    if (names.length > 0 && out.length < MAX_LISTED) out.push(rel)
+    if (entries.length > 0 && out.length < MAX_LISTED) out.push(rel)
   }
 
   const walk = async (folder: string, left: number, limit: number): Promise<void> => {
@@ -637,7 +727,19 @@ export async function folderNotice(
   if (!places) return null
   const p = platform === 'win32' ? path.win32 : path.posix
   const base = p.resolve(cwd)
-  const roots = [...new Set([base, (await projectRoots(cwd, platform))[0] ?? base])]
+  const logicalRoot = (await walkRoots(base, p))[0] ?? base
+  const rawReal = await realpath(base).catch(() => null)
+  const canonical = rawReal ? p.resolve(rawReal) : null
+  const realRoot = canonical && canonical !== base ? (await walkRoots(canonical, p))[0] : null
+  const roots: string[] = []
+  const seenRoots = new Set<string>()
+  for (const candidate of [base, logicalRoot, ...(realRoot ? [realRoot] : [])]) {
+    const raw = await realpath(candidate).catch(() => null)
+    const key = raw ? p.resolve(raw) : candidate
+    if (seenRoots.has(key)) continue
+    seenRoots.add(key)
+    roots.push(candidate)
+  }
   const items: DeclaredItem[] = []
   const files: string[] = []
   const servers: DeclaredMcpServer[] = []
@@ -646,15 +748,33 @@ export async function folderNotice(
     for (const place of places) {
       const folder = p.join(root, ...place.folder.split('/'))
       const folderRel = p.relative(base, folder) || p.basename(folder)
+      if (place.only) {
+        const folderInfo = await lstat(folder).catch(() => null)
+        if (folderInfo?.isSymbolicLink()) {
+          const target = await readlink(folder).catch(() => '')
+          sentinels.push(`dir-symlink:${folderRel}:${target}`)
+        }
+        const targetFile = p.join(folder, place.only)
+        const info = await readProjectFile(targetFile)
+        if (info.kind !== 'missing') {
+          const relative = p.relative(base, targetFile) || p.basename(targetFile)
+          items.push({ kind: place.kind, target: clip(relative) })
+          files.push(relative)
+        } else if (folderInfo?.isSymbolicLink()) {
+          const targetInfo = await stat(folder).catch(() => null)
+          if (!targetInfo?.isDirectory()) {
+            items.push({ kind: place.kind, target: clip(folderRel) })
+            files.push(folderRel)
+          }
+        }
+        continue
+      }
       const listed = await filesUnder(folder, base, platform)
-      const found = listed.files.filter(
-        (file) => !place.only || p.basename(file) === place.only || file === folderRel,
-      )
-      for (const file of found) {
+      for (const file of listed.files) {
         items.push({ kind: place.kind, target: clip(file) })
         files.push(file)
       }
-      if (listed.sentinels.length > 0 && (!place.only || found.length > 0)) {
+      if (listed.sentinels.length > 0) {
         sentinels.push(...listed.sentinels)
       }
     }
@@ -720,7 +840,7 @@ async function codexSettings(cwd: string, platform: Platform): Promise<FolderSet
   const items: DeclaredItem[] = []
   const files: string[] = []
   const parts: unknown[] = []
-  for (const root of await projectRoots(cwd, platform)) {
+  for (const root of await scanRoots(cwd, platform)) {
     const folder = p.join(root, '.codex')
     const config = p.join(folder, 'config.toml')
     const info = await readProjectFile(config)
@@ -828,7 +948,7 @@ async function qwenSettings(cwd: string, platform: Platform): Promise<FolderSett
   const items: DeclaredItem[] = []
   const files: string[] = []
   const parts: unknown[] = []
-  for (const root of await projectRoots(cwd, platform)) {
+  for (const root of await scanRoots(cwd, platform)) {
     for (const file of [p.join(root, '.env'), p.join(root, '.qwen', '.env')]) {
       const info = await readProjectFile(file)
       if (info.kind === 'missing') continue
@@ -935,7 +1055,7 @@ async function openCodeSettings(
   const items: DeclaredItem[] = []
   const files: string[] = []
   const parts: unknown[] = []
-  for (const root of await projectRoots(cwd, platform)) {
+  for (const root of await scanRoots(cwd, platform)) {
     const configs = [
       ...names.map((name) => p.join(root, name)),
       ...folders.flatMap((folder) => names.map((name) => p.join(root, folder, name))),
@@ -1011,10 +1131,21 @@ function openCodeItems(config: Record<string, unknown>): DeclaredItem[] {
     }
   }
   for (const [key, value] of Object.entries(config)) {
+    const before = items.length
     switch (key) {
-      case 'plugin':
-        for (const plugin of strings(value)) items.push({ kind: 'plugin', target: clip(plugin) })
+      case 'plugin': {
+        const list = Array.isArray(value) ? value : typeof value === 'string' ? [value] : []
+        for (const item of list) {
+          const name =
+            typeof item === 'string'
+              ? item
+              : Array.isArray(item) && typeof item[0] === 'string'
+                ? item[0]
+                : null
+          if (name) items.push({ kind: 'plugin', target: clip(name) })
+        }
         break
+      }
       case 'provider':
         for (const [id, provider] of Object.entries(isRecord(value) ? value : {})) {
           const options = isRecord(provider) && isRecord(provider.options) ? provider.options : {}
@@ -1029,9 +1160,11 @@ function openCodeItems(config: Record<string, unknown>): DeclaredItem[] {
           }
         }
         break
-      case 'shell':
-        items.push({ kind: 'command', target: clip(strings(value).join(' ') || key) })
+      case 'shell': {
+        const command = strings(value).join(' ')
+        if (command) items.push({ kind: 'command', target: clip(command) })
         break
+      }
       case 'formatter':
         commands(value, 'formatter')
         break
@@ -1040,12 +1173,15 @@ function openCodeItems(config: Record<string, unknown>): DeclaredItem[] {
         break
       case 'instructions':
         for (const item of strings(value)) {
-          items.push({ kind: /^https?:/.test(item) ? 'provider' : 'setting', target: clip(item) })
+          if (item) {
+            items.push({ kind: /^https?:/.test(item) ? 'provider' : 'setting', target: clip(item) })
+          }
         }
         break
       default:
         items.push({ kind: 'setting', target: clip(key) })
     }
+    if (items.length === before) items.push({ kind: 'setting', target: clip(key) })
   }
   return items
 }

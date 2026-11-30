@@ -3097,6 +3097,17 @@ describe('inter-session notifications', () => {
       { threadId: 'thread-hist', beforeTurnId: 'turn-3' },
     ])
 
+    // Raw text fallback matches wrapped input.text when the unwrapped pass does not match.
+    await connection.rewindSession('thread-hist', '/project', {
+      ref: null,
+      text: wrapSubagentNotification('Sarto: child finished.'),
+      occurrence: 1,
+    })
+    expect(server.sent('thread/revert')).toEqual([
+      { threadId: 'thread-hist', beforeTurnId: 'turn-3' },
+      { threadId: 'thread-hist', beforeTurnId: 'turn-2' },
+    ])
+
     // Forking at the reply produced after a wrapped inter-session turn still resolves turn-2.
     await connection.forkSession(
       'thread-hist',
@@ -3113,7 +3124,7 @@ describe('inter-session notifications', () => {
       lastTurnId: 'turn-2',
     })
 
-    // Listed preview strips any outer wrapper tags.
+    // Listed preview strips both complete and truncated <subagent_notification> envelopes.
     server.on('thread/list', () => ({
       data: [
         {
@@ -3121,10 +3132,18 @@ describe('inter-session notifications', () => {
           name: null,
           preview: wrapSubagentNotification('Worker update'),
         },
+        {
+          ...threadResponse('thread-truncated').thread,
+          name: null,
+          preview: '<subagent_notification>\nTruncated preview without close...',
+        },
       ],
       nextCursor: null,
     }))
     const listed = await connection.listSessions('/project', null)
-    expect(listed.sessions[0]?.title).toBe('Worker update')
+    expect(listed.sessions.map((s) => s.title)).toEqual([
+      'Worker update',
+      'Truncated preview without close...',
+    ])
   })
 })

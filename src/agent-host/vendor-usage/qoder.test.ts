@@ -1,8 +1,10 @@
+import { spawn } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { parseQoderUsage, readQoderUsage } from './qoder'
+import { requestOverStdio, terminateChild } from './stdio-rpc'
 
 const tempDirs: string[] = []
 
@@ -676,4 +678,53 @@ describe('readQoderUsage', () => {
       readQoderUsage(process.execPath, nodeArgs(script), process.env, 10, 2_000),
     ).rejects.toThrow('daemon requires protocol v3')
   })
+
+  it('caps stdout buffer at 1 MiB and suppresses stdin EPIPE in legacy requestOverStdio', async () => {
+    const floodScript = `
+      const chunk = 'x'.repeat(256 * 1024);
+      for (let i = 0; i < 6; i++) process.stdout.write(chunk);
+    `
+    await expect(
+      requestOverStdio(
+        process.execPath,
+        nodeArgs(floodScript),
+        process.env,
+        [{ method: 'daemon.initialize' }],
+        2_000,
+      ),
+    ).rejects.toThrow('Invalid JSON-RPC frame')
+
+    // Child exits immediately before consuming a large payload written to stdin.
+    const bigPayload = 'a'.repeat(512 * 1024)
+    await expect(
+      requestOverStdio(
+        process.execPath,
+        nodeArgs('process.exit(1)'),
+        process.env,
+        [{ method: 'daemon.initialize', params: { bigPayload } }],
+        2_000,
+      ),
+    ).rejects.toThrow(/exited with code 1/i)
+  })
+
+  it.skipIf(process.platform === 'win32')(
+    'escalates to SIGKILL when a child ignores SIGTERM',
+    async () => {
+      const child = spawn(
+        process.execPath,
+        nodeArgs(
+          `process.on('SIGTERM', () => {}); process.stdout.write('ready\\n'); setInterval(() => {}, 60_000);`,
+        ),
+        { stdio: ['pipe', 'pipe', 'ignore'] },
+      )
+      await new Promise<void>((resolve) => {
+        child.stdout.once('data', () => resolve())
+      })
+      const exited = new Promise<NodeJS.Signals | null>((resolve) => {
+        child.once('exit', (_code, signal) => resolve(signal))
+      })
+      terminateChild(child, 50)
+      expect(await exited).toBe('SIGKILL')
+    },
+  )
 })

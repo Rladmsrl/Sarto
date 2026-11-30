@@ -162,7 +162,7 @@ function runCommand(
       }
       reject(error)
     })
-    child.once('exit', (code, signal) => {
+    child.once('close', (code, signal) => {
       clearTimeout(timer)
       if (settled) return
       settled = true
@@ -189,7 +189,8 @@ function macosUpdaterPlist(
   const args = [
     '/bin/sh',
     '-c',
-    '"$1" service install >/dev/null 2>&1; launchctl bootout "$2" >/dev/null 2>&1 || true; rm -f "$3"',
+    // Remove the transient plist before bootout terminates this LaunchAgent job.
+    '"$1" service install >/dev/null 2>&1; rm -f "$3"; launchctl bootout "$2" >/dev/null 2>&1 || true',
     '_',
     newSartoBin,
     domainTarget,
@@ -276,7 +277,7 @@ async function runHeadlessInstallScript(
         settled = true
         reject(error)
       })
-      child.once('exit', (code, signal) => {
+      child.once('close', (code, signal) => {
         clearTimeout(timer)
         if (settled) return
         settled = true
@@ -375,12 +376,21 @@ async function defaultHandoffRestart(
   }
   // Fallback when systemd-run is absent: detach `sarto service install`, which enqueues
   // `systemctl --user restart sarto.service` before systemd stops the old unit.
-  const child = spawn(newSartoBin, ['service', 'install'], {
-    env: { ...sysEnv, ...forwardedEnv },
-    detached: true,
-    stdio: 'ignore',
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(newSartoBin, ['service', 'install'], {
+      env: { ...sysEnv, ...forwardedEnv },
+      detached: true,
+      stdio: 'ignore',
+    })
+    child.once('error', reject)
+    child.once('spawn', () => {
+      child.off('error', reject)
+      // Keep an error listener attached so any post-spawn error never becomes uncaught.
+      child.on('error', () => {})
+      child.unref()
+      resolve()
+    })
   })
-  child.unref()
 }
 
 /**
@@ -538,6 +548,9 @@ export class DaemonSelfUpdater {
         return
       }
       const { version: latest, tag, script, pinnedSha256 } = prepared
+      if (pinnedSha256.length === 0) {
+        throw new Error(`Release ${latest} lists no pinned daemon package checksums`)
+      }
       this.setStatus({ state: 'downloading', availableVersion: latest, progress: 25 })
 
       const args = [
