@@ -198,6 +198,7 @@ import type { McpTransports } from './marketplace/servers'
 import { questionsResult } from './question-answers'
 import { HostError, invalidParams, notFound } from './errors'
 import { t } from './i18n'
+import { isInterSessionEntry } from './inter-session'
 import { logText } from './localized-error'
 import {
   GITHUB_PULL_REQUEST_URL,
@@ -7873,7 +7874,11 @@ export class SessionManager {
     const resolved = await this.resolveAttachments(live, item.content)
     let outcome
     try {
-      outcome = await live.connection.steer(live.record.acpSessionId, resolved.wire)
+      outcome = item.from
+        ? await live.connection.steer(live.record.acpSessionId, resolved.wire, {
+            interSession: true,
+          })
+        : await live.connection.steer(live.record.acpSessionId, resolved.wire)
     } catch (error) {
       throw agentError(error)
     }
@@ -8511,7 +8516,11 @@ export class SessionManager {
         if (!entryId || live.thread.byId[entryId]?.kind !== 'user') return
         this.emit(live, [{ op: 'entry.update', id: entryId, changes: { agentRef: ref } }])
       }
-      const sending = connection.prompt(live.record.acpSessionId, wire, sent).finally(() => {
+      const sending = (
+        isInterSessionEntry(live.thread, entryId)
+          ? connection.prompt(live.record.acpSessionId, wire, sent, { interSession: true })
+          : connection.prompt(live.record.acpSessionId, wire, sent)
+      ).finally(() => {
         if (live.unansweredCancel === turn) live.unansweredCancel = null
       })
       this.refreshContext(live)

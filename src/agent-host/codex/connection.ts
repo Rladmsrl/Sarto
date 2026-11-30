@@ -29,6 +29,7 @@ import {
   type OpenedSession,
   type PermissionAnswer,
   type PromptBlock,
+  type PromptOptions,
   type PromptResult,
   type RewindPoint,
   type RewoundSession,
@@ -126,6 +127,7 @@ import type {
   UserInput,
 } from './protocol'
 import { messageStream, methodNotFound, RpcClosed, RpcError, RpcPeer } from './rpc'
+import { unwrapSubagentNotification, wrapSubagentNotification } from './subagent-notification'
 
 /** What the driver knows of the launch, for the sign-in and sign-out Codex runs in a terminal. */
 export interface CodexLaunch {
@@ -246,8 +248,8 @@ export function historyItems(messages: readonly HistoryMessage[]): JsonValue[] {
   }))
 }
 
-export function userInputs(prompt: readonly PromptBlock[]): UserInput[] {
-  return prompt.map((block): UserInput => {
+export function userInputs(prompt: readonly PromptBlock[], options?: PromptOptions): UserInput[] {
+  const inputs = prompt.map((block): UserInput => {
     switch (block.type) {
       case 'text':
         return { type: 'text', text: block.text, text_elements: [] }
@@ -265,6 +267,12 @@ export function userInputs(prompt: readonly PromptBlock[]): UserInput[] {
       }
     }
   })
+  if (!options?.interSession) return inputs
+  return inputs.map((input) =>
+    input.type === 'text' && input.text !== ''
+      ? { ...input, text: wrapSubagentNotification(input.text) }
+      : input,
+  )
 }
 
 function sandboxMode(policy: SandboxPolicy): SandboxMode {
@@ -976,7 +984,10 @@ export class CodexConnection implements AgentConnection {
       ? (await this.items(threadId)).filter(
           ({ item }) =>
             item.type === 'userMessage' &&
-            item.content.some((input) => input.type === 'text' && input.text.includes(text)),
+            item.content.some(
+              (input) =>
+                input.type === 'text' && unwrapSubagentNotification(input.text).includes(text),
+            ),
         )
       : []
     const found = same[point.occurrence - 1]
@@ -1502,18 +1513,19 @@ export class CodexConnection implements AgentConnection {
     sessionId: string,
     prompt: readonly PromptBlock[],
     sent?: (ref: string) => void,
+    options?: PromptOptions,
   ): Promise<PromptResult> {
     const record = this.thread(sessionId)
     if (record.prompting || record.command) {
       throw new AgentRequestError('agent_error', t('agentRun.turnRunning'))
     }
-    const command = parseCommand(prompt)
+    const command = options?.interSession ? null : parseCommand(prompt)
     if (command) return this.runCommand(record, command)
     return this.runTurn(record, async () => {
       await this.listModels()
       const response = await this.call<{ turn: Turn }>(
         'turn/start',
-        this.turnParams(record, userInputs(prompt)),
+        this.turnParams(record, userInputs(prompt, options)),
       )
       sent?.(response.turn.id)
       return response.turn.id
@@ -1588,16 +1600,17 @@ export class CodexConnection implements AgentConnection {
   async steer(
     sessionId: string,
     prompt: readonly PromptBlock[],
+    options?: PromptOptions,
   ): Promise<'injected' | 'promptRequired'> {
     // A command waits for the turn to end and runs as a prompt of its own.
-    if (parseCommand(prompt)) return 'promptRequired'
+    if (!options?.interSession && parseCommand(prompt)) return 'promptRequired'
     const record = this.threads.get(sessionId)
     const turnId = record?.running?.id ?? record?.prompting?.turnId ?? null
     if (!turnId) return 'promptRequired'
     try {
       await this.rpc.request('turn/steer', {
         threadId: sessionId,
-        input: userInputs(prompt),
+        input: userInputs(prompt, options),
         expectedTurnId: turnId,
       })
       return 'injected'
@@ -2103,7 +2116,7 @@ export class CodexConnection implements AgentConnection {
 
 function listedTitle(thread: Thread): string | null {
   for (const title of [thread.name, thread.preview]) {
-    const collapsed = title?.replace(/\s+/g, ' ').trim() ?? ''
+    const collapsed = title ? unwrapSubagentNotification(title).replace(/\s+/g, ' ').trim() : ''
     if (collapsed !== '') return collapsed
   }
   return null

@@ -45,6 +45,7 @@ import type {
   TurnPlanStep,
   UserInput,
 } from './protocol'
+import { unwrapSubagentNotification } from './subagent-notification'
 
 type Item<K extends ThreadItem['type']> = Extract<ThreadItem, { type: K }>
 type ToolChanges = Partial<Omit<ToolEntry, 'kind' | 'id'>>
@@ -472,7 +473,9 @@ export class ThreadMapper {
   private userMessage(ctx: MapperContext, out: MapperOutput, item: Item<'userMessage'>): void {
     ctx.scope.planId = null
     const replies = parseReply(
-      item.content.flatMap((input) => (input.type === 'text' ? [input.text] : [])).join(''),
+      item.content
+        .flatMap((input) => (input.type === 'text' ? [unwrapSubagentNotification(input.text)] : []))
+        .join(''),
     )
     if (replies) {
       this.answeredQuestions(ctx, out, replies)
@@ -903,7 +906,8 @@ export class ThreadMapper {
     if (request) out.effects.push({ kind: 'request' })
   }
 
-  private title(ctx: MapperContext, out: MapperOutput, title: string | null): void {
+  private title(ctx: MapperContext, out: MapperOutput, raw: string | null): void {
+    const title = raw === null ? null : unwrapSubagentNotification(raw)
     // A repeat of the first message is no title: the cut first line stays until a real one comes.
     if (title !== null && repeatsFirstMessage(title, firstUserMessage(ctx.thread))) return
     out.patches.push({ op: 'session.update', changes: { title, updatedAt: ctx.now } })
@@ -926,12 +930,10 @@ function replayedInput(
   out: MapperOutput,
 ): UserContent[] {
   switch (input.type) {
-    case 'text':
-      return (
-        parseReplayedText(input.text, entryId, existing, out) ?? [
-          { type: 'text', text: input.text },
-        ]
-      )
+    case 'text': {
+      const text = unwrapSubagentNotification(input.text)
+      return parseReplayedText(text, entryId, existing, out) ?? [{ type: 'text', text }]
+    }
     case 'image': {
       const data = 'url' in input ? DATA_URL.exec(input.url) : null
       if (data && data[1]!.startsWith('image/')) {
