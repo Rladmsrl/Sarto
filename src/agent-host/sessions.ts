@@ -7544,7 +7544,7 @@ export class SessionManager {
       // Speed is the old agent's model; the new one may not be timed at all.
       speed: undefined,
       lastRequest: undefined,
-      ...(live.thread.session.suggestion ? { suggestion: null } : {}),
+      suggestion: null,
       ...(leftModelHost ? { modelHost: null } : {}),
       status: 'closed',
       error: null,
@@ -7982,7 +7982,12 @@ export class SessionManager {
       ...(comments ? { comments } : {}),
     }
     if (portId !== undefined) live.queuedBy.set(item.id, portId)
-    this.update(live, { queue: [...queue, item] })
+    // A message sent answers the guess at it, even while it waits behind the running turn.
+    this.stopSuggesting(live.id)
+    this.update(live, {
+      queue: [...queue, item],
+      ...(live.thread.session.suggestion ? { suggestion: null } : {}),
+    })
     this.persist(live)
     this.touch(live.id)
     return { itemId: item.id }
@@ -8054,7 +8059,11 @@ export class SessionManager {
     this.commitAttachments(live, resolved)
     if (resolved.ids.length > 0) void this.deps.attachments?.release(resolved.ids)
     live.queuedBy.delete(itemId)
-    this.update(live, { queue: queue.filter((i) => i.id !== itemId) })
+    this.stopSuggesting(live.id)
+    this.update(live, {
+      queue: queue.filter((i) => i.id !== itemId),
+      ...(live.thread.session.suggestion ? { suggestion: null } : {}),
+    })
     this.persist(live)
     this.touch(live.id)
     this.skipQuestions(live)
@@ -8215,7 +8224,8 @@ export class SessionManager {
       turnStartUsed: live.thread.session.usage?.used ?? null,
       error: null,
       updatedAt: now,
-      ...(live.thread.session.suggestion ? { suggestion: null } : {}),
+      // Always, so a client that kept a suggestion across a release and revive drops it too.
+      suggestion: null,
     })
     this.persist(live)
     this.touch(live.id)
