@@ -10455,6 +10455,15 @@ export class SessionManager {
         this.update(live, { config: next })
         this.deps.options?.chose(live.record.agentId, option, value, next)
       }
+      // Full access the user chose, running or waiting for the turn to end, answers the tool
+      // cards its session and subagents wait on now.
+      if (option.category === 'mode' && typeof value === 'string' && isFullAccessMode(value)) {
+        const updated = live.thread.session.config.find((o) => o.id === optionId)
+        const activeOrPendingFull =
+          (typeof updated?.value === 'string' && isFullAccessMode(updated.value)) ||
+          (typeof updated?.pending?.value === 'string' && isFullAccessMode(updated.pending.value))
+        if (activeOrPendingFull) this.allowPendingForFullAccess(live)
+      }
       if (live.prepared) {
         // Chosen again, so whatever the notice said of it no longer holds.
         live.prepared.notices = live.prepared.notices.filter((n) => n.optionId !== optionId)
@@ -10462,6 +10471,48 @@ export class SessionManager {
       }
     } catch (error) {
       throw agentError(error)
+    }
+  }
+
+  /** Whether `candidate` is a subagent of `rootId`, through its parents; a user's child is not. */
+  private subagentBelongsTo(candidate: Live, rootId: string): boolean {
+    if (candidate.record.origin !== 'subagent') return false
+    let current: SessionRecord | undefined = candidate.record
+    const seen = new Set<string>()
+    while (current && current.origin === 'subagent' && current.parentId !== null) {
+      if (seen.has(current.id)) return false
+      seen.add(current.id)
+      if (current.parentId === rootId) return true
+      current = this.live.get(current.parentId)?.record ?? this.records.get(current.parentId)
+    }
+    return false
+  }
+
+  /**
+   * Allows once each tool's permission the session and its subagents wait on. Questions, plans,
+   * MCP servers' forms and links, and requests that hold nothing stay the user's.
+   */
+  private allowPendingForFullAccess(root: Live): void {
+    const targets: Live[] = [root]
+    for (const candidate of this.live.values()) {
+      if (candidate !== root && this.subagentBelongsTo(candidate, root.id)) targets.push(candidate)
+    }
+    for (const target of targets) {
+      let changed = false
+      for (const [requestId, pending] of [...target.permissions]) {
+        if (pending.questions || pending.plan || pending.elicitation || pending.nonBlocking) {
+          continue
+        }
+        const entry = target.thread.byId[pending.toolEntryId]
+        if (entry?.kind === 'tool' && entry.question !== undefined) continue
+        const allow = pending.options.find((o) => o.kind === 'allow_once')
+        if (!allow) continue
+        this.settlePermission(target, requestId, { optionId: allow.id, kind: allow.kind })
+        pending.answer({ optionId: allow.id })
+        if (pending.outsideTurn) this.afterAnswer(target)
+        changed = true
+      }
+      if (changed) this.touch(target.id)
     }
   }
 

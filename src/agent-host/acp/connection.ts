@@ -510,6 +510,12 @@ export class AcpConnection implements AgentConnection {
         // A call through Sarto's gateway asks and shows as the tool it runs.
         const asked = this.agy ? throughGateway(ctx.params.toolCall) : ctx.params.toolCall
         if (this.agy) {
+          // Full access the user chose while a turn runs waits for a restart; until then its turn
+          // and subagents still ask, and the choice already answers for them.
+          if (this.agyFullAccess(ctx.params.sessionId)) {
+            const allow = ctx.params.options.find((option) => option.kind === 'allow_once')
+            if (allow) return { outcome: { outcome: 'selected', optionId: allow.optionId } }
+          }
           // agy asks for every MCP tool; Sarto auto-allows always-safe tools and Auto-mode reversible tools.
           const optionId = agyAllowOnce(
             asked,
@@ -642,6 +648,20 @@ export class AcpConnection implements AgentConnection {
 
   private allowWithoutAsking(sessionId: string, options: SessionOptions): void {
     if (this.agy) this.autoAllowed.set(sessionId, agyAutoAllowed(options.mcpServers))
+  }
+
+  /** Whether the user chose full access for an agy session or its parent, running or pending. */
+  private agyFullAccess(sessionId: string): boolean {
+    let id: string | undefined = sessionId
+    const seen = new Set<string>()
+    while (id && !seen.has(id)) {
+      seen.add(id)
+      const access = this.agyAccess.get(id)
+      // A mode chosen since, either way, wins over the one the process runs with.
+      if (access) return access.pending !== null ? access.pending === FULL_ACCESS : access.full
+      id = this.subagentParents.get(id)
+    }
+    return false
   }
 
   /** Effective permission mode of an agy session (subagents inherit from their parent). */

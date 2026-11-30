@@ -1223,6 +1223,148 @@ describe('approvals', () => {
     expect(await answer).toEqual({ permissions, scope: 'turn' })
     expect(t.entry('t:perm-1')).toMatchObject({ toolKind: 'other' })
   })
+
+  it('sends a mode chosen mid-turn and lets full access answer the tool approvals once', async () => {
+    const { server, connection } = await connect()
+    await connection.newSession('/project')
+    await connection.setConfigOption('thread-1', 'mode', 'read-only')
+    const t = threadTarget(() => ({ optionId: 'allow_once' }))
+    connection.register('thread-1', t.target)
+
+    const runningTurn = connection.prompt('thread-1', [{ type: 'text', text: 'edit files' }])
+    await until(() => server.sent('turn/start').length === 1)
+    server.notify('turn/started', { threadId: 'thread-1', turn: turn('turn-1') })
+
+    await connection.setConfigOption('thread-1', 'mode', 'agent-full-access')
+    expect(server.sent('thread/settings/update').at(-1)).toMatchObject({
+      threadId: 'thread-1',
+      approvalPolicy: 'never',
+      sandboxPolicy: { type: 'dangerFullAccess' },
+    })
+
+    const cmd = server.request('item/commandExecution/requestApproval', {
+      threadId: 'thread-1',
+      turnId: 'turn-1',
+      itemId: 'exec-auto',
+      command: "/bin/zsh -lc 'echo ok > a.txt'",
+      cwd: '/project',
+      commandActions: [{ type: 'unknown', command: 'echo ok > a.txt' }],
+    })
+    expect(await cmd.answer).toEqual({ decision: 'accept' })
+
+    const patch = server.request('item/fileChange/requestApproval', {
+      threadId: 'thread-1',
+      turnId: 'turn-1',
+      itemId: 'patch-auto',
+    })
+    expect(await patch.answer).toEqual({ decision: 'accept' })
+
+    // Granted for the turn only, so nothing outlasts the mode.
+    const permissions = { network: { enabled: true } }
+    const perm = server.request('item/permissions/requestApproval', {
+      threadId: 'thread-1',
+      turnId: 'turn-1',
+      itemId: 'perm-auto',
+      cwd: '/project',
+      reason: null,
+      permissions,
+    })
+    expect(await perm.answer).toEqual({ permissions, scope: 'turn' })
+    expect(t.entry('t:perm-auto')).toMatchObject({ status: 'completed' })
+    expect(t.requests).toHaveLength(0)
+
+    // A question is still the user's to answer.
+    const asked = server.request('item/tool/requestUserInput', {
+      threadId: 'thread-1',
+      turnId: 'turn-1',
+      itemId: 'ask-keep',
+      questions: [{ ...question, options: [choice('A'), choice('B')] }],
+    })
+    await until(() => t.requests.length === 1)
+    expect(await asked.answer).toEqual({ answers: {} })
+
+    server.notify('turn/completed', { threadId: 'thread-1', turn: turn('turn-1', 'completed') })
+    await runningTurn
+  })
+
+  it("sends full access to Codex's subagents, whose approvals it answers", async () => {
+    const { server, connection } = await connect()
+    await connection.newSession('/project')
+    await connection.setConfigOption('thread-1', 'mode', 'read-only')
+
+    const parentTarget = threadTarget(() => ({ optionId: 'allow_once' }))
+    connection.register('thread-1', parentTarget.target)
+    server.notify('thread/started', {
+      thread: { ...threadResponse('sub-1').thread, parentThreadId: 'thread-1' },
+    })
+    const subTarget = threadTarget(() => ({ optionId: 'allow_once' }))
+    connection.register('sub-1', subTarget.target)
+
+    await connection.setConfigOption('thread-1', 'mode', 'agent-full-access')
+    expect(
+      server
+        .sent('thread/settings/update')
+        .some(
+          (params) =>
+            params.threadId === 'sub-1' &&
+            params.approvalPolicy === 'never' &&
+            (params.sandboxPolicy as { type?: string } | undefined)?.type === 'dangerFullAccess',
+        ),
+    ).toBe(true)
+
+    const allowed = server.request('item/commandExecution/requestApproval', {
+      threadId: 'sub-1',
+      turnId: 'sub-turn-1',
+      itemId: 'sub-exec-1',
+      command: 'echo hi',
+      cwd: '/project',
+      commandActions: [{ type: 'unknown', command: 'echo hi' }],
+    })
+    expect(await allowed.answer).toEqual({ decision: 'accept' })
+    expect(subTarget.requests).toHaveLength(0)
+  })
+
+  it('does not wait for the mode update while an approval holds app-server', async () => {
+    const { server, connection } = await connect()
+    await connection.newSession('/project')
+    await connection.setConfigOption('thread-1', 'mode', 'read-only')
+
+    let resolveApproval!: (answer: PermissionAnswer) => void
+    const t = threadTarget(
+      () =>
+        new Promise<PermissionAnswer>((resolve) => {
+          resolveApproval = resolve
+        }),
+    )
+    connection.register('thread-1', t.target)
+
+    let releaseUpdate!: () => void
+    server.on(
+      'thread/settings/update',
+      () =>
+        new Promise<Record<string, never>>((resolve) => {
+          releaseUpdate = () => resolve({})
+        }),
+    )
+
+    const pending = server.request('item/commandExecution/requestApproval', {
+      threadId: 'thread-1',
+      turnId: 'turn-1',
+      itemId: 'exec-blocked',
+      command: 'touch x',
+      cwd: '/project',
+      commandActions: [{ type: 'unknown', command: 'touch x' }],
+    })
+    await until(() => t.requests.length === 1)
+
+    const next = await connection.setConfigOption('thread-1', 'mode', 'agent-full-access')
+    expect(next.find((o) => o.id === 'mode')?.value).toBe('agent-full-access')
+
+    resolveApproval({ optionId: 'allow_once' })
+    expect(await pending.answer).toEqual({ decision: 'accept' })
+    await until(() => typeof releaseUpdate === 'function')
+    releaseUpdate()
+  })
 })
 
 describe('a question Codex asks without waiting', () => {

@@ -1,9 +1,14 @@
 // What Sarto sends DeepSeek Harness: answers to its questions and plans, the MCP servers it mounts
 // and the errors a turn ends with.
 
+import { EventEmitter } from 'node:events'
+import { PassThrough } from 'node:stream'
+import type { ChildProcess } from 'node:child_process'
 import { describe, expect, it } from 'vitest'
-import { AgentRequestError } from '../connection'
+import { DEEPSEEK } from '../agents/deepseek'
+import { AgentRequestError, type PermissionRequest, type SessionTarget } from '../connection'
 import {
+  DshConnection,
   mcpPatch,
   planAnswer,
   promptContent,
@@ -166,5 +171,135 @@ describe('dsh turns', () => {
       { type: 'image', data: 'AAAA', mimeType: 'image/png' },
       { type: 'text', text: '@/work/app/a b.ts' },
     ])
+  })
+})
+
+describe('dsh full-access permission upgrades', () => {
+  function fakeDsh() {
+    const stdin = new PassThrough()
+    const stdout = new PassThrough()
+    const rawChild = Object.assign(new EventEmitter(), {
+      stdin,
+      stdout,
+      stderr: new PassThrough(),
+      exitCode: null as number | null,
+      signalCode: null as NodeJS.Signals | null,
+      kill: () => {
+        rawChild.exitCode = 0
+        stdout.end()
+        rawChild.emit('exit', 0, null)
+        return true
+      },
+    })
+    const child = rawChild as unknown as ChildProcess
+
+    const answers = new Map<number, (result: unknown) => void>()
+    let reqId = 100
+    let buf = ''
+    stdin.on('data', (chunk: Buffer) => {
+      buf += chunk.toString()
+      let nl: number
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl).trim()
+        buf = buf.slice(nl + 1)
+        if (!line) continue
+        const msg = JSON.parse(line) as { id?: number; method?: string; result?: unknown }
+        if (msg.method === undefined && msg.id !== undefined) {
+          answers.get(msg.id)?.(msg.result)
+          answers.delete(msg.id)
+          continue
+        }
+        if (msg.id !== undefined) {
+          stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} })}\n`)
+        }
+      }
+    })
+
+    const request = (method: string, params: unknown): Promise<unknown> => {
+      const id = ++reqId
+      return new Promise((resolve) => {
+        answers.set(id, resolve)
+        stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`)
+      })
+    }
+
+    const notify = (method: string, params: unknown): void => {
+      stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`)
+    }
+
+    return { child, request, notify }
+  }
+
+  it('allows the approvals of a running turn and its subagents once full access is chosen', async () => {
+    const proc = fakeDsh()
+    const connection = new DshConnection({
+      def: DEEPSEEK,
+      spec: {
+        command: 'dsh',
+        args: ['acp'],
+        env: {},
+        shell: false,
+        display: { command: 'dsh', args: ['acp'], env: {} },
+      },
+      env: { DSH_HOME: '/nonexistent-dsh-home' },
+      spawn: () => proc.child,
+      hooks: {
+        log: () => {},
+        traffic: () => {},
+        ignored: () => {},
+        account: () => {},
+      },
+    })
+    const opened = await connection.newSession('/repo')
+    await connection.setConfigOption(opened.sessionId, 'mode', 'read-only')
+
+    const asked: PermissionRequest[] = []
+    const makeTarget = (): SessionTarget => ({
+      context: () =>
+        ({
+          thread: { session: { config: [] }, byId: {}, order: [] },
+          replaying: false,
+          cancelling: false,
+          scope: 1,
+          now: 0,
+          nextId: () => 'e-1',
+          sessionIdFor: () => null,
+        }) as unknown as ReturnType<SessionTarget['context']>,
+      apply: () => {},
+      requestPermission: async (req) => {
+        asked.push(req)
+        return { optionId: 'allow-once' }
+      },
+      send: () => {},
+      startMode: () => null,
+    })
+
+    connection.register(opened.sessionId, makeTarget())
+    connection.register('sub-1', makeTarget())
+
+    // The turn starts in read-only mode, and a subagent starts under it.
+    const running = connection.prompt(opened.sessionId, [{ type: 'text', text: 'do edits' }])
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    proc.notify('subagent.started', {
+      parentSessionId: opened.sessionId,
+      childSessionId: 'sub-1',
+    })
+
+    await connection.setConfigOption(opened.sessionId, 'mode', 'danger-full-access')
+
+    expect(
+      await proc.request('approval/request', { sessionId: opened.sessionId, callId: 'c-1' }),
+    ).toEqual({ outcome: 'allowed-once' })
+    expect(await proc.request('approval/request', { sessionId: 'sub-1', callId: 'c-2' })).toEqual({
+      outcome: 'allowed-once',
+    })
+    expect(asked).toHaveLength(0)
+
+    proc.notify('session.event', {
+      sessionId: opened.sessionId,
+      event: { type: 'turn/end', data: { reason: { kind: 'completed' } } },
+    })
+    await running
+    connection.close()
   })
 })

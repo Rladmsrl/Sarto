@@ -2448,6 +2448,63 @@ describe('permissions', () => {
     expect(await answer).toMatchObject({ behavior: 'deny' })
   })
 
+  it('allows the tools of a running turn and its subagents once full access is chosen, but not questions', async () => {
+    if (process.getuid?.() === 0) return
+    await s.connection.setConfigOption(sessionId, 'mode', 'plan')
+
+    // A subagent the session started while it planned.
+    const subTarget = new Target()
+    const childId = 'agent-sub-1'
+    s.connection.register(childId, subTarget)
+    ;(s.connection as unknown as { children: Map<string, string> }).children.set(childId, sessionId)
+
+    await s.connection.setConfigOption(sessionId, 'mode', 'bypassPermissions')
+
+    const mainAllowed = await s.sdk.last.options.canUseTool!(
+      'Bash',
+      { command: 'npm test' },
+      { signal: new AbortController().signal, toolUseID: 'toolu_bypass_main' },
+    )
+    expect(mainAllowed).toEqual({
+      behavior: 'allow',
+      updatedInput: { command: 'npm test' },
+      toolUseID: 'toolu_bypass_main',
+    })
+
+    const subAllowed = await s.sdk.last.options.canUseTool!(
+      'Bash',
+      { command: 'git status' },
+      { signal: new AbortController().signal, toolUseID: 'toolu_bypass_sub', agentID: childId },
+    )
+    expect(subAllowed).toEqual({
+      behavior: 'allow',
+      updatedInput: { command: 'git status' },
+      toolUseID: 'toolu_bypass_sub',
+    })
+    expect(target.asked).toHaveLength(0)
+    expect(subTarget.asked).toHaveLength(0)
+
+    // AskUserQuestion still waits for the user.
+    const questionPending = s.sdk.last.options.canUseTool!(
+      'AskUserQuestion',
+      {
+        questions: [
+          {
+            question: 'Proceed?',
+            header: 'Confirm',
+            options: [{ label: 'Yes', description: '' }],
+            multiSelect: false,
+          },
+        ],
+      },
+      { signal: new AbortController().signal, toolUseID: 'toolu_bypass_q' },
+    )
+    await settle()
+    expect(target.asked).toHaveLength(1)
+    target.asked[0]!.answer({ optionId: 'answer:0' })
+    expect(await questionPending).toMatchObject({ behavior: 'allow' })
+  })
+
   function askQuestions(questions: unknown[]) {
     return s.sdk.last.options.canUseTool!(
       'AskUserQuestion',
