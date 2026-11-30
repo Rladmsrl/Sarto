@@ -37,6 +37,8 @@ const RETRY: PushRetry = { firstMs: 1000, maxMs: 60_000, attempts: 6 }
 
 /** How long one request to the gateway may take. */
 const REQUEST_TIMEOUT_MS = 15_000
+/** A Live Activity's start or update older than this is given up, not shown late. */
+const MAX_TRANSIENT_ACTIVITY_AGE_MS = 45_000
 
 /** Which of a device's tokens a push went to, which Apple may say is gone. */
 export type PushTokenKind = 'device' | 'activity-start' | 'activity-update'
@@ -54,6 +56,8 @@ export interface PushSenderOptions {
   device(id: string): { publicKey: string; push: DevicePush } | null
   /** Apple no longer takes one of the device's tokens. */
   unregistered(deviceId: string, token: PushTokenKind): void
+  /** Whether the push still applies, asked before each try; `ageMs` is how long it has queued. */
+  shouldSend?(job: PushJob, ageMs: number): boolean
   log: LogFn
   fetch?: typeof fetch
   now?: () => number
@@ -65,7 +69,11 @@ interface Entry {
   /** What a newer push replaces: the subject's notification, or the Live Activity. */
   key: string
   token: { kind: PushTokenKind; token: string; environment: ApnsEnvironment }
+  /** When it was queued, which the content says unless an alert says when it happened. */
+  queuedAt: number
   cancelled: boolean
+  /** Ends its request or its wait at once when a newer push replaces it. */
+  abort: AbortController
 }
 
 /** Why a try failed: to try again, maybe after a wait the gateway asked for, or to give up. */
@@ -88,6 +96,8 @@ const REFUSALS: readonly string[] = [
 
 export class PushSender {
   private readonly queues = new Map<string, Entry[]>()
+  /** Per device, the push being sent or waiting to try again. */
+  private readonly active = new Map<string, Entry>()
   private readonly running = new Set<string>()
   private readonly retry: PushRetry
   private readonly now: () => number
@@ -126,16 +136,38 @@ export class PushSender {
     }
     this.signedOutLogged = false
     const key = job.type === 'activity' ? 'activity' : `tag:${job.subject}`
+    this.cancel(job.deviceId, key)
     const queue = this.queues.get(job.deviceId) ?? []
-    for (const entry of queue) if (entry.key === key) entry.cancelled = true
-    queue.push({ job, key, token, cancelled: false })
+    queue.push({
+      job,
+      key,
+      token,
+      queuedAt: this.now(),
+      cancelled: false,
+      abort: new AbortController(),
+    })
     this.queues.set(job.deviceId, queue)
     void this.run(job.deviceId)
+  }
+
+  /** Drops a device's pushes of `key`, queued, being sent or waiting to try again. */
+  cancel(deviceId: string, key: string): void {
+    const current = this.active.get(deviceId)
+    for (const entry of [...(this.queues.get(deviceId) ?? []), ...(current ? [current] : [])]) {
+      if (entry.key !== key) continue
+      entry.cancelled = true
+      entry.abort.abort()
+    }
   }
 
   /** Ends every wait; what is queued is dropped. */
   stop(): void {
     this.stopped = true
+    for (const entry of this.active.values()) {
+      entry.cancelled = true
+      entry.abort.abort()
+    }
+    this.active.clear()
     for (const timer of this.timers) clearTimeout(timer)
     this.timers.clear()
     this.queues.clear()
@@ -158,35 +190,60 @@ export class PushSender {
   }
 
   private async deliver(deviceId: string, entry: Entry): Promise<void> {
-    for (let attempt = 1; ; attempt++) {
-      if (entry.cancelled || this.stopped) return
-      const failure = await this.attempt(deviceId, entry).catch((error: unknown): Failure => ({
-        retry: true,
-        afterMs: null,
-        reason: (error as Error)?.name === 'TimeoutError' ? 'no answer' : 'unreachable',
-      }))
-      if (!failure) return
-      if (!failure.retry) return
-      if (attempt >= this.retry.attempts) {
-        this.options.log(
-          'warn',
-          `Gave up a notification for device ${deviceId} after ${attempt} tries: ${failure.reason}`,
-        )
-        return
+    this.active.set(deviceId, entry)
+    try {
+      for (let attempt = 1; ; attempt++) {
+        if (entry.cancelled || this.stopped) return
+        const ageMs = Math.max(0, this.now() - entry.queuedAt)
+        // A start or update shown late would bring back a state that has moved on since.
+        const { job } = entry
+        if (
+          job.type === 'activity' &&
+          job.action !== 'end' &&
+          ageMs > MAX_TRANSIENT_ACTIVITY_AGE_MS
+        ) {
+          return
+        }
+        if (this.options.shouldSend && !this.options.shouldSend(job, ageMs)) return
+        const failure = await this.attempt(deviceId, entry).catch((error: unknown): Failure => {
+          if (entry.cancelled || this.stopped) return { retry: false }
+          return {
+            retry: true,
+            afterMs: null,
+            reason: (error as Error)?.name === 'TimeoutError' ? 'no answer' : 'unreachable',
+          }
+        })
+        if (!failure) return
+        if (!failure.retry || entry.cancelled || this.stopped) return
+        if (attempt >= this.retry.attempts) {
+          this.options.log(
+            'warn',
+            `Gave up a notification for device ${deviceId} after ${attempt} tries: ${failure.reason}`,
+          )
+          return
+        }
+        const backoff = Math.min(this.retry.maxMs, this.retry.firstMs * 2 ** (attempt - 1))
+        await this.wait(Math.min(this.retry.maxMs, failure.afterMs ?? backoff), entry.abort.signal)
       }
-      const backoff = Math.min(this.retry.maxMs, this.retry.firstMs * 2 ** (attempt - 1))
-      await this.wait(Math.min(this.retry.maxMs, failure.afterMs ?? backoff))
+    } finally {
+      if (this.active.get(deviceId) === entry) this.active.delete(deviceId)
     }
   }
 
-  private wait(ms: number): Promise<void> {
+  /** Waits `ms`, or less when `signal` aborts. */
+  private wait(ms: number, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return Promise.resolve()
     return new Promise((resolve) => {
-      const timer = setTimeout(() => {
+      const done = (): void => {
+        clearTimeout(timer)
         this.timers.delete(timer)
+        signal.removeEventListener('abort', done)
         resolve()
-      }, ms)
+      }
+      const timer = setTimeout(done, ms)
       timer.unref?.()
       this.timers.add(timer)
+      signal.addEventListener('abort', done, { once: true })
     })
   }
 
@@ -197,7 +254,8 @@ export class PushSender {
     if (!device || !accessToken) return { retry: false }
     const devicePublicKey = publicKeyBytes(device.publicKey)
     if (!devicePublicKey) return { retry: false }
-    const push = await this.gatewayPush(entry.job, device.push, devicePublicKey)
+    const push = await this.gatewayPush(entry.job, device.push, devicePublicKey, entry.queuedAt)
+    if (entry.cancelled || this.stopped) return { retry: false }
     if (!push) {
       this.options.log('warn', `A notification for device ${deviceId} is too long to send`)
       return { retry: false }
@@ -211,11 +269,12 @@ export class PushSender {
       push,
     })
     const headers = await pushRequestHeaders(key, url, hostId, body, accessToken)
+    if (entry.cancelled || this.stopped) return { retry: false }
     const response = await this.fetch(`${url}${PUSH_PATH}`, {
       method: 'POST',
       headers,
       body,
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      signal: AbortSignal.any([AbortSignal.timeout(REQUEST_TIMEOUT_MS), entry.abort.signal]),
     })
     if (response.ok) return null
     const refusal = await refusalOf(response)
@@ -240,6 +299,7 @@ export class PushSender {
     job: PushJob,
     push: DevicePush,
     devicePublicKey: Uint8Array,
+    queuedAt: number,
   ): Promise<GatewayPush | null> {
     const { hostId, key } = this.options
     const details = push.choices.details
@@ -248,7 +308,8 @@ export class PushSender {
       v: 1 as const,
       host: hostId,
       hostName: this.options.hostName(),
-      at: this.now(),
+      // When it happened, which a notice merged or told late still says.
+      at: job.type === 'alert' ? (job.occurredAt ?? queuedAt) : queuedAt,
       tag,
     }
     const seal = async (content: PushContent): Promise<string | null> => {

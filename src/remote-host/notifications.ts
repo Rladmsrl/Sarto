@@ -132,6 +132,7 @@ export class DeviceNotifications {
         return device && push ? { publicKey: device.publicKey, push } : null
       },
       unregistered: (deviceId, token) => void this.unregistered(deviceId, token),
+      shouldSend: (job) => this.notifier.isJobValid(job),
       log: options.log,
       ...(options.fetch ? { fetch: options.fetch } : {}),
       ...(options.retry ? { retry: options.retry } : {}),

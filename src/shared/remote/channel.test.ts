@@ -418,4 +418,36 @@ describe('Channel', () => {
       1, 2, 3, 4,
     ])
   })
+
+  it('sends a high message before the normal ones waiting, after the one being written', async () => {
+    const { device, host } = await pair()
+    // side() spies on encrypt already, so the prototype's own one runs underneath.
+    const proto = Object.getPrototypeOf(device.ciphers.send) as CipherState
+    const encrypt = proto.encrypt.bind(device.ciphers.send)
+    let releaseFirst!: () => void
+    let calls = 0
+    vi.spyOn(device.ciphers.send, 'encrypt').mockImplementation(async (plaintext) => {
+      calls += 1
+      if (calls === 1) await new Promise<void>((resolve) => (releaseFirst = resolve))
+      return encrypt(plaintext)
+    })
+
+    const first = device.channel.send({ kind: 'json', value: { tag: 'being-written' } })
+    const normal = device.channel.send({ kind: 'json', value: { tag: 'waiting' } })
+    const high = device.channel.send(
+      { kind: 'json', value: { type: 'pong' } },
+      { priority: 'high' },
+    )
+
+    releaseFirst()
+    await Promise.all([first, normal, high])
+    await deliver(device, host)
+
+    expect(host.errors).toEqual([])
+    expect(host.messages).toEqual([
+      { kind: 'json', value: { tag: 'being-written' } },
+      { kind: 'json', value: { type: 'pong' } },
+      { kind: 'json', value: { tag: 'waiting' } },
+    ])
+  })
 })

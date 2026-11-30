@@ -173,7 +173,7 @@ public actor EncryptedChannelTransport: SartoBinaryPortTransport {
     /// Matches ACK_EVERY, ACK_BYTES, and ACK_MS in src/shared/remote/acks.ts.
     public static let ackEvery = 32
     public static let ackBytes = 256 * 1024
-    public static let ackCoalesceSeconds: TimeInterval = 0.020
+    public static let ackCoalesceSeconds: TimeInterval = 0.150
 
     /// Matches DEVICE_KEEPALIVE in src/shared/remote/keepalive.ts (quietMs: 10_000, answerMs: 5_000).
     public static let defaultKeepaliveInterval: TimeInterval = 10.0

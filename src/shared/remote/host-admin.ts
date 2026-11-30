@@ -48,10 +48,15 @@ export const HOST_SETTING_KEYS = {
 } as const satisfies Partial<Record<keyof SettingsFile, 'all' | readonly string[]>>
 
 /**
- * What of `remote` only the owner at the host's own computer changes, never a device: whether
- * devices may use its terminals, which run any command, and its Claude Code and sign-in.
+ * What of `remote` only the owner at the host's own computer changes, never a device: whether and
+ * how devices reach it (remote access, direct connections, discovery and the relay), whether they
+ * may use its terminals, which run any command, and its Claude Code and sign-in.
  */
 export const OWNER_ONLY_REMOTE_KEYS = [
+  'enabled',
+  'direct',
+  'discoverable',
+  'relay',
   'terminal',
   'claude',
 ] as const satisfies readonly (keyof SettingsFile['remote'])[]
@@ -228,8 +233,10 @@ export interface HostAdminContract {
   }
   'remote.status': { params: undefined; result: RemoteStatus }
   'remote.renameDevice': { params: { id: string; name: string }; result: 'not_renamed' | null }
+  /** A device removes only itself; the owner on the host's computer removes any. */
   'remote.removeDevice': { params: { id: string }; result: 'not_removed' | null }
   'remote.activity': { params: { id: string }; result: DeviceActivity[] }
+  /** Only the owner on the host's computer resets it; a device is refused. */
   'remote.reset': { params: undefined; result: null }
   'remote.retryRelay': { params: undefined; result: null }
   'host.info': { params: undefined; result: HostInfo }

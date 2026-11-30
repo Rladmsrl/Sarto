@@ -9,7 +9,7 @@ import {
   parseDirectSettings,
   plainAddress,
 } from './direct-listener'
-import { HandshakeLimits } from './limits'
+import { HandshakeLimits, MAX_IN_FLIGHT_PER_SOURCE, SOURCE_BURST } from './limits'
 
 function entry(address: string, internal = false): NetworkInterfaceInfo {
   const family = address.includes(':') ? 'IPv6' : 'IPv4'
@@ -226,15 +226,36 @@ describe('DirectListener', () => {
     const limits = new HandshakeLimits({ now: () => 0 })
     const { listener, options, accepted } = start(limits)
     await listener.apply({ enabled: true, port, addresses: [] })
-    const opened: Socket[] = []
-    // One source's burst, each handshake left hanging.
-    for (let i = 0; i < 10; i++) opened.push(await dial(port))
-    sockets.push(...opened)
-    await vi.waitFor(() => expect(accepted).toHaveLength(10))
+    // One source's burst, each handshake answered before the next.
+    for (let i = 0; i < SOURCE_BURST; i++) {
+      sockets.push(await dial(port))
+      await vi.waitFor(() => expect(accepted).toHaveLength(i + 1))
+      accepted[i]!.send(new Uint8Array([1]))
+    }
     const extra = await dial(port)
     sockets.push(extra)
     await closed(extra)
-    expect(accepted).toHaveLength(10)
+    expect(accepted).toHaveLength(SOURCE_BURST)
+    expect(options.refused).toHaveBeenCalledTimes(1)
+  })
+
+  it('refuses a source past its handshakes at once, and takes it again once one settles', async () => {
+    const port = await freePort()
+    const limits = new HandshakeLimits({ now: () => 0 })
+    const { listener, options, accepted } = start(limits)
+    await listener.apply({ enabled: true, port, addresses: [] })
+    // Each handshake left hanging, as a peer that holds sockets open would.
+    for (let i = 0; i < MAX_IN_FLIGHT_PER_SOURCE; i++) sockets.push(await dial(port))
+    await vi.waitFor(() => expect(accepted).toHaveLength(MAX_IN_FLIGHT_PER_SOURCE))
+    const extra = await dial(port)
+    sockets.push(extra)
+    await closed(extra)
+    expect(accepted).toHaveLength(MAX_IN_FLIGHT_PER_SOURCE)
+    expect(options.refused).toHaveBeenCalledTimes(1)
+
+    accepted[0]!.send(new Uint8Array([1]))
+    sockets.push(await dial(port))
+    await vi.waitFor(() => expect(accepted).toHaveLength(MAX_IN_FLIGHT_PER_SOURCE + 1))
     expect(options.refused).toHaveBeenCalledTimes(1)
   })
 

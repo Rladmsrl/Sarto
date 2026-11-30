@@ -151,6 +151,86 @@ export function logDeviceAnswer(method: string, answer: DeviceAnswer): void {
   })
 }
 
+/** How the remote host delivered a paired device's answer, from the request read to its last frame. */
+export interface DeviceDelivery {
+  device: string
+  /** From the request read to the answer's last frame written. */
+  ms: number
+  /** Of `ms`, until the answer was queued for the device. */
+  hostMs: number
+  /** Of `ms`, waiting in the device's outbox. */
+  queueMs: number
+  /** Of `ms`, sealing and writing its frames. */
+  writeMs: number
+  /** Bytes waiting or being written ahead of it when it was queued. */
+  queuedBytes: number
+  /** The answer's JSON in UTF-8. */
+  bytes: number
+  /** The error's code when it failed. */
+  error?: string
+}
+
+/** How the remote host delivered a live update to a paired device, from queued to written. */
+export interface DeviceLiveUpdate {
+  device: string
+  /** From the update queued to its last frame written. */
+  ms: number
+  /** Of `ms`, waiting in the device's outbox for its window or pace. */
+  queueMs: number
+  /** Of `ms`, sealing and writing its frames. */
+  writeMs: number
+  /** Bytes waiting or being written ahead of it when it was queued. */
+  queuedBytes: number
+  /** The update's JSON in UTF-8. */
+  bytes: number
+  /** Batches of patches merged into it while it waited. */
+  merged?: number
+  sessionId?: string
+}
+
+/**
+ * Logs how the remote host delivered a device's answer: at `info` when it was slow, large, behind
+ * much else or failed, at `debug` otherwise.
+ */
+export function logDeviceDelivery(method: string, delivery: DeviceDelivery): void {
+  const { device, ms, hostMs, queueMs, writeMs, queuedBytes, bytes, error } = delivery
+  const notable =
+    ms >= SLOW_ANSWER_MS ||
+    bytes >= LARGE_ANSWER_BYTES ||
+    queuedBytes >= LARGE_ANSWER_BYTES ||
+    error !== undefined
+  writeLog(notable ? 'info' : 'debug', 'request', `${method} delivered`, {
+    device,
+    ms,
+    hostMs,
+    queueMs,
+    writeMs,
+    queuedBytes,
+    bytes,
+    ...(error ? { error } : {}),
+  })
+}
+
+/**
+ * Logs how the remote host delivered a live update to a device: at `info` when it was slow, large
+ * or behind much else, at `debug` otherwise.
+ */
+export function logDeviceLiveUpdate(kind: string, update: DeviceLiveUpdate): void {
+  const { device, ms, queueMs, writeMs, queuedBytes, bytes, merged, sessionId } = update
+  const notable =
+    ms >= SLOW_ANSWER_MS || bytes >= LARGE_ANSWER_BYTES || queuedBytes >= LARGE_ANSWER_BYTES
+  writeLog(notable ? 'info' : 'debug', 'request', `${kind} written`, {
+    device,
+    ms,
+    queueMs,
+    writeMs,
+    queuedBytes,
+    bytes,
+    ...(merged && merged > 1 ? { merged } : {}),
+    ...(sessionId ? { sessionId } : {}),
+  })
+}
+
 /** How long a client's repeats of its last request are counted before the count is written. */
 export const REQUEST_REPEAT_MS = 10_000
 

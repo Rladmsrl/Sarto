@@ -191,7 +191,9 @@
     "noRender": "这台电脑不渲染页面",
     "noPrint": "这台电脑不支持打印",
     "noReports": "这台电脑不生成问题报告",
-    "noSubmit": "这台电脑不提交问题报告"
+    "noSubmit": "这台电脑不提交问题报告",
+    "resetHostOnly": "只有在这台电脑上才能重置远程访问",
+    "removeOtherDeviceHostOnly": "设备只能移除它自己；其他设备请在这台电脑上移除"
   },
   "remoteHost": {
     "notOn": "远程访问没有打开",

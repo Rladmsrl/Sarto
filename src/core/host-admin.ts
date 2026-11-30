@@ -299,7 +299,7 @@ export class HostAdmin {
   }
 
   private async run(
-    _deviceId: string,
+    deviceId: string,
     method: HostAdminMethod,
     params: unknown,
     atThisComputer: boolean,
@@ -324,10 +324,6 @@ export class HostAdmin {
             throw invalid(
               `A device cannot change ${ownerOnly}; its owner changes it on that computer`,
             )
-          }
-          // The relay is how devices reach a host that always serves, so none of them ends it.
-          if (this.deps.remoteAlwaysOn && (patch as SettingsPatch).remote?.relay === false) {
-            throw invalid('A device cannot turn the relay off; its owner does on that computer')
           }
           if (
             !settings.get().remote.terminal &&
@@ -411,11 +407,17 @@ export class HostAdmin {
         const { id, name } = fields(params)
         return (await remote.renameDevice(deviceIdArg(id), deviceName(name))) ? null : 'not_renamed'
       }
-      case 'remote.removeDevice':
-        return (await remote.removeDevice(deviceIdArg(fields(params).id))) ? null : 'not_removed'
+      case 'remote.removeDevice': {
+        const id = deviceIdArg(fields(params).id)
+        if (!atThisComputer && id !== deviceId) {
+          throw forbidden(t('hostAdmin.removeOtherDeviceHostOnly'))
+        }
+        return (await remote.removeDevice(id)) ? null : 'not_removed'
+      }
       case 'remote.activity':
         return remote.activity(deviceIdArg(fields(params).id))
       case 'remote.reset':
+        if (!atThisComputer) throw forbidden(t('hostAdmin.resetHostOnly'))
         await remote.reset()
         return null
       case 'remote.retryRelay':

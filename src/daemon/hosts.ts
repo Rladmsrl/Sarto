@@ -1338,6 +1338,10 @@ export class Hosts {
             type: 'device-host:sessions-ended',
             sessionIds: message.sessionIds,
           })
+          // A session that ended has nothing left for a device to hear of.
+          for (const sessionId of message.sessionIds) {
+            this.remote.post({ type: 'remote-host:seen', sessionId })
+          }
         }
         break
       case 'host:device-call':

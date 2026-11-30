@@ -7,6 +7,7 @@
 // device's next connection may take it over.
 
 import { addLogSecret } from '@shared/log/process-log'
+import { logDeviceDelivery, logDeviceLiveUpdate } from '@shared/log/requests'
 import { randomBytes } from 'node:crypto'
 import { open, realpath, type FileHandle } from 'node:fs/promises'
 import type { HostMethod, HostResult } from '@shared/agent-host'
@@ -103,7 +104,13 @@ import type { DeviceStore, RemovedDevice } from './devices'
 import { bytesSource, Downloads, fileSource } from './downloads'
 import { HostForwards } from './forwards'
 import type { DeviceNotifications } from './notifications'
-import { IN_FLIGHT_BYTES, Outbox, type OutboxLimits } from './outbox'
+import {
+  IN_FLIGHT_BYTES,
+  Outbox,
+  type OutboxLimits,
+  type OutboxTrace,
+  type OutboxWriteTiming,
+} from './outbox'
 import { SessionTitles } from './titles'
 import { UploadCounts, UploadError, Uploads } from './uploads'
 
@@ -855,7 +862,7 @@ class DeviceConnection {
 
   /** Sends on this connection, outside the session's numbered messages. */
   private sendNow(value: Ping | Pong): void {
-    this.channel?.send({ kind: 'json', value }).catch(() => {})
+    this.channel?.send({ kind: 'json', value }, { priority: 'high' }).catch(() => {})
   }
 
   private end(): void {
@@ -892,6 +899,12 @@ class DeviceSession {
   private closing: Promise<void> | null = null
   /** The id of the last request the device sent that was read here, which a resume reports. */
   private lastRequest = 0
+  /** The device's requests read and not answered yet, by id, for how long their answers took. */
+  private readonly pendingRequests = new Map<
+    number,
+    { method: string; sessionId?: string; readAt: number }
+  >()
+  private readonly now: () => number
   private port: PortChannel | null
   private terminal: DeviceTerminal | null = null
   private devices: DeviceDevices | null = null
@@ -925,12 +938,15 @@ class DeviceSession {
     port: PortChannel,
   ) {
     const { options } = server
+    this.now = options.now ?? Date.now
     this.port = port
     this.resumable = version >= RESUME_VERSION
     this.standbys = version >= KEEPALIVE_VERSION
     this.outbox = new Outbox({
       acks: this.resumable,
       limits: options.outboxLimits,
+      now: this.now,
+      onWritten: (timing) => this.recordTiming(timing),
       dropped: (count) =>
         options.log('info', `Dropped ${count} messages for device ${device.id}, which is behind`),
       overflowed: () => {
@@ -1119,6 +1135,7 @@ class DeviceSession {
     this.server.forgetToken(this.token)
     this.token = null
     this.outbox.close()
+    this.pendingRequests.clear()
     this.uploads.closeAll()
     this.downloads.closeAll()
     this.forwards.close()
@@ -1213,9 +1230,23 @@ class DeviceSession {
   /** A message from the device once welcomed. */
   private fromDevice(value: unknown): void {
     if (typeof value !== 'object' || value === null) return
-    const { type, id, name, stream, size, received, ms } = value as Record<string, unknown>
+    const { type, id, method, name, stream, size, received, ms } = value as Record<string, unknown>
     if (type === 'request' && typeof id === 'number' && Number.isSafeInteger(id)) {
       this.lastRequest = Math.max(this.lastRequest, id)
+      if (id >= 0) {
+        // A device that sends and never reads keeps no more than this many.
+        if (this.pendingRequests.size >= MAX_PENDING_REQUESTS) {
+          const oldest = this.pendingRequests.keys().next().value
+          if (oldest !== undefined) this.pendingRequests.delete(oldest)
+        }
+        const { params } = value as { params?: unknown }
+        const sessionId = (params as { sessionId?: unknown } | null | undefined)?.sessionId
+        this.pendingRequests.set(id, {
+          method: typeof method === 'string' ? method : 'unknown',
+          ...(typeof sessionId === 'string' ? { sessionId } : {}),
+          readAt: this.now(),
+        })
+      }
     }
     switch (type) {
       case 'ack':
@@ -1541,9 +1572,76 @@ class DeviceSession {
     }
   }
 
+  /** What a message the device is sent is, for the time its delivery took: an answer or an update. */
+  private traceFor(value: unknown): OutboxTrace | undefined {
+    if (typeof value !== 'object' || value === null) return undefined
+    const message = value as Record<string, unknown>
+    if (
+      (message.type === 'response' || message.type === 'error') &&
+      typeof message.id === 'number'
+    ) {
+      const pending = this.pendingRequests.get(message.id)
+      if (!pending) return undefined
+      this.pendingRequests.delete(message.id)
+      const code = (message.error as { code?: unknown } | null | undefined)?.code
+      return {
+        kind: 'answer',
+        method: pending.method,
+        ...(pending.sessionId ? { sessionId: pending.sessionId } : {}),
+        startedAt: pending.readAt,
+        ...(message.type === 'error' && typeof code === 'string' ? { error: code } : {}),
+      }
+    }
+    if (message.type === 'event' && typeof message.event === 'object' && message.event !== null) {
+      const event = message.event as Record<string, unknown>
+      if (typeof event.type !== 'string') return undefined
+      const sessionId = liveEventSessionId(event)
+      return {
+        kind: 'live',
+        eventType: event.type,
+        ...(sessionId ? { sessionId } : {}),
+        startedAt: this.now(),
+      }
+    }
+    return undefined
+  }
+
+  /** Logs how long a traced message took, once its last frame was written. */
+  private recordTiming(timing: OutboxWriteTiming): void {
+    const { trace, enqueuedAt, sendStartedAt, writtenAt, queuedBytes, bytes, merged } = timing
+    const ms = Math.max(0, Math.round(writtenAt - trace.startedAt))
+    const queueMs = Math.max(0, Math.round(sendStartedAt - enqueuedAt))
+    const writeMs = Math.max(0, Math.round(writtenAt - sendStartedAt))
+    const device = this.device.id
+    if (trace.kind === 'answer') {
+      logDeviceDelivery(trace.method, {
+        device,
+        ms,
+        hostMs: Math.max(0, Math.round(enqueuedAt - trace.startedAt)),
+        queueMs,
+        writeMs,
+        queuedBytes,
+        bytes,
+        ...(trace.error ? { error: trace.error } : {}),
+      })
+      return
+    }
+    logDeviceLiveUpdate(trace.eventType, {
+      device,
+      ms,
+      queueMs,
+      writeMs,
+      queuedBytes,
+      bytes,
+      ...(merged > 1 ? { merged } : {}),
+      ...(trace.sessionId ? { sessionId: trace.sessionId } : {}),
+    })
+  }
+
   private send(value: unknown): void {
     if (!this.live) return
-    this.outbox.push({ kind: 'json', value }).catch((error: unknown) => {
+    const trace = this.traceFor(value)
+    this.outbox.push({ kind: 'json', value }, trace).catch((error: unknown) => {
       if (!this.live) return
       const { type, id } = value as { type?: unknown; id?: unknown }
       this.server.options.log(
@@ -1554,10 +1652,25 @@ class DeviceSession {
       if ((type === 'response' || type === 'error') && typeof id === 'number') {
         const message = t('remote.answerTooLong')
         const failed = { type: 'error', id, error: { code: 'internal', message } }
-        this.outbox.push({ kind: 'json', value: failed }).catch(() => {})
+        const failedTrace: OutboxTrace | undefined =
+          trace?.kind === 'answer' ? { ...trace, error: 'internal' } : undefined
+        this.outbox.push({ kind: 'json', value: failed }, failedTrace).catch(() => {})
       }
     })
   }
+}
+
+/** The requests of one device whose answers' timings are kept at most. */
+const MAX_PENDING_REQUESTS = 4096
+
+/** The session a live event is about, when it names one. */
+function liveEventSessionId(event: Record<string, unknown>): string | undefined {
+  if (typeof event.sessionId === 'string') return event.sessionId
+  const batch = event.batch as { sessionId?: unknown } | undefined
+  if (typeof batch?.sessionId === 'string') return batch.sessionId
+  const summary = event.summary as { id?: unknown } | undefined
+  if (typeof summary?.id === 'string') return summary.id
+  return undefined
 }
 
 /** Built when needed, so its words follow the language the host was last told. */
