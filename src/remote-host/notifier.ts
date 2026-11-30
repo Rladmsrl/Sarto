@@ -242,6 +242,40 @@ export class Notifier {
     this.activitiesChanged()
   }
 
+  /**
+   * Whether a push still applies right before it goes to the gateway, so one that waited in the
+   * queue or for a retry does not bring back a request answered or a turn seen since.
+   */
+  isJobValid(job: PushJob): boolean {
+    const device = this.options.devices().find((entry) => entry.id === job.deviceId)
+    if (!device?.push.target) return false
+    // Withdrawing a notification and ending a Live Activity clean up, so they always go.
+    if (job.type === 'background') return true
+    if (job.type === 'activity') {
+      // A start or an update applies while the device's activity still shows what waits.
+      return job.action === 'end' || this.activities.get(job.deviceId)?.running === true
+    }
+    if (this.held(device.push.choices)) return false
+    const { event } = job
+    switch (event.kind) {
+      case 'permission': {
+        const ids = this.waiting.get(event.sessionId)
+        if (!ids) return false
+        return event.requestId === undefined || ids.has(event.requestId)
+      }
+      case 'turn-ended':
+      case 'routine-ended':
+        if (job.occurredAt !== undefined && this.now() - job.occurredAt > STALE_TURN_ALERT_MS) {
+          return false
+        }
+        return this.open.has(job.subject)
+      case 'error':
+        return this.open.has(job.subject)
+      default:
+        return true
+    }
+  }
+
   /** A device changed its target or choices: its Live Activity follows. */
   deviceChanged(): void {
     this.activitiesChanged()

@@ -17,13 +17,17 @@ import {
   verifyRelaySignature,
 } from '@shared/remote/relay'
 import type { PushJob } from './notifier'
-import { PushSender } from './push-sender'
+import { PushSender, type PushSenderOptions } from './push-sender'
 
 const URL = 'https://push.example.test'
 const DEVICE_TOKEN = 'a1'.repeat(32)
 const ACCESS_TOKEN = 'secret-access-token'
 
-async function setup(answers: (number | Error)[], push: Partial<DevicePush> = {}) {
+async function setup(
+  answers: (number | Error)[],
+  push: Partial<DevicePush> = {},
+  options: Partial<PushSenderOptions> = {},
+) {
   const key = await importRelayKey(await newRelaySeed())
   const hostId = await relayHostId(key.publicKey)
   const device = await currentPrimitives().generateKeyPair(false)
@@ -61,6 +65,7 @@ async function setup(answers: (number | Error)[], push: Partial<DevicePush> = {}
       const error = answer === 410 ? 'unregistered' : answer === 502 ? 'apns' : 'malformed'
       return Response.json(answer === 200 ? { ok: true } : { error }, { status: answer })
     },
+    ...options,
   })
   return { sender, key, hostId, device, requests, logs, finished }
 }
@@ -140,5 +145,58 @@ describe('sending a push', () => {
     t2.sender.send(job)
     await expect.poll(() => t2.logs.length).toBe(1)
     expect(t2.logs).toEqual(['warn: Gave up a notification for device phone after 3 tries: apns'])
+  })
+})
+
+describe('a push that no longer applies', () => {
+  it('is checked again before each try, and given up once it no longer applies', async () => {
+    // It applies for the first try only, as a request answered on the desktop meanwhile.
+    const checks: PushJob[] = []
+    const t = await setup([502, 200], undefined, {
+      shouldSend: (checked) => checks.push(checked) === 1,
+    })
+    t.sender.send(job)
+    await expect.poll(() => checks.length).toBe(2)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(t.requests).toHaveLength(1)
+    expect(checks).toEqual([job, job])
+  })
+
+  it('is cut short by a newer push of the same subject, even while it waits to try again', async () => {
+    const t = await setup([502, 200], undefined, {
+      retry: { firstMs: 60_000, maxMs: 60_000, attempts: 3 },
+    })
+    t.sender.send(job)
+    await expect.poll(() => t.requests.length).toBe(1)
+    t.sender.send({ ...job, title: 'Newer' })
+    await expect.poll(() => t.requests.length).toBe(2)
+    expect(await opened(t, t.requests[1]!.body)).toMatchObject({ title: 'Newer' })
+    t.sender.stop()
+  })
+
+  it('gives up a Live Activity start or update that is too old to show', async () => {
+    // Each reading of the clock is 20 s later, so the retry finds the start too old.
+    let clock = 0
+    const t = await setup(
+      [502, 200],
+      {
+        target: {
+          apns: { token: DEVICE_TOKEN, environment: 'sandbox' },
+          activity: { start: 'b2'.repeat(32) },
+        },
+      },
+      { now: () => (clock += 20_000) },
+    )
+    t.sender.send({
+      deviceId: 'phone',
+      subject: 'activity',
+      type: 'activity',
+      action: 'start',
+      count: 1,
+      sessionId: 's1',
+      title: 'Fix the login form',
+    })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(t.requests).toHaveLength(1)
   })
 })
