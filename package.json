@@ -64,7 +64,8 @@
       "node-pty"
     ],
     "patchedDependencies": {
-      "@expo/serve-sim@0.13.3": "patches/@expo__serve-sim@0.13.3.patch"
+      "@expo/serve-sim@0.13.3": "patches/@expo__serve-sim@0.13.3.patch",
+      "agent-device@0.21.36": "patches/agent-device@0.21.36.patch"
     }
   },
   "optionalDependencies": {

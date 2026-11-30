@@ -4104,7 +4104,17 @@ export class SessionManager {
         const git = this.deps.git()
         if (!git) break
         if (effect.phase === 'started') git.toolCallStarted(folder, live.id, effect.toolCallId)
-        else git.toolCallEnded(folder, live.id, effect.toolCallId, effect.toolKind, effect.output)
+        else {
+          const entry = live.thread.byId[effect.entryId]
+          const tool = entry?.kind === 'tool' ? entry : undefined
+          git.toolCallEnded(folder, live.id, effect.toolCallId, {
+            toolKind: effect.toolKind,
+            status: tool?.status ?? 'failed',
+            title: tool?.title,
+            rawInput: tool?.rawInput,
+            output: effect.output,
+          })
+        }
         break
       }
       case 'subagent':
@@ -5250,6 +5260,8 @@ export class SessionManager {
     this.attachedOn(live, setup.harnessVersion, false)
     live.failure = null
     const { agentId } = live.record
+    // The cache names options the agent may fail to report on start, so read it before `started`.
+    const cached = this.deps.options?.get(agentId)?.config ?? []
     const own = setup.config
     const replaced =
       this.deps.options?.started(
@@ -5304,7 +5316,10 @@ export class SessionManager {
     }
     // The first message never goes out with a value the user did not choose.
     const wanted = Object.entries(live.startValues).flatMap(([id, value]): ConfigOption[] => {
-      const option = config.find((o) => o.id === id) ?? own.find((o) => o.id === id)
+      const option =
+        config.find((o) => o.id === id) ??
+        own.find((o) => o.id === id) ??
+        cached.find((o) => o.id === id && o.category !== 'thought_level')
       return option ? [{ ...option, value }] : []
     })
     const notice = lostValuesNotice(lostValues(wanted, config), { subject: 'start', held: true })
