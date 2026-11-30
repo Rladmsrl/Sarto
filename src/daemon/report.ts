@@ -1,9 +1,11 @@
 // What `sarto status`, `sarto devices` and `sarto terminal` print.
 
+import type { DirectStatus } from '@shared/host-control'
+import { addressText } from '@shared/remote/address'
 import type { RelayStatus } from '@shared/remote/relay-host'
 import type { RelayReport } from '@shared/remote/status'
 import { formatDaemonBuildDetails, type BuildChannel, type DaemonOrigin } from '../core/build-info'
-import type { DaemonStatus, DeviceSummary, HostStatus } from './control'
+import type { DaemonStatus, DeviceSummary, DirectReport, HostStatus } from './control'
 
 /** Why a relay did not sign the host in, as Settings says it. */
 const RELAY_ERRORS: Record<string, string> = {
@@ -41,6 +43,26 @@ function relayRows(relay: RelayReport | undefined): [string, string][] {
   }
   if (relay.relays.length === 0) return [['Sarto relay', 'starting']]
   return relay.relays.map((entry) => [`Relay ${entry.id}`, relayLine(entry)])
+}
+
+const DIRECT_FAILURES: Record<string, string> = {
+  port_in_use: 'another program uses the port',
+  not_permitted: 'the system does not allow the port',
+  other: 'the port cannot be opened',
+}
+
+/** Direct connections as the remote host runs them, in one line. */
+function directLine(status: DirectStatus): string {
+  switch (status.state) {
+    case 'off':
+      return 'off'
+    case 'failed':
+      return `not listening on port ${status.port}: ${DIRECT_FAILURES[status.reason]}`
+    case 'listening':
+      return status.addresses.length > 0
+        ? `port ${status.port}, at ${status.addresses.map(addressText).join(', ')}`
+        : `port ${status.port}, but this computer is on no local network or VPN now`
+  }
 }
 
 function host(status: HostStatus): string {
@@ -100,6 +122,9 @@ ${rows([
   ['Terminal host', host(status.hosts.terminal)],
   ['Remote host', host(status.hosts.remote)],
   ['Connected devices', devices],
+  ...(status.direct
+    ? ([['Direct connections', directLine(status.direct)]] as [string, string][])
+    : []),
   ...relayRows(status.relay),
   ['Account', account],
 ])}
@@ -177,4 +202,30 @@ export function terminalReport(allowed: boolean): string {
     ? 'Devices may use the terminal: they can run any command on this computer, beyond what an\n' +
         'agent asks to run. sarto terminal off closes their terminals, which keep running here.\n'
     : 'Devices may not use the terminal. sarto terminal on lets them.\n'
+}
+
+/** `sarto direct`; `changed` after `on`, `off` or `port`, which the remote host applies a moment later. */
+export function directReport(report: DirectReport, changed: boolean): string {
+  const lines: string[] = []
+  if (!report.enabled && report.relay === 'on') {
+    lines.push(
+      'Devices connect through the relay alone. sarto direct on lets them connect directly.',
+    )
+  } else if (!report.enabled) {
+    const why =
+      report.relay === 'signed_out'
+        ? 'This computer is not signed in, so devices reach it only over SSH now;\n' +
+          'sarto login or sarto direct on lets them in again.'
+        : 'The relay is off, so devices reach this computer only over SSH now;\n' +
+          'sarto direct on lets them in again.'
+    lines.push(`Direct connections are off. ${why}`)
+  } else {
+    lines.push(
+      `Devices on the same local network or a VPN connect directly to port ${report.port},\n` +
+        'not through the relay. Only paired devices get past the handshake; open the port in\n' +
+        "this computer's firewall if they still go through the relay.",
+    )
+  }
+  if (!changed && report.status) lines.push(`Now: ${directLine(report.status)}`)
+  return `${lines.join('\n')}\n`
 }

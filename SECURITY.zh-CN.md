@@ -27,6 +27,7 @@ Sarto 的客户端与 daemon 完全开源，而 Sarto Cloud（`https://sarto.1o.
 
 - 云同步端到端加密（`HKDF-SHA256`、`AES-256-GCM`、Keybag v2、8 位 `commit-then-reveal` 审批码）：[`src/shared/sync/crypto.ts`](./src/shared/sync/crypto.ts) · [`src/daemon/sync/service.ts`](./src/daemon/sync/service.ts)
 - 远程中继与推送加密（`Noise_IK_25519_AESGCM_SHA256`、X25519 推送信封）：[`src/shared/remote/noise.ts`](./src/shared/remote/noise.ts) · [`src/shared/remote/push.ts`](./src/shared/remote/push.ts)
+- 局域网直连（来源过滤、握手限流、下发的地址）：[`src/remote-host/direct-listener.ts`](./src/remote-host/direct-listener.ts) · [`src/remote-host/limits.ts`](./src/remote-host/limits.ts)
 - 云账号接口与手动问题报告上传：[`src/shared/account-api.ts`](./src/shared/account-api.ts) · [`src/daemon/problem-report.ts`](./src/daemon/problem-report.ts)
 - 本机钥匙串与 `0600`/`0700` 密钥存储：[`src/core/account/store.ts`](./src/core/account/store.ts) · [`src/core/market-keys.ts`](./src/core/market-keys.ts)
 - Ed25519 更新与 Agent 兼容清单验签公钥：[`tools/sarto/update-keys.json`](./tools/sarto/update-keys.json)

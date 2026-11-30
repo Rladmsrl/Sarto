@@ -1,7 +1,7 @@
 // The daemon's side of the hosts, as main's AgentHost, TerminalHost and RemoteHost are the app's:
 // their init, what they ask of main, and what is left after a crash. The daemon has no windows,
 // notifications, tray or browser, so what serves those is not answered; remote access is always on,
-// and so are its direct connections.
+// and direct connections follow the settings.
 
 import type {
   AppUpdateRequestAction,
@@ -43,7 +43,7 @@ import type { HostAdminEvent } from '@shared/remote/host-admin'
 import { parseRelayStatuses } from '@shared/remote/relay-host'
 import type { RelayReport, RemoteStatus } from '@shared/remote/status'
 import { reportBuildResult, type ReportBuildResult } from '@shared/report'
-import type { SettingsFile } from '@shared/settings'
+import type { DirectSettings, SettingsFile } from '@shared/settings'
 import { privateSocketPath, type SocketPath } from '@shared/socket-port'
 import type {
   SyncedHostUsageSection,
@@ -331,6 +331,8 @@ export class Hosts {
   private sshPort: number | null
   /** Whether devices may use the terminal, as the remote host was last told. */
   private sentTerminal: boolean | null = null
+  /** The direct settings last sent, as JSON. */
+  private sentDirect: string | null = null
   private sentHostName: string | null = null
   private readonly requests = new Map<number, (message: RemoteHostToMain | null) => void>()
   private nextRequest = 1
@@ -530,6 +532,7 @@ export class Hosts {
         ...this.initRelay(),
         push: this.relayTarget.pushUrl,
         ...(this.relayTarget.discoverable ? { discoverable: true } : {}),
+        direct: this.initDirect(),
         waiting: this.waiting,
         ...(this.present !== null ? { present: this.present } : {}),
       }),
@@ -868,6 +871,7 @@ export class Hosts {
     }
     if (changed.has('remote')) {
       this.terminalChanged()
+      this.directChanged()
       const relay = settings.remote.relay
       if (
         relay !== this.sentRelay &&
@@ -1010,6 +1014,23 @@ export class Hosts {
       ? await this.options.admin(deviceId, method, params)
       : { error: { code: 'unavailable', message: t('remoteHost.noAdmin') } }
     this.remote.post({ type: 'remote-host:admin-result', requestId, ...answer })
+  }
+
+  private directSettings(): DirectSettings {
+    return this.settings().remote.direct
+  }
+
+  private initDirect(): DirectSettings {
+    const settings = this.directSettings()
+    this.sentDirect = JSON.stringify(settings)
+    return settings
+  }
+
+  private directChanged(): void {
+    const settings = this.directSettings()
+    const sent = JSON.stringify(settings)
+    if (sent === this.sentDirect) return
+    if (this.remote.post({ type: 'remote-host:direct', settings })) this.sentDirect = sent
   }
 
   private initTerminal(): boolean {

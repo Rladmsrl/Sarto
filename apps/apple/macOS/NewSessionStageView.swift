@@ -171,12 +171,7 @@ struct NewSessionStageView<ComposerContent: View>: View {
 
         return Menu {
             ForEach(state.unifiedHosts) { host in
-                let routeText: String = {
-                    if host.isLocal { return l10n.tr("sidebar.host.thisMac") }
-                    if host.isOnline { return host.viaRelay ? l10n.tr("sidebar.host.relay") : l10n.tr("sidebar.host.direct") }
-                    if host.isConnecting { return l10n.tr("sidebar.host.connecting") }
-                    return l10n.tr("sidebar.host.offline")
-                }()
+                let routeText = HostRoute.of(host).label(l10n, compact: true)
                 Button {
                     guard host.id != state.activeHostID else { return }
                     Task {

@@ -682,3 +682,25 @@ describe('the pages the sidebar lists', () => {
     expect(shown.appearance.sidebarOrder).toEqual(ALL)
   })
 })
+
+describe('direct connections', () => {
+  it('stay off once the owner turns them off, whether or not the relay can stand in', async () => {
+    const store = await SettingsStore.load(dir)
+    store.update({ remote: { enabled: true, relay: false } })
+    store.update({ remote: { direct: { enabled: false } } })
+    expect(store.get().remote.direct.enabled).toBe(false)
+    store.update({ remote: { relay: true } })
+    store.update({ remote: { relay: false } })
+    expect(store.get().remote.direct.enabled).toBe(false)
+  })
+
+  it('keep a stored off on load without the relay', async () => {
+    const direct = { enabled: false, port: 50555, addresses: [] }
+    await save({
+      version: 1,
+      remoteDirectVersion: 1,
+      remote: { enabled: true, relay: false, direct },
+    })
+    expect((await SettingsStore.load(dir)).get().remote.direct).toEqual(direct)
+  })
+})

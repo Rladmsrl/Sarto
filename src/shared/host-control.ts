@@ -28,7 +28,13 @@ import type { ReportBuildResult, ReportRequest } from './report'
 import type { TerminalCall, TerminalCallAnswer } from './terminal-agent'
 import type { HostRelay } from './remote/relay'
 import type { RelayStatus } from './remote/relay-host'
-import type { HostSettings, SettingsFile, SettingsPatch, TerminalSettings } from './settings'
+import type {
+  DirectSettings,
+  HostSettings,
+  SettingsFile,
+  SettingsPatch,
+  TerminalSettings,
+} from './settings'
 import type { SyncedHostUsageSection, SyncedUsageSelf } from './sync/protocol'
 import type { AgentId, HarnessId } from './thread'
 
@@ -482,6 +488,11 @@ export type MainToRemoteHost =
        * `remote-host:discoverable` says when it changes. Absent, as under the daemon, they do not.
        */
       discoverable?: boolean
+      /**
+       * Direct connections as they apply now; `remote-host:direct` says when they change. Absent,
+       * the host listens for none.
+       */
+      direct?: DirectSettings
     }
   // The answer to remote-host:open-port: the agent host's port travels in the transfer list, and
   // none comes while the agent host is not running. It answers remote-host:open-terminal-port the
@@ -494,6 +505,8 @@ export type MainToRemoteHost =
   | { type: 'remote-host:device-socket'; requestId: number; socketPath: string | null }
   // The owner allowed devices the terminal or stopped allowing it.
   | { type: 'remote-host:terminal'; allowed: boolean }
+  // Direct connections turned on or off, moved to another port, or given other own addresses.
+  | { type: 'remote-host:direct'; settings: DirectSettings }
   | { type: 'remote-host:locale'; locale: Locale }
   | { type: 'remote-host:add-device'; device: NewDevice }
   // Forgets the device and closes its sessions at once.

@@ -56,6 +56,7 @@ import {
   type ControlHandlers,
   type ControlServer,
   type DaemonStatus,
+  type DirectReport,
   type TerminalReport,
 } from './control'
 import { isUnavailable, type HostTimings } from './forked-host'
@@ -283,6 +284,22 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       starting()
       changeSettings({ remote: { terminal: allowed } })
       return terminalReport()
+    },
+    'direct.get': async () => {
+      starting()
+      return directReport()
+    },
+    'direct.set': async ({ enabled, port }) => {
+      starting()
+      changeSettings({
+        remote: {
+          direct: {
+            ...(enabled !== undefined ? { enabled } : {}),
+            ...(port !== undefined ? { port } : {}),
+          },
+        },
+      })
+      return directReport()
     },
     'presence.set': async ({ present }, connection) => {
       const running = starting()
@@ -698,9 +715,6 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     settings = await SettingsStore.load(options.dataPath)
     sshPort = await readSshPort(options.dataPath)
     if (!settings.get().remote.enabled) settings.update({ remote: { enabled: true } })
-    if (settings.get().remote.direct.enabled) {
-      settings.update({ remote: { direct: { enabled: false } } })
-    }
     await clearReports(options.dataPath)
   } catch (error) {
     await release(server, options.controlSocket)
@@ -1168,7 +1182,17 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       hosts: hosts?.status() ?? { agent: idle, terminal: idle, remote: idle },
       connectedDevices: hosts?.connectedDevices() ?? null,
       debug: debugPorts ? { inspectors: debugPorts.status().inspectors, file: debugFile() } : null,
-      ...(hosts ? { relay: hosts.relayReport() } : {}),
+      ...(hosts ? { relay: hosts.relayReport(), direct: hosts.remoteAccess().direct } : {}),
+    }
+  }
+
+  function directReport(): DirectReport {
+    const { relay, direct } = settings.get().remote
+    return {
+      enabled: direct.enabled,
+      port: direct.port,
+      relay: relay ? (signedIn() ? 'on' : 'signed_out') : 'off',
+      status: hosts ? hosts.remoteAccess().direct : null,
     }
   }
 

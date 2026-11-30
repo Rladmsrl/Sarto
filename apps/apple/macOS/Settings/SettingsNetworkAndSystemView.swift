@@ -117,6 +117,54 @@ struct RemoteCloudSettingsSectionView: View {
 
                 SettingsRowDivider()
 
+                SettingsRowView(
+                    id: "remote.lanDirect",
+                    highlightedID: router.highlightedRowID,
+                    title: l10n.tr("settings.remote.lanDirect"),
+                    subtitle: l10n.tr("settings.remote.lanDirectSub")
+                ) {
+                    Toggle(
+                        "",
+                        isOn: Binding(
+                            get: { store.localHostSettings.remoteDirectEnabled },
+                            set: { next in
+                                let previous = store.localHostSettings
+                                store.localHostSettings.remoteDirectEnabled = next
+                                Task {
+                                    await store.patchLocalRemote(
+                                        ["direct": .object(["enabled": .bool(next)])],
+                                        previous: previous,
+                                        state: state,
+                                        daemon: daemon
+                                    )
+                                    // The remote host opens or closes the port a moment later.
+                                    try? await Task.sleep(for: .seconds(1))
+                                    await store.loadSidebarStatus(daemon: daemon)
+                                }
+                            }
+                        )
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                }
+
+                if let reach = lanDirectOffReach {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 10.5))
+                        Text(reach)
+                            .font(.system(size: 11.5))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .foregroundStyle(tokens.warning)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 11)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                SettingsRowDivider()
+
                 remoteClaudeSettingsBlock
             }
         }
@@ -1262,6 +1310,10 @@ struct RemoteCloudSettingsSectionView: View {
             guard let host else { return (nil, tokens.mutedForeground, nil) }
             return remoteUpdateMeta(for: host)
         }()
+        let remoteRoute: HostRoute? = {
+            guard !entry.isLocal, let host, host.isOnline else { return nil }
+            return HostRoute.of(host)
+        }()
         let subtitleParts: [String] = {
             var parts: [String] = []
             if entry.isLocal {
@@ -1274,9 +1326,7 @@ struct RemoteCloudSettingsSectionView: View {
                     parts.append(l10n.tr("settings.remote.sessionCount", host.sessions.count))
                 }
             } else if let host, host.isOnline {
-                let route = host.viaRelay ? l10n.tr("sidebar.host.relay") : l10n.tr("sidebar.host.direct")
                 parts.append(l10n.tr("settings.remote.online"))
-                parts.append(route)
                 if let os = entry.cloudDevice?.os, !os.isEmpty { parts.append(os) }
                 if isVisible && host.isLoaded {
                     parts.append(l10n.tr("settings.remote.sessionCount", host.sessions.count))
@@ -1352,7 +1402,19 @@ struct RemoteCloudSettingsSectionView: View {
                         }
                     }
                     HStack(spacing: 5) {
-                        Text(subtitleParts.joined(separator: " · "))
+                        if let route = remoteRoute, let first = subtitleParts.first {
+                            Text(first)
+                            Text("·")
+                            HostRouteLabel(route: route)
+                            if subtitleParts.count > 1 {
+                                Text("· " + subtitleParts.dropFirst().joined(separator: " · "))
+                            }
+                        } else {
+                            Text(subtitleParts.joined(separator: " · "))
+                        }
+                        if entry.isLocal, let direct = store.daemonStatus?.direct {
+                            localDirectStatus(direct)
+                        }
                         if let detail = updateMeta.detail {
                             Text("· \(detail)")
                                 .foregroundStyle(updateMeta.detailColor)
@@ -1452,6 +1514,59 @@ struct RemoteCloudSettingsSectionView: View {
         return candidates.first(where: {
             $0.name.localizedCaseInsensitiveContains(dev.name) || dev.name.localizedCaseInsensitiveContains($0.name)
         })
+    }
+
+    /// With direct connections off, how devices still reach this Mac when the relay cannot stand in.
+    private var lanDirectOffReach: String? {
+        guard !store.localHostSettings.remoteDirectEnabled, let relay = store.daemonStatus?.relay else {
+            return nil
+        }
+        switch relay.state {
+        case "signed_out": return l10n.tr("settings.remote.lanOffSignedOut")
+        case "off": return l10n.tr("settings.remote.lanOffNoRelay")
+        default: return nil
+        }
+    }
+
+    /// Whether other devices can reach this Mac on the local network, and at which port.
+    @ViewBuilder
+    private func localDirectStatus(_ direct: DirectListenerStatus) -> some View {
+        switch direct.state {
+        case "listening":
+            let addresses = direct.addresses.map(HostAddressKind.text).joined(separator: ", ")
+            HStack(spacing: 3) {
+                Text("·")
+                Image(systemName: "wifi")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(tokens.prismCobalt)
+                Text(l10n.tr("settings.remote.lanListening", String(direct.port ?? 0)))
+            }
+            .help(
+                addresses.isEmpty
+                    ? l10n.tr("settings.remote.lanListeningNoAddress")
+                    : l10n.tr("settings.remote.lanListeningHelp", addresses)
+            )
+        case "failed":
+            HStack(spacing: 3) {
+                Text("·")
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 9.5))
+                Text(l10n.tr("settings.remote.lanFailed"))
+            }
+            .foregroundStyle(tokens.warning)
+            .help(localDirectFailure(direct))
+        default:
+            EmptyView()
+        }
+    }
+
+    private func localDirectFailure(_ direct: DirectListenerStatus) -> String {
+        let port = String(direct.port ?? 0)
+        switch direct.reason {
+        case "port_in_use": return l10n.tr("settings.remote.lanFailedPortInUse", port)
+        case "not_permitted": return l10n.tr("settings.remote.lanFailedNotPermitted", port)
+        default: return l10n.tr("settings.remote.lanFailedOther", port)
+        }
     }
 
     @ViewBuilder

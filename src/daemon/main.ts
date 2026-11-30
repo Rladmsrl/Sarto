@@ -33,7 +33,7 @@ import { daemonPart, logsOnlyReport, mapSubmitError } from './problem-report'
 import { proxiedFetch } from './proxy'
 import { controlSocketPath, DATA_ENV, dataPath, logFolderPath } from './paths'
 import { terminalQuestions } from './questions'
-import { devicesReport, runningReport, stoppedReport, terminalReport } from './report'
+import { devicesReport, directReport, runningReport, stoppedReport, terminalReport } from './report'
 import {
   installService,
   restartService,
@@ -110,6 +110,28 @@ async function terminal(
         ? await callControl(socket, 'terminal.get', undefined)
         : await callControl(socket, 'terminal.set', { allowed: command.allowed })
     out(terminalReport(report.allowed))
+    return 0
+  } catch (error) {
+    if (error instanceof NotRunning) throw new Failure(error.message, NOT_RUNNING)
+    if (error instanceof ControlError) throw new Failure(error.message)
+    throw error
+  }
+}
+
+/** `sarto direct`, with `on`, `off` or `port <port>` to change it, through the running daemon. */
+async function direct(
+  socket: string,
+  command: Extract<Command, { kind: 'direct' | 'direct-set' }>,
+): Promise<number> {
+  try {
+    const report =
+      command.kind === 'direct'
+        ? await callControl(socket, 'direct.get', undefined)
+        : await callControl(socket, 'direct.set', {
+            ...(command.enabled !== undefined ? { enabled: command.enabled } : {}),
+            ...(command.port !== undefined ? { port: command.port } : {}),
+          })
+    out(directReport(report, command.kind === 'direct-set'))
     return 0
   } catch (error) {
     if (error instanceof NotRunning) throw new Failure(error.message, NOT_RUNNING)
@@ -567,6 +589,10 @@ async function run(command: Exclude<Command, { kind: 'help' | 'version' | 'usage
     case 'terminal':
     case 'terminal-set':
       return terminal(socket, command)
+
+    case 'direct':
+    case 'direct-set':
+      return direct(socket, command)
 
     case 'report':
       return report(socket, data, logDir, command)

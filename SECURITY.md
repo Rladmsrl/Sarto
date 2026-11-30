@@ -27,6 +27,7 @@ Because Sarto's client and daemon are open source while Sarto Cloud (`https://sa
 
 - Sync E2EE cryptography (`HKDF-SHA256`, `AES-256-GCM`, Keybag v2, 8-char `commit-then-reveal` approval): [`src/shared/sync/crypto.ts`](./src/shared/sync/crypto.ts) · [`src/daemon/sync/service.ts`](./src/daemon/sync/service.ts)
 - Remote relay & push encryption (`Noise_IK_25519_AESGCM_SHA256`, X25519 push envelopes): [`src/shared/remote/noise.ts`](./src/shared/remote/noise.ts) · [`src/shared/remote/push.ts`](./src/shared/remote/push.ts)
+- Local network direct connections (source filtering, handshake rate limits, advertised addresses): [`src/remote-host/direct-listener.ts`](./src/remote-host/direct-listener.ts) · [`src/remote-host/limits.ts`](./src/remote-host/limits.ts)
 - Cloud account & opt-in problem report uploads: [`src/shared/account-api.ts`](./src/shared/account-api.ts) · [`src/daemon/problem-report.ts`](./src/daemon/problem-report.ts)
 - Local Keychain secret storage (`0600`/`0700`): [`src/core/account/store.ts`](./src/core/account/store.ts) · [`src/core/market-keys.ts`](./src/core/market-keys.ts)
 - Ed25519 update & harness manifest verification keys: [`tools/sarto/update-keys.json`](./tools/sarto/update-keys.json)

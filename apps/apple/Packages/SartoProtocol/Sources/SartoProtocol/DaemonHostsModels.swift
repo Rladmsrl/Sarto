@@ -42,6 +42,9 @@ public struct OtherHostStatus: Codable, Sendable, Equatable, Identifiable {
     public let removed: Bool
     public let lastOnlineAt: Double?
     public let relay: OtherHostRelay?
+    /// The direct addresses the host last sent, its local network ones among them; absent from
+    /// daemons before they were reported.
+    public let addresses: [DirectAddress]?
     public let connection: OtherHostConnection
 }
 

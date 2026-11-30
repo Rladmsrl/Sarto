@@ -25,8 +25,10 @@ import { hostProfile, importRelayKey, isRelayHostId, relayHostId } from '@shared
 import { RelayHost } from '@shared/remote/relay-host'
 import type { Transport } from '@shared/remote/transport'
 import { webSocketTransport } from '@shared/remote/websocket-transport'
+import type { DirectSettings } from '@shared/settings'
 import type { LogFn } from '../agent-host/storage'
 import { ActivityLog } from './activity'
+import { DirectListener, parseDirectSettings } from './direct-listener'
 import { HostClient } from './client'
 import { MeshHosts, parseMeshHosts } from './mesh-hosts'
 import { DeviceStore } from './devices'
@@ -101,6 +103,8 @@ interface Serving {
   notifications: DeviceNotifications | null
   /** Requests from devices of the account to be added. */
   discovery: DiscoveryRequests
+  /** Devices on the same local network or VPN, without the relay. */
+  direct: DirectListener
   /** Sends the first status and every change after it. */
   report(): void
 }
@@ -133,6 +137,8 @@ export function startRemoteHost(
   // the push gateway takes; with the relay token the relays get in its place once they take them.
   let relayUrl: string | null = null
   let relayEnabled = false
+  /** Direct connections as main last said; null until it says, which listens for none. */
+  let directSettings: DirectSettings | null = null
   let relayToken: string | null = null
   let relayOnlyToken: string | null = null
   /** What the relays get: the relay token, or the access token where they take no other. */
@@ -200,7 +206,7 @@ export function startRemoteHost(
       devices: devices.list(),
       online: server.online(),
       refused: server.refused,
-      direct: { state: 'off' },
+      direct: direct.status(),
       ...(loopback ? { sshPort: loopback.port } : {}),
       relays: relay.current && relayEnabled && relayCredential() ? relay.current.status : [],
     })
@@ -224,6 +230,15 @@ export function startRemoteHost(
       log,
       relay: onRelay,
       notifications: () => notifications,
+    })
+    const direct = new DirectListener({
+      accept: (transport) => server.accept(transport, 'direct'),
+      refused: () => server.refusedOne(),
+      changed: () => {
+        server.setAddresses(direct.addresses())
+        changed()
+      },
+      log,
     })
     const notifications =
       relayKey && relayId
@@ -268,12 +283,21 @@ export function startRemoteHost(
     const loopback =
       sshPort === undefined ? null : await LoopbackListener.start(server, sshPort, log)
     server.startSweeping()
+    if (directSettings) await direct.apply(directSettings)
     relay.set(relayEnabled, relayCredential())
     const report = (): void => {
       ready = true
       changed()
     }
-    const started: Serving = { server, relay, loopback, notifications, discovery, report }
+    const started: Serving = {
+      server,
+      relay,
+      loopback,
+      notifications,
+      discovery,
+      direct,
+      report,
+    }
     live = started
     applyDiscovery(started)
     return started
@@ -297,6 +321,7 @@ export function startRemoteHost(
     current.discovery.setEnabled(false)
     current.relay.stop()
     current.loopback?.stop()
+    await current.direct.stop()
     await current.server.stop(reason)
     return null
   }
@@ -349,6 +374,7 @@ export function startRemoteHost(
     waiting = parseWaiting(message.waiting) ?? {}
     if (typeof message.present === 'boolean') present = message.present
     discoverable = message.discoverable === true
+    directSettings = parseDirectSettings(message.direct)
     if (message.relay && typeof message.relay.url === 'string') {
       relayUrl = message.relay.url
       relayEnabled = message.relay.enabled === true
@@ -429,6 +455,16 @@ export function startRemoteHost(
           process.exit(1)
         })
         break
+      case 'remote-host:direct': {
+        const settings = parseDirectSettings(message.settings)
+        if (!settings) {
+          log('warn', 'Direct settings that were not valid arrived')
+          break
+        }
+        directSettings = settings
+        withServing(({ direct }) => direct.apply(settings))
+        break
+      }
       case 'remote-host:locale':
         if (isLocale(message.locale)) setLocale(message.locale)
         break

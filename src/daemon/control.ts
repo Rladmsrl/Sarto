@@ -32,6 +32,8 @@ import {
   type ReportSubmitResult,
   type ReportSummary,
 } from '@shared/report'
+import type { DirectStatus } from '@shared/host-control'
+import { isPort, MIN_OWN_PORT } from '@shared/remote/address'
 import type { RelayReport } from '@shared/remote/status'
 import {
   isSyncDeviceId,
@@ -131,6 +133,8 @@ export interface DaemonStatus {
   debug?: { inspectors: DebugStatus['inspectors']; file: string | null } | null
   /** The Sarto relay, as Settings shows it; absent from older daemons. */
   relay?: RelayReport
+  /** Direct connections as the remote host runs them; absent from older daemons. */
+  direct?: DirectStatus
 }
 
 export interface ControlCalls {
@@ -143,6 +147,10 @@ export interface ControlCalls {
   'terminal.get': { params: undefined; result: TerminalReport }
   /** Allows devices the terminal, or stops allowing it, which closes their terminals at once. */
   'terminal.set': { params: { allowed: boolean }; result: TerminalReport }
+  /** Whether devices on the same network or a VPN connect directly, and on which port. */
+  'direct.get': { params: undefined; result: DirectReport }
+  /** Turns direct connections on or off, or moves them to another port. */
+  'direct.set': { params: { enabled?: boolean; port?: number }; result: DirectReport }
   /** Reports whether the user is actively at the desktop app, for `onlyAway` push notifications. */
   'presence.set': { params: { present: boolean }; result: null }
   /**
@@ -335,6 +343,15 @@ export interface TerminalReport {
   allowed: boolean
 }
 
+export interface DirectReport {
+  enabled: boolean
+  port: number | null
+  /** Whether devices can reach this computer through the relay instead, and if not, why. */
+  relay: 'on' | 'off' | 'signed_out'
+  /** As the remote host runs them, which follows a change a moment later. */
+  status: DirectStatus | null
+}
+
 /** What a computer adding this one over SSH connects with. */
 export interface SshSetup {
   /** The host's X25519 public key, in base64, which the channel's handshake is made to. */
@@ -463,6 +480,23 @@ const validators: { [M in ControlMethod]: (raw: unknown) => Params<M> } = {
     return { id }
   },
   'terminal.get': none,
+  'direct.get': none,
+  'direct.set': (raw) => {
+    const { enabled, port } = record(raw)
+    if (enabled !== undefined && typeof enabled !== 'boolean') {
+      throw new ControlError('invalid_params', 'enabled must be a boolean')
+    }
+    if (port !== undefined && !(isPort(port) && port >= MIN_OWN_PORT)) {
+      throw new ControlError('invalid_params', `The port must be ${MIN_OWN_PORT} to 65535`)
+    }
+    if (enabled === undefined && port === undefined) {
+      throw new ControlError('invalid_params', 'Name enabled or a port')
+    }
+    return {
+      ...(enabled !== undefined ? { enabled } : {}),
+      ...(port !== undefined ? { port: port as number } : {}),
+    }
+  },
   'account.reload': none,
   'account.status': none,
   'account.subscribe': none,

@@ -233,6 +233,7 @@ enum PrismSettingsSearchCatalog {
         .init(id: "rem.devices", section: .remoteAndCloud, rowID: "remote.devices", titleKey: "settings.myDevices.title", subtitleKey: "settings.myDevices.sub", keywords: "my devices computers mac iphone ipad mobile host mesh version upgrade update sidebar remove 我的设备 电脑 手机 版本 升级 更新 侧边栏 移除 互联"),
         .init(id: "rem.push", section: .remoteAndCloud, rowID: "remote.pauseMobilePush", titleKey: "settings.remote.pauseMobilePush", subtitleKey: "settings.remote.pauseMobilePushSub", keywords: "mobile push apns iphone notification away active presence 手机 推送 通知 离开 电脑 暂停"),
         .init(id: "rem.term", section: .remoteAndCloud, rowID: "remote.terminal", titleKey: "settings.remote.terminal", subtitleKey: "settings.remote.terminalSub", keywords: "remote terminal allow access 远程 终端 权限"),
+        .init(id: "rem.lan", section: .remoteAndCloud, rowID: "remote.lanDirect", titleKey: "settings.remote.lanDirect", subtitleKey: "settings.remote.lanDirectSub", keywords: "lan local network direct connection relay 局域网 直连 中继"),
         .init(id: "rem.claude", section: .remoteAndCloud, rowID: "remote.claude", titleKey: "settings.remote.claudeTitle", subtitleKey: "settings.remote.claudeSub", keywords: "remote claude model host share borrow concurrent idle 远程 模型 借用 并发 空闲"),
 
         // Advanced & Service
@@ -1170,8 +1171,18 @@ final class PrismSettingsStore {
         state: SartoState,
         daemon: LocalDaemonManager
     ) async {
+        await patchLocalRemote(["claude": .object(fields)], previous: previous, state: state, daemon: daemon)
+    }
+
+    /// Changes `remote` on this computer through its own daemon, as `patchLocalRemoteClaude` does.
+    func patchLocalRemote(
+        _ remote: [String: JSONValue],
+        previous: HostSettingsSnapshot,
+        state: SartoState,
+        daemon: LocalDaemonManager
+    ) async {
         do {
-            let updated = try await daemon.updateHostSettings(["remote": .object(["claude": .object(fields)])])
+            let updated = try await daemon.updateHostSettings(["remote": .object(remote)])
             var merged = updated
             if merged.verboseUntil == nil {
                 merged.verboseUntil = previous.verboseUntil ?? localHostSettings.verboseUntil

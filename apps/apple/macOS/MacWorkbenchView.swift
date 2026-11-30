@@ -1278,12 +1278,7 @@ struct MacWorkbenchView: View {
                         let hostDot: Color = host.isOnline
                             ? (host.isLocal ? tokens.success : tokens.prismCobalt)
                             : (host.isConnecting ? tokens.warning : tokens.placeholder.opacity(0.5))
-                        let route: String = {
-                            if host.isLocal { return l10n.tr("sidebar.host.thisMac") }
-                            if host.isOnline { return host.viaRelay ? l10n.tr("sidebar.host.relay") : l10n.tr("sidebar.host.direct") }
-                            if host.isConnecting { return l10n.tr("sidebar.host.connecting") }
-                            return l10n.tr("sidebar.host.offline")
-                        }()
+                        let route = HostRoute.of(host).label(l10n, compact: true)
 
                         Button {
                             ui.activePopover = nil

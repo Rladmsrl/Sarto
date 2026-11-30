@@ -2,6 +2,7 @@
 
 import { parseArgs } from 'node:util'
 import type { LogLevel } from '@shared/log/process-log'
+import { parsePort } from '@shared/remote/address'
 import type { ReportExtra, ReportRangeName } from '@shared/report'
 import type { UpdateChannel } from '../core/versions'
 import { LOG_LEVELS } from './logs'
@@ -18,6 +19,8 @@ export type Command =
   | { kind: 'devices-remove'; id: string }
   | { kind: 'terminal' }
   | { kind: 'terminal-set'; allowed: boolean }
+  | { kind: 'direct' }
+  | { kind: 'direct-set'; enabled?: boolean; port?: number }
   | { kind: 'service-install' }
   | { kind: 'service-uninstall' }
   | { kind: 'update'; channel: UpdateChannel | null }
@@ -61,6 +64,10 @@ Commands:
   terminal                     Say whether devices may use this computer's terminal
   terminal on                  Let devices use the terminal, which runs any command
   terminal off                 Stop it; devices' terminals close but keep running here
+  direct                       Say whether devices on this network connect without the relay
+  direct on                    Let them connect directly, to a port on every interface
+  direct off                   Stop it; they connect through the relay
+  direct port <port>           Move direct connections to another port, 1024 to 65535
   service install              Run the daemon as a service that starts with the computer
   service uninstall            Stop the service and remove it
   update                       Update to the latest release, and the service with it
@@ -327,6 +334,17 @@ function parseWords(words: string[]): Command {
         return { kind: 'usage', message: `Unknown terminal command ${quote(rest[0])}` }
       }
       return extra(1) ?? { kind: 'terminal-set', allowed: rest[0] === 'on' }
+    case 'direct':
+      if (rest[0] === undefined) return { kind: 'direct' }
+      if (rest[0] === 'on' || rest[0] === 'off') {
+        return extra(1) ?? { kind: 'direct-set', enabled: rest[0] === 'on' }
+      }
+      if (rest[0] === 'port') {
+        const port = parsePort(rest[1] ?? '')
+        if (port === null) return { kind: 'usage', message: 'Name a port from 1024 to 65535' }
+        return extra(2) ?? { kind: 'direct-set', port }
+      }
+      return { kind: 'usage', message: `Unknown direct command ${quote(rest[0])}` }
     case 'service':
       if (rest[0] === 'install') return extra(1) ?? { kind: 'service-install' }
       if (rest[0] === 'uninstall') return extra(1) ?? { kind: 'service-uninstall' }

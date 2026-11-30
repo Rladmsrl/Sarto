@@ -42,12 +42,21 @@ public struct DirectListenerStatus: Codable, Sendable, Equatable {
     public let port: Int?
     public let addresses: [DirectAddress]
     public let error: String?
+    /// `failed`: `port_in_use`, `not_permitted` or `other`.
+    public let reason: String?
 
-    public init(state: String = "off", port: Int? = nil, addresses: [DirectAddress] = [], error: String? = nil) {
+    public init(
+        state: String = "off",
+        port: Int? = nil,
+        addresses: [DirectAddress] = [],
+        error: String? = nil,
+        reason: String? = nil
+    ) {
         self.state = state
         self.port = port
         self.addresses = addresses
         self.error = error
+        self.reason = reason
     }
 
     public init(from decoder: Decoder) throws {
@@ -56,6 +65,7 @@ public struct DirectListenerStatus: Codable, Sendable, Equatable {
         self.port = try c.decodeIfPresent(Int.self, forKey: .port)
         self.addresses = try c.decodeIfPresent([DirectAddress].self, forKey: .addresses) ?? []
         self.error = try c.decodeIfPresent(String.self, forKey: .error)
+        self.reason = try c.decodeIfPresent(String.self, forKey: .reason)
     }
 }
 
@@ -92,6 +102,8 @@ public struct DaemonStatusInfo: Codable, Sendable, Equatable {
     public let hosts: DaemonHostsMap
     public let connectedDevices: Int?
     public let direct: DirectListenerStatus?
+    /// The Sarto relay as Settings shows it: `off`, `signed_out` or `on`; nil from older daemons.
+    public let relay: DaemonRelayReport?
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -108,6 +120,15 @@ public struct DaemonStatusInfo: Codable, Sendable, Equatable {
         self.hosts = try c.decodeIfPresent(DaemonHostsMap.self, forKey: .hosts) ?? DaemonHostsMap()
         self.connectedDevices = try c.decodeIfPresent(Int.self, forKey: .connectedDevices)
         self.direct = try c.decodeIfPresent(DirectListenerStatus.self, forKey: .direct)
+        self.relay = try? c.decodeIfPresent(DaemonRelayReport.self, forKey: .relay)
+    }
+}
+
+public struct DaemonRelayReport: Codable, Sendable, Equatable {
+    public let state: String
+
+    public init(state: String) {
+        self.state = state
     }
 }
 

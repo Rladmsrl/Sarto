@@ -17,6 +17,7 @@
 		16A692DB09F289AFAE7C0DB4 /* AgentAvailability.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8EBCBDA9DCE3B77AA00EC56A /* AgentAvailability.swift */; };
 		1AE2BA7ACC8BE28D483607CF /* PrismSettingsRouter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 01BB4D5EE8C0A275A969DF8D /* PrismSettingsRouter.swift */; };
 		1D6F9737EB949294ECD6127E /* ThreadTimelineModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE0AE72E3902044CF58D12FF /* ThreadTimelineModel.swift */; };
+		1DA93E1C71F46A7E53F392CC /* HostRoute.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0FD0F2F974B0E3011A95A00 /* HostRoute.swift */; };
 		1F3F561E865CA96E8EAB6D50 /* DesktopPresenceMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A06334DD56851E93AF99149 /* DesktopPresenceMonitor.swift */; };
 		270E2478ECB9E23EB8AE6F2B /* UsageCore in Frameworks */ = {isa = PBXBuildFile; productRef = DBE37E286112AB22555CDF89 /* UsageCore */; };
 		2DA7D03E3F52328BAA78FE5A /* IslandViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1DFA362578C4452E75E6D340 /* IslandViews.swift */; };
@@ -169,6 +170,7 @@
 		A7E010ED9790E15599D83589 /* WorkspaceController+GitFlow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "WorkspaceController+GitFlow.swift"; sourceTree = "<group>"; };
 		AA1D753FDC726C09F4AB3CA9 /* SartoMacApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SartoMacApp.swift; sourceTree = "<group>"; };
 		AE2C17D8FF7A1DEB504A406F /* SidebarTreeModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarTreeModel.swift; sourceTree = "<group>"; };
+		B0FD0F2F974B0E3011A95A00 /* HostRoute.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostRoute.swift; sourceTree = "<group>"; };
 		BA8F345C445D1DF70DCBEE63 /* SystemAlertNotifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemAlertNotifier.swift; sourceTree = "<group>"; };
 		BC8B1C288F030BC639CB1CFB /* SettingsExtensionsSectionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsExtensionsSectionView.swift; sourceTree = "<group>"; };
 		BFC492F881F8815831132C89 /* PrismDesign */ = {isa = PBXFileReference; lastKnownFileType = folder; name = PrismDesign; path = Packages/PrismDesign; sourceTree = SOURCE_ROOT; };
@@ -344,6 +346,7 @@
 				40243CE65AE343967F5231A4 /* DaemonRuntime.swift */,
 				5A06334DD56851E93AF99149 /* DesktopPresenceMonitor.swift */,
 				780A6AFEAD08EC9B71588407 /* GlobalSessionSearchSheet.swift */,
+				B0FD0F2F974B0E3011A95A00 /* HostRoute.swift */,
 				D53724818126E257758F3376 /* ImportCLISessionsSheet.swift */,
 				38942CAD0CE394A2CDE7A56D /* MacSidebarView.swift */,
 				A3A160385FD001F9CC82986D /* MacWorkbenchView.swift */,
@@ -564,6 +567,7 @@
 				7F1A0DD5EC9599986F4C584D /* GitFlowViews.swift in Sources */,
 				5CF281ECBC24026BF24A428C /* GlobalSessionSearchSheet.swift in Sources */,
 				E278F799EAADFEBA90CD807B /* HackathonSectionView.swift in Sources */,
+				1DA93E1C71F46A7E53F392CC /* HostRoute.swift in Sources */,
 				14BF985855CFB4246743C85C /* IdleVaultHarvestSheet.swift in Sources */,
 				A6407B1050B32003A9EACB26 /* ImportCLISessionsSheet.swift in Sources */,
 				D3E49CE373C2E2E81F39A5B3 /* IslandAssets.swift in Sources */,

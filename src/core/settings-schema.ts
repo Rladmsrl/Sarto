@@ -23,7 +23,6 @@ import {
   type HostSettings,
   type ListEdit,
   type ProxySettings,
-  type DirectSettings,
   type SettingsFile,
   type SettingsPatch,
   type TerminalSettings,
@@ -1096,20 +1095,12 @@ export function validateSettingsPatch(raw: unknown): SettingsPatch {
 
 /**
  * Devices reach the computer only while Sarto runs, so remote access keeps it in the background.
- * Without the relay they reach it only directly, so direct connections stay on then; with it they
- * keep the owner's choice, and the hosts hold them on while this computer is not signed in.
+ * Direct connections keep the owner's choice even when the relay cannot stand in for them: off
+ * means no port is open, and devices then reach the computer through SSH alone.
  */
 function holdForRemote(settings: SettingsFile): void {
   if (!settings.remote.enabled) return
   settings.general.background = true
-  if (!settings.remote.relay) settings.remote.direct.enabled = true
-}
-
-/** The direct connections as the remote host applies them: on as well while the relay is not in use. */
-export function effectiveDirect(settings: SettingsFile, signedIn: boolean): DirectSettings {
-  const { enabled, relay, direct } = settings.remote
-  const held = enabled && !(relay && signedIn)
-  return held && !direct.enabled ? { ...direct, enabled: true } : direct
 }
 
 /** A kept list with an edit applied; throws when it would then repeat a name or run past `max`. */

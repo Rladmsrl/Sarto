@@ -28,6 +28,10 @@ public struct UnifiedHostSnapshot: Identifiable, Equatable, Sendable {
     public let agents: [AgentStatusInfo]
     public let isLoaded: Bool
     public let error: String?
+    /// Online at a direct address rather than through the relay.
+    public var directAddress: DirectAddress? = nil
+    /// The direct addresses the host last sent, which say whether it is on this local network.
+    public var addresses: [DirectAddress] = []
 
     public var isOnline: Bool { connectionState == "online" }
     public var isConnecting: Bool { connectionState == "connecting" }
@@ -1511,13 +1515,17 @@ public extension SartoState {
                 noProjectInfo: noProjectInfo,
                 agents: agents,
                 isLoaded: true,
-                error: nil
+                error: nil,
+                directAddress: other.connection.address,
+                addresses: other.addresses ?? []
             )
         }
         if !preferSlot, let cached = cachedHostSnapshot(other.id) {
             let liveState = hostPool[other.id]?.linkDropped == true ? "connecting" : other.connection.state
             if cached.connectionState == liveState
                 && cached.viaRelay == other.connection.viaRelay
+                && cached.directAddress == other.connection.address
+                && cached.addresses == (other.addresses ?? [])
                 && cached.allowsTerminal == other.connection.allowsTerminal
                 && cached.fullName == other.name
                 && cached.version == resolvedVersion
@@ -1541,7 +1549,9 @@ public extension SartoState {
                 noProjectInfo: slot.noProjectInfo,
                 agents: slot.agents,
                 isLoaded: slot.isLoaded,
-                error: slot.error ?? remoteHostErrors[other.id]
+                error: slot.error ?? remoteHostErrors[other.id],
+                directAddress: other.connection.address,
+                addresses: other.addresses ?? []
             )
         }
         return UnifiedHostSnapshot(
@@ -1559,7 +1569,9 @@ public extension SartoState {
             noProjectInfo: NoProjectInfo(),
             agents: [],
             isLoaded: false,
-            error: remoteHostErrors[other.id]
+            error: remoteHostErrors[other.id],
+            directAddress: other.connection.address,
+            addresses: other.addresses ?? []
         )
     }
 }

@@ -2084,12 +2084,7 @@ private struct MacSidebarHostHeaderRow: View {
         return host.isConnecting ? tokens.warning : tokens.placeholder.opacity(0.55)
     }
 
-    private var routeLabel: String {
-        if host.isLocal { return l10n.tr("sidebar.host.thisMac") }
-        if host.isOnline { return host.viaRelay ? l10n.tr("sidebar.host.relay") : l10n.tr("sidebar.host.direct") }
-        if host.isConnecting { return l10n.tr("sidebar.host.connecting") }
-        return l10n.tr("sidebar.host.offline")
-    }
+    private var route: HostRoute { HostRoute.of(host) }
 
     private var menuItems: [SidebarRowMenuItem] {
         var list: [SidebarRowMenuItem] = []
@@ -2221,10 +2216,15 @@ private struct MacSidebarHostHeaderRow: View {
             } else if !isOpen && host.runningCount > 0 {
                 PrismTurnDotsView(phase: .working, size: 10)
             } else {
-                Text(routeLabel)
-                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(tokens.placeholder)
-                    .lineLimit(1)
+                if route.symbolName != nil {
+                    HostRouteLabel(route: route, compact: true, fontSize: 9.5, quiet: true)
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                } else {
+                    Text(route.label(l10n, compact: true))
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(tokens.placeholder)
+                        .lineLimit(1)
+                }
             }
         }
         .padding(.horizontal, 8)
@@ -2240,7 +2240,7 @@ private struct MacSidebarHostHeaderRow: View {
         .overlay {
             SidebarRowRightClickOverlay(items: menuItems)
         }
-        .help("\(host.fullName) · \(routeLabel)")
+        .help("\(host.fullName) · \(route.help(l10n))")
     }
 }
 

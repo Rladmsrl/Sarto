@@ -90,6 +90,7 @@ Evaluated under a **malicious-server threat model** (assuming full server compro
 - `authVerifier` uses domain-separated `HKDF-SHA256` + `SHA-256`; even when a device presents its proof token during recovery-key enrollment, neither `SMK` nor any scope subkey can be derived from it.
 - Every sync envelope authenticates `(scope, itemKey, rev, keyEpoch, encoding)` via AES-256-GCM AAD, preventing ciphertext tampering or cross-scope swapping.
 - Paired relay tunnels run `Noise_IK` with pinned static X25519 keys on both sides; the relay cannot decrypt or MITM an established pairing.
+- Local network direct connections run the same `Noise_IK` over TCP and never touch Sarto Cloud. The host tells paired devices its local network and VPN addresses only inside that encrypted channel, takes a handshake only from a private, VPN or loopback address, and accepts only already-paired device keys there: adding a device stays on the relay.
 
 ### Active Attacks & Trust Boundaries You Should Know
 
