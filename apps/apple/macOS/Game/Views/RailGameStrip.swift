@@ -37,7 +37,8 @@ struct RailGameStrip: View {
                     GameLiveArenaContainer(
                         store: store,
                         surface: .widget,
-                        requestedFPS: 60,
+                        // A passive sidebar animation: 30 fps reads the same for pixel art at half the cost.
+                        requestedFPS: 30,
                         paused: paused || !onScreen
                     ) { display, now, still in
                         GameArenaCanvasView(
@@ -67,7 +68,7 @@ struct RailGameStrip: View {
                             Text(pulseBig
                                 ? l10n.tr("game.todo.pulsePlanClear")
                                 : l10n.tr("game.todo.pulseNode", "\(done)", "\(total)"))
-                                .font(.system(size: 9, weight: .black, design: .monospaced))
+                                .font(.system(size: 9, weight: .black))
                                 .foregroundStyle(pulseBig ? GameInk.onSolid(tokens) : GameInk.onAmber(tokens))
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
@@ -118,8 +119,8 @@ struct RailGameStrip: View {
                 .fixedSize()
             if !hasCrate && !hasVault {
                 Text(state.version)
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(tokens.prismAmber)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(tokens.prismAmberInk)
                     .lineLimit(1)
                     .fixedSize()
                     .padding(.horizontal, 5)
@@ -127,16 +128,16 @@ struct RailGameStrip: View {
                     .background(Capsule().fill(tokens.prismAmber.opacity(0.12)))
             }
             Text(stageText(state))
-                .font(.system(size: 10, design: .monospaced))
-                .foregroundStyle((state.pendingOffers > 0 || state.bossReady || state.stuck) ? tokens.prismAmber : tokens.secondaryForeground)
+                .font(.system(size: 10))
+                .foregroundStyle((state.pendingOffers > 0 || state.bossReady || state.stuck) ? tokens.prismAmberInk : tokens.secondaryForeground)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .layoutPriority(0)
             Spacer(minLength: 4)
             HStack(spacing: 5) {
                 if hasCrate {
-                    Text("🎁 ×\(state.todoCrate.pending)")
-                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    Text("\(Image(systemName: "gift.fill")) ×\(state.todoCrate.pending)")
+                        .font(.system(size: 9.5, weight: .bold))
                         .foregroundStyle(GameInk.onAmber(tokens))
                         .monospacedDigit()
                         .lineLimit(1)
@@ -144,9 +145,9 @@ struct RailGameStrip: View {
                         .padding(.vertical, 1.5)
                         .background(Capsule().fill(tokens.prismAmber))
                 } else if hasVault {
-                    Text("📦 +\(GameFormatting.formatCompact(state.vault.compute))")
-                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                        .foregroundStyle(tokens.prismAmber)
+                    Text("\(Image(systemName: "shippingbox.fill")) +\(GameFormatting.formatCompact(state.vault.compute))")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(tokens.prismAmberInk)
                         .monospacedDigit()
                         .lineLimit(1)
                         .padding(.horizontal, 6)
@@ -154,7 +155,7 @@ struct RailGameStrip: View {
                         .background(Capsule().fill(tokens.prismAmber.opacity(0.14)))
                 } else {
                     Text(l10n.tr("game.strip.power", GameFormatting.formatCompact(state.power)))
-                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(tokens.secondaryForeground)
                         .monospacedDigit()
                         .lineLimit(1)

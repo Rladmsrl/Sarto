@@ -26,15 +26,7 @@ struct IdleVaultHarvestSheet: View {
     }
 
     private var burstFPS: Int {
-        guard animateEnabled else { return 0 }
-        let policy = PrismEnergyPolicy.framesPerSecond(
-            for: .interactive,
-            surface: .widget,
-            displayMaxFPS: 60,
-            conditions: PrismEnergyMonitor.shared.conditions
-        )
-        guard policy > 0 else { return 0 }
-        return motionTier == .subtle ? min(30, policy) : policy
+        GameFormatting.burstFPS(motionTier: motionTier, reduceMotion: reduceMotion)
     }
 
     private var totalCoins: Int {
@@ -93,8 +85,9 @@ struct IdleVaultHarvestSheet: View {
                             .strokeBorder(tokens.prismAmber.opacity(0.55), lineWidth: 1.4)
                             .frame(width: 56, height: 56)
                             .scaleEffect(appeared ? 1.0 : 0.72)
-                        Text("📦")
-                            .font(.system(size: 28))
+                        Image(systemName: "shippingbox.fill")
+                            .font(.system(size: 26))
+                            .foregroundStyle(tokens.prismAmberInk)
                             .scaleEffect(appeared ? 1.0 : 0.5)
                     }
                     .animation(bounce, value: appeared)
@@ -118,8 +111,9 @@ struct IdleVaultHarvestSheet: View {
                 // Level-up celebration banner
                 if leveledUp {
                     HStack(spacing: 8) {
-                        Text("🎉")
-                            .font(.system(size: 14))
+                        Image(systemName: "party.popper.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(GameInk.onAmber(tokens))
                         Text(l10n.tr("game.vault.levelUpBanner", "\(report.leveledUpFrom)", "\(report.leveledUpTo)"))
                             .font(.system(size: 12, weight: .bold))
                             .foregroundStyle(GameInk.onAmber(tokens))
@@ -187,6 +181,7 @@ struct IdleVaultHarvestSheet: View {
             .padding(20)
         }
         .frame(width: 520)
+        .onExitCommand { onClose() }
         .onAppear {
             burstOrigin = Date()
             appeared = true
@@ -197,13 +192,15 @@ struct IdleVaultHarvestSheet: View {
     }
 
     private func claimedChipRow(_ card: GameCardInfo) -> some View {
-        let sim = GameFormatting.simulateEquipDelta(in: state, card: card)
+        let sim = store.memoizedSim("equip:\(card.id)", in: state) {
+            GameFormatting.simulateEquipDelta(in: state, card: card)
+        }
         let positive = sim.delta > 0
 
         return HStack(spacing: 8) {
-            Text("T\(card.tier)")
-                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                .foregroundStyle(card.tier >= 2 ? tokens.prismAmber : tokens.secondaryForeground)
+            Text(GameFormatting.tierLabel(card.tier, l10n: l10n))
+                .font(.system(size: 9.5, weight: .bold))
+                .foregroundStyle(card.tier >= 2 ? tokens.prismAmberInk : tokens.secondaryForeground)
                 .padding(.horizontal, 5)
                 .padding(.vertical, 1.5)
                 .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(tokens.surface1))
@@ -214,7 +211,7 @@ struct IdleVaultHarvestSheet: View {
                         .font(.system(size: 12, weight: .bold))
                         .foregroundStyle(tokens.foreground)
                     if card.edition != "none" {
-                        Text(GameFormatting.editionLabel(card.edition, l10n: l10n))
+                        GameFormatting.editionText(card.edition, short: false, l10n: l10n)
                             .font(.system(size: 9, weight: .bold))
                             .foregroundStyle(tokens.prismIris)
                             .padding(.horizontal, 5)
@@ -223,7 +220,7 @@ struct IdleVaultHarvestSheet: View {
                     }
                 }
                 Text(GameFormatting.effectPillText(card, l10n: l10n))
-                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(tokens.secondaryForeground)
             }
 
@@ -260,8 +257,8 @@ struct IdleVaultHarvestSheet: View {
                 }
             } label: {
                 Text(l10n.tr("game.vault.salvageNow", GameFormatting.formatCompact(card.salvageValue)))
-                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(tokens.prismAmber)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(tokens.prismAmberInk)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
                     .background(
@@ -302,28 +299,28 @@ private struct HarvestMetricGridView: View {
     var body: some View {
         HStack(spacing: 8) {
             metricTile(
-                emoji: "🪙",
+                symbol: "dollarsign.circle.fill",
                 value: "+\(scaled(totalCoins))",
                 label: l10n.tr("game.vault.statCoins"),
                 accent: tokens.prismAmber,
                 featured: true
             )
             metricTile(
-                emoji: "⚡",
+                symbol: "bolt.fill",
                 value: "+\(scaled(totalXp))",
                 label: l10n.tr("game.vault.statXp"),
                 accent: tokens.prismCobalt,
                 featured: false
             )
             metricTile(
-                emoji: "👾",
+                symbol: "scope",
                 value: scaled(kills),
                 label: l10n.tr("game.vault.statKills"),
                 accent: tokens.prismIris,
                 featured: false
             )
             metricTile(
-                emoji: "🚩",
+                symbol: "flag.fill",
                 value: scaled(stagesCleared),
                 label: l10n.tr("game.vault.statStages"),
                 accent: tokens.success,
@@ -337,32 +334,32 @@ private struct HarvestMetricGridView: View {
             }
             rollProgress = 0
             let steps = 14
-            let stepAnim = PrismSpringSpec.micro.animation(tier: motionTier, reduceMotion: reduceMotion)
             for step in 1...steps {
                 try? await Task.sleep(nanoseconds: 34_000_000)
                 guard !Task.isCancelled else { return }
                 let t = Double(step) / Double(steps)
                 let eased = 1.0 - pow(1.0 - t, 3.0)
-                withAnimation(stepAnim) {
-                    rollProgress = eased
-                }
+                // Set without a transaction: the stepped roll is the motion, and a spring per step
+                // on top of the text's numeric transition would smear the digits.
+                rollProgress = eased
             }
             rollProgress = 1.0
         }
     }
 
     private func metricTile(
-        emoji: String,
+        symbol: String,
         value: String,
         label: String,
         accent: Color,
         featured: Bool
     ) -> some View {
         VStack(spacing: 4) {
-            Text(emoji)
-                .font(.system(size: 16))
+            Image(systemName: symbol)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(accent)
             Text(value)
-                .font(.system(size: featured ? 18 : 15, weight: .black, design: .monospaced))
+                .font(.system(size: featured ? 18 : 15, weight: .black))
                 .foregroundStyle(accent)
                 .contentTransition(.numericText(countsDown: false))
                 .monospacedDigit()

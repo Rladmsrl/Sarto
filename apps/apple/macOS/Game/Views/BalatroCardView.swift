@@ -28,21 +28,11 @@ struct BalatroCardView: View {
     @State private var hovered = false
 
     private var statColor: Color {
-        switch card.effectKind {
-        case "mult": tokens.danger
-        case "xmult": tokens.prismAmber
-        case "copyRight", "retrigger": tokens.prismIris
-        default: tokens.prismCobalt
-        }
+        GameFormatting.statColor(card.effectKind, tokens: tokens)
     }
 
     private var editionAccent: Color {
-        switch card.edition {
-        case "foil": tokens.prismCobalt
-        case "holo": tokens.prismIris
-        case "poly": tokens.prismAmber
-        default: tokens.border
-        }
+        GameFormatting.editionAccent(card.edition, uncoated: tokens.border, tokens: tokens)
     }
 
     var body: some View {
@@ -50,15 +40,15 @@ struct BalatroCardView: View {
             ? tokens.prismAmber
             : (hovered && !previewOnly
                 ? tokens.borderStrong
-                : (card.edition != "none" ? editionAccent.opacity(0.45) : tokens.border))
+                : tokens.border)
         let desc = GameFormatting.cardDesc(card, l10n: l10n)
 
         VStack(alignment: .leading, spacing: compactRail ? 4 : 6) {
             VStack(alignment: .leading, spacing: compactRail ? 3.5 : 5) {
                 HStack(spacing: compactRail ? 3 : 4) {
-                    Text(runMode ? l10n.tr("game.arcade.chipTag") : "T\(card.tier)")
-                        .font(.system(size: compactRail ? 9 : 9.5, weight: .bold, design: .monospaced))
-                        .foregroundStyle(!runMode && card.tier >= 2 ? tokens.prismAmber : tokens.secondaryForeground)
+                    Text(runMode ? l10n.tr("game.arcade.chipTag") : GameFormatting.tierLabel(card.tier, l10n: l10n))
+                        .font(.system(size: compactRail ? 9 : 9.5, weight: .bold))
+                        .foregroundStyle(!runMode && card.tier >= 2 ? tokens.prismAmberInk : tokens.secondaryForeground)
                         .padding(.horizontal, compactRail ? 4 : 5)
                         .padding(.vertical, 1.5)
                         .background(
@@ -66,8 +56,9 @@ struct BalatroCardView: View {
                                 .fill(!runMode && card.tier >= 2 ? tokens.prismAmber.opacity(0.14) : tokens.surface2)
                         )
                     if card.cursed {
-                        Text("⚠️")
+                        Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 9.5))
+                            .foregroundStyle(tokens.danger)
                             .help(l10n.tr("game.arcade.hardcoreTag"))
                     }
                     Spacer(minLength: 2)
@@ -78,11 +69,7 @@ struct BalatroCardView: View {
                 }
 
                 if card.edition != "none" {
-                    Text(
-                        compactRail
-                            ? GameFormatting.editionShortName(card.edition, l10n: l10n)
-                            : GameFormatting.editionLabel(card.edition, l10n: l10n)
-                    )
+                    GameFormatting.editionText(card.edition, short: compactRail, l10n: l10n)
                     .font(.system(size: compactRail ? 8.5 : 9, weight: .bold))
                     .foregroundStyle(editionAccent)
                     .padding(.horizontal, compactRail ? 4.5 : 6)
@@ -98,15 +85,15 @@ struct BalatroCardView: View {
                     .minimumScaleFactor(0.82)
 
                 Text(GameFormatting.effectPillText(card, l10n: l10n))
-                    .font(.system(size: compactRail ? 10.5 : 11.5, weight: .bold, design: .monospaced))
+                    .font(.system(size: compactRail ? 10.5 : 11.5, weight: .bold))
                     .foregroundStyle(statColor)
                     .lineLimit(1)
                     .minimumScaleFactor(0.76)
 
                 if let stackText = liveStackLabel {
                     Text(stackText)
-                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(tokens.prismAmber)
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(tokens.prismAmberInk)
                         .padding(.horizontal, 5.5)
                         .padding(.vertical, 1.5)
                         .background(Capsule().fill(tokens.prismAmber.opacity(0.12)))
@@ -140,7 +127,7 @@ struct BalatroCardView: View {
             }
         }
         .padding(compactRail ? 7 : 10)
-        .frame(maxWidth: .infinity, minHeight: previewOnly ? 124 : (inRail ? 148 : 138))
+        .frame(maxWidth: .infinity, minHeight: previewOnly ? 124 : (inRail ? 148 : 138), maxHeight: inRail ? .infinity : nil)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(tokens.surface1)
@@ -193,7 +180,7 @@ struct BalatroCardView: View {
             onTap()
         } label: {
             Text(label)
-                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                .font(.system(size: 10.5, weight: .bold))
                 .foregroundStyle(positive ? GameInk.onSuccess(tokens) : tokens.secondaryForeground)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 5)
@@ -224,6 +211,7 @@ struct BalatroCardView: View {
             .buttonStyle(GamePressableButtonStyle())
             .disabled(busy || idx == 0)
             .opacity(idx == 0 ? 0.35 : 1)
+            .accessibilityLabel(l10n.tr("game.a11y.moveLeft"))
 
             Spacer(minLength: 1)
 
@@ -232,8 +220,8 @@ struct BalatroCardView: View {
                     onSell?(idx)
                 } label: {
                     Text(l10n.tr("game.arcade.sellBtn", GameFormatting.formatCompact(card.sellValue ?? 15)))
-                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                        .foregroundStyle(tokens.prismAmber)
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(tokens.prismAmberInk)
                         .lineLimit(1)
                         .padding(.horizontal, 6)
                         .frame(height: btnH)
@@ -268,6 +256,7 @@ struct BalatroCardView: View {
                 .buttonStyle(GamePressableButtonStyle())
                 .disabled(busy)
                 .help(l10n.tr("game.chip.manageShort"))
+                .accessibilityLabel(l10n.tr("game.chip.manageShort"))
             }
 
             Spacer(minLength: 1)
@@ -285,6 +274,7 @@ struct BalatroCardView: View {
             .buttonStyle(GamePressableButtonStyle())
             .disabled(busy || idx + 1 >= slotCount)
             .opacity(idx + 1 >= slotCount ? 0.35 : 1)
+            .accessibilityLabel(l10n.tr("game.a11y.moveRight"))
         }
         .foregroundStyle(tokens.secondaryForeground)
     }

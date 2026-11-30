@@ -13,6 +13,18 @@ struct GameActionVfxEvent: Equatable {
     enum Kind: Equatable {
         case salvage(count: Int, coins: Int)
         case merge(school: String, fromTier: Int, toTier: Int)
+        /// The chapter's boss fell and the account moved on to the next chapter.
+        case chapterClear(chapter: Int)
+        case levelUp(level: Int)
+    }
+
+    /// Milestones hold the toast longer than the feedback for a click.
+    var holdNanos: UInt64 {
+        switch kind {
+        case .chapterClear: 2_200_000_000
+        case .levelUp: 1_500_000_000
+        case .salvage, .merge: 1_150_000_000
+        }
     }
 
     let id: Int
@@ -82,6 +94,7 @@ struct GameConfirmModalOverlay: View {
             .opacity(appeared ? 1 : 0)
             .animation(bouncy, value: appeared)
         }
+        .accessibilityAddTraits(.isModal)
         .onAppear {
             appeared = true
         }
@@ -96,6 +109,7 @@ struct GameConfirmModalOverlay: View {
 
 private struct GameConfirmCardChrome<Content: View>: View {
     @Environment(\.prismTokens) private var tokens
+    @Environment(\.prismL10n) private var l10n
     @Environment(\.prismMotionTier) private var motionTier
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -139,6 +153,7 @@ private struct GameConfirmCardChrome<Content: View>: View {
             }
             .buttonStyle(GamePressableButtonStyle())
             .disabled(closeDisabled)
+            .accessibilityLabel(l10n.tr("game.salvage.cancel"))
             .padding(12)
             .onHover { hovering in
                 withAnimation(micro) {
@@ -229,7 +244,8 @@ private struct GameConfirmCardChrome<Content: View>: View {
             y: 4
         )
         .onAppear {
-            guard animateEnabled else { return }
+            // The sweep is decoration; subtle motion skips it rather than flash it in 0.12 s.
+            guard animateEnabled, motionTier != .subtle else { return }
             sheenProgress = -0.8
             withAnimation(PrismSpringSpec.gentle.animation(tier: motionTier, reduceMotion: reduceMotion)) {
                 sheenProgress = 1.6
@@ -312,7 +328,7 @@ private struct GameConfirmEmblem: View {
                     spinAngle = 0
                 }
             }
-            if shakeOnAppear {
+            if shakeOnAppear && motionTier != .subtle {
                 let micro = PrismSpringSpec.micro.animation(tier: motionTier, reduceMotion: reduceMotion)
                 let offsets: [CGFloat] = [-4.5, 4.0, -2.5, 1.5, 0]
                 for step in offsets {
@@ -406,7 +422,7 @@ private struct SalvageConfirmDialogCard: View {
                                 .foregroundStyle(tokens.foreground)
 
                             Text(l10n.tr("game.salvage.modalBadge", "\(activeCount)"))
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .font(.system(size: 10, weight: .bold))
                                 .foregroundStyle(accent)
                                 .monospacedDigit()
                                 .contentTransition(.numericText())
@@ -430,7 +446,7 @@ private struct SalvageConfirmDialogCard: View {
                         HStack(spacing: 6) {
                             Image(systemName: "dollarsign.circle.fill")
                                 .font(.system(size: 13.5, weight: .bold))
-                                .foregroundStyle(tokens.prismAmber)
+                                .foregroundStyle(tokens.prismAmberInk)
                             Text(previewingSafe
                                 ? l10n.tr("game.salvage.safeReturnLabel")
                                 : l10n.tr("game.salvage.returnLabel"))
@@ -441,8 +457,8 @@ private struct SalvageConfirmDialogCard: View {
                         Spacer(minLength: 8)
 
                         Text("+\(GameFormatting.formatCompact(displayedRefund))")
-                            .font(.system(size: 20, weight: .black, design: .monospaced))
-                            .foregroundStyle(tokens.prismAmber)
+                            .font(.system(size: 20, weight: .black))
+                            .foregroundStyle(tokens.prismAmberInk)
                             .contentTransition(.numericText(countsDown: false))
                             .monospacedDigit()
                             .scaleEffect(hoverMode == .all ? 1.05 : 1.0)
@@ -483,7 +499,7 @@ private struct SalvageConfirmDialogCard: View {
 
                         if overflowCount > 0 {
                             Text(l10n.tr("game.salvage.moreChips", "\(overflowCount)"))
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .font(.system(size: 10, weight: .bold))
                                 .foregroundStyle(tokens.mutedForeground)
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 4)
@@ -523,7 +539,7 @@ private struct SalvageConfirmDialogCard: View {
                                         .font(.system(size: 10, weight: .bold))
                                         .monospacedDigit()
                                 }
-                                .foregroundStyle(tokens.prismAmber)
+                                .foregroundStyle(tokens.prismAmberInk)
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 3)
                                 .background(Capsule().fill(tokens.prismAmber.opacity(0.13)))
@@ -616,15 +632,14 @@ private struct SalvageConfirmDialogCard: View {
             }
             rollProgress = 0
             let steps = 11
-            let stepAnim = PrismSpringSpec.micro.animation(tier: motionTier, reduceMotion: reduceMotion)
             for step in 1...steps {
                 try? await Task.sleep(nanoseconds: 28_000_000)
                 guard !Task.isCancelled else { return }
                 let t = Double(step) / Double(steps)
                 let eased = 1.0 - pow(1.0 - t, 3.0)
-                withAnimation(stepAnim) {
-                    rollProgress = eased
-                }
+                // Set without a transaction: the stepped roll is the motion, and a spring per step
+                // on top of the text's numeric transition would smear the digits.
+                rollProgress = eased
             }
             rollProgress = 1.0
         }
@@ -665,12 +680,7 @@ private struct SalvageMiniChipPill: View {
     let dangerHighlight: Bool
 
     private var editionColor: Color {
-        switch card.edition {
-        case "foil": tokens.prismCobalt
-        case "holo": tokens.prismIris
-        case "poly": tokens.prismAmber
-        default: tokens.border
-        }
+        GameFormatting.editionAccent(card.edition, uncoated: tokens.border, tokens: tokens)
     }
 
     var body: some View {
@@ -693,9 +703,9 @@ private struct SalvageMiniChipPill: View {
                     .frame(width: 5.5, height: 5.5)
             }
 
-            Text("T\(card.tier)")
-                .font(.system(size: 9, weight: .bold, design: .monospaced))
-                .foregroundStyle(card.tier >= 2 ? tokens.prismAmber : tokens.mutedForeground)
+            Text(GameFormatting.tierLabel(card.tier, l10n: l10n))
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(card.tier >= 2 ? tokens.prismAmberInk : tokens.mutedForeground)
 
             Text(GameFormatting.cardName(card, l10n: l10n))
                 .font(.system(size: 10.5, weight: .semibold))
@@ -704,8 +714,8 @@ private struct SalvageMiniChipPill: View {
 
             if isMergePair {
                 Text("2/3")
-                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                    .foregroundStyle(tokens.prismAmber)
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(tokens.prismAmberInk)
             }
         }
         .padding(.horizontal, 7)
@@ -789,8 +799,8 @@ private struct LossyMergeConfirmDialogCard: View {
                             .foregroundStyle(tokens.foreground)
 
                         HStack(spacing: 6) {
-                            Text("3× \(schoolName) T\(activeCandidate.tier) → T\(activeCandidate.tier + 1)")
-                                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                            Text(l10n.tr("game.merge.formula", schoolName, "\(activeCandidate.tier)", "\(activeCandidate.tier + 1)"))
+                                .font(.system(size: 10.5, weight: .bold))
                                 .foregroundStyle(schoolColor)
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 2)
@@ -798,7 +808,7 @@ private struct LossyMergeConfirmDialogCard: View {
                                 .overlay(Capsule().strokeBorder(schoolColor.opacity(0.32), lineWidth: 0.8))
 
                             Text(costLine)
-                                .font(.system(size: 10.5, design: .monospaced))
+                                .font(.system(size: 10.5))
                                 .foregroundStyle(tokens.mutedForeground)
                                 .lineLimit(1)
                         }
@@ -814,15 +824,15 @@ private struct LossyMergeConfirmDialogCard: View {
                             ForEach(Array(sourceCards.enumerated()), id: \.element.id) { idx, card in
                                 let isEquipped = equippedIds.contains(card.id)
                                 HStack(spacing: 5) {
-                                    Text("T\(card.tier)")
-                                        .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                        .foregroundStyle(card.tier >= 2 ? tokens.prismAmber : tokens.mutedForeground)
+                                    Text(GameFormatting.tierLabel(card.tier, l10n: l10n))
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(card.tier >= 2 ? tokens.prismAmberInk : tokens.mutedForeground)
                                     Text(GameFormatting.cardName(card, l10n: l10n))
                                         .font(.system(size: 10.5, weight: .semibold))
                                         .foregroundStyle(tokens.foreground)
                                         .lineLimit(1)
                                     if card.edition != "none" {
-                                        Text(GameFormatting.editionShortName(card.edition, l10n: l10n))
+                                        GameFormatting.editionText(card.edition, short: true, l10n: l10n)
                                             .font(.system(size: 8.5, weight: .bold))
                                             .foregroundStyle(editionAccent(card.edition))
                                             .lineLimit(1)
@@ -865,7 +875,7 @@ private struct LossyMergeConfirmDialogCard: View {
 
                         Image(systemName: "arrow.right")
                             .font(.system(size: 13, weight: .black))
-                            .foregroundStyle(tokens.prismAmber)
+                            .foregroundStyle(tokens.prismAmberInk)
                             .scaleEffect(revealed ? 1.0 : 0.6)
                             .animation(animateEnabled ? bouncy?.delay(0.14) : nil, value: revealed)
 
@@ -873,9 +883,9 @@ private struct LossyMergeConfirmDialogCard: View {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(l10n.tr("game.merge.forgedTag"))
                                 .font(.system(size: 9, weight: .bold))
-                                .foregroundStyle(tokens.prismAmber)
-                            Text("T\(activeCandidate.tier + 1)")
-                                .font(.system(size: 16, weight: .black, design: .monospaced))
+                                .foregroundStyle(tokens.prismAmberInk)
+                            Text(GameFormatting.tierLabel(activeCandidate.tier + 1, l10n: l10n))
+                                .font(.system(size: 16, weight: .black))
                                 .foregroundStyle(tokens.foreground)
                             Text(schoolName)
                                 .font(.system(size: 10.5, weight: .semibold))
@@ -883,7 +893,7 @@ private struct LossyMergeConfirmDialogCard: View {
                                 .lineLimit(1)
                             if forgedEdition != "none" {
                                 let forgedAccent = editionAccent(forgedEdition)
-                                Text(GameFormatting.editionShortName(forgedEdition, l10n: l10n))
+                                GameFormatting.editionText(forgedEdition, short: true, l10n: l10n)
                                     .font(.system(size: 9, weight: .bold))
                                     .foregroundStyle(forgedAccent)
                                     .padding(.horizontal, 5.5)
@@ -927,20 +937,20 @@ private struct LossyMergeConfirmDialogCard: View {
 
                         HStack(spacing: 5) {
                             Text(GameFormatting.formatCompact(beforePower))
-                                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                .font(.system(size: 12, weight: .bold))
                                 .foregroundStyle(tokens.secondaryForeground)
                                 .monospacedDigit()
                             Image(systemName: "arrow.right")
                                 .font(.system(size: 9, weight: .bold))
                                 .foregroundStyle(tokens.mutedForeground)
                             Text(GameFormatting.formatCompact(afterPower))
-                                .font(.system(size: 12, weight: .black, design: .monospaced))
+                                .font(.system(size: 12, weight: .black))
                                 .foregroundStyle(tokens.danger)
                                 .monospacedDigit()
                         }
 
                         Text("-\(GameFormatting.formatCompact(lossAmount))")
-                            .font(.system(size: 11.5, weight: .black, design: .monospaced))
+                            .font(.system(size: 11.5, weight: .black))
                             .foregroundStyle(tokens.danger)
                             .monospacedDigit()
                             .padding(.horizontal, 7.5)
@@ -1002,12 +1012,7 @@ private struct LossyMergeConfirmDialogCard: View {
     }
 
     private func editionAccent(_ edition: String) -> Color {
-        switch edition {
-        case "foil": tokens.prismCobalt
-        case "holo": tokens.prismIris
-        case "poly": tokens.prismAmber
-        default: tokens.prismIris
-        }
+        GameFormatting.editionAccent(edition, uncoated: tokens.prismIris, tokens: tokens)
     }
 
     private func performMerge() {
@@ -1027,10 +1032,12 @@ private struct LossyMergeConfirmDialogCard: View {
         let cardIds = latestMerge.cardIds
         onDismiss()
         Task {
+            let powerBefore = store.state?.power ?? 0
             let ok = await store.send("merge", args: [
                 "cardIds": .array(cardIds.map(JSONValue.string)),
             ])
             if ok {
+                store.pulseForgedCard(school: school, tier: fromTier + 1, powerBefore: powerBefore)
                 onActionVfx(.merge(school: school, fromTier: fromTier, toTier: fromTier + 1))
             }
         }
@@ -1118,10 +1125,10 @@ private struct GameConfirmAmberButton: View {
             HStack(spacing: 7) {
                 Image(systemName: icon)
                     .font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(tokens.prismAmber)
+                    .foregroundStyle(tokens.prismAmberInk)
                 Text(title)
                     .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(tokens.prismAmber)
+                    .foregroundStyle(tokens.prismAmberInk)
                     .monospacedDigit()
                     .lineLimit(1)
                 Spacer(minLength: 4)
@@ -1221,15 +1228,7 @@ struct GameActionVfxOverlay: View {
     }
 
     private var burstFPS: Int {
-        guard animateEnabled else { return 0 }
-        let policy = PrismEnergyPolicy.framesPerSecond(
-            for: .interactive,
-            surface: .widget,
-            displayMaxFPS: 60,
-            conditions: PrismEnergyMonitor.shared.conditions
-        )
-        guard policy > 0 else { return 0 }
-        return motionTier == .subtle ? min(30, policy) : policy
+        GameFormatting.burstFPS(motionTier: motionTier, reduceMotion: reduceMotion)
     }
 
     var body: some View {
@@ -1243,12 +1242,9 @@ struct GameActionVfxOverlay: View {
                     let elapsed = max(0, timeline.date.timeIntervalSince(burstOrigin))
                     GameActionBurstCanvas(
                         elapsed: elapsed,
-                        isMerge: isMergeEvent,
-                        amber: tokens.prismAmber,
-                        cobalt: tokens.prismCobalt,
-                        iris: tokens.prismIris,
-                        coral: tokens.prismCoral,
-                        success: tokens.success
+                        big: isBigBurst,
+                        ring: toastAccent,
+                        palette: burstPalette
                     )
                     .onChange(of: elapsed >= 0.95) { _, finished in
                         if finished { burstDone = true }
@@ -1270,7 +1266,7 @@ struct GameActionVfxOverlay: View {
             burstDone = burstFPS <= 0
             toastLifted = false
             toastVisible = true
-            try? await Task.sleep(nanoseconds: 1_150_000_000)
+            try? await Task.sleep(nanoseconds: event.holdNanos)
             guard !Task.isCancelled else { return }
             toastLifted = true
             toastVisible = false
@@ -1280,15 +1276,28 @@ struct GameActionVfxOverlay: View {
         }
     }
 
-    private var isMergeEvent: Bool {
-        if case .merge = event.kind { return true }
-        return false
+    private var isBigBurst: Bool {
+        switch event.kind {
+        case .merge, .chapterClear: true
+        case .salvage, .levelUp: false
+        }
     }
 
     private var toastAccent: Color {
         switch event.kind {
         case .salvage: tokens.prismAmber
         case .merge: tokens.prismIris
+        case .chapterClear: tokens.success
+        case .levelUp: tokens.prismCobalt
+        }
+    }
+
+    private var burstPalette: [Color] {
+        switch event.kind {
+        case .salvage: [tokens.prismAmber, tokens.success, tokens.prismAmber, tokens.prismCoral]
+        case .merge: [tokens.prismIris, tokens.prismAmber, tokens.prismCobalt, tokens.prismCoral]
+        case .chapterClear: [tokens.success, tokens.prismAmber, tokens.prismCobalt, tokens.prismIris, tokens.prismCoral]
+        case .levelUp: [tokens.prismCobalt, tokens.prismIris, tokens.success, tokens.prismCobalt]
         }
     }
 
@@ -1299,9 +1308,9 @@ struct GameActionVfxOverlay: View {
             case .salvage(let count, let coins):
                 Image(systemName: "arrow.3.trianglepath")
                     .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(tokens.prismAmber)
+                    .foregroundStyle(tokens.prismAmberInk)
                 Text(l10n.tr("game.vfx.salvageToast", "\(count)", GameFormatting.formatCompact(coins)))
-                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                    .font(.system(size: 12, weight: .bold))
                     .foregroundStyle(tokens.foreground)
                     .monospacedDigit()
             case .merge(let school, let fromTier, let toTier):
@@ -1314,9 +1323,29 @@ struct GameActionVfxOverlay: View {
                     "\(fromTier)",
                     "\(toTier)"
                 ))
-                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                .font(.system(size: 12, weight: .bold))
                 .foregroundStyle(tokens.foreground)
                 .monospacedDigit()
+            case .chapterClear(let chapter):
+                Image(systemName: "trophy.fill")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(tokens.prismAmberInk)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(l10n.tr("game.vfx.chapterClearToast", "\(chapter)"))
+                        .font(.system(size: 13, weight: .heavy))
+                        .foregroundStyle(tokens.foreground)
+                    Text(l10n.tr("game.vfx.chapterClearDetail", "\(chapter * 15)"))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(tokens.secondaryForeground)
+                }
+            case .levelUp(let level):
+                Image(systemName: "arrow.up.circle.fill")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(tokens.prismCobalt)
+                Text(l10n.tr("game.vfx.levelUpToast", "\(level)"))
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(tokens.foreground)
+                    .monospacedDigit()
             }
         }
         .padding(.horizontal, 14)
@@ -1339,12 +1368,10 @@ struct GameActionVfxOverlay: View {
 /// Deterministic one-shot pixel spark & shockwave burst (0.95s lifetime, 0 idle CPU).
 private struct GameActionBurstCanvas: View {
     let elapsed: Double
-    let isMerge: Bool
-    let amber: Color
-    let cobalt: Color
-    let iris: Color
-    let coral: Color
-    let success: Color
+    /// Merges and chapter clears burst wider, higher and lighter than a salvage or a level-up.
+    let big: Bool
+    let ring: Color
+    let palette: [Color]
 
     var body: some View {
         Canvas { context, size in
@@ -1352,11 +1379,11 @@ private struct GameActionBurstCanvas: View {
             guard progress < 1.0 else { return }
 
             let cx = size.width * 0.5
-            let cy = isMerge ? min(size.height * 0.34, 210.0) : 74.0
+            let cy = big ? min(size.height * 0.34, 210.0) : 74.0
 
             // Expanding crisp shockwave ring
             let ringProgress = min(1.0, progress * 1.45)
-            let ringRadius = CGFloat(14.0 + (isMerge ? 110.0 : 86.0) * (1.0 - pow(1.0 - ringProgress, 2.4)))
+            let ringRadius = CGFloat(14.0 + (big ? 110.0 : 86.0) * (1.0 - pow(1.0 - ringProgress, 2.4)))
             let ringAlpha = max(0.0, (1.0 - ringProgress) * 0.55)
             if ringAlpha > 0.01 {
                 let ringRect = CGRect(
@@ -1367,24 +1394,23 @@ private struct GameActionBurstCanvas: View {
                 )
                 context.stroke(
                     Path(ellipseIn: ringRect),
-                    with: .color((isMerge ? iris : amber).opacity(ringAlpha)),
+                    with: .color(ring.opacity(ringAlpha)),
                     lineWidth: CGFloat(max(0.8, 2.2 * (1.0 - ringProgress)))
                 )
             }
 
-            let palette = isMerge ? [iris, amber, cobalt, coral] : [amber, success, amber, coral]
             let count = 24
             for i in 0..<count {
                 let angle = (Double(i) / Double(count)) * .pi * 2.0 + Double(i % 3) * 0.17
-                let speed = (isMerge ? 96.0 : 78.0) + Double((i * 41) % 108)
+                let speed = (big ? 96.0 : 78.0) + Double((i * 41) % 108)
                 let dist = speed * (1.0 - pow(1.0 - progress, 2.3))
-                let gravity = (isMerge ? 24.0 : 62.0) * progress * progress
+                let gravity = (big ? 24.0 : 62.0) * progress * progress
                 let x = cx + cos(angle) * dist
                 let y = cy + sin(angle) * dist * 0.68 + gravity
                 let alpha = max(0.0, (1.0 - progress) * 0.92)
                 let side = CGFloat(3.4 + Double(i % 3) * 1.5) * CGFloat(1.0 - progress * 0.35)
 
-                if isMerge && i.isMultiple(of: 2) {
+                if big && i.isMultiple(of: 2) {
                     // Diamond prism shard
                     var diamond = Path()
                     diamond.move(to: CGPoint(x: x, y: y - side))

@@ -19,6 +19,9 @@ struct TodoAirdropChoiceSheet: View {
     @State private var pickedOption: Int? = nil
     @State private var hoveredOption: Int? = nil
     @State private var selectTask: Task<Void, Never>? = nil
+    /// What the last pick granted, shown briefly so a pick is confirmed before the next offer.
+    @State private var grantStamp: String? = nil
+    @State private var stampTask: Task<Void, Never>? = nil
 
     private var animateEnabled: Bool {
         !reduceMotion && motionTier != .off
@@ -32,8 +35,9 @@ struct TodoAirdropChoiceSheet: View {
             // Header
             HStack(alignment: .center, spacing: 8) {
                 HStack(spacing: 7) {
-                    Text("🎁")
-                        .font(.system(size: 18))
+                    Image(systemName: "gift.fill")
+                        .font(.system(size: 17))
+                        .foregroundStyle(tokens.prismIris)
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 7) {
                             Text(l10n.tr("game.supply.title"))
@@ -41,7 +45,7 @@ struct TodoAirdropChoiceSheet: View {
                                 .foregroundStyle(tokens.foreground)
                             if state.todoCrate.pending > 0 {
                                 Text(l10n.tr("game.supply.remaining", "\(state.todoCrate.pending)"))
-                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .font(.system(size: 10, weight: .bold))
                                     .foregroundStyle(GameInk.onAmber(tokens))
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 2)
@@ -92,6 +96,21 @@ struct TodoAirdropChoiceSheet: View {
         }
         .padding(20)
         .frame(width: 660)
+        .overlay(alignment: .top) {
+            if let grantStamp {
+                Label(grantStamp, systemImage: "checkmark.circle.fill")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(GameInk.onSuccess(tokens))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(tokens.success))
+                    .padding(.top, 10)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .allowsHitTesting(false)
+            }
+        }
+        .animation(PrismSpringSpec.bouncy.animation(tier: motionTier, reduceMotion: reduceMotion), value: grantStamp)
+        .onDisappear { stampTask?.cancel() }
         .background(tokens.background)
         .task(id: state.todoCrate.offer?.id) {
             pickedOption = nil
@@ -120,6 +139,24 @@ struct TodoAirdropChoiceSheet: View {
         }
     }
 
+    private func showGrantStamp(power: Int, coins: Int) {
+        let text: String
+        if power > 0 {
+            text = l10n.tr("game.supply.stampPower", GameFormatting.formatCompact(power))
+        } else if coins > 0 {
+            text = l10n.tr("game.supply.stampCoins", GameFormatting.formatCompact(coins))
+        } else {
+            text = l10n.tr("game.supply.stampBench")
+        }
+        grantStamp = text
+        stampTask?.cancel()
+        stampTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_400_000_000)
+            guard !Task.isCancelled else { return }
+            grantStamp = nil
+        }
+    }
+
     private func select(option: Int, autoEquip: Bool = false) {
         guard pickedOption == nil, !store.busy else { return }
         pickedOption = option
@@ -135,10 +172,21 @@ struct TodoAirdropChoiceSheet: View {
             }
             var args: [String: JSONValue] = ["option": .number(Double(option))]
             if autoEquip { args["autoEquip"] = .bool(true) }
+            let powerBefore = store.state?.power ?? 0
+            let coinsBefore = store.state?.compute ?? 0
             let ok = await store.send("pickTodoCrate", args: args)
             guard !Task.isCancelled else { return }
             if ok {
+                showGrantStamp(
+                    power: (store.state?.power ?? 0) - powerBefore,
+                    coins: (store.state?.compute ?? 0) - coinsBefore
+                )
                 if (store.state?.todoCrate.pending ?? 0) <= 0 {
+                    // Hold the sheet a moment so the stamp is seen before it closes.
+                    if animateEnabled {
+                        try? await Task.sleep(nanoseconds: 650_000_000)
+                        guard !Task.isCancelled else { return }
+                    }
                     onClose()
                 } else if store.state?.todoCrate.offer?.id == previousOfferId {
                     // Server kept the same offer id; unlock buttons so the sheet never freezes.
@@ -172,7 +220,9 @@ struct TodoAirdropChoiceSheet: View {
 
     private func cardChoiceView(choice: GameTodoCrateChoice, card: GameCardInfo, isPicked: Bool) -> some View {
         let accent = GameFormatting.editionBorderColor(card.edition, fallback: GameFormatting.schoolColor(card.school, tokens: tokens), tokens: tokens)
-        let sim = GameFormatting.simulateEquipDelta(in: state, card: card)
+        let sim = store.memoizedSim("crate:\(card.id):\(card.tier):\(card.edition):\(card.def ?? "")", in: state) {
+            GameFormatting.simulateEquipDelta(in: state, card: card)
+        }
         let hasEmptySlot = state.slots.count < state.slotCount
             || state.slots.prefix(state.slotCount).contains(where: { $0 == nil })
         let canAutoEquip = sim.delta > 0 || hasEmptySlot
@@ -195,16 +245,16 @@ struct TodoAirdropChoiceSheet: View {
                     .padding(.vertical, 2.5)
                     .background(Capsule().fill(accent.opacity(0.14)))
                 Spacer()
-                Text("T\(card.tier)")
-                    .font(.system(size: 10, weight: .black, design: .monospaced))
-                    .foregroundStyle(card.tier >= 2 ? tokens.prismAmber : tokens.secondaryForeground)
+                Text(GameFormatting.tierLabel(card.tier, l10n: l10n))
+                    .font(.system(size: 10, weight: .black))
+                    .foregroundStyle(card.tier >= 2 ? tokens.prismAmberInk : tokens.secondaryForeground)
             }
 
             Spacer(minLength: 4)
 
             VStack(alignment: .leading, spacing: 5) {
                 if card.edition != "none" {
-                    Text(GameFormatting.editionLabel(card.edition, l10n: l10n))
+                    GameFormatting.editionText(card.edition, short: false, l10n: l10n)
                         .font(.system(size: 9.5, weight: .bold))
                         .foregroundStyle(accent)
                         .padding(.horizontal, 6)
@@ -218,7 +268,7 @@ struct TodoAirdropChoiceSheet: View {
                     .lineLimit(1)
 
                 Text(GameFormatting.effectPillText(card, l10n: l10n))
-                    .font(.system(size: 12.5, weight: .bold, design: .monospaced))
+                    .font(.system(size: 12.5, weight: .bold))
                     .foregroundStyle(accent)
 
                 Text(GameFormatting.cardDesc(card, l10n: l10n))
@@ -233,7 +283,7 @@ struct TodoAirdropChoiceSheet: View {
                     ? "+\(GameFormatting.formatCompact(sim.delta))"
                     : GameFormatting.formatCompact(sim.delta)
                 Text("\(deltaText) \(l10n.tr("game.stat.power"))")
-                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .font(.system(size: 11, weight: .bold))
                     .foregroundStyle(sim.delta > 0 ? tokens.success : tokens.mutedForeground)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 3)
@@ -261,6 +311,7 @@ struct TodoAirdropChoiceSheet: View {
                 }
                 .buttonStyle(GamePressableButtonStyle())
                 .disabled(store.busy || pickedOption != nil)
+                .keyboardShortcut(KeyEquivalent(Character("\(choice.index + 1)")), modifiers: [])
 
                 if canAutoEquip {
                     Button {
@@ -302,10 +353,13 @@ struct TodoAirdropChoiceSheet: View {
         let slotIdx = state.slots.firstIndex(where: { $0?.id == empower.cardId })
         let powerGain: Int = {
             guard let slotIdx else { return 0 }
-            if empower.mode == "tier" {
-                return GameFormatting.simulateTierUpgradeDelta(in: state, slot: slotIdx, targetTier: empower.toTier)
-            }
-            return GameFormatting.simulateEditionUpgradeDelta(in: state, slot: slotIdx)
+            let key = "empower:\(empower.mode):\(slotIdx):\(empower.toTier ?? 0)"
+            return store.memoizedSim(key, in: state) {
+                let delta = empower.mode == "tier"
+                    ? GameFormatting.simulateTierUpgradeDelta(in: state, slot: slotIdx, targetTier: empower.toTier)
+                    : GameFormatting.simulateEditionUpgradeDelta(in: state, slot: slotIdx)
+                return GameFormatting.EquipDeltaSimulation(delta: delta, targetSlot: slotIdx)
+            }.delta
         }()
         let headline: String = {
             if empower.mode == "tier" {
@@ -326,16 +380,17 @@ struct TodoAirdropChoiceSheet: View {
                 Spacer()
                 if empower.savedCoins > 0 {
                     Text(l10n.tr("game.supply.saveCoins", GameFormatting.formatCompact(empower.savedCoins)))
-                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                        .foregroundStyle(tokens.prismAmber)
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(tokens.prismAmberInk)
                 }
             }
 
             Spacer(minLength: 4)
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("✨")
-                    .font(.system(size: 24))
+                Image(systemName: "sparkles")
+                    .font(.system(size: 22))
+                    .foregroundStyle(tokens.prismIris)
                 Text(headline)
                     .font(.system(size: 14.5, weight: .black))
                     .foregroundStyle(tokens.foreground)
@@ -348,7 +403,7 @@ struct TodoAirdropChoiceSheet: View {
 
             if powerGain > 0 {
                 Text("+\(GameFormatting.formatCompact(powerGain)) \(l10n.tr("game.stat.power"))")
-                    .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                    .font(.system(size: 11.5, weight: .bold))
                     .foregroundStyle(tokens.success)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 3)
@@ -369,6 +424,7 @@ struct TodoAirdropChoiceSheet: View {
             }
             .buttonStyle(GamePressableButtonStyle())
             .disabled(store.busy || pickedOption != nil)
+            .keyboardShortcut(KeyEquivalent(Character("\(choice.index + 1)")), modifiers: [])
         }
         .padding(14)
         .frame(maxWidth: .infinity, minHeight: 236, alignment: .topLeading)
@@ -403,10 +459,11 @@ struct TodoAirdropChoiceSheet: View {
             Spacer(minLength: 4)
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("🪙")
-                    .font(.system(size: 24))
+                Image(systemName: "dollarsign.circle.fill")
+                    .font(.system(size: 22))
+                    .foregroundStyle(tokens.prismAmberInk)
                 Text(l10n.tr("game.supply.jackpotTitle", GameFormatting.formatCompact(choice.coins)))
-                    .font(.system(size: 17, weight: .black, design: .monospaced))
+                    .font(.system(size: 17, weight: .black))
                     .foregroundStyle(accent)
                 if choice.freeRerolls > 0 {
                     Text(l10n.tr("game.supply.jackpotRerolls", "\(choice.freeRerolls)"))
@@ -436,6 +493,7 @@ struct TodoAirdropChoiceSheet: View {
             }
             .buttonStyle(GamePressableButtonStyle())
             .disabled(store.busy || pickedOption != nil)
+            .keyboardShortcut(KeyEquivalent(Character("\(choice.index + 1)")), modifiers: [])
         }
         .padding(14)
         .frame(maxWidth: .infinity, minHeight: 236, alignment: .topLeading)

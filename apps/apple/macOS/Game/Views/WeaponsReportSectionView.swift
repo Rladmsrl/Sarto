@@ -10,6 +10,8 @@ struct WeaponsReportSectionView: View {
     var store: GameStore
     let state: GameStateInfo
     var onHarvestVault: () -> Void
+    /// Turns a harness id such as `claude-code` into the name the rest of the app shows.
+    var harnessName: (String) -> String = { $0 }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -34,11 +36,11 @@ struct WeaponsReportSectionView: View {
                                     .frame(width: 30, height: 28)
                                     .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(tokens.surface1))
                                     .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(tokens.borderEtched, lineWidth: 0.8))
-                                Text(l10n.tr("game.weapons.level", w.harness, "\(w.level)"))
-                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                Text(l10n.tr("game.weapons.level", harnessName(w.harness), "\(w.level)"))
+                                    .font(.system(size: 12, weight: .semibold))
                                     .foregroundStyle(tokens.foreground)
                                 Text(l10n.tr("game.weapons.minutes", "\(w.minutes)", "\(w.todayMinutes)"))
-                                    .font(.system(size: 11, design: .monospaced))
+                                    .font(.system(size: 11))
                                     .foregroundStyle(tokens.secondaryForeground)
                                 Spacer()
                                 if w.harness == state.mainWeapon {
@@ -64,8 +66,8 @@ struct WeaponsReportSectionView: View {
                             GameFlowLayout(spacing: 6, lineSpacing: 6) {
                                 ForEach(state.titles, id: \.self) { t in
                                     Text(GameFormatting.titleDisplayName(t, l10n: l10n))
-                                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                                        .foregroundStyle(tokens.prismAmber)
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundStyle(tokens.prismAmberInk)
                                         .padding(.horizontal, 7)
                                         .padding(.vertical, 2)
                                         .background(Capsule().fill(tokens.prismAmber.opacity(0.14)))
@@ -89,11 +91,11 @@ struct WeaponsReportSectionView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         HStack(spacing: 6) {
-                            Text("📦 \(l10n.tr("game.vault.sectionTitle"))")
+                            Text("\(Image(systemName: "shippingbox.fill")) \(l10n.tr("game.vault.sectionTitle"))")
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundStyle(tokens.foreground)
                             if v.overdrive {
-                                Text("⚡ \(l10n.tr("game.vault.overdriveTag"))")
+                                Text("\(Image(systemName: "bolt.fill")) \(l10n.tr("game.vault.overdriveTag"))")
                                     .font(.system(size: 9.5, weight: .bold))
                                     .foregroundStyle(tokens.success)
                                     .padding(.horizontal, 6)
@@ -121,7 +123,7 @@ struct WeaponsReportSectionView: View {
                         GameFormatting.formatCompact(r.kills),
                         GameFormatting.formatCompact(r.stagesCleared)
                     ))
-                        .font(.system(size: 11, design: .monospaced))
+                        .font(.system(size: 11))
                         .foregroundStyle(tokens.mutedForeground)
                 }
             }
@@ -135,12 +137,12 @@ struct WeaponsReportSectionView: View {
         return GameSectionCard {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
-                    Text("✨ \(l10n.tr("game.vfx.title"))")
+                    Text("\(Image(systemName: "sparkles")) \(l10n.tr("game.vfx.title"))")
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(tokens.foreground)
                     Spacer()
                     Text(l10n.tr("game.vfx.plansCount", "\(cosmetics.plansCompleted)"))
-                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                        .font(.system(size: 10.5, weight: .bold))
                         .foregroundStyle(tokens.prismIris)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)

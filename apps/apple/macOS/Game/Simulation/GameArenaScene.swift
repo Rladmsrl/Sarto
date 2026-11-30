@@ -152,6 +152,7 @@ struct GameArenaScene {
 
             callouts.append(PixelCallout(
                 text: "CLEAR!",
+                key: "game.arena.clear",
                 x: Self.heroX + 2,
                 y: Self.heroY - 10,
                 life: 1.35,

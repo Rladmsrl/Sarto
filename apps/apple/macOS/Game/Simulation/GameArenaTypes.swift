@@ -114,6 +114,8 @@ extension GameArenaScene {
 
     struct PixelCallout {
         var text: String
+        /// Localization key for `text`; a translation the pixel font cannot draw is drawn as text.
+        var key: String? = nil
         var x: CGFloat
         var y: CGFloat
         var age: Double = 0

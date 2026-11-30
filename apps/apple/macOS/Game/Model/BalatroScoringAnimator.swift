@@ -187,9 +187,10 @@ final class BalatroScoringAnimator {
                     } else {
                         self.multPop = true
                     }
-                    if step.big { self.railShake = true }
+                    if step.big && motionTier != .subtle { self.railShake = true }
                 }
-                try? await Task.sleep(for: .milliseconds(210))
+                // Subtle motion keeps the chain readable but short.
+                try? await Task.sleep(for: .milliseconds(motionTier == .subtle ? 90 : 210))
                 guard !Task.isCancelled else { return }
                 self.chipsPop = false
                 self.multPop = false

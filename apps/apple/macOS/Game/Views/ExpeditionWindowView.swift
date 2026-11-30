@@ -50,6 +50,8 @@ struct ExpeditionWindowView: View {
                 } else {
                     registrationRequiredView
                 }
+            } else if isLoading {
+                loadingView
             } else {
                 emptyView
             }
@@ -65,7 +67,8 @@ struct ExpeditionWindowView: View {
         .onChange(of: store.status.map(\.optedIn), initial: true) { _, optedIn in
             if optedIn == false { dismissWindow(id: "expedition") }
         }
-        .onChange(of: store.state, initial: true) { _, next in
+        .onChange(of: store.state, initial: true) { previous, next in
+            celebrate(from: previous, to: next)
             if next == nil {
                 activeSheet = nil
                 confirmModal = nil
@@ -119,6 +122,25 @@ struct ExpeditionWindowView: View {
         }
     }
 
+    /// The daemon has not answered yet, or the game is on with no error and its first state is in
+    /// flight: say so instead of claiming the arcade is not connected.
+    private var isLoading: Bool {
+        guard let status = store.status else { return true }
+        return status.enabled && store.state == nil && status.lastError == nil && status.lastErrorCode == nil
+    }
+
+    private var loadingView: some View {
+        VStack(spacing: 10) {
+            ProgressView()
+                .controlSize(.regular)
+            Text(l10n.tr("game.loading"))
+                .font(.system(size: 12.5))
+                .foregroundStyle(tokens.secondaryForeground)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(24)
+    }
+
     private var emptySubtitle: String {
         guard let status = store.status, status.lastErrorCode != nil || status.lastError != nil else {
             return l10n.tr("game.empty.subtitle")
@@ -146,7 +168,8 @@ struct ExpeditionWindowView: View {
             GameActionButton(
                 title: store.openingRegistration ? l10n.tr("game.reg.opening") : l10n.tr("game.reg.createAction"),
                 prominent: true,
-                disabled: store.openingRegistration || store.status?.connected != true
+                disabled: store.openingRegistration,
+                unavailable: store.status?.connected != true
             ) {
                 GameFormatting.openRegistration(store: store, palette: appState.palette, l10n: l10n)
             }
@@ -193,9 +216,11 @@ struct ExpeditionWindowView: View {
                 .zIndex(5)
                 if let err = store.lastCommandError {
                     errorBanner(err)
+                        .transition(.move(edge: .top).combined(with: .opacity))
                 }
                 if let notice = resolvedNoticeText {
                     noticeBanner(notice)
+                        .transition(.move(edge: .top).combined(with: .opacity))
                 }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 11) {
@@ -227,12 +252,19 @@ struct ExpeditionWindowView: View {
                                 }
                             )
                         case .armory:
-                            WeaponsReportSectionView(store: store, state: state, onHarvestVault: { harvestVault() })
+                            WeaponsReportSectionView(
+                                store: store,
+                                state: state,
+                                onHarvestVault: { harvestVault() },
+                                harnessName: { appState.agentDisplayName(for: $0) }
+                            )
                         }
                     }
                     .padding(14)
                 }
             }
+            .animation(snappy, value: store.lastCommandError)
+            .animation(snappy, value: resolvedNoticeText)
             .disabled(confirmModal != nil)
             .accessibilityHidden(confirmModal != nil)
 
@@ -264,6 +296,19 @@ struct ExpeditionWindowView: View {
             }
         }
         .animation(snappy, value: confirmModal)
+    }
+
+    /// Turns milestones in a state push into an in-window moment: a chapter clear outranks the
+    /// level-up that often comes with it. Only live changes count, not the first state on open.
+    private func celebrate(from previous: GameStateInfo?, to next: GameStateInfo?) {
+        guard let previous, let next, previous.heroRegistered, next.heroRegistered,
+              previous.heroName == next.heroName
+        else { return }
+        if next.chapter > previous.chapter {
+            triggerActionVfx(.chapterClear(chapter: previous.chapter))
+        } else if next.level > previous.level {
+            triggerActionVfx(.levelUp(level: next.level))
+        }
     }
 
     private func triggerActionVfx(_ kind: GameActionVfxEvent.Kind) {
@@ -347,13 +392,13 @@ struct ExpeditionWindowView: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
                     Image(systemName: "bolt.fill")
-                        .foregroundStyle(tokens.prismAmber)
+                        .foregroundStyle(tokens.prismAmberInk)
                     Text(l10n.tr("game.offer.title"))
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(tokens.foreground)
                     if pendingCount > 1 {
                         Text("×\(pendingCount)")
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .font(.system(size: 10, weight: .bold))
                             .foregroundStyle(GameInk.onAmber(tokens))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1.5)

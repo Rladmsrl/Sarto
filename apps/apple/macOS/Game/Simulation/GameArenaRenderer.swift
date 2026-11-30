@@ -55,7 +55,8 @@ enum GameArenaRenderer {
 
         // Subtle Ship it! full-arena color wash.
         if !still, let ult = scene.ult, ult.age < 1.4 {
-            let washAlpha = 0.10 + 0.05 * sin(ult.age * 30)
+            // One fade, not a flicker: a 5 Hz strobe over the whole arena is hard on the eyes.
+            let washAlpha = 0.15 * max(0, 1 - ult.age / 1.4)
             let washColor: Color = {
                 if activeWeaponId == "goose" {
                     return tokens.mutedForeground
@@ -364,14 +365,27 @@ enum GameArenaRenderer {
                 let baseFill: Color = callout.useAmberToken
                     ? tokens.prismAmber
                     : (callout.color?.swiftUIColor ?? tokens.foreground)
-                drawPixelText(
-                    callout.text,
-                    at: CGPoint(x: sx + callout.x, y: sy + callout.y - round(CGFloat(callout.age * 14))),
-                    pixelSize: max(1.0, px),
-                    fill: baseFill.opacity(alpha),
-                    edge: edgeColor.opacity(alpha),
-                    in: &context
-                )
+                let text = callout.key.flatMap { l10n.lookup($0) } ?? callout.text
+                let origin = CGPoint(x: sx + callout.x, y: sy + callout.y - round(CGFloat(callout.age * 14)))
+                if text.uppercased().allSatisfy({ pixelFont[$0] != nil }) {
+                    drawPixelText(
+                        text,
+                        at: origin,
+                        pixelSize: max(1.0, px),
+                        fill: baseFill.opacity(alpha),
+                        edge: edgeColor.opacity(alpha),
+                        in: &context
+                    )
+                } else {
+                    drawCalloutText(
+                        text,
+                        at: CGPoint(x: origin.x * px, y: origin.y * px),
+                        size: max(9, 7 * px),
+                        fill: baseFill.opacity(alpha),
+                        edge: edgeColor.opacity(alpha),
+                        in: &context
+                    )
+                }
             }
         }
 
@@ -921,6 +935,23 @@ enum GameArenaRenderer {
             context.fill(baseSwiftUI.applying(CGAffineTransform(translationX: ox * px, y: oy * px)), with: .color(edge))
         }
         context.fill(baseSwiftUI, with: .color(fill))
+    }
+
+    /// A callout in a script the pixel font has no glyphs for, outlined the same way.
+    private static func drawCalloutText(
+        _ string: String,
+        at origin: CGPoint,
+        size: CGFloat,
+        fill: Color,
+        edge: Color,
+        in context: inout GraphicsContext
+    ) {
+        let font = Font.system(size: size, weight: .black, design: .rounded)
+        let edgeText = context.resolve(Text(string).font(font).foregroundStyle(edge))
+        for (ox, oy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (1, 1)] as [(CGFloat, CGFloat)] {
+            context.draw(edgeText, at: CGPoint(x: origin.x + ox, y: origin.y + oy), anchor: .topLeading)
+        }
+        context.draw(Text(string).font(font).foregroundStyle(fill), at: origin, anchor: .topLeading)
     }
 
     private static func popupText(_ label: GameStore.Popup.Label, l10n: PrismL10n) -> String {

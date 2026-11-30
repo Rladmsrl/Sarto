@@ -8,6 +8,8 @@ import SwiftUI
 struct ExpeditionArenaSection: View {
     @Environment(\.prismTokens) private var tokens
     @Environment(\.prismL10n) private var l10n
+    @Environment(\.prismMotionTier) private var motionTier
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var store: GameStore
     let state: GameStateInfo
@@ -34,15 +36,15 @@ struct ExpeditionArenaSection: View {
                     }
 
                     Text(stageHeaderTitle)
-                        .font(.system(size: 12.5, weight: .bold, design: .monospaced))
+                        .font(.system(size: 12.5, weight: .bold))
                         .foregroundStyle(tokens.foreground)
                         .lineLimit(1)
 
                     if state.chapter >= 2 && state.runStatus != "fighting" {
                         let relicPct = (state.chapter - 1) * 15
-                        Text("🏆 +\(relicPct)%")
-                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                            .foregroundStyle(tokens.prismAmber)
+                        Text("\(Image(systemName: "trophy.fill")) +\(relicPct)%")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(tokens.prismAmberInk)
                             .padding(.horizontal, 5.5)
                             .padding(.vertical, 1.5)
                             .background(Capsule().fill(tokens.prismAmber.opacity(0.14)))
@@ -54,8 +56,8 @@ struct ExpeditionArenaSection: View {
                         .foregroundStyle(tokens.mutedForeground)
 
                     Text(stageSubtitle)
-                        .font(.system(size: 11, weight: .medium, design: .monospaced))
-                        .foregroundStyle(state.stuck && state.runStatus != "fighting" ? tokens.prismAmber : tokens.secondaryForeground)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(state.stuck && state.runStatus != "fighting" ? tokens.prismAmberInk : tokens.secondaryForeground)
                         .monospacedDigit()
                         .lineLimit(1)
 
@@ -87,6 +89,12 @@ struct ExpeditionArenaSection: View {
                                 .help(isBoss ? l10n.tr("game.stage.boss") : "\(state.chapter)-\(idx)")
                         }
                     }
+                    .animation(
+                        PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion),
+                        value: state.stage
+                    )
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(l10n.tr("game.a11y.stageProgress", "\(state.chapter)", "\(state.stage)"))
                 }
 
                 if showManualUltOrBossBar {
@@ -99,7 +107,9 @@ struct ExpeditionArenaSection: View {
                         showBossChallenge: state.runStatus != "fighting" && (state.bossReady || state.boss != nil),
                         busy: store.busy,
                         bossTitle: bossButtonTitle,
-                        bossProminent: state.bossReady && state.boss == nil,
+                        // Red and loud only when the build meets the boss; under it, the fight is
+                        // still allowed but not pushed.
+                        bossProminent: state.bossReady && state.boss == nil && state.power >= state.bossRequired,
                         bossDisabled: !state.bossReady || state.boss != nil
                     )
                     .equatable()
@@ -137,7 +147,7 @@ struct ExpeditionArenaSection: View {
         HStack(spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 11))
-                .foregroundStyle(tokens.prismAmber)
+                .foregroundStyle(tokens.prismAmberInk)
             Text(l10n.tr("game.hackathon.legacyBanner"))
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(tokens.secondaryForeground)
@@ -168,13 +178,13 @@ struct ExpeditionArenaSection: View {
             }
 
             if state.slotCount < 4 {
-                Text("🔒 \(l10n.tr("game.slot.unlockBoss4"))")
+                Text("\(Image(systemName: "lock.fill")) \(l10n.tr("game.slot.rowUnlock4"))")
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(tokens.mutedForeground)
                     .lineLimit(1)
                     .padding(.vertical, 3)
             } else if state.slotCount < 5 {
-                Text("🔒 \(l10n.tr("game.slot.unlockBoss5"))")
+                Text("\(Image(systemName: "lock.fill")) \(l10n.tr("game.slot.rowUnlock5"))")
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(tokens.mutedForeground)
                     .lineLimit(1)
@@ -202,7 +212,7 @@ struct ExpeditionArenaSection: View {
                             .foregroundStyle(GameInk.onSuccess(tokens))
                             .lineLimit(1)
                         Text(rewardText)
-                            .font(.system(size: 10, weight: .black, design: .monospaced))
+                            .font(.system(size: 10, weight: .black))
                             .foregroundStyle(GameInk.onSuccess(tokens))
                             .lineLimit(1)
                     }
@@ -219,7 +229,7 @@ struct ExpeditionArenaSection: View {
                         .foregroundStyle(tokens.secondaryForeground)
                         .lineLimit(1)
                     Text("\(bounty.progress)/\(bounty.target)")
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(tokens.foreground)
                         .monospacedDigit()
                         .lineLimit(1)
@@ -238,14 +248,14 @@ struct ExpeditionArenaSection: View {
         return HStack(spacing: 7) {
             GameEnemySpriteView(monsterName: target.name, boxSize: 16)
             Text("\(name) \(GameFormatting.formatCompact(target.hp))/\(GameFormatting.formatCompact(target.maxHp))")
-                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                .font(.system(size: 10.5, weight: .medium))
                 .foregroundStyle(tokens.secondaryForeground)
                 .monospacedDigit()
                 .lineLimit(1)
             ZStack(alignment: .leading) {
                 Capsule().fill(tokens.surface3)
                 Capsule().fill(target.elite ? tokens.prismAmber : tokens.danger)
-                    .frame(width: max(4, 72 * frac))
+                    .frame(width: frac > 0 ? max(4, 72 * frac) : 0)
             }
             .frame(width: 72, height: 5)
         }
@@ -273,7 +283,7 @@ struct ExpeditionArenaSection: View {
                     }
                 }
                 Text("\(crate.progress)/\(crate.target)")
-                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .font(.system(size: 10.5, weight: .bold))
                     .foregroundStyle(tokens.foreground)
                     .monospacedDigit()
             }
@@ -285,8 +295,9 @@ struct ExpeditionArenaSection: View {
             if crate.pending > 0 {
                 Button(action: onOpenCrate) {
                     HStack(spacing: 4) {
-                        Text("🎁")
+                        Image(systemName: "gift.fill")
                             .font(.system(size: 10.5))
+                            .foregroundStyle(GameInk.onAmber(tokens))
                         Text(l10n.tr("game.crate.openBtn", "\(crate.pending)"))
                             .font(.system(size: 10.5, weight: .bold))
                             .foregroundStyle(GameInk.onAmber(tokens))
@@ -304,7 +315,29 @@ struct ExpeditionArenaSection: View {
     @ViewBuilder
     private var mainGuideRow: some View {
         let gap = state.stageRequired - state.power
-        if state.stuck && gap > 0 {
+        // At the boss stage the requirement is the boss's, and the stage push is done: say how far
+        // the build is from the boss instead of claiming the push is on track.
+        let bossGap = state.bossRequired - state.power
+        if state.bossReady && state.boss == nil {
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(bossGap > 0 ? tokens.prismAmber : tokens.success)
+                    .frame(width: 6.5, height: 6.5)
+                Text(bossGap > 0
+                    ? l10n.tr(
+                        "game.guide.bossShort",
+                        GameFormatting.formatCompact(state.power),
+                        GameFormatting.formatCompact(state.bossRequired),
+                        GameFormatting.formatCompact(bossGap)
+                    )
+                    : l10n.tr("game.guide.bossReady", "\(state.chapter)"))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(tokens.secondaryForeground)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 0)
+            }
+        } else if state.stuck && gap > 0 {
             let bestBench = store.loadoutAnalysis(for: state).bestBench
 
             HStack(spacing: 7) {
@@ -406,7 +439,7 @@ struct ExpeditionArenaSection: View {
                 GameFormatting.formatCompact(result.required)
             ))
                 .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(tokens.prismAmber)
+                .foregroundStyle(tokens.prismAmberInk)
             ForEach(result.advice, id: \.self) { key in
                 Text("• \(l10n.tr("game.\(key)"))")
                     .font(.system(size: 11))
@@ -422,6 +455,8 @@ struct ExpeditionArenaSection: View {
 private struct ExpeditionUltRow: View, Equatable {
     @Environment(\.prismTokens) private var tokens
     @Environment(\.prismL10n) private var l10n
+    @Environment(\.prismMotionTier) private var motionTier
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let store: GameStore
     let ult: Int
@@ -459,24 +494,54 @@ private struct ExpeditionUltRow: View, Equatable {
                         .fill(full ? tokens.prismAmber : tokens.prismCobalt)
                         .frame(width: geo.size.width * pct)
                 }
+                .animation(PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion), value: pct)
             }
             .frame(width: 110, height: 6)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(l10n.tr("game.ult.name"))
+            .accessibilityValue(l10n.tr("game.ult.chargingStatus", "\(ult)", "\(ultMax)"))
 
-            GameActionButton(
-                title: ultTitle,
-                prominent: full && canCast,
-                disabled: busy || !full || !canCast
-            ) {
-                Task { await store.send("castUlt", args: ["lane": .string(store.lane)]) }
+            // Only a cast that can happen now is a button; charging, or full with nothing to hit, is
+            // a status line, so nothing looks clickable that is not.
+            if full && canCast {
+                GameActionButton(title: ultTitle, prominent: true, disabled: busy) {
+                    Task { await store.send("castUlt", args: ["lane": .string(store.lane)]) }
+                }
+            } else if full {
+                statusLine(symbol: "bolt.fill", text: l10n.tr("game.ult.readyIdle"), tint: tokens.prismAmberInk)
+            } else {
+                statusLine(
+                    symbol: "bolt",
+                    text: l10n.tr("game.ult.chargingStatus", "\(ult)", "\(ultMax)"),
+                    tint: tokens.prismCobalt
+                )
             }
 
             Spacer()
 
             if showBossChallenge {
-                GameActionButton(title: bossTitle, prominent: bossProminent, disabled: busy || bossDisabled) {
-                    Task { await store.send("challengeBoss") }
+                if bossDisabled {
+                    statusLine(symbol: "shield.lefthalf.filled", text: bossTitle, tint: tokens.danger)
+                } else {
+                    GameActionButton(title: bossTitle, prominent: bossProminent, disabled: busy) {
+                        Task { await store.send("challengeBoss") }
+                    }
                 }
             }
         }
+    }
+
+    private func statusLine(symbol: String, text: String, tint: Color) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: symbol)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(tint)
+            Text(text)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(tokens.secondaryForeground)
+                .monospacedDigit()
+                .lineLimit(1)
+        }
+        .accessibilityElement(children: .combine)
     }
 }

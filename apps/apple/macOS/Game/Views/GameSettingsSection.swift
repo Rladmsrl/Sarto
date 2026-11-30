@@ -100,12 +100,18 @@ struct GameSettingsSection: View {
                         }
                         .accessibilityLabel(l10n.tr("game.settings.inDesignPill"))
                     } else {
-                        Toggle("", isOn: toggle)
-                            .toggleStyle(.switch)
-                            .controlSize(.small)
-                            .labelsHidden()
-                            .disabled(!canSwitch)
-                            .accessibilityLabel(l10n.tr("game.settings.toggle"))
+                        HStack(spacing: 6) {
+                            if store.switching {
+                                ProgressView()
+                                    .controlSize(.mini)
+                            }
+                            Toggle("", isOn: toggle)
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                                .labelsHidden()
+                                .disabled(!canSwitch)
+                                .accessibilityLabel(l10n.tr("game.settings.toggle"))
+                        }
                     }
                 }
             }
@@ -243,7 +249,7 @@ struct GameSettingsSection: View {
                             if let tag = gs.heroTag, !tag.isEmpty {
                                 Text("#\(tag)")
                                     .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(tokens.prismAmber)
+                                    .foregroundStyle(tokens.prismAmberInk)
                             }
                             Text(gs.version)
                                 .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
@@ -535,7 +541,7 @@ private struct GameUploadsInspectorSheet: View {
 
     private static let timeFormatter: DateFormatter = {
         let fmt = DateFormatter()
-        fmt.dateFormat = "MM-dd HH:mm:ss"
+        fmt.setLocalizedDateFormatFromTemplate("MMddHHmmss")
         return fmt
     }()
 
@@ -703,6 +709,7 @@ private struct GameUploadsInspectorSheet: View {
             .overlay(alignment: .top) { Rectangle().fill(tokens.borderEtched).frame(height: 1) }
         }
         .frame(width: 600, height: 590)
+        .onExitCommand { onClose() }
         .background(tokens.background)
         .task(id: logPath) {
             await loadLog()

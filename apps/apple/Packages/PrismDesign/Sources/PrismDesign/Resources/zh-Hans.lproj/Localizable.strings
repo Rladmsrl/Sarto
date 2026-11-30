@@ -2163,11 +2163,28 @@
 "game.menu.open" = "打开像素街机";
 "game.empty.title" = "街机尚未连接";
 "game.empty.subtitle" = "登录 Sarto 云端账号并连接游戏服务后即可开启像素街机。";
+"game.loading" = "正在载入街机…";
+"game.hero.level" = "LV.%@";
+"game.a11y.stageProgress" = "第 %@ 章，第 %@ / 10 关";
+"game.arena.clear" = "通关！";
+"game.arena.honk" = "嘎！";
+"game.supply.stampPower" = "战力 +%@";
+"game.supply.stampCoins" = "金币 +%@";
+"game.supply.stampBench" = "芯片已放入收藏";
+"game.a11y.moveLeft" = "芯片左移";
+"game.a11y.moveRight" = "芯片右移";
+"game.a11y.coins" = "%@ 金币";
+"game.a11y.formula" = "战力算式";
+"game.card.tierShort" = "T%@";
+"game.merge.formula" = "3 张%@ T%@ → T%@";
+"game.curse.line" = "⚠ %@：%@";
 "game.stat.power" = "火力";
 "game.stat.compute" = "游戏币";
 "game.action.dismiss" = "关闭";
 "game.ult.manual" = "精英和魔王手动放";
 "game.ult.charging" = "⚡ 必杀充能 (%@/%@)";
+"game.ult.chargingStatus" = "必杀充能 %@/%@";
+"game.ult.readyIdle" = "必杀已就绪 · 遇到精英或 Boss 时释放";
 "game.ult.ready" = "🔥 全屏必杀 (×8)";
 "game.ult.breakShield" = "🔥 破盾必杀 (×1.5)";
 "game.boss.inProgress" = "魔王战进行中…";
@@ -2231,14 +2248,16 @@
 "game.report.claim" = "领取战报";
 "game.report.summary" = "经验 +%@（参战 +%@）· 游戏币 +%@ · 击杀 %@ · 突破 %@ 关";
 "game.report.claimed" = "已领取战报：经验 +%@、游戏币 +%@、击杀 %@（离线 12 小时上限已刷新）";
-"game.stage.bossTitle" = "STAGE %@ · 街机魔王";
-"game.stage.title" = "STAGE %@ · %@";
+"game.stage.bossTitle" = "第 %@ 章 · 街机魔王";
+"game.stage.title" = "第 %@ 关 · %@";
 "game.stage.bossReq" = "建议火力 %@";
 "game.stage.req" = "过关需 %@ 火力";
 "game.stage.stuck" = "卡在 %@（火力 %@ / 需 %@）— 正在自动刷 %@ 攒游戏币。";
 "game.guide.stuckWithBench" = "还差 %@ 火力通关 %@（自动刷币中）→ 点下方绿色「%@ +%@」立刻变强！";
 "game.guide.stuckUpgrade" = "还差 %@ 火力通关 %@ → 点出战芯片升阶/镀层，或点下方「抽新芯片」！";
-"game.guide.clear" = "火力已达标（%@ / %@）！正在全速推进 STAGE %@。";
+"game.guide.clear" = "火力达标（%@ / %@），正在全速推进第 %@ 关";
+"game.guide.bossShort" = "魔王建议火力 %2$@，当前 %1$@，还差 %3$@：强化芯片或继续挂机升级";
+"game.guide.bossReady" = "火力已达到第 %@ 章魔王建议值，可以挑战了";
 "game.guide.islandStuck" = "还差 %@ 火力通关 %@ · 打开像素街机换卡/升阶";
 "game.power.breakdown" = "基础 %@ × 精通 ×%@ → 基数 %@ × 倍率 %@ = 火力 %@";
 "game.school.review" = "破甲";
@@ -2382,13 +2401,13 @@
 "game.balatro.effectCopy" = "复制右侧 →";
 "game.balatro.effectCopyScaled" = "复制右侧 ×%@";
 "game.balatro.effectRetrigger" = "最右触发 ×2";
-"game.balatro.edition.foil" = "✨ 镀银 +基数";
-"game.balatro.edition.holo" = "🌈 霓虹 +倍率";
-"game.balatro.edition.poly" = "🔥 棱镜 ×1.15";
+"game.balatro.edition.foil" = "镀银 +基数";
+"game.balatro.edition.holo" = "霓虹 +倍率";
+"game.balatro.edition.poly" = "棱镜 ×1.15";
 "game.edition.short.none" = "标准";
-"game.edition.short.foil" = "✨ 镀银";
-"game.edition.short.holo" = "🌈 霓虹";
-"game.edition.short.poly" = "🔥 棱镜";
+"game.edition.short.foil" = "镀银";
+"game.edition.short.holo" = "霓虹";
+"game.edition.short.poly" = "棱镜";
 "game.balatro.patchTitle" = "芯片强化";
 "game.balatro.patchHint" = "选择强化后，点击芯片生效";
 "game.balatro.patchArmedHint" = "强化已就绪——点击芯片立即生效";
@@ -2731,6 +2750,9 @@
 "game.merge.powerImpact" = "战力变化";
 "game.vfx.salvageToast" = "已回收 %@ 张芯片 · +%@ 游戏币";
 "game.vfx.mergeToast" = "融合成功 · %@ T%@ → T%@";
+"game.vfx.chapterClearToast" = "第 %@ 章通关！";
+"game.vfx.chapterClearDetail" = "章节遗物战力加成达到 +%@%%";
+"game.vfx.levelUpToast" = "升级！LV.%@";
 
 "game.bounty.title" = "今日悬赏";
 "game.bounty.collab-10m" = "与 Agent 协作 10 分钟";
@@ -2745,6 +2767,8 @@
 
 /* 7-Day High-Intensity Campaign: 7 Chapters, 16 Enemies/Bosses, 4 Endgame Chips & 4/5-Slot Hands */
 "game.slot.unlockBoss5" = "胜第 2 章魔王解锁 5 槽";
+"game.slot.rowUnlock4" = "击败第 1 章魔王，解锁第 4 个芯片槽";
+"game.slot.rowUnlock5" = "击败第 2 章魔王，解锁第 5 个芯片槽";
 "game.chapter.relicHelp" = "章节遗物（已通 %@ 章）：永久全局火力 +%@%%，金库与掉落同步倍率提升";
 "game.chapter.theme.1" = "本地调试室";
 "game.chapter.theme.2" = "限流高压网关";
@@ -2778,7 +2802,7 @@
 "game.card.search-overload.name" = "超维暴击核";
 "game.card.search-overload.desc" = "暴击率 +12% · 暴击伤害 +35%";
 "game.card.review-vaultlord.name" = "金库铸币炉";
-"game.card.review-vaultlord.desc" = "击杀金库 +3 币 · 每 200 存款 +0.015×（上限 +0.36×）";
+"game.card.review-vaultlord.desc" = "击杀金库 +3 币 · 每 200×章节数 存款 +0.015×（上限 +0.36×）";
 
 "game.hand.two-pair.name" = "两对";
 "game.hand.two-pair.desc" = "两组同色对子：+8 基数、+0.7 倍率、射速 +6%";

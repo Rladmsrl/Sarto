@@ -418,7 +418,7 @@ extension GameArenaScene {
             let white = atlas.palette("goose")["W"]
             if big || crit {
                 callouts.append(PixelCallout(
-                    text: "HONK!", x: tx - 38, y: big ? 8 : 10, color: white
+                    text: "HONK!", key: "game.arena.honk", x: tx - 38, y: big ? 8 : 10, color: white
                 ))
             }
             burst(

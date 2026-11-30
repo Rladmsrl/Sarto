@@ -138,7 +138,9 @@ final class GameStore {
         }
     }
 
-    /// Cached loadout permutations/salvage/merge analysis keyed by revision to avoid recomputing in SwiftUI body.
+    /// Cached loadout permutations/salvage/merge/shop analysis, so SwiftUI bodies never simulate.
+    /// It is keyed on what the simulations read, not on the revision, so a push that changes only
+    /// the battle (kills, HP, ult) reuses it.
     struct LoadoutAnalysisCache {
         struct BenchEntry: Identifiable {
             let card: GameCardInfo
@@ -147,7 +149,47 @@ final class GameStore {
             var id: String { card.id }
         }
 
-        let key: String
+        struct ShopEntry {
+            let delta: Int
+            let potentialDelta: Int
+            let completesMerge: Bool
+        }
+
+        struct Inputs: Equatable {
+            let heroTag: String
+            let cards: [GameCardInfo]
+            let slots: [GameCardInfo?]
+            let slotCount: Int
+            let compute: Int
+            let power: Int
+            let totalPower: Int
+            let basePower: Int
+            let proficiencyBonus: Double
+            let chapter: Int
+            let mergeMaxTier: Int
+            let materials: [String: Int]
+            let shopItems: [GameMainShopItemInfo]
+
+            init(_ state: GameStateInfo) {
+                heroTag = state.heroDisplayTag
+                cards = state.cards
+                slots = state.slots
+                slotCount = state.slotCount
+                compute = state.compute
+                power = state.power
+                totalPower = state.totalPower
+                basePower = state.basePower
+                proficiencyBonus = state.proficiencyBonus
+                chapter = state.chapter
+                mergeMaxTier = state.mergeMaxTier
+                materials = state.materials
+                shopItems = state.shop.items
+            }
+        }
+
+        let inputs: Inputs
+        /// Shop simulations by item index.
+        let shopEntries: [Int: ShopEntry]
         let benchEntries: [BenchEntry]
         let bulkSalvageable: [GameCardInfo]
         let bulkRefund: Int
@@ -161,9 +203,30 @@ final class GameStore {
 
     @ObservationIgnored private var cachedLoadoutAnalysis: LoadoutAnalysisCache? = nil
 
+    @ObservationIgnored private var simMemoInputs: LoadoutAnalysisCache.Inputs?
+    @ObservationIgnored private var simMemo: [String: GameFormatting.EquipDeltaSimulation] = [:]
+
+    /// Memoizes one power preview for the current loadout inputs, for sheets that preview a few
+    /// offered cards and would otherwise simulate again on every battle push.
+    func memoizedSim(
+        _ key: String,
+        in state: GameStateInfo,
+        _ compute: () -> GameFormatting.EquipDeltaSimulation
+    ) -> GameFormatting.EquipDeltaSimulation {
+        let inputs = LoadoutAnalysisCache.Inputs(state)
+        if simMemoInputs != inputs {
+            simMemoInputs = inputs
+            simMemo.removeAll(keepingCapacity: true)
+        }
+        if let hit = simMemo[key] { return hit }
+        let value = compute()
+        simMemo[key] = value
+        return value
+    }
+
     func loadoutAnalysis(for state: GameStateInfo) -> LoadoutAnalysisCache {
-        let key = "\(state.heroDisplayTag):\(state.revision):\(state.cards.count):\(state.slotCount)"
-        if let cached = cachedLoadoutAnalysis, cached.key == key {
+        let inputs = LoadoutAnalysisCache.Inputs(state)
+        if let cached = cachedLoadoutAnalysis, cached.inputs == inputs {
             return cached
         }
         let equippedIds = Set(state.slots.compactMap { $0?.id })
@@ -188,8 +251,21 @@ final class GameStore {
         let nonUpgradeRefund = nonUpgrades.reduce(0) { $0 + $1.salvageValue }
         let mergeGroup = GameFormatting.findMergeCandidate(in: state)
         let optimalOrder = GameFormatting.bestOptimalMainOrder(in: state)
+        var shopEntries: [Int: LoadoutAnalysisCache.ShopEntry] = [:]
+        for item in state.shop.items {
+            let afterCoins = max(0, state.compute - item.price)
+            let delta = GameFormatting.simulateEquipDelta(in: state, card: item.card, computeOverride: afterCoins).delta
+            shopEntries[item.index] = LoadoutAnalysisCache.ShopEntry(
+                delta: delta,
+                potentialDelta: delta <= 0
+                    ? GameFormatting.simulatePotentialDelta(in: state, card: item.card, computeOverride: afterCoins)
+                    : 0,
+                completesMerge: GameFormatting.wouldCompleteMerge(buying: item.card, in: state)
+            )
+        }
         let result = LoadoutAnalysisCache(
-            key: key,
+            inputs: inputs,
+            shopEntries: shopEntries,
             benchEntries: benchEntries,
             bulkSalvageable: bulkSalvageable,
             bulkRefund: bulkRefund,
@@ -290,6 +366,8 @@ final class GameStore {
     @ObservationIgnored private var upgradePulseTask: Task<Void, Never>?
     @ObservationIgnored private var todoPulseTask: Task<Void, Never>?
     @ObservationIgnored private var sessionGeneration: UInt64 = 0
+    /// Set while a bulk salvage runs: its own toast reports the coins, so the top bar does not too.
+    @ObservationIgnored private var muteCoinBurst = false
 
     private func clearTransientAnimations() {
         coinBurstTask?.cancel()
@@ -346,7 +424,7 @@ final class GameStore {
     }
 
     func triggerCoinBurst(_ delta: Int) {
-        guard delta > 0 else { return }
+        guard delta > 0, !muteCoinBurst else { return }
         coinBurstTask?.cancel()
         coinBurstDelta = delta
         coinBurstToken &+= 1
@@ -355,6 +433,15 @@ final class GameStore {
             guard !Task.isCancelled else { return }
             self?.coinBurstDelta = nil
         }
+    }
+
+    /// After a merge, pulses the slot the forged card landed in, so the eye goes to the new card
+    /// rather than only to the toast at the top of the window.
+    func pulseForgedCard(school: String, tier: Int, powerBefore: Int) {
+        guard let state,
+              let slot = state.slots.prefix(state.slotCount).firstIndex(where: { $0?.school == school && $0?.tier == tier })
+        else { return }
+        triggerSlotUpgradePulse(slot: slot, powerDelta: state.power - powerBefore)
     }
 
     func triggerSlotUpgradePulse(slot: Int, powerDelta: Int) {
@@ -376,7 +463,11 @@ final class GameStore {
         guard !busy, !cardIds.isEmpty, let onSendCommand else { return false }
         let generation = sessionGeneration
         busy = true
-        defer { busy = false }
+        muteCoinBurst = true
+        defer {
+            busy = false
+            muteCoinBurst = false
+        }
         lastCommandError = nil
         for start in stride(from: 0, to: cardIds.count, by: 64) {
             let batch = cardIds[start..<min(cardIds.count, start + 64)]

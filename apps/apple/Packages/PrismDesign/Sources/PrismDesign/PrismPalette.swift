@@ -313,6 +313,16 @@ public struct PrismTokens: Sendable {
     public var rMD: CGFloat { radiusBase + 2 }
     public var rLG: CGFloat { radiusBase + 4 }
 
+    /// Amber for text and symbols. `prismAmber` is a fill colour and reads only about 3:1 as small
+    /// text on the light palettes, so they get a deeper amber that clears 4.5:1 on their surfaces.
+    public var prismAmberInk: Color {
+        switch palette {
+        case .obsidian, .warm: return prismAmber
+        case .crystal: return Color(hex: 0xA14A08)
+        case .alabaster: return Color(hex: 0x8A5A14)
+        }
+    }
+
     /// High-contrast foreground ink over `primary` fills across all palettes and accent modes.
     public var onPrimary: Color {
         switch accentMode {

@@ -142,6 +142,11 @@ enum GameFormatting {
         Task { await store.openRegistration(theme: theme, lang: lang) }
     }
 
+    /// A chip's tier as the badges show it, such as `T3`.
+    static func tierLabel(_ tier: Int, l10n: PrismL10n) -> String {
+        l10n.tr("game.card.tierShort", "\(tier)")
+    }
+
     static func schoolName(_ key: String, l10n: PrismL10n) -> String {
         l10n.lookup("game.school.\(key)") ?? key
     }
@@ -424,6 +429,23 @@ enum GameFormatting {
         l10n.lookup("game.edition.short.\(edition)") ?? edition
     }
 
+    /// A coating's symbol, drawn in the tag's own colour rather than as an emoji.
+    static func editionSymbol(_ edition: String) -> String? {
+        switch edition {
+        case "foil": "sparkle"
+        case "holo": "rainbow"
+        case "poly": "diamond.fill"
+        default: nil
+        }
+    }
+
+    /// A coating's tag text with its symbol inline.
+    static func editionText(_ edition: String, short: Bool, l10n: PrismL10n) -> Text {
+        let label = short ? editionShortName(edition, l10n: l10n) : editionLabel(edition, l10n: l10n)
+        guard let symbol = editionSymbol(edition) else { return Text(label) }
+        return Text("\(Image(systemName: symbol)) \(label)")
+    }
+
     static func editionBadgeFill(_ edition: String, tokens: PrismTokens) -> AnyShapeStyle {
         switch edition {
         case "foil":
@@ -434,6 +456,41 @@ enum GameFormatting {
             AnyShapeStyle(LinearGradient(colors: [tokens.prismAmber, tokens.prismCoral, tokens.prismIris], startPoint: .leading, endPoint: .trailing))
         default:
             AnyShapeStyle(tokens.surface3)
+        }
+    }
+
+    /// Frame rate for a one-shot burst: none when motion is off, 30 at most on subtle, else what the
+    /// energy policy allows a widget-sized interactive effect.
+    @MainActor
+    static func burstFPS(motionTier: PrismMotionTier, reduceMotion: Bool) -> Int {
+        guard !reduceMotion, motionTier != .off else { return 0 }
+        let policy = PrismEnergyPolicy.framesPerSecond(
+            for: .interactive,
+            surface: .widget,
+            displayMaxFPS: 60,
+            conditions: PrismEnergyMonitor.shared.conditions
+        )
+        guard policy > 0 else { return 0 }
+        return motionTier == .subtle ? min(30, policy) : policy
+    }
+
+    /// The colour of a chip's effect kind: chips cobalt, mult red, xMult amber, Clone and Echo iris.
+    static func statColor(_ effectKind: String?, tokens: PrismTokens) -> Color {
+        switch effectKind {
+        case "mult": tokens.danger
+        case "xmult": tokens.prismAmber
+        case "copyRight", "retrigger": tokens.prismIris
+        default: tokens.prismCobalt
+        }
+    }
+
+    /// A coating's accent, or `uncoated` for a chip without one.
+    static func editionAccent(_ edition: String, uncoated: Color, tokens: PrismTokens) -> Color {
+        switch edition {
+        case "foil": tokens.prismCobalt
+        case "holo": tokens.prismIris
+        case "poly": tokens.prismAmber
+        default: uncoated
         }
     }
 
@@ -743,7 +800,7 @@ enum GameFormatting {
                     raw += spec.coatedScale * Double(coatedCount)
                 }
                 if spec.bankScale > 0 && bankedCoins > 0 {
-                    raw += min(0.36, Double(bankedCoins / 200) * spec.bankScale)
+                    raw += min(0.36, Double(bankedCoins / (200 * max(1, state.chapter))) * spec.bankScale)
                 }
                 raw = (raw * 100.0).rounded() / 100.0
                 let val = isCopy ? ((1.0 + (raw - 1.0) * scale) * 100.0).rounded() / 100.0 : raw
@@ -1220,7 +1277,7 @@ struct GameStatPill: View {
                 .font(.system(size: 10.5))
                 .foregroundStyle(tokens.mutedForeground)
             Text(value)
-                .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                .font(.system(size: 11.5, weight: .bold))
                 .foregroundStyle(accent)
                 .monospacedDigit()
         }
@@ -1237,33 +1294,38 @@ struct GameActionButton: View {
 
     let title: String
     let prominent: Bool
+    /// Blocks clicks without changing the look, for the moment a command is in flight; dimming on
+    /// every round trip would make the button flicker.
     let disabled: Bool
+    /// The action cannot happen in this state (too few coins, not connected): drawn as an outline
+    /// with muted text instead of a filled button, so it does not look clickable.
+    var unavailable: Bool = false
     let action: () -> Void
 
     @State private var hovered = false
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
         Button(action: action) {
             Text(title)
                 .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(prominent ? tokens.onPrimary : tokens.foreground)
+                .foregroundStyle(unavailable ? tokens.mutedForeground : (prominent ? tokens.onPrimary : tokens.foreground))
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(backgroundFill)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(prominent ? Color.clear : (hovered ? tokens.primaryBorder : tokens.border), lineWidth: 0.8)
-                )
+                .background(shape.fill(unavailable ? Color.clear : backgroundFill))
+                .overlay {
+                    if unavailable {
+                        shape.strokeBorder(tokens.border, style: StrokeStyle(lineWidth: 0.8, dash: [3, 3]))
+                    } else {
+                        shape.strokeBorder(prominent ? Color.clear : (hovered ? tokens.primaryBorder : tokens.border), lineWidth: 0.8)
+                    }
+                }
         }
         .buttonStyle(GamePressableButtonStyle())
-        .disabled(disabled)
-        .opacity(disabled ? 0.45 : 1)
+        .disabled(disabled || unavailable)
         .onHover { isHovering in
             withAnimation(PrismSpringSpec.micro.animation(tier: motionTier, reduceMotion: reduceMotion)) {
-                hovered = isHovering && !disabled
+                hovered = isHovering && !disabled && !unavailable
             }
         }
     }
@@ -1276,11 +1338,38 @@ struct GameActionButton: View {
     }
 }
 
+/// Press and hover feedback for the game's custom buttons. Disabled buttons get neither; the style
+/// does not dim them itself, since most disable only for one command round trip and would flicker.
 struct GamePressableButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.97 : 1.0)
-            .opacity(configuration.isPressed ? 0.88 : 1.0)
+        PressableBody(configuration: configuration)
+    }
+
+    private struct PressableBody: View {
+        let configuration: ButtonStyleConfiguration
+        @Environment(\.isEnabled) private var isEnabled
+        @Environment(\.prismTokens) private var tokens
+        @Environment(\.prismMotionTier) private var motionTier
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @State private var hovered = false
+
+        var body: some View {
+            let pressed = configuration.isPressed && isEnabled
+            let lift = hovered && isEnabled && !pressed
+            configuration.label
+                .brightness(lift ? (tokens.palette.isDark ? 0.06 : -0.03) : 0)
+                .scaleEffect(pressed ? 0.97 : 1.0)
+                .opacity(pressed ? 0.88 : 1.0)
+                .onHover { hovered = $0 }
+                .animation(
+                    PrismSpringSpec.micro.animation(tier: motionTier, reduceMotion: reduceMotion),
+                    value: pressed
+                )
+                .animation(
+                    PrismSpringSpec.micro.animation(tier: motionTier, reduceMotion: reduceMotion),
+                    value: lift
+                )
+        }
     }
 }
 
@@ -1354,12 +1443,12 @@ struct GamePerkChoiceButton: View {
                     if recommended {
                         Text("★")
                             .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(tokens.prismAmber)
+                            .foregroundStyle(tokens.prismAmberInk)
                     }
                     if let priceTag {
                         Text(priceTag)
-                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                            .foregroundStyle(tokens.prismAmber)
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundStyle(tokens.prismAmberInk)
                     }
                 }
                 Text("\(GameFormatting.schoolName(perk.school, l10n: l10n)) · \(l10n.lookup("game.rarity.\(perk.rarity)") ?? perk.rarity)")
@@ -1370,7 +1459,7 @@ struct GamePerkChoiceButton: View {
                     .foregroundStyle(tokens.secondaryForeground)
                     .lineLimit(2)
                 if let curse = perk.curse {
-                    Text("⚠ \(GameFormatting.curseName(curse, l10n: l10n)): \(GameFormatting.curseDesc(curse, l10n: l10n))")
+                    Text(l10n.tr("game.curse.line", GameFormatting.curseName(curse, l10n: l10n), GameFormatting.curseDesc(curse, l10n: l10n)))
                         .font(.system(size: 10))
                         .foregroundStyle(tokens.danger)
                         .lineLimit(1)

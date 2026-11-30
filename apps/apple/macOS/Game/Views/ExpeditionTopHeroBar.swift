@@ -32,16 +32,16 @@ struct ExpeditionTopHeroBar: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
 
-                    Text("LV.\(state.level)")
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundStyle(tokens.prismAmber)
+                    Text(l10n.tr("game.hero.level", "\(state.level)"))
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(tokens.prismAmberInk)
                         .padding(.horizontal, 5.5)
                         .padding(.vertical, 1.5)
                         .background(Capsule().fill(tokens.prismAmber.opacity(0.14)))
                         .fixedSize()
 
                     if state.vault.overdrive {
-                        Text("⚡ \(l10n.tr("game.vault.overdriveTag"))")
+                        Text("\(Image(systemName: "bolt.fill")) \(l10n.tr("game.vault.overdriveTag"))")
                             .font(.system(size: 9.5, weight: .bold))
                             .foregroundStyle(tokens.success)
                             .padding(.horizontal, 5.5)
@@ -108,20 +108,21 @@ struct ExpeditionTopHeroBar: View {
                             style: StrokeStyle(lineWidth: 2, lineCap: .round)
                         )
                         .rotationEffect(.degrees(-90))
-                    Text("📦")
-                        .font(.system(size: 9))
+                    Image(systemName: "shippingbox.fill")
+                        .font(.system(size: 8))
+                        .foregroundStyle(prominent ? GameInk.onAmber(tokens) : tokens.prismAmberInk)
                 }
                 .frame(width: 17, height: 17)
 
                 Text(label)
-                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                    .foregroundStyle(prominent ? GameInk.onAmber(tokens) : tokens.prismAmber)
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(prominent ? GameInk.onAmber(tokens) : tokens.prismAmberInk)
                     .monospacedDigit()
                     .lineLimit(1)
 
                 if vault.bonusChips > 0 {
-                    Text("+\(vault.bonusChips)🃏")
-                        .font(.system(size: 9.5, weight: .black, design: .monospaced))
+                    Text("+\(vault.bonusChips) \(Image(systemName: "rectangle.stack.fill"))")
+                        .font(.system(size: 9.5, weight: .black))
                         .foregroundStyle(prominent ? GameInk.onAmber(tokens) : tokens.prismIris)
                 }
             }
@@ -150,7 +151,7 @@ struct ExpeditionTopHeroBar: View {
 
     private var segmentedModePicker: some View {
         HStack(spacing: 2) {
-            ForEach(ExpeditionWindowView.SectionTab.allCases) { item in
+            ForEach(Array(ExpeditionWindowView.SectionTab.allCases.enumerated()), id: \.element) { index, item in
                 let active = tab == item
                 Button {
                     tab = item
@@ -161,7 +162,7 @@ struct ExpeditionTopHeroBar: View {
                             .lineLimit(1)
                         if item == .loadout && state.todoCrate.pending > 0 {
                             Text("\(state.todoCrate.pending)")
-                                .font(.system(size: 9.5, weight: .black, design: .monospaced))
+                                .font(.system(size: 9.5, weight: .black))
                                 .foregroundStyle(GameInk.onAmber(tokens))
                                 .padding(.horizontal, 4.5)
                                 .padding(.vertical, 0.5)
@@ -179,6 +180,8 @@ struct ExpeditionTopHeroBar: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(GamePressableButtonStyle())
+                .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .command)
+                .accessibilityAddTraits(active ? .isSelected : [])
             }
         }
         .padding(2.5)
@@ -203,7 +206,7 @@ struct ExpeditionTopHeroBar: View {
             GameFormatting.formatCompact(state.xp),
             GameFormatting.formatCompact(state.xpNext)
         )
-        return "\(state.heroName)\(tag) · LV.\(state.level) (\(xpText)) · \(status)"
+        return "\(state.heroName)\(tag) · \(l10n.tr("game.hero.level", "\(state.level)")) (\(xpText)) · \(status)"
     }
 }
 
@@ -222,11 +225,12 @@ private struct TopBarCoinBadge: View {
         let burst = store.coinBurstDelta
 
         HStack(spacing: 4) {
-            Text("🪙")
+            Image(systemName: "dollarsign.circle.fill")
                 .font(.system(size: 11))
+                .foregroundStyle(tokens.prismAmberInk)
             Text(GameFormatting.formatCompact(compute))
-                .font(.system(size: 12, weight: .bold, design: .monospaced))
-                .foregroundStyle(tokens.prismAmber)
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(tokens.prismAmberInk)
                 .contentTransition(.numericText(countsDown: false))
                 .monospacedDigit()
         }
@@ -234,7 +238,7 @@ private struct TopBarCoinBadge: View {
         .overlay(alignment: .bottom) {
             if let coinDelta = burst, coinDelta > 0 {
                 Text("+\(GameFormatting.formatCompact(coinDelta))")
-                    .font(.system(size: 9.5, weight: .black, design: .monospaced))
+                    .font(.system(size: 9.5, weight: .black))
                     .foregroundStyle(GameInk.onAmber(tokens))
                     .padding(.horizontal, 5.5)
                     .padding(.vertical, 1)
@@ -246,6 +250,8 @@ private struct TopBarCoinBadge: View {
         .animation(bounce, value: store.coinBurstToken)
         .animation(bounce, value: burst)
         .help(l10n.tr("game.stat.compute"))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(l10n.tr("game.a11y.coins", GameFormatting.formatCompact(compute)))
     }
 }
 
@@ -272,7 +278,7 @@ private struct TopBarFormulaCapsule: View {
                 bounce: bounce
             )
             Text("×")
-                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                .font(.system(size: 10.5, weight: .bold))
                 .foregroundStyle(tokens.placeholder)
             formulaMetric(
                 dot: tokens.danger,
@@ -282,11 +288,11 @@ private struct TopBarFormulaCapsule: View {
                 bounce: bounce
             )
             Text("=")
-                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                .font(.system(size: 10.5, weight: .bold))
                 .foregroundStyle(tokens.placeholder)
             Text(GameFormatting.formatCompact(animator.displayedPower))
-                .font(.system(size: 12.5, weight: .black, design: .monospaced))
-                .foregroundStyle(onFire ? tokens.success : tokens.prismAmber)
+                .font(.system(size: 12.5, weight: .black))
+                .foregroundStyle(onFire ? tokens.success : tokens.prismAmberInk)
                 .contentTransition(.numericText(countsDown: false))
                 .monospacedDigit()
                 .scaleEffect(animator.powerPop ? 1.15 : 1.0)
@@ -304,7 +310,7 @@ private struct TopBarFormulaCapsule: View {
         .overlay(alignment: .bottom) {
             if let delta = animator.floatingPowerDelta, delta > 0 {
                 Text("+\(GameFormatting.formatCompact(delta))")
-                    .font(.system(size: 10, weight: .black, design: .monospaced))
+                    .font(.system(size: 10, weight: .black))
                     .foregroundStyle(GameInk.onAmber(tokens))
                     .padding(.horizontal, 6)
                     .padding(.vertical, 1.5)
@@ -329,7 +335,7 @@ private struct TopBarFormulaCapsule: View {
                 .fill(dot)
                 .frame(width: 5.5, height: 5.5)
             Text(value)
-                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                .font(.system(size: 12, weight: .bold))
                 .foregroundStyle(color)
                 .monospacedDigit()
         }

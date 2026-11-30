@@ -18,6 +18,7 @@ struct BalatroLoadoutSection: View {
     let onActionVfx: (GameActionVfxEvent.Kind) -> Void
 
     @State private var inspectedSlot: Int? = nil
+    @State private var availableWidth: CGFloat = 0
 
     private typealias BenchEntry = GameStore.LoadoutAnalysisCache.BenchEntry
 
@@ -29,8 +30,14 @@ struct BalatroLoadoutSection: View {
         let optimalOrder = analysis.optimalOrder
         let visibleSlots = max(3, state.slotCount)
         let compactRail = visibleSlots >= 4
+        // Below this width the bench beside the rail leaves each rail card too narrow to read, so
+        // the bench moves under it. AnyLayout keeps the children's identity across the switch.
+        let stacked = availableWidth > 0 && availableWidth < (visibleSlots >= 5 ? 900 : 700)
+        let columns = stacked
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
+            : AnyLayout(HStackLayout(alignment: .top, spacing: 12))
 
-        HStack(alignment: .top, spacing: 12) {
+        columns {
             // Left Column (~58%): Active Chip Rail + 3-Slot Chip Shop
             VStack(alignment: .leading, spacing: 11) {
                 // Active Rail Tray
@@ -85,6 +92,8 @@ struct BalatroLoadoutSection: View {
                                 )
                             }
                         }
+                        // Every slot takes the tallest card's height, so the footers line up.
+                        .fixedSize(horizontal: false, vertical: true)
                     }
 
                     if let candidate = mergeGroup {
@@ -123,7 +132,7 @@ struct BalatroLoadoutSection: View {
                                     .font(.system(size: 10.5, weight: .bold))
                                     .monospacedDigit()
                             }
-                            .foregroundStyle(tokens.prismAmber)
+                            .foregroundStyle(tokens.prismAmberInk)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
                             .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(tokens.prismAmber.opacity(0.14)))
@@ -178,9 +187,15 @@ struct BalatroLoadoutSection: View {
                 }
             }
             .padding(11)
-            .frame(width: visibleSlots >= 5 ? 276 : 292, alignment: .topLeading)
+            .frame(width: stacked ? nil : (visibleSlots >= 5 ? 276 : 292), alignment: .topLeading)
+            .frame(maxWidth: stacked ? .infinity : nil, alignment: .topLeading)
             .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(tokens.surface2))
             .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(tokens.borderEtched, lineWidth: 1))
+        }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            availableWidth = width
         }
         .onChange(of: state.slots) { _, nextSlots in
             if let open = inspectedSlot {
@@ -192,6 +207,7 @@ struct BalatroLoadoutSection: View {
 
     private var chipShopTray: some View {
         let shop = state.shop
+        let shopEntries = store.loadoutAnalysis(for: state).shopEntries
         let hasFree = shop.freeRerolls > 0
         let canReroll = hasFree || state.compute >= shop.rerollCost
         let rerollTitle = hasFree
@@ -200,7 +216,7 @@ struct BalatroLoadoutSection: View {
 
         return VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 6) {
-                Text("🛒 \(l10n.tr("game.shop.title"))")
+                Text("\(Image(systemName: "cart.fill")) \(l10n.tr("game.shop.title"))")
                     .font(.system(size: 12, weight: .bold))
                     .foregroundStyle(tokens.foreground)
                 Spacer(minLength: 4)
@@ -211,7 +227,7 @@ struct BalatroLoadoutSection: View {
                         Image(systemName: "arrow.clockwise")
                             .font(.system(size: 9.5, weight: .bold))
                         Text(rerollTitle)
-                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                            .font(.system(size: 10.5, weight: .bold))
                             .monospacedDigit()
                     }
                     .foregroundStyle(hasFree ? GameInk.onSuccess(tokens) : (canReroll ? tokens.foreground : tokens.mutedForeground))
@@ -219,39 +235,28 @@ struct BalatroLoadoutSection: View {
                     .padding(.vertical, 4)
                     .background(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(hasFree ? tokens.success : tokens.surface1)
+                            .fill(hasFree ? tokens.success : (canReroll ? tokens.surface1 : Color.clear))
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(hasFree ? tokens.success : tokens.border, lineWidth: 0.85)
+                            .strokeBorder(
+                                hasFree ? tokens.success : tokens.border,
+                                style: StrokeStyle(lineWidth: 0.85, dash: canReroll ? [] : [3, 3])
+                            )
                     )
                 }
                 .buttonStyle(GamePressableButtonStyle())
                 .disabled(store.busy || !canReroll)
-                .opacity(canReroll ? 1 : 0.5)
             }
 
             HStack(alignment: .top, spacing: 8) {
                 ForEach(shop.items) { item in
-                    let afterCoins = max(0, state.compute - item.price)
-                    let rawDelta = GameFormatting.simulateEquipDelta(
-                        in: state,
-                        card: item.card,
-                        computeOverride: afterCoins
-                    ).delta
-                    let potential = rawDelta <= 0
-                        ? GameFormatting.simulatePotentialDelta(
-                            in: state,
-                            card: item.card,
-                            computeOverride: afterCoins
-                        )
-                        : 0
-                    let mergeHit = GameFormatting.wouldCompleteMerge(buying: item.card, in: state)
+                    let entry = shopEntries[item.index]
                     ShopChipCard(
                         item: item,
-                        delta: rawDelta,
-                        potentialDelta: potential,
-                        completesMerge: mergeHit,
+                        delta: entry?.delta ?? 0,
+                        potentialDelta: entry?.potentialDelta ?? 0,
+                        completesMerge: entry?.completesMerge ?? false,
                         canAfford: state.compute >= item.price,
                         busy: store.busy
                     ) {
@@ -275,10 +280,12 @@ struct BalatroLoadoutSection: View {
 
     private func sendMerge(_ candidate: GameFormatting.MergeCandidate) {
         Task {
+            let powerBefore = store.state?.power ?? 0
             let ok = await store.send("merge", args: [
                 "cardIds": .array(candidate.cardIds.map(JSONValue.string)),
             ])
             if ok {
+                store.pulseForgedCard(school: candidate.school, tier: candidate.tier + 1, powerBefore: powerBefore)
                 onActionVfx(.merge(
                     school: candidate.school,
                     fromTier: candidate.tier,
@@ -311,16 +318,16 @@ struct BalatroLoadoutSection: View {
                     "\(candidate.tier + 1)"
                 ))
                 .font(.system(size: 12, weight: .bold))
-                .foregroundStyle(tokens.prismAmber)
+                .foregroundStyle(tokens.prismAmberInk)
                 Text(costLine)
-                    .font(.system(size: 10.5, design: .monospaced))
+                    .font(.system(size: 10.5))
                     .foregroundStyle(tokens.secondaryForeground)
                 if candidate.powerDelta != 0 {
                     Text(l10n.tr(
                         "game.balatro.mergePowerDelta",
                         (candidate.powerDelta > 0 ? "+" : "-") + GameFormatting.formatCompact(abs(candidate.powerDelta))
                     ))
-                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(candidate.powerDelta > 0 ? tokens.success : tokens.danger)
                 }
             }
@@ -328,7 +335,8 @@ struct BalatroLoadoutSection: View {
             GameActionButton(
                 title: l10n.tr("game.balatro.mergeOneClick"),
                 prominent: candidate.canAfford && candidate.powerDelta >= 0,
-                disabled: store.busy || !candidate.canAfford
+                disabled: store.busy,
+                unavailable: !candidate.canAfford
             ) {
                 if candidate.powerDelta < 0 {
                     onRequestConfirm(.lossyMerge(candidate))
@@ -402,9 +410,6 @@ private struct BalatroSlotView: View {
     var body: some View {
         let locked = slot >= state.slotCount
         let card: GameCardInfo? = slot < state.slots.count ? state.slots[slot] : nil
-        let isUpgraded = store.upgradedSlotPulse == slot
-        let isTriggering = animator.activeStepSlot == slot || animator.activeCopySlot == slot || isUpgraded
-        let bubble = animator.activeStepBubble?.slot == slot ? animator.activeStepBubble : nil
         let bounce = PrismSpringSpec.bouncy.animation(tier: motionTier, reduceMotion: reduceMotion)
 
         ZStack(alignment: .top) {
@@ -418,32 +423,34 @@ private struct BalatroSlotView: View {
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(tokens.mutedForeground)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 148)
+                    .frame(maxWidth: .infinity, minHeight: 148, maxHeight: .infinity)
                     .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(tokens.surface1.opacity(0.6)))
                     .overlay(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .strokeBorder(tokens.borderEtched, style: StrokeStyle(lineWidth: 1.1, dash: [5, 4]))
                     )
                 } else if let card {
-                    BalatroCardView(
-                        card: card,
-                        inRail: true,
-                        slotIndex: slot,
-                        slotCount: state.slotCount,
-                        isTriggering: isTriggering,
-                        compactRail: compactRail,
-                        busy: store.busy,
-                        onTap: { inspectedSlot = slot },
-                        onSwap: { from, to in
-                            Task {
-                                await store.send("swapSlots", args: [
-                                    "from": .number(Double(from)),
-                                    "to": .number(Double(to)),
-                                ])
-                            }
-                        },
-                        onInspect: { inspectedSlot = $0 }
-                    )
+                    SlotTriggerReader(store: store, animator: animator, slot: slot, bounce: bounce) { isTriggering in
+                        BalatroCardView(
+                            card: card,
+                            inRail: true,
+                            slotIndex: slot,
+                            slotCount: state.slotCount,
+                            isTriggering: isTriggering,
+                            compactRail: compactRail,
+                            busy: store.busy,
+                            onTap: { inspectedSlot = slot },
+                            onSwap: { from, to in
+                                Task {
+                                    await store.send("swapSlots", args: [
+                                        "from": .number(Double(from)),
+                                        "to": .number(Double(to)),
+                                    ])
+                                }
+                            },
+                            onInspect: { inspectedSlot = $0 }
+                        )
+                    }
                     .draggable(card.id)
                     .popover(
                         isPresented: Binding(
@@ -464,11 +471,12 @@ private struct BalatroSlotView: View {
                         .environment(\.prismMotionTier, motionTier)
                         .environment(\.locale, locale)
                         .preferredColorScheme(tokens.palette.colorScheme)
+                        .presentationBackground(tokens.background)
                     }
                 } else {
                     VStack(spacing: 6) {
                         Text(l10n.tr("game.balatro.slotEmpty", "\(slot + 1)"))
-                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(tokens.mutedForeground)
                         Image(systemName: "plus.circle")
                             .font(.system(size: 20, weight: .medium))
@@ -479,7 +487,7 @@ private struct BalatroSlotView: View {
                             .multilineTextAlignment(.center)
                     }
                     .padding(10)
-                    .frame(maxWidth: .infinity, minHeight: 148)
+                    .frame(maxWidth: .infinity, minHeight: 148, maxHeight: .infinity)
                     .background(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .fill(isDropTargeted ? tokens.primarySoft : tokens.surface1)
@@ -525,9 +533,47 @@ private struct BalatroSlotView: View {
                 isDropTargeted = targeted && !locked && !store.busy
             }
 
+            SlotStepBubble(store: store, animator: animator, slot: slot, bounce: bounce)
+        }
+    }
+}
+
+/// Leaf that reads the scoring animator's per-step slot state, so a scoring step re-renders only
+/// the card, not the slot's popover and drop target.
+private struct SlotTriggerReader<Content: View>: View {
+    var store: GameStore
+    var animator: BalatroScoringAnimator
+    let slot: Int
+    let bounce: Animation?
+    @ViewBuilder let content: (_ isTriggering: Bool) -> Content
+
+    var body: some View {
+        let isTriggering = animator.activeStepSlot == slot
+            || animator.activeCopySlot == slot
+            || store.upgradedSlotPulse == slot
+        content(isTriggering)
+            .animation(bounce, value: isTriggering)
+    }
+}
+
+/// Leaf for the bubble over a slot: the power gained by an upgrade or merge, or the current
+/// scoring step's value.
+private struct SlotStepBubble: View {
+    @Environment(\.prismTokens) private var tokens
+
+    var store: GameStore
+    var animator: BalatroScoringAnimator
+    let slot: Int
+    let bounce: Animation?
+
+    var body: some View {
+        let isUpgraded = store.upgradedSlotPulse == slot
+        let bubble = animator.activeStepBubble?.slot == slot ? animator.activeStepBubble : nil
+        ZStack {
             if isUpgraded, let delta = store.upgradedSlotDelta, delta > 0 {
-                Text("✨ +\(GameFormatting.formatCompact(delta))")
-                    .font(.system(size: 11.5, weight: .black, design: .monospaced))
+                Label("+\(GameFormatting.formatCompact(delta))", systemImage: "sparkles")
+                    .labelStyle(.titleAndIcon)
+                    .font(.system(size: 11.5, weight: .black))
                     .foregroundStyle(GameInk.onSuccess(tokens))
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
@@ -536,7 +582,7 @@ private struct BalatroSlotView: View {
                     .transition(.scale.combined(with: .opacity))
             } else if let bubble {
                 Text(bubble.label)
-                    .font(.system(size: 11.5, weight: .black, design: .monospaced))
+                    .font(.system(size: 11.5, weight: .black))
                     .foregroundStyle(GameFormatting.stepBubbleInk(bubble.kind, tokens: tokens))
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
@@ -545,7 +591,7 @@ private struct BalatroSlotView: View {
                     .transition(.scale.combined(with: .opacity))
             }
         }
-        .animation(bounce, value: isTriggering)
+        .allowsHitTesting(false)
         .animation(bounce, value: bubble)
         .animation(bounce, value: isUpgraded)
     }
@@ -590,7 +636,7 @@ private struct InPlaceChipUpgradePopover: View {
                     .font(.system(size: 13.5, weight: .bold))
                     .foregroundStyle(tokens.foreground)
                 if liveCard.edition != "none" {
-                    Text(GameFormatting.editionLabel(liveCard.edition, l10n: l10n))
+                    GameFormatting.editionText(liveCard.edition, short: false, l10n: l10n)
                         .font(.system(size: 9.5, weight: .bold))
                         .foregroundStyle(tokens.prismIris)
                         .padding(.horizontal, 6)
@@ -598,15 +644,15 @@ private struct InPlaceChipUpgradePopover: View {
                         .background(Capsule().fill(tokens.prismIris.opacity(0.14)))
                 }
                 Spacer()
-                Text("🪙 \(GameFormatting.formatCompact(state.compute))")
-                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                    .foregroundStyle(tokens.prismAmber)
+                Text("\(Image(systemName: "dollarsign.circle.fill")) \(GameFormatting.formatCompact(state.compute))")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(tokens.prismAmberInk)
                     .contentTransition(.numericText(countsDown: false))
                     .monospacedDigit()
             }
 
             if let gain = lastGainToast, gain > 0 {
-                Text("✨ \(l10n.tr("game.popover.upgradedToast", GameFormatting.formatCompact(gain)))")
+                Text("\(Image(systemName: "sparkles")) \(l10n.tr("game.popover.upgradedToast", GameFormatting.formatCompact(gain)))")
                     .font(.system(size: 11, weight: .bold))
                     .foregroundStyle(tokens.success)
                     .padding(.horizontal, 9)
@@ -714,13 +760,13 @@ private struct InPlaceChipUpgradePopover: View {
                 VStack(alignment: .trailing, spacing: 2) {
                     if let gainText {
                         Text(gainText)
-                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                            .font(.system(size: 10.5, weight: .bold))
                             .foregroundStyle(tokens.success)
                     }
                     if let costText {
                         Text(costText)
-                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(tokens.prismAmber)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(tokens.prismAmberInk)
                     }
                 }
             }
@@ -749,21 +795,11 @@ private struct ShopChipCard: View {
     let onBuy: () -> Void
 
     private var statColor: Color {
-        switch item.card.effectKind {
-        case "mult": tokens.danger
-        case "xmult": tokens.prismAmber
-        case "copyRight", "retrigger": tokens.prismIris
-        default: tokens.prismCobalt
-        }
+        GameFormatting.statColor(item.card.effectKind, tokens: tokens)
     }
 
     private var editionAccent: Color {
-        switch item.card.edition {
-        case "foil": tokens.prismCobalt
-        case "holo": tokens.prismIris
-        case "poly": tokens.prismAmber
-        default: tokens.border
-        }
+        GameFormatting.editionAccent(item.card.edition, uncoated: tokens.border, tokens: tokens)
     }
 
     var body: some View {
@@ -772,9 +808,9 @@ private struct ShopChipCard: View {
 
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 4) {
-                Text("T\(item.card.tier)")
-                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                    .foregroundStyle(item.card.tier >= 2 ? tokens.prismAmber : tokens.secondaryForeground)
+                Text(GameFormatting.tierLabel(item.card.tier, l10n: l10n))
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(item.card.tier >= 2 ? tokens.prismAmberInk : tokens.secondaryForeground)
                     .padding(.horizontal, 4.5)
                     .padding(.vertical, 1)
                     .background(
@@ -782,7 +818,7 @@ private struct ShopChipCard: View {
                             .fill(item.card.tier >= 2 ? tokens.prismAmber.opacity(0.14) : tokens.surface2)
                     )
                 if item.card.edition != "none" {
-                    Text(GameFormatting.editionShortName(item.card.edition, l10n: l10n))
+                    GameFormatting.editionText(item.card.edition, short: true, l10n: l10n)
                         .font(.system(size: 9, weight: .bold))
                         .foregroundStyle(editionAccent)
                         .padding(.horizontal, 5)
@@ -793,7 +829,7 @@ private struct ShopChipCard: View {
                 Spacer(minLength: 2)
                 if !item.sold {
                     if completesMerge {
-                        Text("🔥 \(l10n.tr("game.shop.mergeTrigger"))")
+                        Text("\(Image(systemName: "flame.fill")) \(l10n.tr("game.shop.mergeTrigger"))")
                             .font(.system(size: 9, weight: .black))
                             .foregroundStyle(GameInk.onAmber(tokens))
                             .padding(.horizontal, 5)
@@ -801,19 +837,19 @@ private struct ShopChipCard: View {
                             .background(Capsule().fill(tokens.prismAmber))
                     } else if delta > 0 {
                         Text("+\(GameFormatting.formatCompact(delta))")
-                            .font(.system(size: 10, weight: .black, design: .monospaced))
+                            .font(.system(size: 10, weight: .black))
                             .foregroundStyle(tokens.success)
                             .monospacedDigit()
                     } else if potentialDelta > 0 {
                         Text(l10n.tr("game.shop.potentialGain", GameFormatting.formatCompact(potentialDelta)))
-                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .font(.system(size: 9, weight: .bold))
                             .foregroundStyle(tokens.prismIris)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
                             .background(Capsule().fill(tokens.prismIris.opacity(0.13)))
                     } else if delta != 0 {
                         Text(GameFormatting.formatCompact(delta))
-                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .font(.system(size: 9.5, weight: .bold))
                             .foregroundStyle(tokens.mutedForeground)
                             .monospacedDigit()
                     }
@@ -826,7 +862,7 @@ private struct ShopChipCard: View {
                 .lineLimit(1)
 
             Text(GameFormatting.effectPillText(item.card, l10n: l10n))
-                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                .font(.system(size: 11, weight: .bold))
                 .foregroundStyle(statColor)
                 .lineLimit(1)
 
@@ -839,12 +875,14 @@ private struct ShopChipCard: View {
             Spacer(minLength: 2)
 
             Button(action: onBuy) {
-                Text(item.sold ? l10n.tr("game.shop.sold") : "🪙 \(l10n.tr("game.shop.buyPrice", GameFormatting.formatCompact(item.price)))")
-                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                (item.sold
+                    ? Text(l10n.tr("game.shop.sold"))
+                    : Text("\(Image(systemName: "dollarsign.circle.fill")) \(l10n.tr("game.shop.buyPrice", GameFormatting.formatCompact(item.price)))"))
+                    .font(.system(size: 10.5, weight: .bold))
                     .foregroundStyle(
                         item.sold
                             ? tokens.mutedForeground
-                            : (canAfford ? (positive ? GameInk.onSuccess(tokens) : GameInk.onAmber(tokens)) : tokens.mutedForeground)
+                            : (canAfford ? (positive ? GameInk.onSuccess(tokens) : tokens.prismAmberInk) : tokens.mutedForeground)
                     )
                     .monospacedDigit()
                     .frame(maxWidth: .infinity)
@@ -852,11 +890,21 @@ private struct ShopChipCard: View {
                     .background(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
                             .fill(
-                                item.sold
-                                    ? tokens.surface2
-                                    : (canAfford ? (positive ? tokens.success : tokens.prismAmber) : tokens.surface2)
+                                item.sold || !canAfford
+                                    ? Color.clear
+                                    : (positive ? tokens.success : tokens.prismAmber.opacity(0.14))
                             )
                     )
+                    .overlay {
+                        if !item.sold && !canAfford {
+                            // Too few coins: an outline that reads as a price tag, not a button.
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(tokens.border, style: StrokeStyle(lineWidth: 0.8, dash: [3, 3]))
+                        } else if !item.sold && !positive {
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(tokens.prismAmber.opacity(0.55), lineWidth: 0.9)
+                        }
+                    }
             }
             .buttonStyle(GamePressableButtonStyle())
             .disabled(disabled)
@@ -869,7 +917,7 @@ private struct ShopChipCard: View {
                 .strokeBorder(
                     item.sold
                         ? tokens.borderEtched
-                        : (item.card.edition != "none" ? editionAccent.opacity(0.45) : (positive ? tokens.success.opacity(0.45) : tokens.border)),
+                        : (positive ? tokens.success.opacity(0.45) : tokens.border),
                     lineWidth: 0.95
                 )
         )
@@ -894,21 +942,11 @@ private struct BenchChipRow: View {
     @State private var hovered = false
 
     private var statColor: Color {
-        switch card.effectKind {
-        case "mult": tokens.danger
-        case "xmult": tokens.prismAmber
-        case "copyRight", "retrigger": tokens.prismIris
-        default: tokens.prismCobalt
-        }
+        GameFormatting.statColor(card.effectKind, tokens: tokens)
     }
 
     private var editionAccent: Color {
-        switch card.edition {
-        case "foil": tokens.prismCobalt
-        case "holo": tokens.prismIris
-        case "poly": tokens.prismAmber
-        default: tokens.prismIris
-        }
+        GameFormatting.editionAccent(card.edition, uncoated: tokens.prismIris, tokens: tokens)
     }
 
     var body: some View {
@@ -922,9 +960,9 @@ private struct BenchChipRow: View {
                 HStack(spacing: 6) {
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 4) {
-                            Text("T\(card.tier)")
-                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                .foregroundStyle(card.tier >= 2 ? tokens.prismAmber : tokens.secondaryForeground)
+                            Text(GameFormatting.tierLabel(card.tier, l10n: l10n))
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundStyle(card.tier >= 2 ? tokens.prismAmberInk : tokens.secondaryForeground)
                                 .padding(.horizontal, 4.5)
                                 .padding(.vertical, 1)
                                 .background(
@@ -936,7 +974,7 @@ private struct BenchChipRow: View {
                                 .foregroundStyle(tokens.foreground)
                                 .lineLimit(1)
                             if card.edition != "none" {
-                                Text(GameFormatting.editionShortName(card.edition, l10n: l10n))
+                                GameFormatting.editionText(card.edition, short: true, l10n: l10n)
                                     .font(.system(size: 9, weight: .bold))
                                     .foregroundStyle(editionAccent)
                                     .padding(.horizontal, 4.5)
@@ -946,8 +984,8 @@ private struct BenchChipRow: View {
                             }
                             if mergeCount >= 2 {
                                 Text(l10n.tr("game.merge.progressBadge", "\(min(3, mergeCount))"))
-                                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(tokens.prismAmber)
+                                    .font(.system(size: 8.5, weight: .bold))
+                                    .foregroundStyle(tokens.prismAmberInk)
                                     .padding(.horizontal, 4.5)
                                     .padding(.vertical, 1)
                                     .background(Capsule().fill(tokens.prismAmber.opacity(0.14)))
@@ -955,7 +993,7 @@ private struct BenchChipRow: View {
                             }
                         }
                         Text(GameFormatting.effectPillText(card, l10n: l10n))
-                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                            .font(.system(size: 10.5, weight: .bold))
                             .foregroundStyle(statColor)
                             .lineLimit(1)
                     }
@@ -963,7 +1001,7 @@ private struct BenchChipRow: View {
                     Spacer(minLength: 2)
 
                     Text(deltaText)
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(positive ? GameInk.onSuccess(tokens) : tokens.mutedForeground)
                         .monospacedDigit()
                         .padding(.horizontal, 6.5)
@@ -984,10 +1022,10 @@ private struct BenchChipRow: View {
                     Image(systemName: "arrow.3.trianglepath")
                         .font(.system(size: 8.5, weight: .bold))
                     Text(l10n.tr("game.salvage.btnShort", salvageText))
-                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .font(.system(size: 9.5, weight: .bold))
                         .monospacedDigit()
                 }
-                .foregroundStyle(tokens.prismAmber)
+                .foregroundStyle(tokens.prismAmberInk)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 4)
                 .background(
@@ -1015,7 +1053,6 @@ private struct BenchChipRow: View {
                     lineWidth: 1
                 )
         )
-        .opacity(busy ? 0.55 : 1)
         .onHover { isHovering in
             withAnimation(PrismSpringSpec.micro.animation(tier: motionTier, reduceMotion: reduceMotion)) {
                 hovered = isHovering && !busy
