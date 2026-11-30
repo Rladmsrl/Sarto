@@ -619,6 +619,80 @@ struct M1ProtocolTests {
         }
     }
 
+    @Test("project_mcp decodes the folder-settings fields, old entries without them, and a notice")
+    func folderSettingsEntryDecodes() throws {
+        let entriesJSON = Data("""
+        [
+          { "kind": "project_mcp", "id": "pm-old", "servers": [{ "name": "postgres", "target": "npx pg-mcp" }], "decision": "use" },
+          { "kind": "project_mcp", "id": "pm-new", "servers": [{ "name": "docs", "target": "https://docs.example/mcp" }],
+            "items": [{ "kind": "hook", "target": "./check.sh" }, { "kind": "env", "target": "API_TOKEN" }, { "kind": "future", "target": "x" }],
+            "files": [".mcp.json", ".claude/settings.json"], "selfRun": ["docs"], "decision": null,
+            "device": { "id": "dev-1", "name": "iPhone" }, "after": "a1" },
+          { "kind": "project_mcp", "id": "pm-notice", "servers": [], "items": [{ "kind": "plugin", "target": "lint" }],
+            "files": [".codex/config.toml"], "notice": true, "decision": null, "after": null },
+          { "kind": "project_hooks", "id": "ph-old", "hooks": [{ "event": "PreToolUse", "target": "./check.sh" }], "decision": null }
+        ]
+        """.utf8)
+        let decoded = try JSONDecoder().decode([ThreadEntry].self, from: entriesJSON)
+        #expect(decoded.count == 4)
+
+        guard case .projectMcp(let old) = decoded[0],
+              case .projectMcp(let new) = decoded[1],
+              case .projectMcp(let notice) = decoded[2]
+        else {
+            Issue.record("Expected three project_mcp entries")
+            return
+        }
+        #expect(old.servers == [DeclaredMcpServerPayload(name: "postgres", target: "npx pg-mcp")])
+        #expect(old.items.isEmpty && old.files == nil && old.selfRun.isEmpty && !old.notice)
+        #expect(old.decision == "use")
+
+        #expect(new.items == [
+            DeclaredFolderItemPayload(kind: "hook", target: "./check.sh"),
+            DeclaredFolderItemPayload(kind: "env", target: "API_TOKEN"),
+            DeclaredFolderItemPayload(kind: "future", target: "x"),
+        ])
+        #expect(new.files == [".mcp.json", ".claude/settings.json"])
+        #expect(new.selfRun == ["docs"])
+        #expect(new.device == FromDevice(id: "dev-1", name: "iPhone"))
+        #expect(new.after == "a1")
+        #expect(new.awaitsAnswer)
+
+        #expect(notice.notice)
+        #expect(!notice.awaitsAnswer)
+        #expect(notice.after == nil)
+
+        // Only a pending ask answers from the keyboard: never a notice, never an old hooks ask.
+        #expect(ComposerWaitingCard.action(for: .enter, in: [decoded[2], decoded[3]]) == nil)
+        #expect(ComposerWaitingCard.action(for: .escape, in: [decoded[2], decoded[3]]) == nil)
+        #expect(ComposerWaitingCard.action(for: .enter, in: decoded) == .answerProjectMcp(entryId: "pm-new", decision: "use"))
+        #expect(ComposerWaitingCard.action(for: .escape, in: decoded) == .answerProjectMcp(entryId: "pm-new", decision: "skip"))
+
+        // The answer merges through the entry's JSON form without losing the new fields.
+        var replica = ThreadReplica(snapshot: SessionSnapshot(
+            session: SessionView(id: "s-folder", agentId: "claude-code", projectPath: "/tmp", status: .running),
+            entries: decoded,
+            seq: 1
+        ))
+        let applied = replica.apply(PatchBatch(
+            sessionId: "s-folder",
+            seq: 2,
+            from: 2,
+            patches: [.entryUpdate(id: "pm-new", changes: ["decision": .string("all")])]
+        ))
+        #expect(applied)
+        if case .projectMcp(let answered)? = replica.byId["pm-new"] {
+            #expect(answered.decision == "all")
+            #expect(answered.items == new.items)
+            #expect(answered.files == new.files)
+            #expect(answered.selfRun == new.selfRun)
+            #expect(answered.device == new.device)
+            #expect(!answered.awaitsAnswer)
+        } else {
+            Issue.record("Expected the answered project_mcp entry")
+        }
+    }
+
     @Test("SettingsModels decode HostSettingsSnapshot, DaemonStatusInfo, MemoryOverviewInfo, and extended AgentStatusInfo")
     func settingsProtocolModelsDecode() throws {
         let hostJSON: JSONValue = .object([

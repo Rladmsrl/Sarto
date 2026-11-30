@@ -770,9 +770,6 @@ struct MacWorkbenchView: View {
         actions.onAnswerProjectMcp = { entryId, decision in
             Task { await state.answerProjectMcp(sessionId: summary.id, entryId: entryId, decision: decision) }
         }
-        actions.onAnswerProjectHooks = { entryId, decision in
-            Task { await state.answerProjectHooks(sessionId: summary.id, entryId: entryId, decision: decision) }
-        }
         actions.isCloudSignedIn = state.cloudAccountStatus.account.isSignedIn
         actions.onAnswerProblemReport = { entryId, outcomeKind in
             Task { await state.answerProblemReport(sessionId: summary.id, entryId: entryId, outcomeKind: outcomeKind) }

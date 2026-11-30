@@ -515,24 +515,94 @@ public struct DeclaredMcpServerPayload: Codable, Sendable, Equatable, Identifiab
     }
 }
 
+/// Something other than an MCP server that a folder's own settings make the agent run or change.
+/// `kind` is `hook`, `plugin`, `command`, `env` (the variable's name only), `provider` (an address)
+/// or `setting` (a config key or file path); a kind this build does not know still decodes.
+public struct DeclaredFolderItemPayload: Codable, Sendable, Equatable {
+    public let kind: String
+    public let target: String
+
+    public init(kind: String, target: String) {
+        self.kind = kind
+        self.target = target
+    }
+
+    enum CodingKeys: String, CodingKey { case kind, target }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.kind = (try? c.decodeIfPresent(String.self, forKey: .kind)) ?? ""
+        self.target = (try? c.decodeIfPresent(String.self, forKey: .target)) ?? ""
+    }
+}
+
+/// The folder-settings ask: the folder's MCP servers and, since it took over the hooks ask,
+/// everything else the folder's own settings bring. Entries from before carry only `servers`.
 public struct ProjectMcpEntryPayload: Codable, Sendable, Equatable {
     public let id: String
     public let servers: [DeclaredMcpServerPayload]
+    public let items: [DeclaredFolderItemPayload]
+    /// The folder's files they come from, relative to the folder; nil on entries from before.
+    public let files: [String]?
+    /// Servers the agent's harness runs itself once used, whose calls Sarto does not see.
+    public let selfRun: [String]
+    /// Only names what the harness runs anyway; there is nothing to answer.
+    public let notice: Bool
     public let decision: String?
+    public let device: FromDevice?
+    public let after: String?
 
-    public init(id: String, servers: [DeclaredMcpServerPayload] = [], decision: String? = nil) {
+    public init(
+        id: String,
+        servers: [DeclaredMcpServerPayload] = [],
+        items: [DeclaredFolderItemPayload] = [],
+        files: [String]? = nil,
+        selfRun: [String] = [],
+        notice: Bool = false,
+        decision: String? = nil,
+        device: FromDevice? = nil,
+        after: String? = nil
+    ) {
         self.id = id
         self.servers = servers
+        self.items = items
+        self.files = files
+        self.selfRun = selfRun
+        self.notice = notice
         self.decision = decision
+        self.device = device
+        self.after = after
     }
 
-    enum CodingKeys: String, CodingKey { case id, servers, decision }
+    /// Whether the card still waits for an answer; a notice never does.
+    public var awaitsAnswer: Bool { decision == nil && !notice }
+
+    enum CodingKeys: String, CodingKey { case id, servers, items, files, selfRun, notice, decision, device, after }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.id = try c.decode(String.self, forKey: .id)
         self.servers = (try? c.decode([DeclaredMcpServerPayload].self, forKey: .servers)) ?? []
+        self.items = (try? c.decode([DeclaredFolderItemPayload].self, forKey: .items)) ?? []
+        self.files = (try? c.decodeIfPresent([String].self, forKey: .files)) ?? nil
+        self.selfRun = (try? c.decode([String].self, forKey: .selfRun)) ?? []
+        self.notice = ((try? c.decodeIfPresent(Bool.self, forKey: .notice)) ?? nil) ?? false
         self.decision = try c.decodeIfPresent(String.self, forKey: .decision)
+        self.device = (try? c.decodeIfPresent(FromDevice.self, forKey: .device)) ?? nil
+        self.after = (try? c.decodeIfPresent(String.self, forKey: .after)) ?? nil
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(servers, forKey: .servers)
+        if !items.isEmpty { try c.encode(items, forKey: .items) }
+        try c.encodeIfPresent(files, forKey: .files)
+        if !selfRun.isEmpty { try c.encode(selfRun, forKey: .selfRun) }
+        if notice { try c.encode(true, forKey: .notice) }
+        try c.encodeIfPresent(decision, forKey: .decision)
+        try c.encodeIfPresent(device, forKey: .device)
+        try c.encodeIfPresent(after, forKey: .after)
     }
 }
 
