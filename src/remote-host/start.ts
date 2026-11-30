@@ -35,6 +35,7 @@ import { DeviceStore } from './devices'
 import { DiscoveryRequests } from './discovery'
 import { HostStore, uniqueAddresses } from './hosts'
 import { LoopbackListener } from './loopback'
+import { installNodeRemoteRuntime } from './node-channel'
 import { DeviceNotifications, parseAttention, parseWaiting } from './notifications'
 import { jsonOf, openRelaySocket, relayRequest } from './relay-net'
 import { RelaySwitch } from './relay-switch'
@@ -121,6 +122,7 @@ export function startRemoteHost(
   control: ControlChannel<MainToRemoteHost, RemoteHostToMain>,
   deps: RemoteHostDeps,
 ): StartedRemoteHost {
+  installNodeRemoteRuntime()
   const send = (message: RemoteHostToMain): void => control.send(message)
   const log: LogFn = (level, message) => writeLog(level, 'host', message)
   let running: Promise<void> | null = null
