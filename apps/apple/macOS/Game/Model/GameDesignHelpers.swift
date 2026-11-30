@@ -107,25 +107,25 @@ enum GameFormatting {
     }
 
     private static let mainCardSpecs: [String: MainCardSpec] = [
-        "orch-pipe": MainCardSpec(kind: "chips", baseVal: 3.5),
-        "orch-pair": MainCardSpec(kind: "xmult", baseVal: 1.09, rightmostBonus: 0.08),
-        "orch-swarm": MainCardSpec(kind: "xmult", baseVal: 1.08, sameSchoolScale: 0.08),
-        "orch-nexus": MainCardSpec(kind: "xmult", baseVal: 1.15, coatedScale: 0.09),
-        "review-shield": MainCardSpec(kind: "mult", baseVal: 0.45),
-        "review-combo": MainCardSpec(kind: "mult", baseVal: 0.55),
-        "review-bounty": MainCardSpec(kind: "mult", baseVal: 0.5, bountyCoins: 2),
-        "review-shatter": MainCardSpec(kind: "xmult", baseVal: 1.14, bossBonus: 0.25),
-        "review-vaultlord": MainCardSpec(kind: "xmult", baseVal: 1.11, bankScale: 0.02, bountyCoins: 4),
-        "search-rag": MainCardSpec(kind: "chips", baseVal: 4.2),
-        "search-index": MainCardSpec(kind: "mult", baseVal: 0.45),
-        "search-crit": MainCardSpec(kind: "xmult", baseVal: 1.12, leftmostBonus: 0.1),
-        "search-spectrum": MainCardSpec(kind: "xmult", baseVal: 1.07, distinctSchoolScale: 0.07),
-        "search-overload": MainCardSpec(kind: "xmult", baseVal: 1.16, critRateBonus: 0.15, critDamageBonus: 0.4),
-        "rewrite-spark": MainCardSpec(kind: "mult", baseVal: 0.48),
-        "rewrite-turbo": MainCardSpec(kind: "xmult", baseVal: 1.13),
-        "rewrite-overdrive": MainCardSpec(kind: "chips", baseVal: 4.6, hasteBonus: 0.18),
+        "orch-pipe": MainCardSpec(kind: "chips", baseVal: 22),
+        "orch-pair": MainCardSpec(kind: "xmult", baseVal: 1.11, rightmostBonus: 0.22),
+        "orch-swarm": MainCardSpec(kind: "xmult", baseVal: 1.09, sameSchoolScale: 0.09),
+        "orch-nexus": MainCardSpec(kind: "xmult", baseVal: 1.1, coatedScale: 0.06),
+        "review-shield": MainCardSpec(kind: "mult", baseVal: 1.35),
+        "review-combo": MainCardSpec(kind: "mult", baseVal: 1.6),
+        "review-bounty": MainCardSpec(kind: "mult", baseVal: 1.25, bountyCoins: 2),
+        "review-shatter": MainCardSpec(kind: "xmult", baseVal: 1.11, bossBonus: 0.3),
+        "review-vaultlord": MainCardSpec(kind: "xmult", baseVal: 1.09, bankScale: 0.015, bountyCoins: 3),
+        "search-rag": MainCardSpec(kind: "chips", baseVal: 26),
+        "search-index": MainCardSpec(kind: "mult", baseVal: 1.45),
+        "search-crit": MainCardSpec(kind: "xmult", baseVal: 1.12, leftmostBonus: 0.22),
+        "search-spectrum": MainCardSpec(kind: "xmult", baseVal: 1.1, distinctSchoolScale: 0.1),
+        "search-overload": MainCardSpec(kind: "xmult", baseVal: 1.09, critRateBonus: 0.12, critDamageBonus: 0.35),
+        "rewrite-spark": MainCardSpec(kind: "mult", baseVal: 1.5),
+        "rewrite-turbo": MainCardSpec(kind: "xmult", baseVal: 1.14),
+        "rewrite-overdrive": MainCardSpec(kind: "chips", baseVal: 21, hasteBonus: 0.1),
         "rewrite-echo": MainCardSpec(kind: "retrigger", baseVal: 1.0),
-        "rewrite-cascade": MainCardSpec(kind: "retrigger", baseVal: 1.0, hasteBonus: 0.12),
+        "rewrite-cascade": MainCardSpec(kind: "retrigger", baseVal: 1.0, hasteBonus: 0.08),
         "joker-blueprint": MainCardSpec(kind: "copyRight", baseVal: 0),
     ]
 
@@ -341,7 +341,7 @@ enum GameFormatting {
         let chipsStr = formatCompact(state.chips)
         let powerStr = formatCompact(state.power)
         if state.chapter >= 2 {
-            let relicPct = "\((state.chapter - 1) * 12)"
+            let relicPct = "\((state.chapter - 1) * 15)"
             return l10n.tr("game.power.breakdownRelic", baseStr, prof, chipsStr, mult, relicPct, powerStr)
         }
         return l10n.tr("game.power.breakdown", baseStr, prof, chipsStr, mult, powerStr)
@@ -354,7 +354,7 @@ enum GameFormatting {
         let kind = card.effectKind ?? spec.kind
         if kind == "copyRight" {
             let scale = card.effectValue ?? cloneTierScale(card.tier)
-            if scale > 1.01 {
+            if abs(scale - 1.0) > 0.01 {
                 return l10n.tr("game.balatro.effectCopyScaled", String(format: "%.2f", scale))
             }
             return l10n.tr("game.balatro.effectCopy")
@@ -363,8 +363,8 @@ enum GameFormatting {
             if card.def == "a-retrigger" {
                 return l10n.tr("game.balatro.effectRetrigger")
             }
-            let scale = card.effectValue ?? cloneTierScale(card.tier)
-            if scale > 1.01 {
+            let scale = card.effectValue ?? retriggerTierScale(for: card)
+            if abs(scale - 1.0) > 0.01 {
                 return l10n.tr("game.balatro.effectRetriggerLeftScaled", String(format: "%.2f", scale))
             }
             return l10n.tr("game.balatro.effectRetriggerLeft")
@@ -482,26 +482,32 @@ enum GameFormatting {
     }
 
     private static func tierScale(_ tier: Int) -> Double {
-        let table = [1.0, 1.7, 2.7, 3.6, 4.6, 5.7, 6.9, 8.2]
+        let table = [1.0, 1.55, 2.2, 2.95, 3.8, 4.75, 5.8, 7.0, 8.4, 10.0]
         return table[min(table.count - 1, max(0, tier - 1))]
     }
 
     private static func xMultTierScale(_ tier: Int) -> Double {
-        let table = [1.0, 1.7, 2.7, 3.2, 3.7, 4.2, 4.7, 5.2]
+        let table = [1.0, 1.45, 1.95, 2.5, 3.1, 3.75, 4.45, 5.2, 6.0, 6.85]
         return table[min(table.count - 1, max(0, tier - 1))]
     }
 
     private static func cloneTierScale(_ tier: Int) -> Double {
-        let table = [1.0, 1.15, 1.3, 1.45, 1.6, 1.75, 1.9, 2.05]
+        let table = [0.85, 0.91, 0.97, 1.03, 1.09, 1.15, 1.21, 1.27, 1.33, 1.39]
         return table[min(table.count - 1, max(0, tier - 1))]
     }
 
+    private static func retriggerTierScale(for card: GameCardInfo) -> Double {
+        let base = cloneTierScale(card.tier)
+        let factor = card.def == "rewrite-cascade" ? 0.85 : 1.0
+        return (base * factor * 100.0).rounded() / 100.0
+    }
+
     static func patchMaxTier(in state: GameStateInfo) -> Int {
-        min(7, max(1, state.mergeMaxTier - 1))
+        max(2, state.mergeMaxTier - 1)
     }
 
     static func chapterRelicMultiplier(chapter: Int) -> Double {
-        1.0 + Double(max(0, chapter - 1)) * 0.12
+        1.0 + Double(max(0, chapter - 1)) * 0.15
     }
 
     static func chapterThemeName(_ chapter: Int, l10n: PrismL10n) -> String {
@@ -539,16 +545,16 @@ enum GameFormatting {
         let canFullHouse = n >= 5 && (max(0, 3 - top1) + max(0, 2 - top2) <= wildCount)
         let canTwoPair = n >= 4 && (max(0, 2 - top1) + max(0, 2 - top2) <= wildCount)
         let distinct = min(4, counts.values.filter { $0 > 0 }.count + wildCount)
-        if n >= 5 && maxSame >= 5 { return (14, 3.2, 0.20) }
-        if canFullHouse { return (9, 2.0, 0.15) }
-        if n >= 4 && maxSame >= 4 { return (8, 1.8, 0.15) }
-        if n >= 4 && distinct >= 4 { return (10, 1.6, 0) }
-        if canTwoPair { return (5, 1.0, 0.10) }
-        if maxSame >= 3 { return (4, 0.9, 0.10) }
-        if distinct >= 3 { return (5, 0.7, 0) }
-        if maxSame == 2 { return (2, 0.4, 0.10) }
-        if n >= 2 { return (3, 0.3, 0) }
-        return (1, 0.1, 0)
+        if n >= 5 && maxSame >= 5 { return (18, 1.6, 0.16) }
+        if canFullHouse { return (13, 1.1, 0.10) }
+        if n >= 4 && maxSame >= 4 { return (12, 1.0, 0.10) }
+        if n >= 4 && distinct >= 4 { return (16, 1.3, 0.08) }
+        if canTwoPair { return (8, 0.7, 0.06) }
+        if maxSame >= 3 { return (7, 0.6, 0.06) }
+        if distinct >= 3 { return (8, 0.5, 0.04) }
+        if maxSame == 2 { return (4, 0.3, 0.05) }
+        if n >= 2 { return (4, 0.2, 0) }
+        return (2, 0.1, 0)
     }
 
     /// Mirrors server `equippedSchools`: Clone Chip adopts the school of the card to its right (or dominant school).
@@ -601,7 +607,7 @@ enum GameFormatting {
         for card in equipped {
             let spec = resolveSpec(for: card)
             if spec.hasteBonus > 0 {
-                speed += spec.hasteBonus * (1.0 + Double(max(0, card.tier - 1)) * 0.15)
+                speed += spec.hasteBonus * (1.0 + Double(max(0, card.tier - 1)) * 0.05)
             }
             critRate += spec.critRateBonus
             critMult += spec.critDamageBonus
@@ -649,17 +655,17 @@ enum GameFormatting {
         let coatedCount = equipped.filter { $0.edition != "none" }.count
         let bankedCoins = max(0, computeOverride ?? state.compute)
         let chipScale = max(1.0, baseTotal / 100.0)
-        var chips = safeRoundInt(baseTotal / 4.0 + Double(candHand.chips) * chipScale)
-        var mult = ((4.0 + candHand.mult) * 100.0).rounded() / 100.0
+        var chips = safeRoundInt(baseTotal * 0.5 + Double(candHand.chips) * chipScale)
+        var mult = ((2.0 + candHand.mult) * 100.0).rounded() / 100.0
 
         func applyEdition(_ card: GameCardInfo) {
             switch card.edition {
             case "foil":
-                chips += max(1, safeRoundInt(3.0 * chipScale))
+                chips += max(1, safeRoundInt(12.0 * chipScale))
             case "holo":
-                mult = ((mult + 0.5) * 100.0).rounded() / 100.0
+                mult = ((mult + 0.85) * 100.0).rounded() / 100.0
             case "poly":
-                mult = (mult * 1.18 * 100.0).rounded() / 100.0
+                mult = (mult * 1.15 * 100.0).rounded() / 100.0
             default:
                 break
             }
@@ -669,18 +675,13 @@ enum GameFormatting {
             let spec = resolveSpec(for: card)
             if spec.kind == "copyRight" {
                 var nextSlot = sourceSlot + 1
-                var chainScale = scale * cloneTierScale(card.tier)
+                let ownScale = scale * cloneTierScale(card.tier)
                 var target: GameCardInfo? = nil
                 var targetSlot = -1
                 while nextSlot < activeSlots.count {
                     guard let cand = activeSlots[nextSlot] else { break }
                     let candKind = resolveSpec(for: cand).kind
-                    if candKind == "copyRight" {
-                        chainScale *= cloneTierScale(cand.tier)
-                        nextSlot += 1
-                        continue
-                    }
-                    if candKind == "retrigger" {
+                    if candKind == "copyRight" || candKind == "retrigger" {
                         nextSlot += 1
                         continue
                     }
@@ -689,7 +690,7 @@ enum GameFormatting {
                     break
                 }
                 if let target, targetSlot >= 0 {
-                    applyCard(target, sourceSlot: targetSlot, scale: chainScale, isCopy: true)
+                    applyCard(target, sourceSlot: targetSlot, scale: ownScale, isCopy: true)
                 }
                 if !isCopy { applyEdition(card) }
                 return
@@ -711,7 +712,7 @@ enum GameFormatting {
                     break
                 }
                 if let target, targetSlot >= 0 {
-                    applyCard(target, sourceSlot: targetSlot, scale: scale * cloneTierScale(card.tier), isCopy: true)
+                    applyCard(target, sourceSlot: targetSlot, scale: scale * retriggerTierScale(for: card), isCopy: true)
                 }
                 if !isCopy { applyEdition(card) }
                 return
@@ -742,7 +743,7 @@ enum GameFormatting {
                     raw += spec.coatedScale * Double(coatedCount)
                 }
                 if spec.bankScale > 0 && bankedCoins > 0 {
-                    raw += min(0.4, Double(bankedCoins / 100) * spec.bankScale)
+                    raw += min(0.36, Double(bankedCoins / 200) * spec.bankScale)
                 }
                 raw = (raw * 100.0).rounded() / 100.0
                 let val = isCopy ? ((1.0 + (raw - 1.0) * scale) * 100.0).rounded() / 100.0 : raw
@@ -970,7 +971,7 @@ enum GameFormatting {
             case "holo":
                 mult = ((mult + 0.6) * 100.0).rounded() / 100.0
             case "poly":
-                mult = (mult * 1.18 * 100.0).rounded() / 100.0
+                mult = (mult * 1.15 * 100.0).rounded() / 100.0
             default:
                 break
             }

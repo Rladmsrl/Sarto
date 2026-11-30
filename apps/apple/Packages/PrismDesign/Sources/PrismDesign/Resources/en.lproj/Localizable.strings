@@ -2384,7 +2384,7 @@
 "game.balatro.effectRetrigger" = "Rightmost ×2";
 "game.balatro.edition.foil" = "✨ Silver +Chips";
 "game.balatro.edition.holo" = "🌈 Neon +Mult";
-"game.balatro.edition.poly" = "🔥 Prism ×1.18";
+"game.balatro.edition.poly" = "🔥 Prism ×1.15";
 "game.edition.short.none" = "Standard";
 "game.edition.short.foil" = "✨ Silver";
 "game.edition.short.holo" = "🌈 Neon";
@@ -2397,7 +2397,7 @@
 "game.balatro.patch.rebase" = "Recolor Chip";
 "game.balatro.patch.rebaseSub" = "Switch chip color to complete Flush";
 "game.balatro.patch.upgrade" = "Tier +1";
-"game.balatro.patch.upgradeSub" = "Boost core tier directly (up to T3)";
+"game.balatro.patch.upgradeSub" = "Boost core tier directly (scales by chapter)";
 "game.balatro.patchTargetSchool" = "Color";
 "game.balatro.mergeReady" = "3-to-1 Merge Ready: 3× %@ T%@ → T%@ + Coating Up";
 "game.balatro.mergeCost" = "%@ Coins + %@ %@";
@@ -2418,7 +2418,7 @@
 "game.inspector.maxed" = "Maxed";
 "game.inspector.editionTitle" = "✨ Upgrade Coating → %@";
 "game.inspector.editionMaxTitle" = "✨ Coating Maxed (Prism)";
-"game.inspector.editionSub" = "Standard → Silver (+Chips) → Neon (+Mult) → Prism (×1.18)";
+"game.inspector.editionSub" = "Standard → Silver (+Chips) → Neon (+Mult) → Prism (×1.15)";
 "game.inspector.unequipTitle" = "↩ Move to Bench";
 "game.inspector.unequipSub" = "Free this slot for another chip";
 "game.crate.skyLabel" = "Todo Airdrop";
@@ -2530,7 +2530,7 @@
 "game.card.orch-pipe.name" = "Pulse Core";
 "game.card.orch-pipe.desc" = "Steady base power";
 "game.card.orch-pair.name" = "Twin Turbo";
-"game.card.orch-pair.desc" = "+0.08× in rightmost slot";
+"game.card.orch-pair.desc" = "+0.22× in rightmost slot";
 "game.card.review-shield.name" = "Armor Piercer";
 "game.card.review-shield.desc" = "Breaks Boss shields";
 "game.card.review-combo.name" = "Breaker Burst";
@@ -2568,15 +2568,15 @@
 "game.hand.empty.name" = "Empty Slots";
 "game.hand.empty.desc" = "Equip chips to trigger combos";
 "game.hand.high.name" = "Single Chip";
-"game.hand.high.desc" = "+1 Chip & +0.1 Mult";
+"game.hand.high.desc" = "+2 Chips & +0.1 Mult";
 "game.hand.two-stack.name" = "Dual Chips";
-"game.hand.two-stack.desc" = "2 chips: +3 Chips & +0.3 Mult";
+"game.hand.two-stack.desc" = "2 chips: +4 Chips & +0.2 Mult";
 "game.hand.pair.name" = "Pair";
-"game.hand.pair.desc" = "2 same color: +2 Chips, +0.4 Mult & +10% Fire Rate";
+"game.hand.pair.desc" = "2 same color: +4 Chips, +0.3 Mult & +5% Fire Rate";
 "game.hand.straight.name" = "Straight";
-"game.hand.straight.desc" = "3 distinct colors: +5 Chips & +0.7 Mult";
+"game.hand.straight.desc" = "3 distinct colors: +8 Chips, +0.5 Mult & +4% Fire Rate";
 "game.hand.flush.name" = "Flush";
-"game.hand.flush.desc" = "3 same color: +4 Chips, +0.9 Mult & +10% Fire Rate";
+"game.hand.flush.desc" = "3 same color: +7 Chips, +0.6 Mult & +6% Fire Rate";
 "game.perk.lazy-load.name" = "First Strike";
 "game.perk.lazy-load.desc" = "First hit on each enemy deals 2× damage";
 "game.perk.memo-cache.name" = "Focus Lock";
@@ -2634,17 +2634,17 @@
 
 /* Pixel Arcade 2.0: 7 new mechanic chips, Idle Vault, 3-Pick-1 Supply, 3-Slot Shop, Salvage & Bounties */
 "game.card.orch-swarm.name" = "Swarm Amplifier";
-"game.card.orch-swarm.desc" = "+0.08× Mult per other same-school chip";
+"game.card.orch-swarm.desc" = "+0.09× Mult per other same-school chip";
 "game.card.review-bounty.name" = "Bounty Piercer";
 "game.card.review-bounty.desc" = "+2 Vault Coins per KO (×4 on Elite)";
 "game.card.review-shatter.name" = "Shatter Cannon";
-"game.card.review-shatter.desc" = "+25% damage vs Elites & Bosses";
+"game.card.review-shatter.desc" = "+30% damage vs Elites & Bosses";
 "game.card.search-crit.name" = "Apex Lens";
-"game.card.search-crit.desc" = "+0.10× Mult in the leftmost slot (#1)";
+"game.card.search-crit.desc" = "+0.22× Mult in the leftmost slot (#1)";
 "game.card.search-spectrum.name" = "Spectrum Prism";
-"game.card.search-spectrum.desc" = "+0.07× Mult per distinct school equipped";
+"game.card.search-spectrum.desc" = "+0.10× Mult per distinct school equipped";
 "game.card.rewrite-overdrive.name" = "Overdrive Core";
-"game.card.rewrite-overdrive.desc" = "High chips · +18% fire rate";
+"game.card.rewrite-overdrive.desc" = "High chips · +10% fire rate";
 "game.card.rewrite-echo.name" = "Echo Repeater";
 "game.card.rewrite-echo.desc" = "Retriggers the chip to its left";
 
@@ -2772,24 +2772,24 @@
 "game.monster.singularity-architect" = "Singularity Architect";
 
 "game.card.orch-nexus.name" = "Singularity Nexus";
-"game.card.orch-nexus.desc" = "+0.09× Mult per coated chip equipped";
+"game.card.orch-nexus.desc" = "+0.06× Mult per coated chip equipped";
 "game.card.rewrite-cascade.name" = "Cascade Repeater";
-"game.card.rewrite-cascade.desc" = "Retriggers left chip · +12% fire rate";
+"game.card.rewrite-cascade.desc" = "Retriggers left chip (85%) · +8% fire rate";
 "game.card.search-overload.name" = "Hyper Crit Core";
-"game.card.search-overload.desc" = "+15% crit chance · +40% crit damage";
+"game.card.search-overload.desc" = "+12% crit chance · +35% crit damage";
 "game.card.review-vaultlord.name" = "Vault Mint Furnace";
-"game.card.review-vaultlord.desc" = "+4 Vault Coins/KO · +0.02× per 100 Coins (cap +0.40×)";
+"game.card.review-vaultlord.desc" = "+3 Vault Coins/KO · +0.015× per 200 Coins (cap +0.36×)";
 
 "game.hand.two-pair.name" = "Two Pair";
-"game.hand.two-pair.desc" = "Two matching pairs: +5 Chips, +1.0 Mult, +10% Fire Rate";
+"game.hand.two-pair.desc" = "Two matching pairs: +8 Chips, +0.7 Mult, +6% Fire Rate";
 "game.hand.four-flush.name" = "Four-of-a-Kind";
-"game.hand.four-flush.desc" = "4 same school: +8 Chips, +1.8 Mult, +15% Fire Rate";
+"game.hand.four-flush.desc" = "4 same school: +12 Chips, +1.0 Mult, +10% Fire Rate";
 "game.hand.full-house.name" = "Full House";
-"game.hand.full-house.desc" = "3 + 2 matching schools: +9 Chips, +2.0 Mult, +15% Fire Rate";
+"game.hand.full-house.desc" = "3 + 2 matching schools: +13 Chips, +1.1 Mult, +10% Fire Rate";
 "game.hand.grand-straight.name" = "Grand Spectrum";
-"game.hand.grand-straight.desc" = "All 4 schools equipped: +10 Chips, +1.6 Mult";
+"game.hand.grand-straight.desc" = "All 4 schools equipped: +16 Chips, +1.3 Mult, +8% Fire Rate";
 "game.hand.five-flush.name" = "Five-of-a-Kind";
-"game.hand.five-flush.desc" = "5 same school supreme combo: +14 Chips, +3.2 Mult, +20% Fire Rate";
+"game.hand.five-flush.desc" = "5 same school supreme combo: +18 Chips, +1.6 Mult, +16% Fire Rate";
 
 "game.balatro.effectRetriggerLeft" = "← Echo ×2";
 "game.balatro.effectRetriggerLeftScaled" = "← Echo ×%@";

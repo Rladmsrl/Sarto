@@ -39,7 +39,7 @@ struct ExpeditionArenaSection: View {
                         .lineLimit(1)
 
                     if state.chapter >= 2 && state.runStatus != "fighting" {
-                        let relicPct = (state.chapter - 1) * 12
+                        let relicPct = (state.chapter - 1) * 15
                         Text("🏆 +\(relicPct)%")
                             .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                             .foregroundStyle(tokens.prismAmber)

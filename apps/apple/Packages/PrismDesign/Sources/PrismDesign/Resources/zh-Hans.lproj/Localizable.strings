@@ -2384,7 +2384,7 @@
 "game.balatro.effectRetrigger" = "最右触发 ×2";
 "game.balatro.edition.foil" = "✨ 镀银 +基数";
 "game.balatro.edition.holo" = "🌈 霓虹 +倍率";
-"game.balatro.edition.poly" = "🔥 棱镜 ×1.18";
+"game.balatro.edition.poly" = "🔥 棱镜 ×1.15";
 "game.edition.short.none" = "标准";
 "game.edition.short.foil" = "✨ 镀银";
 "game.edition.short.holo" = "🌈 霓虹";
@@ -2397,7 +2397,7 @@
 "game.balatro.patch.rebase" = "改色芯片";
 "game.balatro.patch.rebaseSub" = "切换芯片颜色，快速凑齐同花";
 "game.balatro.patch.upgrade" = "直接升阶";
-"game.balatro.patch.upgradeSub" = "直接提升 1 阶（最高 T3）";
+"game.balatro.patch.upgradeSub" = "直接提升 1 阶（随章节提高上限）";
 "game.balatro.patchTargetSchool" = "目标颜色";
 "game.balatro.mergeReady" = "可 3 合 1 融合：3× %@ T%@ → T%@ + 镀层升品";
 "game.balatro.mergeCost" = "消耗 %@ 游戏币 + %@ %@";
@@ -2418,7 +2418,7 @@
 "game.inspector.maxed" = "已满";
 "game.inspector.editionTitle" = "✨ 镀层强化 → %@";
 "game.inspector.editionMaxTitle" = "✨ 镀层已满品（棱镜）";
-"game.inspector.editionSub" = "标准 → 镀银(+基数) → 霓虹(+倍率) → 棱镜(×1.18)";
+"game.inspector.editionSub" = "标准 → 镀银(+基数) → 霓虹(+倍率) → 棱镜(×1.15)";
 "game.inspector.unequipTitle" = "↩ 卸下回备选区";
 "game.inspector.unequipSub" = "腾出槽位给其他芯片";
 "game.crate.skyLabel" = "Todo 空投";
@@ -2530,7 +2530,7 @@
 "game.card.orch-pipe.name" = "脉冲核心";
 "game.card.orch-pipe.desc" = "基础火力";
 "game.card.orch-pair.name" = "双核涡轮";
-"game.card.orch-pair.desc" = "最右额外 +0.08×";
+"game.card.orch-pair.desc" = "最右额外 +0.22×";
 "game.card.review-shield.name" = "破甲弹头";
 "game.card.review-shield.desc" = "破盾专用";
 "game.card.review-combo.name" = "穿甲连射";
@@ -2568,15 +2568,15 @@
 "game.hand.empty.name" = "空槽";
 "game.hand.empty.desc" = "装入芯片即可触发左→右连击";
 "game.hand.high.name" = "单芯片";
-"game.hand.high.desc" = "+1 基数、+0.1 倍率";
+"game.hand.high.desc" = "+2 基数、+0.1 倍率";
 "game.hand.two-stack.name" = "双芯片";
-"game.hand.two-stack.desc" = "装入 2 张：+3 基数、+0.3 倍率";
+"game.hand.two-stack.desc" = "装入 2 张：+4 基数、+0.2 倍率";
 "game.hand.pair.name" = "一对";
-"game.hand.pair.desc" = "2 张同色：+2 基数、+0.4 倍率、射速 +10%";
+"game.hand.pair.desc" = "2 张同色：+4 基数、+0.3 倍率、射速 +5%";
 "game.hand.straight.name" = "顺子";
-"game.hand.straight.desc" = "3 种不同色：+5 基数、+0.7 倍率";
+"game.hand.straight.desc" = "3 种不同色：+8 基数、+0.5 倍率、射速 +4%";
 "game.hand.flush.name" = "同花";
-"game.hand.flush.desc" = "3 张同色：+4 基数、+0.9 倍率、射速 +10%";
+"game.hand.flush.desc" = "3 张同色：+7 基数、+0.6 倍率、射速 +6%";
 "game.perk.lazy-load.name" = "先手重击";
 "game.perk.lazy-load.desc" = "对每个敌人的首击造成 2× 伤害";
 "game.perk.memo-cache.name" = "锁定增伤";
@@ -2634,17 +2634,17 @@
 
 /* Pixel Arcade 2.0: 7 new mechanic chips, Idle Vault, 3-Pick-1 Supply, 3-Slot Shop, Salvage & Bounties */
 "game.card.orch-swarm.name" = "集群放大器";
-"game.card.orch-swarm.desc" = "场上每多 1 张同流派芯片，倍率额外 +0.08×";
+"game.card.orch-swarm.desc" = "场上每多 1 张同流派芯片，倍率额外 +0.09×";
 "game.card.review-bounty.name" = "赏金破甲弹";
 "game.card.review-bounty.desc" = "每次击杀向金库额外掉 +2 币（精英 ×4）";
 "game.card.review-shatter.name" = "碎盾重炮";
-"game.card.review-shatter.desc" = "对精英与魔王伤害额外 +25%";
+"game.card.review-shatter.desc" = "对精英与魔王伤害额外 +30%";
 "game.card.search-crit.name" = "临界聚焦镜";
-"game.card.search-crit.desc" = "放在最左侧（1 号槽）倍率额外 +0.10×";
+"game.card.search-crit.desc" = "放在最左侧（1 号槽）倍率额外 +0.22×";
 "game.card.search-spectrum.name" = "光谱棱镜";
-"game.card.search-spectrum.desc" = "场上每多 1 种不同流派，倍率额外 +0.07×";
+"game.card.search-spectrum.desc" = "场上每多 1 种不同流派，倍率额外 +0.10×";
 "game.card.rewrite-overdrive.name" = "过载加速核";
-"game.card.rewrite-overdrive.desc" = "高基数 · 战斗攻速额外 +18%";
+"game.card.rewrite-overdrive.desc" = "高基数 · 战斗攻速额外 +10%";
 "game.card.rewrite-echo.name" = "回声倍频器";
 "game.card.rewrite-echo.desc" = "使左侧芯片额外再触发 1 次连算";
 
@@ -2772,24 +2772,24 @@
 "game.monster.singularity-architect" = "奇点架构师";
 
 "game.card.orch-nexus.name" = "奇点枢纽";
-"game.card.orch-nexus.desc" = "场上每多 1 张带镀层芯片，倍率额外 +0.09×";
+"game.card.orch-nexus.desc" = "场上每多 1 张带镀层芯片，倍率额外 +0.06×";
 "game.card.rewrite-cascade.name" = "瀑布连算器";
-"game.card.rewrite-cascade.desc" = "使左侧芯片再触发 1 次 · 战斗攻速 +12%";
+"game.card.rewrite-cascade.desc" = "使左侧芯片以 85% 效力再触发 1 次 · 战斗攻速 +8%";
 "game.card.search-overload.name" = "超维暴击核";
-"game.card.search-overload.desc" = "暴击率 +15% · 暴击伤害 +40%";
+"game.card.search-overload.desc" = "暴击率 +12% · 暴击伤害 +35%";
 "game.card.review-vaultlord.name" = "金库铸币炉";
-"game.card.review-vaultlord.desc" = "击杀金库 +4 币 · 每 100 存款 +0.02×（上限 +0.40×）";
+"game.card.review-vaultlord.desc" = "击杀金库 +3 币 · 每 200 存款 +0.015×（上限 +0.36×）";
 
 "game.hand.two-pair.name" = "两对";
-"game.hand.two-pair.desc" = "两组同色对子：+5 基数、+1.0 倍率、射速 +10%";
+"game.hand.two-pair.desc" = "两组同色对子：+8 基数、+0.7 倍率、射速 +6%";
 "game.hand.four-flush.name" = "四连同花";
-"game.hand.four-flush.desc" = "4 张同色：+8 基数、+1.8 倍率、射速 +15%";
+"game.hand.four-flush.desc" = "4 张同色：+12 基数、+1.0 倍率、射速 +10%";
 "game.hand.full-house.name" = "满堂红";
-"game.hand.full-house.desc" = "3 张同色 + 2 张同色：+9 基数、+2.0 倍率、射速 +15%";
+"game.hand.full-house.desc" = "3 张同色 + 2 张同色：+13 基数、+1.1 倍率、射速 +10%";
 "game.hand.grand-straight.name" = "全流派大顺";
-"game.hand.grand-straight.desc" = "4 种流派齐聚：+10 基数、+1.6 倍率";
+"game.hand.grand-straight.desc" = "4 种流派齐聚：+16 基数、+1.3 倍率、射速 +8%";
 "game.hand.five-flush.name" = "五同花至尊";
-"game.hand.five-flush.desc" = "5 张同色至尊连击：+14 基数、+3.2 倍率、射速 +20%";
+"game.hand.five-flush.desc" = "5 张同色至尊连击：+18 基数、+1.6 倍率、射速 +16%";
 
 "game.balatro.effectRetriggerLeft" = "← 左侧触发 ×2";
 "game.balatro.effectRetriggerLeftScaled" = "← 左侧触发 ×%@";
