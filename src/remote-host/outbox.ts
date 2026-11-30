@@ -15,8 +15,16 @@ import { coalescePatches, type Patch } from '@shared/thread'
 export interface OutboxLimits {
   /** Messages written and not acknowledged, past which the next ones wait. */
   inFlight: number
+  /** Bytes written and not acknowledged, past which the next ones wait. */
+  inFlightBytes: number
+  /** Bytes past `inFlightBytes` that small, urgent messages may still have on their way. */
+  highPriorityReserveBytes: number
+  /** An answer or a batch of patches up to this size is urgent. */
+  smallMessageBytes: number
   /** Messages waiting, past which the patches among them are dropped. */
   queued: number
+  /** Bytes waiting, past which the patches among them are dropped. */
+  queuedBytes: number
   /** Messages waiting or not acknowledged, past which the device cannot keep up at all. */
   kept: number
   /** Bytes of patches that merge into one batch at most. */
@@ -25,10 +33,21 @@ export interface OutboxLimits {
 
 export const OUTBOX_LIMITS: OutboxLimits = {
   inFlight: 256,
+  // As much as downloads may have on their way, so a byte window never slows them.
+  inFlightBytes: 1024 * 1024,
+  highPriorityReserveBytes: 64 * 1024,
+  smallMessageBytes: 16 * 1024,
   queued: 1024,
+  queuedBytes: 8 * 1024 * 1024,
   kept: 4096,
   mergedBytes: 256 * 1024,
 }
+
+/** A JSON message past this size is bulk, which goes after the rest. */
+const BULK_MESSAGE_BYTES = 64 * 1024
+
+/** How far into the queue an urgent message is looked for, so a long queue costs little. */
+const OVERTAKE_SCAN = 64
 
 /** Stream bytes a device of version 2 may have on their way before downloads wait. */
 export const IN_FLIGHT_BYTES = 1024 * 1024
@@ -43,6 +62,8 @@ export type OutboxTrace =
   | {
       kind: 'answer'
       method: string
+      /** The session the request named, whose earlier messages its answer never passes. */
+      sessionId?: string
       /** When the request was read, in milliseconds. */
       startedAt: number
       error?: string
@@ -88,11 +109,20 @@ interface Batch {
   patches: Patch[]
 }
 
+/**
+ * How soon a message goes: an urgent one may pass the normal and bulk ones before it, as far as
+ * the order of its session and of its state allows.
+ */
+type Priority = 'high' | 'normal' | 'bulk'
+
 interface Entry {
   message: ChannelMessage
   /** A JSON message's length as text, or a bytes message's bytes. */
   size: number
   stream: boolean
+  priority: Priority
+  /** The session it is about, a batch's, an event's or the request's its answer is to. */
+  sessionId: string | null
   /** Its number once written, counted from 1. */
   seq: number
   /** A `session.patches` event's batch, which later ones of its session may merge into. */
@@ -126,6 +156,9 @@ export class Outbox {
   private queuedBytes = 0
   /** Bytes given to the channel whose last frame is not written yet. */
   private writingBytes = 0
+  /** Bytes written and not acknowledged, and of them the urgent ones'. */
+  private unackedBytes = 0
+  private unackedHighBytes = 0
   private written = 0
   private acked = 0
   /** Stream bytes waiting or not acknowledged. */
@@ -135,6 +168,7 @@ export class Outbox {
   private lastPaced = Number.NEGATIVE_INFINITY
   private paceTimer: ReturnType<typeof setTimeout> | null = null
   private overflowAt: number
+  private overflowBytesAt: number
   private readonly drains = new Set<() => void>()
   private closed = false
 
@@ -142,6 +176,7 @@ export class Outbox {
     this.limits = { ...OUTBOX_LIMITS, ...options.limits }
     this.now = options.now ?? Date.now
     this.overflowAt = this.limits.queued
+    this.overflowBytesAt = this.limits.queuedBytes
   }
 
   /**
@@ -218,7 +253,9 @@ export class Outbox {
       )
       return sent
     }
-    this.enqueue(entryOf(message, size, trace ?? null, enqueuedAt, aheadBytes))
+    this.enqueue(
+      entryOf(message, size, trace ?? null, enqueuedAt, aheadBytes, this.limits.smallMessageBytes),
+    )
     return Promise.resolve()
   }
 
@@ -238,6 +275,8 @@ export class Outbox {
     let freed = false
     while (done < this.unacked.length && this.unacked[done]!.seq <= received) {
       const entry = this.unacked[done++]!
+      this.unackedBytes -= entry.size
+      if (entry.priority === 'high') this.unackedHighBytes -= entry.size
       if (entry.stream) {
         this.streamBytes -= entry.size
         freed = true
@@ -278,6 +317,8 @@ export class Outbox {
     this.queuedOther = 0
     this.queuedBytes = 0
     this.writingBytes = 0
+    this.unackedBytes = 0
+    this.unackedHighBytes = 0
     this.streamBytes = 0
     this.wake()
   }
@@ -297,7 +338,9 @@ export class Outbox {
     this.queuedBytes += entry.size
     if (!entry.batch && !entry.paced) this.queuedOther++
     if (entry.stream) this.streamBytes += entry.size
-    if (this.queued.length > this.overflowAt) this.overflow()
+    if (this.queued.length > this.overflowAt || this.queuedBytes > this.overflowBytesAt) {
+      this.overflow()
+    }
     if (this.queued.length + this.unacked.length > this.limits.kept) {
       return this.options.overflowed()
     }
@@ -324,6 +367,12 @@ export class Outbox {
       waiting.size += size
       waiting.merged++
       waiting.trace ??= trace
+      waiting.priority = priorityOf(
+        waiting.message,
+        waiting.size,
+        waiting.batch,
+        this.limits.smallMessageBytes,
+      )
       this.queuedBytes += size
       return true
     }
@@ -351,7 +400,15 @@ export class Outbox {
       const resync: Resync = { type: 'resync' }
       const size = JSON.stringify(resync).length
       kept.push({
-        ...entryOf({ kind: 'json', value: resync }, size, null, this.now(), 0),
+        ...entryOf(
+          { kind: 'json', value: resync },
+          size,
+          null,
+          this.now(),
+          0,
+          this.limits.smallMessageBytes,
+        ),
+        priority: 'high',
         resync: true,
       })
     }
@@ -360,29 +417,83 @@ export class Outbox {
     if (dropped > 0) this.options.dropped(dropped)
     // What is left stays until the device reads it, so the next look waits for twice as much.
     this.overflowAt = Math.max(this.limits.queued, this.queued.length * 2)
+    this.overflowBytesAt = Math.max(this.limits.queuedBytes, this.queuedBytes * 2)
   }
 
   private pump(): void {
     const connection = this.connection
     if (!connection || this.closed || !this.options.acks) return
     // Once the pace's time comes, all that waits goes, a batch and a summary per session at most.
-    let due = false
+    let due = this.paceMs === 0
+    // Before then, what waits ahead of a message that does not wait goes with it: these first ones.
+    let flushable = 0
     while (this.queued.length > 0 && this.unacked.length < this.limits.inFlight) {
-      if (!due && this.queuedOther === 0 && this.paceMs > 0) {
-        const wait = this.lastPaced + this.paceMs - this.now()
-        if (wait > 0) return this.schedulePace(wait)
-        due = true
+      if (!due && flushable === 0) {
+        if (this.queuedOther > 0) {
+          flushable = this.queued.findLastIndex((entry) => !entry.batch && !entry.paced) + 1
+        } else {
+          const wait = this.lastPaced + this.paceMs - this.now()
+          if (wait > 0) return this.schedulePace(wait)
+          due = true
+        }
       }
-      const entry = this.queued.shift()!
+      const index = this.pick(due ? this.queued.length : flushable)
+      // The byte window is full: the device's acknowledgements make room.
+      if (index < 0) break
+      if (!due) flushable--
+      const entry = this.queued.splice(index, 1)[0]!
       this.queuedBytes = Math.max(0, this.queuedBytes - entry.size)
       if (entry.batch || entry.paced) this.lastPaced = this.now()
       else this.queuedOther--
       entry.message = finished(entry)
       entry.seq = ++this.written
       this.unacked.push(entry)
+      this.unackedBytes += entry.size
+      if (entry.priority === 'high') this.unackedHighBytes += entry.size
       this.transmit(connection, entry)
     }
     if (this.queued.length <= this.limits.queued) this.overflowAt = this.limits.queued
+    if (this.queuedBytes <= this.limits.queuedBytes) this.overflowBytesAt = this.limits.queuedBytes
+  }
+
+  /**
+   * The index of the next entry to write among the first `limit`: the first urgent one that fits
+   * the byte window and may pass those before it, else the first one when it fits; -1 while none
+   * does.
+   */
+  private pick(limit: number): number {
+    const scan = Math.min(limit, OVERTAKE_SCAN)
+    for (let i = 0; i < scan; i++) {
+      const entry = this.queued[i]!
+      if (entry.priority !== 'high' || !this.fits(entry)) continue
+      if (i === 0 || this.canOvertake(i, entry)) return i
+    }
+    return this.fits(this.queued[0]!) ? 0 : -1
+  }
+
+  /** Whether the entry fits the bytes on their way: always when none are, urgent ones in reserve. */
+  private fits(entry: Entry): boolean {
+    if (this.unacked.length === 0) return true
+    if (this.unackedBytes + entry.size <= this.limits.inFlightBytes) return true
+    return (
+      entry.priority === 'high' &&
+      this.unackedHighBytes + entry.size <= this.limits.highPriorityReserveBytes
+    )
+  }
+
+  /**
+   * Whether the entry at `index` may go before all those waiting ahead of it: never past a message
+   * of its own session or of its own state, past a resync, nor a resync past an urgent message.
+   */
+  private canOvertake(index: number, entry: Entry): boolean {
+    for (let i = 0; i < index; i++) {
+      const earlier = this.queued[i]!
+      if (earlier.resync) return false
+      if (entry.sessionId !== null && earlier.sessionId === entry.sessionId) return false
+      if (entry.key !== null && earlier.key === entry.key) return false
+      if (entry.resync && earlier.priority === 'high') return false
+    }
+    return true
   }
 
   private transmit(connection: OutboxConnection, entry: Entry): void {
@@ -437,14 +548,19 @@ function entryOf(
   trace: OutboxTrace | null,
   enqueuedAt: number,
   queuedBytes: number,
+  smallMessageBytes: number,
 ): Entry {
   const value = message.kind === 'json' ? message.value : null
+  const batch = batchOf(value)
+  const answerSession = trace?.kind === 'answer' ? (trace.sessionId ?? null) : null
   return {
     message,
     size,
     stream: message.kind === 'bytes',
+    priority: priorityOf(message, size, batch, smallMessageBytes),
+    sessionId: batch?.sessionId ?? answerSession ?? eventSessionId(value),
     seq: 0,
-    batch: batchOf(value),
+    batch,
     key: stateKey(value),
     resync: false,
     paced: false,
@@ -454,6 +570,61 @@ function entryOf(
     merged: 1,
     recorded: false,
   }
+}
+
+/** The channel's own messages that are urgent. */
+const URGENT_TYPES: ReadonlySet<unknown> = new Set([
+  'resync',
+  'addresses',
+  'terminal',
+  'renamed',
+  'host.renamed',
+  'notifications.withdrawn',
+])
+
+/**
+ * How soon a message goes: the channel's own state, small answers and patches, a session's
+ * removal and a summary that asks for a permission are urgent; bytes and large JSON are bulk.
+ */
+function priorityOf(
+  message: ChannelMessage,
+  size: number,
+  batch: Batch | null,
+  smallMessageBytes: number,
+): Priority {
+  if (message.kind === 'bytes') return 'bulk'
+  const bySize: Priority = size > BULK_MESSAGE_BYTES ? 'bulk' : 'normal'
+  const value = message.value
+  if (typeof value !== 'object' || value === null) return bySize
+  const { type, event } = value as { type?: unknown; event?: unknown }
+  if (URGENT_TYPES.has(type)) return 'high'
+  if (type === 'response' || type === 'error' || batch !== null) {
+    return size <= smallMessageBytes ? 'high' : bySize
+  }
+  if (type === 'event' && typeof event === 'object' && event !== null) {
+    const fields = event as Record<string, unknown>
+    if (fields.type === 'session.removed') return 'high'
+    if (fields.type === 'session.summary' && typeof fields.summary === 'object') {
+      const summary = (fields.summary ?? {}) as { permissionCount?: unknown; attention?: unknown }
+      const asks =
+        (typeof summary.permissionCount === 'number' && summary.permissionCount > 0) ||
+        summary.attention === 'permission'
+      if (asks) return 'high'
+    }
+  }
+  return bySize
+}
+
+/** The session an event is about, when it names one. */
+function eventSessionId(value: unknown): string | null {
+  if (typeof value !== 'object' || value === null) return null
+  const { type, event } = value as { type?: unknown; event?: unknown }
+  if (type !== 'event' || typeof event !== 'object' || event === null) return null
+  const fields = event as Record<string, unknown>
+  if (typeof fields.sessionId === 'string') return fields.sessionId
+  const summary = fields.summary as { id?: unknown } | null | undefined
+  if (fields.type === 'session.summary' && typeof summary?.id === 'string') return summary.id
+  return null
 }
 
 /** The events that wait for the pace with the patches: summaries and removals. */

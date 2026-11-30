@@ -50,6 +50,18 @@ export interface ChannelOptions {
   rekeyInterval?: number
 }
 
+/** A high message, as a ping or a pong, goes before the normal ones that wait to be sealed. */
+export interface ChannelSendOptions {
+  priority?: 'high' | 'normal'
+}
+
+interface PendingSend {
+  kind: number
+  body: Uint8Array
+  resolve: () => void
+  reject: (error: unknown) => void
+}
+
 const utf8 = new TextDecoder('utf-8', { fatal: true })
 
 // WebCrypto and Blob take views of an ArrayBuffer; nothing here holds a SharedArrayBuffer.
@@ -168,7 +180,10 @@ export class Channel {
   private readonly handlers: ChannelHandlers
   private readonly rekeyBytes: number
   private readonly rekeyInterval: number
-  private sending: Promise<void> = Promise.resolve()
+  /** Messages waiting to be sealed; the one being written always finishes first. */
+  private readonly highQueue: PendingSend[] = []
+  private readonly normalQueue: PendingSend[] = []
+  private flushing = false
   private receiving: Promise<void> = Promise.resolve()
   private pendingReceives = 0
   private error: Error | null = null
@@ -184,15 +199,42 @@ export class Channel {
   }
 
   /**
-   * Sends a message after every one sent before it, and resolves once its last frame is written.
-   * A message that cannot be sent rejects without ending the channel.
+   * Sends a message after every one of its priority sent before it, and resolves once its last
+   * frame is written; a high one goes before the normal ones still waiting. A message that cannot
+   * be sent rejects without ending the channel.
    */
-  async send(message: ChannelMessage): Promise<void> {
+  async send(message: ChannelMessage, options?: ChannelSendOptions): Promise<void> {
     if (this.error) throw this.error
     const { kind, body } = encode(message)
-    const sent = this.sending.then(() => this.transmit(kind, body))
-    this.sending = sent.catch(() => {})
-    return sent
+    return new Promise<void>((resolve, reject) => {
+      const queue = options?.priority === 'high' ? this.highQueue : this.normalQueue
+      queue.push({ kind, body, resolve, reject })
+      void this.drainSendQueue()
+    })
+  }
+
+  /** Writes what waits one message at a time, the high ones first. */
+  private async drainSendQueue(): Promise<void> {
+    if (this.flushing) return
+    this.flushing = true
+    try {
+      for (;;) {
+        const next = this.highQueue.shift() ?? this.normalQueue.shift()
+        if (!next) break
+        if (this.error) {
+          next.reject(this.error)
+          continue
+        }
+        try {
+          await this.transmit(next.kind, next.body)
+          next.resolve()
+        } catch (error) {
+          next.reject(error)
+        }
+      }
+    } finally {
+      this.flushing = false
+    }
   }
 
   /** Number of received frames queued or currently being decrypted/decoded. */

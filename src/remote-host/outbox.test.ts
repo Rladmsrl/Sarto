@@ -111,7 +111,8 @@ describe('a paced device session', () => {
     void outbox.push(patches('a', 1))
     void outbox.push(summary('a', 2))
     void outbox.push({ kind: 'json', value: { type: 'response', id: 1, result: null } })
-    expect(sent).toEqual(['summary:a:1', 'patches:a:1-1', 'summary:a:2', 'response'])
+    // The small answer goes first, the summary with it rather than at the next pace.
+    expect(sent).toEqual(['summary:a:1', 'patches:a:1-1', 'response', 'summary:a:2'])
   })
 
   it('keeps every summary of a device that asks for no pace', () => {
@@ -148,5 +149,62 @@ describe('the time a message took', () => {
     })
     await Promise.resolve()
     expect(timings).toHaveLength(1)
+  })
+})
+
+describe('a device behind on its acknowledgements', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  const answer = (id: number, size = 0): ChannelMessage => ({
+    kind: 'json',
+    value: { type: 'response', id, result: 'x'.repeat(size) },
+  })
+  const limits = {
+    inFlightBytes: 1000,
+    highPriorityReserveBytes: 400,
+    smallMessageBytes: 200,
+  }
+
+  it('holds back what passes the byte window until acknowledged', () => {
+    const t = setup({ limits })
+    void t.outbox.push(answer(1, 900))
+    void t.outbox.push(answer(2, 900))
+    expect(t.sent).toEqual(['response'])
+    t.outbox.ack(1)
+    expect(t.sent).toEqual(['response', 'response'])
+  })
+
+  it('lets a small answer pass a large one in the reserve, and keeps a session in order', () => {
+    const sent: unknown[] = []
+    const t = setup({ limits })
+    t.outbox.attach({
+      channel: {
+        send: (message) => {
+          const value = message.kind === 'json' ? (message.value as { id?: number }) : null
+          sent.push(value?.id ?? label(message))
+          return Promise.resolve()
+        },
+      },
+      transport: { buffered: () => 0, drained: () => Promise.resolve() },
+    })
+    void t.outbox.push(answer(1, 900))
+    void t.outbox.push(answer(2, 900))
+    // Too large to pass anything, as the answer asked of its session is not.
+    void t.outbox.push(
+      event({
+        type: 'session.patches',
+        batch: { sessionId: 'a', seq: 1, patches: [{ op: 'x', text: 'y'.repeat(300) }] },
+      }),
+    )
+    void t.outbox.push(answer(3), { kind: 'answer', method: 'm', sessionId: 'a', startedAt: 0 })
+    void t.outbox.push(answer(4))
+    // 4 passes in the reserve; 3 waits for its session's patches, which wait for the window.
+    expect(sent).toEqual([1, 4])
+    t.outbox.ack(2)
+    expect(sent).toEqual([1, 4, 2])
+    t.outbox.ack(3)
+    expect(sent).toEqual([1, 4, 2, 'patches:a:1-1', 3])
   })
 })

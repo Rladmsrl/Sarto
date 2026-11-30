@@ -862,7 +862,7 @@ class DeviceConnection {
 
   /** Sends on this connection, outside the session's numbered messages. */
   private sendNow(value: Ping | Pong): void {
-    this.channel?.send({ kind: 'json', value }).catch(() => {})
+    this.channel?.send({ kind: 'json', value }, { priority: 'high' }).catch(() => {})
   }
 
   private end(): void {
@@ -900,7 +900,10 @@ class DeviceSession {
   /** The id of the last request the device sent that was read here, which a resume reports. */
   private lastRequest = 0
   /** The device's requests read and not answered yet, by id, for how long their answers took. */
-  private readonly pendingRequests = new Map<number, { method: string; readAt: number }>()
+  private readonly pendingRequests = new Map<
+    number,
+    { method: string; sessionId?: string; readAt: number }
+  >()
   private readonly now: () => number
   private port: PortChannel | null
   private terminal: DeviceTerminal | null = null
@@ -1236,8 +1239,11 @@ class DeviceSession {
           const oldest = this.pendingRequests.keys().next().value
           if (oldest !== undefined) this.pendingRequests.delete(oldest)
         }
+        const { params } = value as { params?: unknown }
+        const sessionId = (params as { sessionId?: unknown } | null | undefined)?.sessionId
         this.pendingRequests.set(id, {
           method: typeof method === 'string' ? method : 'unknown',
+          ...(typeof sessionId === 'string' ? { sessionId } : {}),
           readAt: this.now(),
         })
       }
@@ -1581,6 +1587,7 @@ class DeviceSession {
       return {
         kind: 'answer',
         method: pending.method,
+        ...(pending.sessionId ? { sessionId: pending.sessionId } : {}),
         startedAt: pending.readAt,
         ...(message.type === 'error' && typeof code === 'string' ? { error: code } : {}),
       }
