@@ -8,6 +8,9 @@ patchedDependencies:
   '@expo/serve-sim@0.13.3':
     hash: 00ba70416c7525d5fd8dd46360a54aec47a0d08e648d056c8e79176cb0ee4ca0
     path: patches/@expo__serve-sim@0.13.3.patch
+  agent-device@0.21.36:
+    hash: 90244b2046e805d815ead97f787be58374595e2f7cf0d68ea62d8aac8295d16c
+    path: patches/agent-device@0.21.36.patch
 
 importers:
 
@@ -15,7 +18,7 @@ importers:
     dependencies:
       agent-device:
         specifier: 0.21.36
-        version: 0.21.36
+        version: 0.21.36(patch_hash=90244b2046e805d815ead97f787be58374595e2f7cf0d68ea62d8aac8295d16c)
       decompress:
         specifier: 4.2.1
         version: 4.2.1
@@ -1919,7 +1922,7 @@ snapshots:
 
   acorn@8.19.0: {}
 
-  agent-device@0.21.36: {}
+  agent-device@0.21.36(patch_hash=90244b2046e805d815ead97f787be58374595e2f7cf0d68ea62d8aac8295d16c): {}
 
   ajv-formats@3.0.1(ajv@8.20.0):
     optionalDependencies:
