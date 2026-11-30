@@ -570,3 +570,63 @@ describe('other items', () => {
     ])
   })
 })
+
+describe('inter-session notifications', () => {
+  it('unwraps subagent_notification envelopes on replay without losing inner closing tags', () => {
+    const wrappedReport = {
+      type: 'userMessage',
+      id: 'u-report',
+      content: [
+        {
+          type: 'text',
+          text: '<subagent_notification>\nSarto: the turn ended.\n</subagent_notification>',
+          text_elements: [],
+        },
+      ],
+    }
+    const wrappedWithInnerClose = {
+      type: 'userMessage',
+      id: 'u-inner',
+      content: [
+        {
+          type: 'text',
+          text: '<subagent_notification>\nInspect </subagent_notification> tag handling\n</subagent_notification>',
+          text_elements: [],
+        },
+      ],
+    }
+
+    // Live notifications never add user entries of their own.
+    expect(run([completed(wrappedReport)]).entries).toEqual([])
+
+    const { entries } = run([completed(wrappedReport), completed(wrappedWithInnerClose)], {
+      replaying: true,
+    })
+    expect(entries).toEqual([
+      {
+        kind: 'user',
+        id: 'm:u-report',
+        content: [{ type: 'text', text: 'Sarto: the turn ended.' }],
+      },
+      {
+        kind: 'user',
+        id: 'm:u-inner',
+        content: [{ type: 'text', text: 'Inspect </subagent_notification> tag handling' }],
+      },
+    ])
+
+    const renamed = run(
+      [
+        [
+          'thread/name/updated',
+          {
+            threadId: 't1',
+            threadName: '<subagent_notification>\nSarto: worker finished\n</subagent_notification>',
+          },
+        ],
+      ],
+      { replaying: true },
+    )
+    expect(renamed.thread.session.title).toBe('Sarto: worker finished')
+  })
+})

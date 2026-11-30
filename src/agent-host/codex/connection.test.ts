@@ -30,7 +30,12 @@ import {
   threadResponse,
   turn,
 } from '../testing/fake-app-server'
-import { CodexConnection } from './connection'
+import { CodexConnection, userInputs } from './connection'
+import {
+  isSubagentNotification,
+  unwrapSubagentNotification,
+  wrapSubagentNotification,
+} from './subagent-notification'
 
 const SPEC = {
   command: '/opt/codex/bin/codex',
@@ -1734,6 +1739,66 @@ describe('a replay', () => {
       excludeTurns: true,
     })
   })
+
+  const legacyTurns = {
+    turns: [
+      {
+        id: 'turn-1',
+        status: 'completed',
+        error: null,
+        items: [
+          {
+            type: 'userMessage',
+            id: 'u1',
+            content: [{ type: 'text', text: 'Inspect moved repo', text_elements: [] }],
+          },
+          { type: 'agentMessage', id: 'a1', text: 'History preserved.', phase: 'final_answer' },
+        ],
+      },
+    ],
+  }
+
+  it('replays a legacy thread through thread/read', async () => {
+    const { server, connection } = await connect()
+    server.on('thread/resume', (params) => {
+      const { threadId } = params as { threadId: string }
+      const base = threadResponse(threadId)
+      return { ...base, thread: { ...base.thread, historyMode: 'legacy' } }
+    })
+    server.on('thread/items/list', () => {
+      throw new Error('a legacy thread has no paginated items')
+    })
+    server.on('thread/read', () => ({
+      thread: { ...threadResponse('thread-legacy').thread, historyMode: 'legacy', ...legacyTurns },
+    }))
+    const t = threadTarget()
+    t.state.replaying = true
+    connection.register('thread-legacy', t.target)
+    await connection.loadSession('thread-legacy', '/project')
+    expect(server.sent('thread/items/list')).toEqual([])
+    expect(server.sent('thread/read')[0]).toEqual({ threadId: 'thread-legacy', includeTurns: true })
+    const [user, agent] = t.entries()
+    expect(user).toMatchObject({ kind: 'user', id: 'm:u1' })
+    expect(agent).toMatchObject({ kind: 'agent', markdown: 'History preserved.', streaming: false })
+  })
+
+  it('reads turns through thread/read on a Codex without thread/items/list', async () => {
+    const { server, connection } = await connect()
+    server.on('thread/items/list', () => {
+      throw new FakeRpcError(-32601, 'thread/items/list is not supported yet')
+    })
+    server.on('thread/read', () => ({
+      thread: { ...threadResponse('thread-old').thread, ...legacyTurns },
+    }))
+    const t = threadTarget()
+    t.state.replaying = true
+    connection.register('thread-old', t.target)
+    await connection.loadSession('thread-old', '/project')
+    expect(server.sent('thread/read')[0]).toEqual({ threadId: 'thread-old', includeTurns: true })
+    const [user, agent] = t.entries()
+    expect(user).toMatchObject({ kind: 'user', id: 'm:u1' })
+    expect(agent).toMatchObject({ kind: 'agent', markdown: 'History preserved.', streaming: false })
+  })
 })
 
 describe('hidden sessions', () => {
@@ -1851,5 +1916,876 @@ describe('limits and subagents', () => {
     server.notify('turn/diff/updated', { threadId: 'thread-1', turnId: 't', diff: '' })
     await until(() => ignored.length > 0)
     expect(ignored).toEqual(['notification item/someNewThing'])
+  })
+})
+
+describe('fast mode', () => {
+  it('omits serviceTier on turns and settings updates when the model advertises no fast tier', async () => {
+    const { server, connection } = await connect()
+    server.on('model/list', () => ({
+      data: [
+        ...FAKE_MODELS,
+        {
+          id: 'custom-gateway-model',
+          displayName: 'custom-gateway-model',
+          description: 'Custom model without serviceTiers',
+          supportedReasoningEfforts: [{ reasoningEffort: 'medium', description: 'Balanced' }],
+          defaultReasoningEffort: 'medium',
+          isDefault: false,
+        },
+      ],
+      nextCursor: null,
+    }))
+    server.on('thread/start', () =>
+      threadResponse('thread-custom', {
+        model: 'custom-gateway-model',
+        reasoningEffort: 'medium',
+        serviceTier: 'fast',
+      }),
+    )
+    const opened = await connection.newSession('/project')
+    // Do not force-show the Fast mode toggle when model/list advertises no fast tier.
+    expect(opened.config.find((o) => o.id === 'fast-mode')).toBeUndefined()
+
+    const prompt = connection.prompt(opened.sessionId, [{ type: 'text', text: 'hello' }])
+    await until(() => server.sent('turn/start').length === 1)
+    expect(server.sent('turn/start')[0]).not.toHaveProperty('serviceTier')
+    server.notify('turn/completed', {
+      threadId: opened.sessionId,
+      turn: turn('turn-1', 'completed'),
+    })
+    await prompt
+
+    const compact = connection.prompt(opened.sessionId, [{ type: 'text', text: '/compact' }])
+    await until(() => server.sent('thread/settings/update').length === 1)
+    expect(server.sent('thread/settings/update')[0]).not.toHaveProperty('serviceTier')
+    server.notify('turn/started', { threadId: opened.sessionId, turn: turn('turn-2') })
+    server.notify('turn/completed', {
+      threadId: opened.sessionId,
+      turn: turn('turn-2', 'completed'),
+    })
+    await compact
+  })
+
+  it('omits serviceTier when switching to a model without fast support and restores it when switching back', async () => {
+    const { server, connection } = await connect()
+    const opened = await connection.newSession('/project')
+    await connection.setConfigOption(opened.sessionId, 'fast-mode', true)
+
+    const switched = await connection.setConfigOption(opened.sessionId, 'model', 'gpt-5.6-luna')
+    expect(switched.find((o) => o.id === 'fast-mode')).toBeUndefined()
+
+    const first = connection.prompt(opened.sessionId, [{ type: 'text', text: 'on luna' }])
+    await until(() => server.sent('turn/start').length === 1)
+    expect(server.sent('turn/start')[0]).not.toHaveProperty('serviceTier')
+    server.notify('turn/completed', {
+      threadId: opened.sessionId,
+      turn: turn('turn-1', 'completed'),
+    })
+    await first
+
+    const back = await connection.setConfigOption(opened.sessionId, 'model', 'gpt-6.1-sol')
+    expect(back.find((o) => o.id === 'fast-mode')?.value).toBe(true)
+
+    const second = connection.prompt(opened.sessionId, [{ type: 'text', text: 'on sol' }])
+    await until(() => server.sent('turn/start').length === 2)
+    expect(server.sent('turn/start')[1]).toMatchObject({ serviceTier: 'priority' })
+    server.notify('turn/completed', {
+      threadId: opened.sessionId,
+      turn: turn('turn-2', 'completed'),
+    })
+    await second
+  })
+
+  it('treats fast and priority as aliases when reading initial and resumed serviceTier', async () => {
+    const { server, connection } = await connect()
+    // Model advertises serviceTiers id 'priority', while thread/start reports 'fast'.
+    server.on('thread/start', () => threadResponse('thread-fast-alias', { serviceTier: 'fast' }))
+    const opened = await connection.newSession('/project')
+    expect(opened.config.find((o) => o.id === 'fast-mode')?.value).toBe(true)
+    const p1 = connection.prompt(opened.sessionId, [{ type: 'text', text: 'go' }])
+    await until(() => server.sent('turn/start').length === 1)
+    expect(server.sent('turn/start')[0]).toMatchObject({ serviceTier: 'priority' })
+    server.notify('turn/completed', {
+      threadId: opened.sessionId,
+      turn: turn('turn-1', 'completed'),
+    })
+    await p1
+
+    // Model advertises additionalSpeedTiers ['fast'], while thread/resume reports 'priority'.
+    server.on('model/list', () => ({
+      data: [
+        {
+          id: 'gpt-speed-only',
+          displayName: 'gpt-speed-only',
+          description: 'Legacy speed tier model',
+          supportedReasoningEfforts: [{ reasoningEffort: 'medium', description: 'Balanced' }],
+          defaultReasoningEffort: 'medium',
+          additionalSpeedTiers: ['fast'],
+          isDefault: true,
+        },
+      ],
+      nextCursor: null,
+    }))
+    await connection.newSession('/project', { hidden: 'options' })
+    server.on('thread/resume', (params) =>
+      threadResponse(params.threadId as string, {
+        model: 'gpt-speed-only',
+        serviceTier: 'priority',
+      }),
+    )
+    const resumed = await connection.resumeSession('thread-priority-alias', '/project')
+    expect(resumed.config.find((o) => o.id === 'fast-mode')?.value).toBe(true)
+    const p2 = connection.prompt('thread-priority-alias', [{ type: 'text', text: 'resume go' }])
+    await until(() => server.sent('turn/start').length === 2)
+    expect(server.sent('turn/start')[1]).toMatchObject({ serviceTier: 'fast' })
+    server.notify('turn/completed', {
+      threadId: 'thread-priority-alias',
+      turn: turn('turn-2', 'completed'),
+    })
+    await p2
+
+    // Default or null serviceTier stays false.
+    server.on('thread/resume', (params) =>
+      threadResponse(params.threadId as string, {
+        model: 'gpt-speed-only',
+        serviceTier: null,
+      }),
+    )
+    const resumedNull = await connection.resumeSession('thread-null-tier', '/project')
+    expect(resumedNull.config.find((o) => o.id === 'fast-mode')?.value).toBe(false)
+  })
+
+  it('toggles fast mode with /fast, updates session config, and applies serviceTier on next turn', async () => {
+    const { server, connection } = await connect()
+    const opened = await connection.newSession('/project')
+    const t = threadTarget()
+    t.target.apply({
+      patches: [{ op: 'session.update', changes: { config: opened.config } }],
+      effects: [],
+    })
+    connection.register(opened.sessionId, t.target)
+    await until(() => t.thread().session.commands.some((c) => c.name === 'fast'))
+    expect(t.thread().session.commands.find((c) => c.name === 'fast')).toMatchObject({
+      name: 'fast',
+      inputHint: expect.any(String),
+    })
+
+    // /fast toggles off -> on
+    const toggledOn = await connection.prompt(opened.sessionId, [{ type: 'text', text: '/fast' }])
+    expect(toggledOn.stopReason).toBe('end_turn')
+    expect(server.sent('turn/start')).toEqual([])
+    expect(t.thread().session.config.find((o) => o.id === 'fast-mode')?.value).toBe(true)
+    expect(t.entries().at(-1)).toMatchObject({ kind: 'agent' })
+
+    // Next turn carries the advertised fast tier
+    const turnOn = connection.prompt(opened.sessionId, [{ type: 'text', text: 'fast turn' }])
+    await until(() => server.sent('turn/start').length === 1)
+    expect(server.sent('turn/start')[0]).toMatchObject({ serviceTier: 'priority' })
+    // While running, steering with /fast queues it as its own command instead of steering text.
+    server.notify('turn/started', { threadId: opened.sessionId, turn: turn('turn-1') })
+    await tick()
+    expect(await connection.steer(opened.sessionId, [{ type: 'text', text: '/fast off' }])).toBe(
+      'promptRequired',
+    )
+    server.notify('turn/completed', {
+      threadId: opened.sessionId,
+      turn: turn('turn-1', 'completed'),
+    })
+    await turnOn
+
+    // /fast status reports status without changing it
+    const beforeStatus = t.entries().length
+    await connection.prompt(opened.sessionId, [{ type: 'text', text: '/fast status' }])
+    expect(t.thread().session.config.find((o) => o.id === 'fast-mode')?.value).toBe(true)
+    expect(t.entries().length).toBe(beforeStatus + 1)
+
+    // /fast off turns it off and next turn sends default
+    await connection.prompt(opened.sessionId, [{ type: 'text', text: '/fast off' }])
+    expect(t.thread().session.config.find((o) => o.id === 'fast-mode')?.value).toBe(false)
+    const turnOff = connection.prompt(opened.sessionId, [{ type: 'text', text: 'normal turn' }])
+    await until(() => server.sent('turn/start').length === 2)
+    expect(server.sent('turn/start')[1]).toMatchObject({ serviceTier: 'default' })
+    server.notify('turn/completed', {
+      threadId: opened.sessionId,
+      turn: turn('turn-2', 'completed'),
+    })
+    await turnOff
+
+    // /fast on turns it on explicitly, /fast toggles it back off, and invalid argument replies
+    // with usage without changing state.
+    await connection.prompt(opened.sessionId, [{ type: 'text', text: '/fast on' }])
+    expect(t.thread().session.config.find((o) => o.id === 'fast-mode')?.value).toBe(true)
+    const beforeInvalid = t.entries().length
+    await connection.prompt(opened.sessionId, [{ type: 'text', text: '/fast turbo' }])
+    expect(t.thread().session.config.find((o) => o.id === 'fast-mode')?.value).toBe(true)
+    expect(t.entries().length).toBe(beforeInvalid + 1)
+    await connection.prompt(opened.sessionId, [{ type: 'text', text: '/fast' }])
+    expect(t.thread().session.config.find((o) => o.id === 'fast-mode')?.value).toBe(false)
+    expect(server.sent('turn/start')).toHaveLength(2)
+  })
+
+  it('replies cleanly for /fast on a model without fast support without sending it to the model', async () => {
+    const { server, connection } = await connect()
+    server.on('thread/start', () =>
+      threadResponse('thread-luna', { model: 'gpt-5.6-luna', reasoningEffort: 'low' }),
+    )
+    const opened = await connection.newSession('/project')
+    const t = threadTarget()
+    t.target.apply({
+      patches: [{ op: 'session.update', changes: { config: opened.config } }],
+      effects: [],
+    })
+    connection.register(opened.sessionId, t.target)
+
+    const result = await connection.prompt(opened.sessionId, [{ type: 'text', text: '/fast on' }])
+    expect(result.stopReason).toBe('end_turn')
+    expect(server.sent('turn/start')).toEqual([])
+    expect(t.thread().session.config.find((o) => o.id === 'fast-mode')).toBeUndefined()
+    const reply = t.entries().at(-1)
+    expect(reply).toMatchObject({ kind: 'agent' })
+    expect(reply?.kind === 'agent' && reply.markdown).toContain('gpt-5.6-luna')
+  })
+})
+
+describe('speed tiers (Fast and Ultrafast)', () => {
+  const ULTRA_MODEL = {
+    id: 'gpt-6.3-ultra',
+    displayName: 'gpt-6.3-ultra',
+    description: 'Model advertising both Fast and Ultrafast service tiers',
+    supportedReasoningEfforts: [
+      { reasoningEffort: 'low', description: 'Quick' },
+      { reasoningEffort: 'medium', description: 'Balanced' },
+      { reasoningEffort: 'high', description: 'Deep' },
+    ],
+    defaultReasoningEffort: 'medium',
+    serviceTiers: [
+      { id: 'priority', name: 'Fast', description: '2x speed, increased usage' },
+      { id: 'ultrafast', name: 'Ultrafast', description: 'Fastest available responses' },
+    ],
+    isDefault: true,
+  }
+
+  const MULTI_MODELS = [ULTRA_MODEL, ...FAKE_MODELS]
+
+  it('switches Standard -> Fast -> Ultrafast -> Standard via service-tier option and sends exact serviceTier', async () => {
+    const { server, connection } = await connect()
+    server.on('model/list', () => ({ data: MULTI_MODELS, nextCursor: null }))
+    server.on('thread/start', () =>
+      threadResponse('thread-ultra-1', { model: ULTRA_MODEL.id, serviceTier: 'default' }),
+    )
+
+    const opened = await connection.newSession('/project')
+    expect(opened.config.find((o) => o.id === 'fast-mode')).toBeUndefined()
+    const initialSpeed = opened.config.find((o) => o.id === 'service-tier')
+    expect(initialSpeed).toMatchObject({
+      id: 'service-tier',
+      category: 'model_config',
+      type: 'select',
+      value: 'default',
+    })
+    expect(initialSpeed?.choices?.map((c) => c.value)).toEqual(['default', 'priority', 'ultrafast'])
+
+    // Standard -> Fast
+    const fastConfig = await connection.setConfigOption(
+      opened.sessionId,
+      'service-tier',
+      'priority',
+    )
+    expect(fastConfig.find((o) => o.id === 'service-tier')?.value).toBe('priority')
+    const turnFast = connection.prompt(opened.sessionId, [{ type: 'text', text: 'fast turn' }])
+    await until(() => server.sent('turn/start').length === 1)
+    expect(server.sent('turn/start')[0]).toMatchObject({ serviceTier: 'priority' })
+    server.notify('turn/completed', {
+      threadId: opened.sessionId,
+      turn: turn('turn-1', 'completed'),
+    })
+    await turnFast
+
+    // Fast -> Ultrafast
+    const ultraConfig = await connection.setConfigOption(
+      opened.sessionId,
+      'service-tier',
+      'ultrafast',
+    )
+    expect(ultraConfig.find((o) => o.id === 'service-tier')?.value).toBe('ultrafast')
+    const turnUltra = connection.prompt(opened.sessionId, [{ type: 'text', text: 'ultra turn' }])
+    await until(() => server.sent('turn/start').length === 2)
+    expect(server.sent('turn/start')[1]).toMatchObject({ serviceTier: 'ultrafast' })
+    server.notify('turn/completed', {
+      threadId: opened.sessionId,
+      turn: turn('turn-2', 'completed'),
+    })
+    await turnUltra
+
+    // Command turns (e.g. /compact) carry ultrafast in thread/settings/update
+    const compact = connection.prompt(opened.sessionId, [{ type: 'text', text: '/compact' }])
+    await until(() => server.sent('thread/settings/update').length === 1)
+    expect(server.sent('thread/settings/update')[0]).toMatchObject({ serviceTier: 'ultrafast' })
+    server.notify('turn/started', { threadId: opened.sessionId, turn: turn('turn-compact') })
+    server.notify('turn/completed', {
+      threadId: opened.sessionId,
+      turn: turn('turn-compact', 'completed'),
+    })
+    await compact
+
+    // Ultrafast -> Standard
+    const standardConfig = await connection.setConfigOption(
+      opened.sessionId,
+      'service-tier',
+      'default',
+    )
+    expect(standardConfig.find((o) => o.id === 'service-tier')?.value).toBe('default')
+    const turnStd = connection.prompt(opened.sessionId, [{ type: 'text', text: 'std turn' }])
+    await until(() => server.sent('turn/start').length === 3)
+    expect(server.sent('turn/start')[2]).toMatchObject({ serviceTier: 'default' })
+    server.notify('turn/completed', {
+      threadId: opened.sessionId,
+      turn: turn('turn-3', 'completed'),
+    })
+    await turnStd
+  })
+
+  it('supports /ultrafast alongside /fast and switches cleanly between them', async () => {
+    const { server, connection } = await connect()
+    server.on('model/list', () => ({ data: MULTI_MODELS, nextCursor: null }))
+    server.on('thread/start', () =>
+      threadResponse('thread-ultra-cmd', { model: ULTRA_MODEL.id, serviceTier: 'default' }),
+    )
+
+    const opened = await connection.newSession('/project')
+    const t = threadTarget()
+    t.target.apply({
+      patches: [{ op: 'session.update', changes: { config: opened.config } }],
+      effects: [],
+    })
+    connection.register(opened.sessionId, t.target)
+    await until(() => t.thread().session.commands.some((c) => c.name === 'ultrafast'))
+    expect(t.thread().session.commands.find((c) => c.name === 'ultrafast')).toMatchObject({
+      name: 'ultrafast',
+      inputHint: expect.any(String),
+    })
+
+    // Standard -> /ultrafast -> Ultrafast
+    const onUltra = await connection.prompt(opened.sessionId, [
+      { type: 'text', text: '/ultrafast' },
+    ])
+    expect(onUltra.stopReason).toBe('end_turn')
+    expect(server.sent('turn/start')).toEqual([])
+    expect(t.thread().session.config.find((o) => o.id === 'service-tier')?.value).toBe('ultrafast')
+
+    // Next turn uses ultrafast; steering /ultrafast off queues as command
+    const p1 = connection.prompt(opened.sessionId, [{ type: 'text', text: 'go ultra' }])
+    await until(() => server.sent('turn/start').length === 1)
+    expect(server.sent('turn/start')[0]).toMatchObject({ serviceTier: 'ultrafast' })
+    server.notify('turn/started', { threadId: opened.sessionId, turn: turn('turn-1') })
+    await tick()
+    expect(
+      await connection.steer(opened.sessionId, [{ type: 'text', text: '/ultrafast off' }]),
+    ).toBe('promptRequired')
+    server.notify('turn/completed', {
+      threadId: opened.sessionId,
+      turn: turn('turn-1', 'completed'),
+    })
+    await p1
+
+    // Ultrafast -> /fast switches from Ultrafast to Fast
+    await connection.prompt(opened.sessionId, [{ type: 'text', text: '/fast' }])
+    expect(t.thread().session.config.find((o) => o.id === 'service-tier')?.value).toBe('priority')
+
+    // Fast -> /ultrafast switches from Fast to Ultrafast
+    await connection.prompt(opened.sessionId, [{ type: 'text', text: '/ultrafast' }])
+    expect(t.thread().session.config.find((o) => o.id === 'service-tier')?.value).toBe('ultrafast')
+
+    // /ultrafast status & invalid argument keep state
+    await connection.prompt(opened.sessionId, [{ type: 'text', text: '/ultrafast status' }])
+    expect(t.thread().session.config.find((o) => o.id === 'service-tier')?.value).toBe('ultrafast')
+    await connection.prompt(opened.sessionId, [{ type: 'text', text: '/ultrafast bogus' }])
+    expect(t.thread().session.config.find((o) => o.id === 'service-tier')?.value).toBe('ultrafast')
+
+    // /ultrafast toggles back to Standard
+    await connection.prompt(opened.sessionId, [{ type: 'text', text: '/ultrafast' }])
+    expect(t.thread().session.config.find((o) => o.id === 'service-tier')?.value).toBe('default')
+
+    // /ultrafast on & /ultrafast off explicitly
+    await connection.prompt(opened.sessionId, [{ type: 'text', text: '/ultrafast on' }])
+    expect(t.thread().session.config.find((o) => o.id === 'service-tier')?.value).toBe('ultrafast')
+    await connection.prompt(opened.sessionId, [{ type: 'text', text: '/ultrafast off' }])
+    expect(t.thread().session.config.find((o) => o.id === 'service-tier')?.value).toBe('default')
+  })
+
+  it('replies cleanly for /ultrafast on a model that only supports Fast or no speed tiers', async () => {
+    const { server, connection } = await connect()
+    const opened = await connection.newSession('/project')
+    const t = threadTarget()
+    t.target.apply({
+      patches: [{ op: 'session.update', changes: { config: opened.config } }],
+      effects: [],
+    })
+    connection.register(opened.sessionId, t.target)
+
+    const result = await connection.prompt(opened.sessionId, [{ type: 'text', text: '/ultrafast' }])
+    expect(result.stopReason).toBe('end_turn')
+    expect(server.sent('turn/start')).toEqual([])
+    expect(t.thread().session.config.find((o) => o.id === 'fast-mode')?.value).toBe(false)
+    const reply = t.entries().at(-1)
+    expect(reply).toMatchObject({ kind: 'agent' })
+    expect(reply?.kind === 'agent' && reply.markdown).toContain('gpt-6.1-sol')
+
+    // Also verify manual /ultrafast on a model with no speed tiers at all.
+    await connection.setConfigOption(opened.sessionId, 'model', 'gpt-5.6-luna')
+    const noSpeedResult = await connection.prompt(opened.sessionId, [
+      { type: 'text', text: '/ultrafast on' },
+    ])
+    expect(noSpeedResult.stopReason).toBe('end_turn')
+    expect(server.sent('turn/start')).toEqual([])
+    const lunaReply = t.entries().at(-1)
+    expect(lunaReply).toMatchObject({ kind: 'agent' })
+    expect(lunaReply?.kind === 'agent' && lunaReply.markdown).toContain('gpt-5.6-luna')
+  })
+
+  it('aligns /fast and /ultrafast command visibility with active model serviceTiers on open, resume, and model switch', async () => {
+    const { server, connection } = await connect()
+    server.skills = [
+      {
+        name: 'build',
+        description: 'Run build',
+        path: '/project/.codex/skills/build/SKILL.md',
+        enabled: true,
+      },
+    ]
+    server.on('model/list', () => ({ data: MULTI_MODELS, nextCursor: null }))
+
+    // 1. Model with no speed tiers -> neither /fast nor /ultrafast in emitted commands.
+    server.on('thread/start', () =>
+      threadResponse('thread-cmd-none', { model: 'gpt-5.6-luna', reasoningEffort: 'low' }),
+    )
+    const openedNone = await connection.newSession('/project')
+    const noneTarget = threadTarget()
+    connection.register(openedNone.sessionId, noneTarget.target)
+    await until(() => noneTarget.thread().session.commands.some((c) => c.name === 'compact'))
+    expect(noneTarget.thread().session.commands.map((c) => c.name)).not.toContain('fast')
+    expect(noneTarget.thread().session.commands.map((c) => c.name)).not.toContain('ultrafast')
+    expect(noneTarget.thread().session.commands.map((c) => c.name)).toContain('$build')
+
+    // 2. Switch to Fast-only model -> /fast appears, /ultrafast stays absent, skills preserved.
+    await connection.setConfigOption(openedNone.sessionId, 'model', 'gpt-6.1-sol')
+    expect(noneTarget.thread().session.commands.map((c) => c.name)).toContain('fast')
+    expect(noneTarget.thread().session.commands.map((c) => c.name)).not.toContain('ultrafast')
+    expect(noneTarget.thread().session.commands.map((c) => c.name)).toContain('$build')
+
+    // 3. Switch to Fast + Ultrafast model -> both /fast and /ultrafast appear.
+    await connection.setConfigOption(openedNone.sessionId, 'model', ULTRA_MODEL.id)
+    expect(noneTarget.thread().session.commands.map((c) => c.name)).toContain('fast')
+    expect(noneTarget.thread().session.commands.map((c) => c.name)).toContain('ultrafast')
+    expect(noneTarget.thread().session.commands.map((c) => c.name)).toContain('$build')
+
+    // 4. Switch back to no-speed model -> both /fast and /ultrafast are removed.
+    await connection.setConfigOption(openedNone.sessionId, 'model', 'gpt-5.6-luna')
+    expect(noneTarget.thread().session.commands.map((c) => c.name)).not.toContain('fast')
+    expect(noneTarget.thread().session.commands.map((c) => c.name)).not.toContain('ultrafast')
+    expect(noneTarget.thread().session.commands.map((c) => c.name)).toContain('$build')
+
+    // 5. Resume a session on a Fast-only model -> /fast present, /ultrafast absent.
+    server.on('thread/resume', (params) =>
+      threadResponse(params.threadId as string, { model: 'gpt-6.1-sol', serviceTier: 'default' }),
+    )
+    await connection.resumeSession('thread-cmd-resume', '/project')
+    const resumeTarget = threadTarget()
+    connection.register('thread-cmd-resume', resumeTarget.target)
+    await until(() => resumeTarget.thread().session.commands.some((c) => c.name === 'compact'))
+    expect(resumeTarget.thread().session.commands.map((c) => c.name)).toContain('fast')
+    expect(resumeTarget.thread().session.commands.map((c) => c.name)).not.toContain('ultrafast')
+  })
+
+  it('refreshes active session commands when model/list updates advertised serviceTiers', async () => {
+    const { server, connection } = await connect()
+    const dynamicModel = {
+      ...ULTRA_MODEL,
+      serviceTiers: [{ id: 'priority', name: 'Fast', description: '2x speed' }],
+    }
+    server.on('model/list', () => ({ data: [dynamicModel], nextCursor: null }))
+    server.on('thread/start', () =>
+      threadResponse('thread-cmd-refresh', { model: dynamicModel.id, serviceTier: 'default' }),
+    )
+
+    const opened = await connection.newSession('/project')
+    const t = threadTarget()
+    connection.register(opened.sessionId, t.target)
+    await until(() => t.thread().session.commands.some((c) => c.name === 'fast'))
+    expect(t.thread().session.commands.map((c) => c.name)).not.toContain('ultrafast')
+
+    // Catalog later advertises ultrafast for the same model; refreshing options updates commands.
+    server.on('model/list', () => ({ data: [ULTRA_MODEL], nextCursor: null }))
+    server.on('thread/start', () =>
+      threadResponse('thread-hidden-options', { model: ULTRA_MODEL.id, serviceTier: 'default' }),
+    )
+    await connection.newSession('/project', { hidden: 'options' })
+    expect(t.thread().session.commands.map((c) => c.name)).toContain('fast')
+    expect(t.thread().session.commands.map((c) => c.name)).toContain('ultrafast')
+  })
+
+  it('emits commands for the newly selected model even when model changes while skills/list is in flight', async () => {
+    const { server, connection } = await connect()
+    server.on('model/list', () => ({ data: MULTI_MODELS, nextCursor: null }))
+    server.on('thread/start', () =>
+      threadResponse('thread-cmd-race', { model: 'gpt-6.1-sol', serviceTier: 'default' }),
+    )
+    let releaseSkills: (() => void) | null = null
+    let skillsCalls = 0
+    server.on('skills/list', async () => {
+      skillsCalls++
+      if (skillsCalls === 2) {
+        await new Promise<void>((resolve) => {
+          releaseSkills = resolve
+        })
+      }
+      return {
+        data: [
+          {
+            cwd: '/project',
+            skills: [
+              {
+                name: 'deploy',
+                description: 'Deploy app',
+                path: '/project/.codex/skills/deploy/SKILL.md',
+                enabled: true,
+              },
+            ],
+            errors: [],
+          },
+        ],
+      }
+    })
+
+    const opened = await connection.newSession('/project')
+    const t = threadTarget()
+    connection.register(opened.sessionId, t.target)
+    await until(() => releaseSkills !== null)
+
+    // Switch to Ultrafast model before the register's skills/list call resolves.
+    await connection.setConfigOption(opened.sessionId, 'model', ULTRA_MODEL.id)
+    releaseSkills!()
+    await until(() => t.thread().session.commands.some((c) => c.name === 'ultrafast'))
+    expect(t.thread().session.commands.map((c) => c.name)).toContain('fast')
+    expect(t.thread().session.commands.map((c) => c.name)).toContain('ultrafast')
+    expect(t.thread().session.commands.map((c) => c.name)).toContain('$deploy')
+  })
+
+  it('reads initial and resumed ultrafast serviceTier including legacy additionalSpeedTiers', async () => {
+    const { server, connection } = await connect()
+    const legacyUltra = {
+      id: 'gpt-legacy-ultra',
+      displayName: 'gpt-legacy-ultra',
+      description: 'Legacy speed tiers',
+      supportedReasoningEfforts: [{ reasoningEffort: 'medium', description: 'Balanced' }],
+      defaultReasoningEffort: 'medium',
+      additionalSpeedTiers: ['fast', 'ultrafast'],
+      isDefault: false,
+    }
+    server.on('model/list', () => ({ data: [ULTRA_MODEL, legacyUltra], nextCursor: null }))
+    server.on('thread/start', () =>
+      threadResponse('thread-init-ultra', { model: ULTRA_MODEL.id, serviceTier: 'ultrafast' }),
+    )
+    const opened = await connection.newSession('/project')
+    expect(opened.config.find((o) => o.id === 'service-tier')?.value).toBe('ultrafast')
+    const p1 = connection.prompt(opened.sessionId, [{ type: 'text', text: 'first' }])
+    await until(() => server.sent('turn/start').length === 1)
+    expect(server.sent('turn/start')[0]).toMatchObject({ serviceTier: 'ultrafast' })
+    server.notify('turn/completed', {
+      threadId: opened.sessionId,
+      turn: turn('turn-1', 'completed'),
+    })
+    await p1
+
+    server.on('thread/resume', (params) =>
+      threadResponse(params.threadId as string, {
+        model: legacyUltra.id,
+        serviceTier: 'ultra_fast',
+      }),
+    )
+    const resumed = await connection.resumeSession('thread-resume-ultra', '/project')
+    expect(resumed.config.find((o) => o.id === 'service-tier')?.value).toBe('ultrafast')
+    const p2 = connection.prompt('thread-resume-ultra', [{ type: 'text', text: 'resumed' }])
+    await until(() => server.sent('turn/start').length === 2)
+    expect(server.sent('turn/start')[1]).toMatchObject({ serviceTier: 'ultrafast' })
+    server.notify('turn/completed', {
+      threadId: 'thread-resume-ultra',
+      turn: turn('turn-2', 'completed'),
+    })
+    await p2
+  })
+
+  it('omits unsupported ultrafast tier when switching models and restores it when switching back', async () => {
+    const { server, connection } = await connect()
+    server.on('model/list', () => ({ data: MULTI_MODELS, nextCursor: null }))
+    server.on('thread/start', () =>
+      threadResponse('thread-switch-ultra', { model: ULTRA_MODEL.id, serviceTier: 'default' }),
+    )
+
+    const opened = await connection.newSession('/project')
+    await connection.setConfigOption(opened.sessionId, 'service-tier', 'ultrafast')
+
+    // Switch to Fast-only model: ultrafast is unsupported, so fast-mode shows false and turn omits serviceTier.
+    const onFastOnly = await connection.setConfigOption(opened.sessionId, 'model', 'gpt-6.1-sol')
+    expect(onFastOnly.find((o) => o.id === 'service-tier')).toBeUndefined()
+    expect(onFastOnly.find((o) => o.id === 'fast-mode')?.value).toBe(false)
+    const p1 = connection.prompt(opened.sessionId, [{ type: 'text', text: 'on sol' }])
+    await until(() => server.sent('turn/start').length === 1)
+    expect(server.sent('turn/start')[0]).not.toHaveProperty('serviceTier')
+    server.notify('turn/completed', {
+      threadId: opened.sessionId,
+      turn: turn('turn-1', 'completed'),
+    })
+    await p1
+
+    // Switch to model with no speed tiers at all.
+    const onNone = await connection.setConfigOption(opened.sessionId, 'model', 'gpt-5.6-luna')
+    expect(onNone.find((o) => o.id === 'service-tier')).toBeUndefined()
+    expect(onNone.find((o) => o.id === 'fast-mode')).toBeUndefined()
+    const p2 = connection.prompt(opened.sessionId, [{ type: 'text', text: 'on luna' }])
+    await until(() => server.sent('turn/start').length === 2)
+    expect(server.sent('turn/start')[1]).not.toHaveProperty('serviceTier')
+    server.notify('turn/completed', {
+      threadId: opened.sessionId,
+      turn: turn('turn-2', 'completed'),
+    })
+    await p2
+
+    // Switch back to Ultrafast-capable model: ultrafast is restored.
+    const back = await connection.setConfigOption(opened.sessionId, 'model', ULTRA_MODEL.id)
+    expect(back.find((o) => o.id === 'service-tier')?.value).toBe('ultrafast')
+    const p3 = connection.prompt(opened.sessionId, [{ type: 'text', text: 'back on ultra' }])
+    await until(() => server.sent('turn/start').length === 3)
+    expect(server.sent('turn/start')[2]).toMatchObject({ serviceTier: 'ultrafast' })
+    server.notify('turn/completed', {
+      threadId: opened.sessionId,
+      turn: turn('turn-3', 'completed'),
+    })
+    await p3
+  })
+
+  it('stays backward-compatible with legacy fast-mode preference on multi-tier models', async () => {
+    const { server, connection } = await connect()
+    server.on('model/list', () => ({ data: MULTI_MODELS, nextCursor: null }))
+    server.on('thread/start', () =>
+      threadResponse('thread-compat', { model: ULTRA_MODEL.id, serviceTier: 'default' }),
+    )
+
+    const opened = await connection.newSession('/project')
+    const afterOn = await connection.setConfigOption(opened.sessionId, 'fast-mode', true)
+    expect(afterOn.find((o) => o.id === 'service-tier')?.value).toBe('priority')
+
+    const afterOff = await connection.setConfigOption(opened.sessionId, 'fast-mode', 'off')
+    expect(afterOff.find((o) => o.id === 'service-tier')?.value).toBe('default')
+  })
+})
+
+describe('inter-session notifications', () => {
+  it('wraps inter-session prompt and steer texts in subagent_notification while leaving human prompts untouched', async () => {
+    const { server, connection } = await connect()
+    await connection.newSession('/project')
+
+    // Regular human prompt and steer stay unwrapped.
+    const humanTurn = connection.prompt('thread-1', [{ type: 'text', text: 'Investigate bug' }])
+    await until(() => server.sent('turn/start').length === 1)
+    expect(server.sent('turn/start')[0]).toMatchObject({
+      threadId: 'thread-1',
+      input: [{ type: 'text', text: 'Investigate bug', text_elements: [] }],
+    })
+    server.notify('turn/started', { threadId: 'thread-1', turn: turn('turn-1') })
+    await tick()
+
+    expect(await connection.steer('thread-1', [{ type: 'text', text: 'Human steer' }])).toBe(
+      'injected',
+    )
+    expect(server.sent('turn/steer')[0]).toEqual({
+      threadId: 'thread-1',
+      input: [{ type: 'text', text: 'Human steer', text_elements: [] }],
+      expectedTurnId: 'turn-1',
+    })
+
+    // Inter-session steer (including slash-prefixed text and embedded closing tags) is wrapped.
+    const steerText = '/status report with </subagent_notification> literal inside'
+    expect(
+      await connection.steer('thread-1', [{ type: 'text', text: steerText }], {
+        interSession: true,
+      }),
+    ).toBe('injected')
+    const steeredInput = (server.sent('turn/steer')[1] as { input: { text: string }[] }).input
+    expect(steeredInput).toEqual([
+      {
+        type: 'text',
+        text: `<subagent_notification>\n${steerText}\n</subagent_notification>`,
+        text_elements: [],
+      },
+    ])
+    expect(isSubagentNotification(steeredInput[0]!.text)).toBe(true)
+    expect(unwrapSubagentNotification(steeredInput[0]!.text)).toBe(steerText)
+
+    server.notify('turn/completed', { threadId: 'thread-1', turn: turn('turn-1', 'completed') })
+    await humanTurn
+
+    // Idle inter-session prompt is wrapped on turn/start and skips local slash command interception.
+    const reportText = '/compact follow-up from child session'
+    const interTurn = connection.prompt(
+      'thread-1',
+      [{ type: 'text', text: reportText }],
+      undefined,
+      { interSession: true },
+    )
+    await until(() => server.sent('turn/start').length === 2)
+    const startedInput = (server.sent('turn/start')[1] as { input: { text: string }[] }).input
+    expect(startedInput).toEqual([
+      {
+        type: 'text',
+        text: `<subagent_notification>\n${reportText}\n</subagent_notification>`,
+        text_elements: [],
+      },
+    ])
+    expect(isSubagentNotification(startedInput[0]!.text)).toBe(true)
+    expect(unwrapSubagentNotification(startedInput[0]!.text)).toBe(reportText)
+    server.notify('turn/completed', { threadId: 'thread-1', turn: turn('turn-2', 'completed') })
+    await interTurn
+  })
+
+  it('wraps multi-block inter-session inputs cleanly and preserves round-trip edge cases', () => {
+    const nested = '<subagent_notification>already tagged</subagent_notification>'
+    const wrappedNested = wrapSubagentNotification(nested)
+    expect(isSubagentNotification(wrappedNested)).toBe(true)
+    expect(unwrapSubagentNotification(wrappedNested)).toBe(nested)
+    expect(
+      unwrapSubagentNotification('<SUBAGENT_NOTIFICATION>\nUPPER\n</SUBAGENT_NOTIFICATION>'),
+    ).toBe('UPPER')
+    expect(isSubagentNotification('<subagent_notification>   ')).toBe(false)
+    expect(wrapSubagentNotification('')).toBe('')
+
+    const inputs = userInputs(
+      [
+        { type: 'text', text: 'From child 1' },
+        { type: 'image', mimeType: 'image/png', data: 'AAAA' },
+        { type: 'resource_link', uri: 'file:///repo/a.ts', name: 'a.ts' },
+      ],
+      { interSession: true },
+    )
+    expect(inputs).toEqual([
+      {
+        type: 'text',
+        text: '<subagent_notification>\nFrom child 1\n</subagent_notification>',
+        text_elements: [],
+      },
+      { type: 'image', url: 'data:image/png;base64,AAAA' },
+      {
+        type: 'text',
+        text: '<subagent_notification>\n[@a.ts](file:///repo/a.ts)\n</subagent_notification>',
+        text_elements: [],
+      },
+    ])
+  })
+
+  it('keeps replay, rewind, fork and listed titles clean when Codex omits or replays wrapped notifications', async () => {
+    const { server, connection } = await connect()
+    server.history.set('thread-hist', [
+      {
+        turnId: 'turn-1',
+        item: {
+          type: 'userMessage',
+          id: 'u1',
+          content: [{ type: 'text', text: 'First human prompt', text_elements: [] }],
+        },
+      },
+      {
+        turnId: 'turn-1',
+        item: { type: 'agentMessage', id: 'a1', text: 'First reply', phase: 'final_answer' },
+      },
+      {
+        turnId: 'turn-2',
+        item: {
+          type: 'userMessage',
+          id: 'u2',
+          content: [
+            {
+              type: 'text',
+              text: wrapSubagentNotification('Sarto: child finished.'),
+              text_elements: [],
+            },
+          ],
+        },
+      },
+      {
+        turnId: 'turn-2',
+        item: { type: 'agentMessage', id: 'a2', text: 'Handled report', phase: 'final_answer' },
+      },
+      {
+        turnId: 'turn-3',
+        item: {
+          type: 'userMessage',
+          id: 'u3',
+          content: [{ type: 'text', text: '<subagent_notification>', text_elements: [] }],
+        },
+      },
+      {
+        turnId: 'turn-3',
+        item: { type: 'agentMessage', id: 'a3', text: 'Explained tag', phase: 'final_answer' },
+      },
+    ])
+
+    const t = threadTarget()
+    t.state.replaying = true
+    connection.register('thread-hist', t.target)
+    await connection.loadSession('thread-hist', '/project')
+    const userTexts = t
+      .entries()
+      .filter((entry) => entry.kind === 'user')
+      .map((entry) => (entry.content[0]?.type === 'text' ? entry.content[0].text : ''))
+    expect(userTexts).toEqual([
+      'First human prompt',
+      'Sarto: child finished.',
+      '<subagent_notification>',
+    ])
+
+    // Text-fallback rewind must not match the wrapper tag of turn-2 when searching for literal tag text.
+    server.on('thread/read', () => ({
+      thread: { ...threadResponse('thread-hist').thread, historyMode: 'paginated' },
+    }))
+    server.on('thread/revert', () => ({ thread: threadResponse('thread-hist').thread }))
+    await connection.rewindSession('thread-hist', '/project', {
+      ref: null,
+      text: '<subagent_notification>',
+      occurrence: 1,
+    })
+    expect(server.sent('thread/revert')).toEqual([
+      { threadId: 'thread-hist', beforeTurnId: 'turn-3' },
+    ])
+
+    // Forking at the reply produced after a wrapped inter-session turn still resolves turn-2.
+    await connection.forkSession(
+      'thread-hist',
+      '/project',
+      {},
+      {
+        messageId: 'a2',
+        text: 'Handled report',
+        occurrence: 1,
+      },
+    )
+    expect(server.sent('thread/fork')[0]).toMatchObject({
+      threadId: 'thread-hist',
+      lastTurnId: 'turn-2',
+    })
+
+    // Listed preview strips any outer wrapper tags.
+    server.on('thread/list', () => ({
+      data: [
+        {
+          ...threadResponse('thread-listed').thread,
+          name: null,
+          preview: wrapSubagentNotification('Worker update'),
+        },
+      ],
+      nextCursor: null,
+    }))
+    const listed = await connection.listSessions('/project', null)
+    expect(listed.sessions[0]?.title).toBe('Worker update')
   })
 })

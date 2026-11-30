@@ -86,7 +86,7 @@ import {
   QUESTIONS_SKIPPED,
 } from './permissions'
 import { findClaudeTranscript } from '../prompt-cache'
-import { removeFlagSettings, writeFlagSettings } from './flag-settings'
+import { removeFlagSettings, writeFlagSettings, writeMcpConfig } from './flag-settings'
 import { folderHooks, heldEnv, heldHelpers } from './project-hooks'
 import { declaredServers } from './project-mcp'
 import { mapAccount, mapAuthStatus, mapContextUsage, mapUsageLimits } from './reports'
@@ -139,6 +139,8 @@ const CLOSED_SESSIONS = 256
 const OPEN_PAGES = 64
 const TITLE_CONTEXT = 1000
 const TITLE_MINIMUM = 10
+/** The end of a starting Claude Code's stderr kept to say why its start failed. */
+const STDERR_TAIL_LIMIT = 4 * 1024
 /** How long a stop waits for Claude Code to exit before it goes on. */
 const EXIT_WAIT_MS = 5_000
 /** The most of a task's output the board reads, which is the tail Claude Code itself answers. */
@@ -958,6 +960,16 @@ export class ClaudeConnection implements AgentConnection {
     return await writeFlagSettings(dir, flags)
   }
 
+  /**
+   * The session's MCP servers in a `--mcp-config` file only the user can read, so Claude Code has
+   * them as it starts, ahead of its own configuration, with no key or token on the command line.
+   */
+  private async writeMcpConfig(mcpServers: Record<string, McpServerConfig>): Promise<string> {
+    const dir = this.context.claudeSettingsDir
+    if (!dir) throw new AgentRequestError('agent_error', "No folder for Claude Code's settings")
+    return await writeMcpConfig(dir, mcpServers)
+  }
+
   private removeFlags(file: string): void {
     removeFlagSettings(file).catch((error: unknown) =>
       this.context.hooks.log(
@@ -1075,15 +1087,19 @@ export class ClaudeConnection implements AgentConnection {
     if (hidden === 'limits' || hidden === 'titles' || hosted?.inheritSignIn) {
       Object.assign(flags, signInSettings((await this.settings(cwd, ['user'])).values))
     }
-    // Through the SDK, Claude Code starts the servers of a folder's .mcp.json without asking.
-    session.held = await this.heldServers(cwd, options)
-    if (session.held.length > 0) {
-      flags.disabledMcpjsonServers = session.held.map((server) => server.name)
-    }
     const servers = options.mcpServers ?? []
-    // The SDK writes this option onto Claude Code's command line, which other users can read, so a
-    // server that holds a key comes only through the control channel once the query has started.
-    const mcpServers = claudeServers(servers.filter((server) => !server.secret))
+    // Through the SDK, Claude Code starts the servers of a folder's .mcp.json without asking.
+    const projectMcp = await this.heldServers(
+      cwd,
+      options,
+      new Set(servers.map((server) => server.name)),
+    )
+    session.held = projectMcp.held
+    if (projectMcp.disabled.length > 0) flags.disabledMcpjsonServers = projectMcp.disabled
+    // In a `--mcp-config` file rather than the inline `mcpServers` option or a `setMcpServers`
+    // once the query starts: the inline option goes on the command line, which other users can
+    // read, and servers set later let Claude Code start its own copies of them first.
+    const mcpServers = claudeServers(servers)
     const allowedTools = servers.flatMap((server) =>
       server.type === 'stdio'
         ? []
@@ -1101,9 +1117,26 @@ export class ClaudeConnection implements AgentConnection {
           ...(hosted?.systemPromptAppend ? [hosted.systemPromptAppend] : []),
         ]
     const cli = await this.runnableCli()
-    // Written last, so nothing that could still fail leaves it behind.
-    const settingsFile = Object.keys(flags).length > 0 ? await this.writeFlags(flags) : null
+    // Written last, so nothing that could still fail leaves them behind.
+    const launchFiles: string[] = []
+    let settingsFile: string | null = null
+    let mcpConfigFile: string | null = null
+    try {
+      if (Object.keys(flags).length > 0) {
+        settingsFile = await this.writeFlags(flags)
+        launchFiles.push(settingsFile)
+      }
+      if (Object.keys(mcpServers).length > 0) {
+        mcpConfigFile = await this.writeMcpConfig(mcpServers)
+        launchFiles.push(mcpConfigFile)
+      }
+    } catch (error) {
+      for (const file of launchFiles) this.removeFlags(file)
+      throw error
+    }
     let spawned = false
+    let stderrTail = ''
+    const stderrCleanup: (() => void)[] = []
     const queryOptions: QueryOptions = {
       cwd,
       env,
@@ -1118,9 +1151,26 @@ export class ClaudeConnection implements AgentConnection {
         })
         spawned = true
         session.process = child
-        // Kept while the process runs, which hands the path on to the processes it starts.
-        if (settingsFile) {
-          const remove = (): void => this.removeFlags(settingsFile)
+        // The SDK keeps no stderr of a process a custom spawn started, and a start that fails
+        // says why only there.
+        if (child.stderr) {
+          const onStderr = (chunk: Buffer | string): void => {
+            stderrTail += typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+            if (stderrTail.length > STDERR_TAIL_LIMIT) {
+              stderrTail = stderrTail.slice(-STDERR_TAIL_LIMIT)
+            }
+          }
+          child.stderr.on('data', onStderr)
+          stderrCleanup.push(() => child.stderr?.off('data', onStderr))
+        }
+        // Kept while the process runs, which hands the paths on to the processes it starts.
+        if (launchFiles.length > 0) {
+          let removed = false
+          const remove = (): void => {
+            if (removed) return
+            removed = true
+            for (const file of launchFiles) this.removeFlags(file)
+          }
           child.once('exit', remove)
           // An error without a pid is a spawn that failed; with one, 'exit' still follows.
           child.once('error', () => {
@@ -1177,10 +1227,12 @@ export class ClaudeConnection implements AgentConnection {
           },
         ],
       },
-      ...(Object.keys(mcpServers).length > 0 ? { mcpServers } : {}),
       ...(plugins.length > 0 ? { plugins } : {}),
       ...(settingsFile ? { settings: settingsFile } : {}),
-      extraArgs: { 'replay-user-messages': null },
+      extraArgs: {
+        'replay-user-messages': null,
+        ...(mcpConfigFile ? { 'mcp-config': mcpConfigFile } : {}),
+      },
       ...(hidden ? { persistSession: false } : {}),
       ...(how.from
         ? {
@@ -1197,7 +1249,7 @@ export class ClaudeConnection implements AgentConnection {
     try {
       query = sdk.query({ prompt: input, options: queryOptions })
     } catch (error) {
-      if (settingsFile && !spawned) this.removeFlags(settingsFile)
+      if (!spawned) for (const file of launchFiles) this.removeFlags(file)
       throw error
     }
     session.query = query
@@ -1210,21 +1262,21 @@ export class ClaudeConnection implements AgentConnection {
       session.query = null
       input.close()
       query.close()
-      if (settingsFile && !spawned) this.removeFlags(settingsFile)
+      if (!spawned) for (const file of launchFiles) this.removeFlags(file)
       void reading
-      if (how.resume && missingSession(error)) {
-        throw new AgentRequestError('agent_error', errorText(error), RESOURCE_NOT_FOUND)
+      const detail = errorText(error)
+      const stderr = stderrTail.trim()
+      const message = stderr && !detail.includes(stderr) ? `${detail}\n${stderr}` : detail
+      if (how.resume && (missingSession(error) || missingSession(stderr))) {
+        throw new AgentRequestError('agent_error', message, RESOURCE_NOT_FOUND)
       }
-      throw new AgentRequestError('agent_error', errorText(error))
+      throw new AgentRequestError('agent_error', message)
+    } finally {
+      for (const off of stderrCleanup.splice(0)) off()
     }
     if (this.done) {
       query.close()
       throw this.closedError()
-    }
-    if (servers.some((server) => server.secret)) {
-      const added = this.addSecretServers(session, query, servers)
-      // Hosted sessions rely on the loopback tunnel MCP servers for all file/shell operations.
-      if (hosted) await added
     }
     this.reportAccount(init.account)
     session.models = init.models ?? []
@@ -1253,31 +1305,6 @@ export class ClaudeConnection implements AgentConnection {
       this.publishCommands(session)
     }
     return session
-  }
-
-  /**
-   * Hands the query all its servers, those holding keys among them, in place of the ones its
-   * options started it with. Not awaited: the answer comes once every server has tried to connect,
-   * and a server that cannot only leaves the session without its tools.
-   */
-  private addSecretServers(
-    session: Session,
-    query: Query,
-    servers: readonly McpServer[],
-  ): Promise<void> {
-    const names = servers.map((server) => server.name)
-    this.context.hooks.traffic('out', { method: 'setMcpServers', sessionId: session.id, names })
-    return query.setMcpServers(claudeServers(servers)).then(
-      (result) => {
-        for (const [name, error] of Object.entries(result.errors)) {
-          this.context.hooks.log('warn', `MCP server ${name} did not connect: ${error}`)
-        }
-      },
-      (error: unknown) => {
-        if (session.query !== query) return
-        this.context.hooks.log('warn', `Could not add MCP servers: ${errorText(error)}`)
-      },
-    )
   }
 
   private reportAccount(info: AccountInfo | undefined): void {
@@ -1493,13 +1520,26 @@ export class ClaudeConnection implements AgentConnection {
         turn.notice ||
         result.subtype
       const signIn = turn.failure === 'authentication_failed' || SIGN_IN_TEXT.test(text)
-      turn.error = new AgentRequestError(signIn ? 'auth_required' : 'agent_error', text)
+      // A result that says Claude Code lost the session's history: the next turn opens it again.
+      const missing = !signIn && missingSession(text)
+      turn.error = new AgentRequestError(
+        signIn ? 'auth_required' : 'agent_error',
+        text,
+        missing ? RESOURCE_NOT_FOUND : undefined,
+      )
+      if (missing) session.stale = true
     } else {
       turn.stopReason = 'end_turn'
     }
-    // A Claude Code that does not send its states ends the turn with its result. So do a stopped
-    // turn and one that leaves background agents running, which keep Claude Code from going idle.
-    if (!session.states || turn.cancelled || (!aborted && session.mapper.holdsIdleBack())) {
+    // A Claude Code that does not send its states ends the turn with its result. So do a result
+    // that comes while the session is already idle, when no change to idle follows, a stopped turn,
+    // and one that leaves background work other than a shell running, which holds idle back.
+    if (
+      !session.states ||
+      !session.busy ||
+      turn.cancelled ||
+      (!aborted && session.mapper.holdsIdleBack())
+    ) {
       this.settle(session)
     }
   }
@@ -1712,24 +1752,35 @@ export class ClaudeConnection implements AgentConnection {
   }
 
   /**
-   * The servers `cwd`'s .mcp.json files declare that may not start: all of them without a gate, and
-   * a hidden session asks nobody about the rest.
+   * The servers `cwd`'s .mcp.json files declare that may not start (`held`): all of them without a
+   * gate, and a hidden session asks nobody about the rest. Those the session's own servers already
+   * name are turned off without asking, so the session's copy runs alone (`disabled` holds both).
    */
-  private async heldServers(cwd: string, options: SessionOptions): Promise<FolderMcpServer[]> {
+  private async heldServers(
+    cwd: string,
+    options: SessionOptions,
+    covered: ReadonlySet<string>,
+  ): Promise<{ held: FolderMcpServer[]; disabled: string[] }> {
     const declared = await declaredServers(cwd, (message) =>
       this.context.hooks.log('warn', message),
     )
-    if (declared.length === 0) return []
+    const coveredNames = declared
+      .filter((server) => covered.has(server.name))
+      .map((server) => server.name)
+    const uncovered = declared.filter((server) => !covered.has(server.name))
+    const names = (servers: readonly FolderMcpServer[]) => servers.map((server) => server.name)
+    if (uncovered.length === 0) return { held: [], disabled: coveredNames }
     const gate = options.projectMcp
-    if (!gate) return declared
+    if (!gate) return { held: uncovered, disabled: [...names(uncovered), ...coveredNames] }
     try {
-      const held = new Set(
-        await (options.hidden ? gate.held(cwd, declared) : gate.hold(cwd, declared)),
+      const heldNames = new Set(
+        await (options.hidden ? gate.held(cwd, uncovered) : gate.hold(cwd, uncovered)),
       )
-      return declared.filter((server) => held.has(server.name))
+      const held = uncovered.filter((server) => heldNames.has(server.name))
+      return { held, disabled: [...names(held), ...coveredNames] }
     } catch (error) {
       this.context.hooks.log('warn', `Could not read the answers for ${cwd}: ${errorText(error)}`)
-      return declared
+      return { held: uncovered, disabled: [...names(uncovered), ...coveredNames] }
     }
   }
 
@@ -1823,9 +1874,8 @@ export class ClaudeConnection implements AgentConnection {
         current.reject = reject
       })
     }
-    if (current) {
-      return Promise.reject(new AgentRequestError('agent_error', t('agentRun.turnRunning')))
-    }
+    // Thrown, not returned: a caller that went on would send its prompt into the running turn.
+    if (current) throw new AgentRequestError('agent_error', t('agentRun.turnRunning'))
     return new Promise((resolve, reject) => {
       session.turn = newTurn(resolve, reject, texts)
     })

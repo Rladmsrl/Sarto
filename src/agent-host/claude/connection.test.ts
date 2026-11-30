@@ -311,12 +311,13 @@ describe('the Claude Agent SDK driver', () => {
       permissionMode: 'acceptEdits',
       includePartialMessages: true,
       settingSources: ['user', 'project', 'local'],
-      mcpServers: {
-        sarto: { type: 'http', url: 'http://127.0.0.1:9/mcp', headers: { 'X-Key': 'k' } },
-      },
       allowedTools: ['mcp__sarto__set_plan'],
       systemPrompt: { type: 'preset', preset: 'claude_code', append: 'Plan first.' },
-      extraArgs: { 'replay-user-messages': null },
+      extraArgs: { 'replay-user-messages': null, 'mcp-config': expect.any(String) },
+    })
+    expect(options.mcpServers).toBeUndefined()
+    expect(sdk.last.mcpServers).toEqual({
+      sarto: { type: 'http', url: 'http://127.0.0.1:9/mcp', headers: { 'X-Key': 'k' } },
     })
     expect(sdk.last.flagSettings).toBeUndefined()
     expect(options.disallowedTools).toEqual(['EnterWorktree', 'ExitWorktree'])
@@ -330,7 +331,7 @@ describe('the Claude Agent SDK driver', () => {
     expect(spawned).toEqual([
       expect.objectContaining({
         command: '/opt/claude/bin/claude',
-        args: ['--output-format', 'stream-json'],
+        args: ['--output-format', 'stream-json', '--mcp-config', options.extraArgs!['mcp-config']],
         cwd: '/repo',
         env: options.env,
         signal: expect.any(AbortSignal),
@@ -470,14 +471,16 @@ describe('the Claude Agent SDK driver', () => {
     expect(sdk.last.options.systemPrompt).toEqual({ type: 'preset', preset: 'claude_code' })
     expect(sdk.last.options).toMatchObject({
       resume: 'from-terminal',
-      mcpServers: { sarto: expect.objectContaining({ url: 'http://127.0.0.1:9/mcp' }) },
       env: expect.objectContaining({ CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' }),
+    })
+    expect(sdk.last.mcpServers).toEqual({
+      sarto: expect.objectContaining({ url: 'http://127.0.0.1:9/mcp' }),
     })
   })
 
-  it('keeps a server that holds a key off the command line and adds it once the query starts', async () => {
-    const { sdk, connection } = await setup()
-    await connection.newSession('/repo', {
+  it('hands every MCP server at startup in a --mcp-config file only the user can read', async () => {
+    const { sdk, connection, spawned, settingsDir } = await setup()
+    const { sessionId } = await connection.newSession('/repo', {
       mcpServers: [
         {
           type: 'http',
@@ -517,41 +520,57 @@ describe('the Claude Agent SDK driver', () => {
       ],
     })
     const query = sdk.last
-    const initial = {
+    expect(query.options.mcpServers).toBeUndefined()
+    expect(JSON.stringify(query.options)).not.toContain('secret')
+    const args = spawned.at(-1)!.args
+    expect(args.join(' ')).not.toContain('secret')
+    const mcpFile = args[args.indexOf('--mcp-config') + 1]!
+    expect(path.dirname(mcpFile)).toBe(settingsDir)
+    if (process.platform !== 'win32') {
+      expect((await stat(mcpFile)).mode & 0o777).toBe(0o600)
+      expect((await stat(settingsDir)).mode & 0o777).toBe(0o700)
+    }
+    expect(query.mcpServers).toEqual({
       sarto: { type: 'http', url: 'http://127.0.0.1:9/mcp', headers: { 'X-Key': 'k' } },
       playwright: { type: 'stdio', command: 'npx', args: ['-y', '@playwright/mcp@1'], env: {} },
+      github: {
+        type: 'http',
+        url: 'https://api.githubcopilot.com/mcp/',
+        headers: { Authorization: 'Bearer ghp_secret' },
+      },
+      context7: {
+        type: 'stdio',
+        command: 'npx',
+        args: ['-y', '@upstash/context7-mcp@4.6.0'],
+        env: { CONTEXT7_API_KEY: 'c7-secret' },
+      },
       notion: { type: 'sse', url: 'https://mcp.notion.com/sse', headers: {} },
-    }
-    expect(query.options.mcpServers).toEqual(initial)
-    expect(JSON.stringify(query.options)).not.toContain('secret')
+    })
     expect(query.options.allowedTools).toEqual(['mcp__sarto__set_plan'])
-    const set = query.calls.filter((call) => call.method === 'setMcpServers')
-    expect(set).toEqual([
-      {
-        method: 'setMcpServers',
-        args: [
+    // Every server is there as Claude Code starts, so it never starts a copy of its own first.
+    expect(query.calls.some((call) => call.method === 'setMcpServers')).toBe(false)
+    await connection.closeSession(sessionId)
+    await vi.waitFor(async () => expect(await readdir(settingsDir)).toEqual([]))
+  })
+
+  it('removes the settings and MCP config files when a query fails to start', async () => {
+    const s = await setup()
+    s.sdk.settings = { env: { ANTHROPIC_AUTH_TOKEN: 'fake-token-1234' } }
+    s.sdk.initError = () => new Error('Claude Code did not start')
+    await expect(
+      s.connection.newSession('/repo', {
+        mcpServers: [
           {
-            ...initial,
-            github: {
-              type: 'http',
-              url: 'https://api.githubcopilot.com/mcp/',
-              headers: { Authorization: 'Bearer ghp_secret' },
-            },
-            context7: {
-              type: 'stdio',
-              command: 'npx',
-              args: ['-y', '@upstash/context7-mcp@4.6.0'],
-              env: { CONTEXT7_API_KEY: 'c7-secret' },
-            },
+            type: 'http',
+            name: 'github',
+            url: 'http://127.0.0.1:9/servers/abc',
+            headers: [{ name: 'Authorization', value: 'Bearer token-secret' }],
+            secret: true,
           },
         ],
-      },
-    ])
-    // Set once the query has answered its initialization, before anything else is asked of it.
-    const methods = query.calls.map((call) => call.method)
-    expect(methods.indexOf('setMcpServers')).toBeGreaterThan(
-      methods.indexOf('initializationResult'),
-    )
+      }),
+    ).rejects.toThrow()
+    await vi.waitFor(async () => expect(await readdir(s.settingsDir)).toEqual([]))
   })
 
   it("loads the plugin of the Marketplace's skills beside the user's own", async () => {
@@ -569,7 +588,8 @@ describe('the Claude Agent SDK driver', () => {
     await connection.newSession('/repo', {
       mcpServers: [{ type: 'stdio', name: 'playwright', command: 'npx', args: [], env: [] }],
     })
-    expect(sdk.last.options.mcpServers).toEqual({
+    expect(sdk.last.options.mcpServers).toBeUndefined()
+    expect(sdk.last.mcpServers).toEqual({
       playwright: { type: 'stdio', command: 'npx', args: [], env: {} },
     })
     expect(sdk.last.calls.some((call) => call.method === 'setMcpServers')).toBe(false)
@@ -615,6 +635,38 @@ describe('the Claude Agent SDK driver', () => {
     await connection.newSession('/repo', { projectMcp: gate })
     expect(sdk.last.flagSettings).toBeUndefined()
     expect(asked).toHaveLength(1)
+  })
+
+  it(".mcp.json servers the session's own servers name are off without asking", async () => {
+    const { sdk, connection } = await setup()
+    const repo = await repoWithServers()
+    const asked: FolderMcpServer[][] = []
+    const gate: ProjectMcpGate = {
+      hold: async (_cwd, servers) => {
+        asked.push([...servers])
+        return []
+      },
+      held: async () => [],
+    }
+    await connection.newSession(repo, {
+      projectMcp: gate,
+      mcpServers: [
+        {
+          type: 'http',
+          name: 'db',
+          url: 'http://127.0.0.1:4567/servers/db',
+          headers: [{ name: 'Authorization', value: 'Bearer tok' }],
+          secret: true,
+        },
+      ],
+    })
+    // Only the server the session does not run itself is put to the user.
+    expect(asked).toMatchObject([
+      [{ name: 'web', target: 'https://example.com/mcp', digest: expect.any(String) }],
+    ])
+    // The folder's `db` stays off, so the session's `--mcp-config` copy runs alone.
+    expect(sdk.last.flagSettings).toEqual({ disabledMcpjsonServers: ['db'] })
+    expect(sdk.last.mcpServers).toHaveProperty('db')
   })
 
   it('opens the query again before the next prompt once a server it held is allowed', async () => {
@@ -2064,6 +2116,124 @@ describe('a turn', () => {
     await settle()
     expect(turns().at(-1)).toMatchObject({ kind: 'agentTurn', phase: 'failed' })
   })
+
+  it('settles a result arriving while already idle without waiting for another idle state', async () => {
+    // Turn 1 establishes session.states = true and leaves session.busy = false.
+    await s.connection.prompt(sessionId, [{ type: 'text', text: 'First' }])
+    // Turn 2 emits a result directly without a running -> idle transition (e.g. fast failure or
+    // synthetic response). It must settle instead of hanging forever waiting for idle.
+    s.sdk.script = (query) => {
+      query.emit({
+        type: 'result',
+        subtype: 'error_during_execution',
+        is_error: true,
+        errors: ['Rate limit reached'],
+        stop_reason: null,
+        total_cost_usd: 0,
+        usage: {},
+        modelUsage: {},
+        session_id: query.sessionId,
+      } as SdkMessage)
+    }
+    await expect(
+      s.connection.prompt(sessionId, [{ type: 'text', text: 'Second' }]),
+    ).rejects.toMatchObject({ kind: 'agent_error', message: 'Rate limit reached' })
+    // Even if idle precedes result without running, the result still settles cleanly.
+    s.sdk.script = (query) => {
+      query.emit(
+        {
+          type: 'system',
+          subtype: 'session_state_changed',
+          state: 'idle',
+          session_id: query.sessionId,
+        } as SdkMessage,
+        {
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          result: '',
+          stop_reason: 'end_turn',
+          total_cost_usd: 0,
+          usage: { input_tokens: 5, output_tokens: 2 },
+          modelUsage: {},
+          session_id: query.sessionId,
+        } as SdkMessage,
+      )
+    }
+    await expect(
+      s.connection.prompt(sessionId, [{ type: 'text', text: 'Third' }]),
+    ).resolves.toMatchObject({ stopReason: 'end_turn' })
+  })
+
+  it('settles a turn at its result when a non-shell background task holds idle back', async () => {
+    const system = (query: FakeQuery, fields: Record<string, unknown>) =>
+      ({ type: 'system', session_id: query.sessionId, ...fields }) as SdkMessage
+    s.sdk.script = (query) => {
+      query.running()
+      query.emit(
+        system(query, {
+          subtype: 'task_started',
+          task_id: 'mon-1',
+          description: 'Watch deployment logs',
+          task_type: 'monitor_mcp',
+        }),
+        assistant(query, 'msg_mon', [{ type: 'text', text: 'Monitoring in the background.' }]),
+        {
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          result: '',
+          stop_reason: 'end_turn',
+          terminal_reason: 'completed',
+          total_cost_usd: 0,
+          usage: { input_tokens: 10, output_tokens: 5 },
+          modelUsage: {},
+          session_id: query.sessionId,
+        } as SdkMessage,
+      )
+    }
+    await expect(
+      s.connection.prompt(sessionId, [{ type: 'text', text: 'Watch logs' }]),
+    ).resolves.toMatchObject({ stopReason: 'end_turn' })
+  })
+
+  it('rejects a second concurrent prompt without pushing input or invoking sent', async () => {
+    s.sdk.script = (query) => query.running()
+    const first = s.connection.prompt(sessionId, [{ type: 'text', text: 'First' }])
+    await settle()
+    const query = s.sdk.last
+    expect(query.inputs).toHaveLength(1)
+    const sent = vi.fn()
+    await expect(
+      s.connection.prompt(sessionId, [{ type: 'text', text: 'Second while running' }], sent),
+    ).rejects.toMatchObject({ kind: 'agent_error' })
+    expect(query.inputs).toHaveLength(1)
+    expect(sent).not.toHaveBeenCalled()
+    query.finish()
+    await expect(first).resolves.toMatchObject({ stopReason: 'end_turn' })
+  })
+
+  it('tags missing-session errors returned in a result frame with RESOURCE_NOT_FOUND and marks stale', async () => {
+    s.sdk.script = (query) => {
+      query.running()
+      query.finish({
+        subtype: 'error_during_execution',
+        is_error: true,
+        errors: [`No conversation found with session ID: ${query.sessionId}`],
+      })
+    }
+    const queriesBefore = s.sdk.queries.length
+    const error = await s.connection
+      .prompt(sessionId, [{ type: 'text', text: 'Hi' }])
+      .catch((e: unknown) => e)
+    expect(error).toMatchObject({ kind: 'agent_error', code: -32002 })
+    // Because the session was marked stale, the next prompt reopens a fresh query.
+    s.sdk.script = new FakeClaudeSdk().script
+    await expect(
+      s.connection.prompt(sessionId, [{ type: 'text', text: 'Retry' }]),
+    ).resolves.toMatchObject({ stopReason: 'end_turn' })
+    expect(s.sdk.queries.length).toBeGreaterThan(queriesBefore)
+  })
 })
 
 describe('terminal-only commands', () => {
@@ -2898,6 +3068,21 @@ describe('sessions', () => {
     s.sdk.initError = () => new Error('No conversation found with session ID: gone')
     const error = await s.connection.resumeSession('gone', '/repo').catch((e: unknown) => e)
     expect(error).toMatchObject({ kind: 'agent_error', code: -32002 })
+  })
+
+  it('detects missing-session stderr when initialization fails with a generic exit error', async () => {
+    const s = await setup()
+    s.sdk.initError = (query) => {
+      const child = query.process as FakeChild
+      child.stderr.write('No conversation found with session ID: gone-stderr\n')
+      return new Error('Claude Code process exited with code 1')
+    }
+    const error = await s.connection.resumeSession('gone-stderr', '/repo').catch((e: unknown) => e)
+    expect(error).toMatchObject({
+      kind: 'agent_error',
+      code: -32002,
+      message: expect.stringContaining('No conversation found with session ID: gone-stderr'),
+    })
   })
 
   it('forks from a reply by its message, as this connection or the history knows it', async () => {

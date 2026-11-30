@@ -189,7 +189,7 @@ export interface QueryOptions {
   /** Tools that run without asking, as `mcp__<server>__<tool>` for an MCP server's. */
   allowedTools?: string[]
   disallowedTools?: string[]
-  /** Only `mcpServers`, and none of the settings' servers. */
+  /** Only `mcpServers` and `--mcp-config`'s, and none of the settings' servers. */
   strictMcpConfig?: boolean
   permissionMode?: PermissionMode
   allowDangerouslySkipPermissions?: boolean

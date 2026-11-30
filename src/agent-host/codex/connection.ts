@@ -29,6 +29,7 @@ import {
   type OpenedSession,
   type PermissionAnswer,
   type PromptBlock,
+  type PromptOptions,
   type PromptResult,
   type RewindPoint,
   type RewoundSession,
@@ -57,6 +58,7 @@ import {
 import {
   commandList,
   parseCommand,
+  parseFastArg,
   skillsMessage,
   statusMessage,
   usageMessage,
@@ -70,8 +72,14 @@ import {
   DEFAULT_MODE,
   effortFor,
   fastTier,
+  initialServiceTier,
   modeFromPolicy,
   modeOf,
+  resolveServiceTier,
+  SERVICE_TIER_ID,
+  serviceTierParam,
+  STANDARD_SERVICE_TIER,
+  ultrafastTier,
   type Settings,
 } from './config'
 import { estimateMcpServers, estimateSkills } from './context'
@@ -120,6 +128,7 @@ import type {
   UserInput,
 } from './protocol'
 import { messageStream, methodNotFound, RpcClosed, RpcError, RpcPeer } from './rpc'
+import { unwrapSubagentNotification, wrapSubagentNotification } from './subagent-notification'
 
 /** What the driver knows of the launch, for the sign-in and sign-out Codex runs in a terminal. */
 export interface CodexLaunch {
@@ -240,8 +249,8 @@ export function historyItems(messages: readonly HistoryMessage[]): JsonValue[] {
   }))
 }
 
-export function userInputs(prompt: readonly PromptBlock[]): UserInput[] {
-  return prompt.map((block): UserInput => {
+export function userInputs(prompt: readonly PromptBlock[], options?: PromptOptions): UserInput[] {
+  const inputs = prompt.map((block): UserInput => {
     switch (block.type) {
       case 'text':
         return { type: 'text', text: block.text, text_elements: [] }
@@ -259,6 +268,12 @@ export function userInputs(prompt: readonly PromptBlock[]): UserInput[] {
       }
     }
   })
+  if (!options?.interSession) return inputs
+  return inputs.map((input) =>
+    input.type === 'text' && input.text !== ''
+      ? { ...input, text: wrapSubagentNotification(input.text) }
+      : input,
+  )
 }
 
 function sandboxMode(policy: SandboxPolicy): SandboxMode {
@@ -365,6 +380,8 @@ interface ThreadRecord {
   id: string
   /** The folder the session was opened in; null for a thread Sarto only saw. */
   cwd: string | null
+  /** `legacy` for a thread whose history only `thread/read` serves, as its open reported. */
+  historyMode?: string
   settings: Settings
   /** The settings are the session's own, from its open, not a guess for a thread Sarto saw. */
   known: boolean
@@ -376,6 +393,10 @@ interface ThreadRecord {
   prompting: Prompting | null
   /** The latest token use Codex reported. */
   usage: ThreadTokenUsage | null
+  /** The skills last read for this thread's folder; null until the first read completes. */
+  skills: SkillMetadata[] | null
+  /** Monotonic sequence for `skills/list` reads so an older response never overwrites a newer one. */
+  skillsSeq: number
   /** The commands last sent to the session, as JSON. */
   commands: string | null
   /** A command that answers without a turn, while it runs. */
@@ -400,6 +421,8 @@ function threadRecord(
     running: null,
     prompting: null,
     usage: null,
+    skills: null,
+    skillsSeq: 0,
     commands: null,
     command: null,
     watch: null,
@@ -413,7 +436,7 @@ const UNKNOWN_SETTINGS: Settings = {
   collaboration: 'default',
   model: '',
   effort: null,
-  fast: false,
+  serviceTier: null,
 }
 
 function stopped(stopReason: PromptResult['stopReason']): PromptResult {
@@ -673,6 +696,10 @@ export class CodexConnection implements AgentConnection {
       } while (cursor)
       this.knownModels = models
       this.modelsReadAt = Date.now()
+      for (const id of this.targets.keys()) {
+        const record = this.threads.get(id)
+        if (record && record.skills !== null) this.emitCommands(record, models)
+      }
       return models
     })()
       .catch((error: unknown) => {
@@ -709,7 +736,7 @@ export class CodexConnection implements AgentConnection {
           collaboration: response.collaborationMode?.mode ?? 'default',
           model: modelId,
           effort: effortFor(model, response.reasoningEffort),
-          fast: !!response.serviceTier && response.serviceTier === fastTier(model),
+          serviceTier: initialServiceTier(response.serviceTier, model),
         }
     const seen = this.threads.get(id)
     const record = threadRecord(id, settings, {
@@ -719,6 +746,7 @@ export class CodexConnection implements AgentConnection {
       prompted: false,
       mapper: seen?.mapper ?? new ThreadMapper(),
     })
+    record.historyMode = response.thread.historyMode ?? seen?.historyMode
     record.usage = seen?.usage ?? null
     this.threads.set(id, record)
     void this.publishCommands(id)
@@ -844,17 +872,31 @@ export class CodexConnection implements AgentConnection {
 
   /** The thread's history, oldest first, each item with its turn. */
   private async items(threadId: string): Promise<ThreadItemsListResponse['data']> {
-    const entries: ThreadItemsListResponse['data'] = []
-    let cursor: string | null = null
-    do {
-      const page: ThreadItemsListResponse = await this.call<ThreadItemsListResponse>(
-        'thread/items/list',
-        { threadId, cursor, limit: 200, sortDirection: 'asc' },
-      )
-      entries.push(...page.data)
-      cursor = page.nextCursor
-    } while (cursor)
-    return entries
+    const readTurns = async (): Promise<ThreadItemsListResponse['data']> => {
+      const { thread } = await this.call<ThreadReadResponse>('thread/read', {
+        threadId,
+        includeTurns: true,
+      })
+      return thread.turns.flatMap((turn) => turn.items.map((item) => ({ turnId: turn.id, item })))
+    }
+    // Legacy rollouts keep their history in one file and serve it only as `thread/read` turns.
+    if (this.threads.get(threadId)?.historyMode === 'legacy') return readTurns()
+    try {
+      const entries: ThreadItemsListResponse['data'] = []
+      let cursor: string | null = null
+      do {
+        const page: ThreadItemsListResponse = await this.call<ThreadItemsListResponse>(
+          'thread/items/list',
+          { threadId, cursor, limit: 200, sortDirection: 'asc' },
+        )
+        entries.push(...page.data)
+        cursor = page.nextCursor
+      } while (cursor)
+      return entries
+    } catch (error) {
+      if (error instanceof AgentRequestError && error.code === METHOD_NOT_FOUND) return readTurns()
+      throw error
+    }
   }
 
   /** Replays a thread's items to its target; returns the subagents they name. */
@@ -956,7 +998,10 @@ export class CodexConnection implements AgentConnection {
       ? (await this.items(threadId)).filter(
           ({ item }) =>
             item.type === 'userMessage' &&
-            item.content.some((input) => input.type === 'text' && input.text.includes(text)),
+            item.content.some(
+              (input) =>
+                input.type === 'text' && unwrapSubagentNotification(input.text).includes(text),
+            ),
         )
       : []
     const found = same[point.occurrence - 1]
@@ -1026,6 +1071,8 @@ export class CodexConnection implements AgentConnection {
     if (target && this.targets.get(sessionId) !== target) return
     this.targets.delete(sessionId)
     this.pending.delete(sessionId)
+    const record = this.threads.get(sessionId)
+    if (record) record.commands = null
     this.unregistered.add(sessionId)
     if (this.unregistered.size > CLOSED_THREADS) {
       this.unregistered.delete(this.unregistered.values().next().value!)
@@ -1456,6 +1503,8 @@ export class CodexConnection implements AgentConnection {
           },
         }
       : null
+    const model = this.knownModels.find((item) => item.id === settings.model)
+    const serviceTier = serviceTierParam(settings, model)
     return {
       threadId: record.id,
       approvalPolicy: mode.approvalPolicy,
@@ -1464,7 +1513,8 @@ export class CodexConnection implements AgentConnection {
       summary: 'auto',
       ...(settings.model ? { model: settings.model } : {}),
       ...(settings.effort ? { effort: settings.effort } : {}),
-      serviceTier: settings.fast ? (this.fastTierOf(settings.model) ?? 'default') : 'default',
+      // Omit serviceTier when the model advertises no speed tiers or does not support the chosen tier.
+      ...(serviceTier !== undefined ? { serviceTier } : {}),
       ...(collaborationMode ? { collaborationMode } : {}),
     }
   }
@@ -1473,26 +1523,23 @@ export class CodexConnection implements AgentConnection {
     return { ...this.settingsParams(record), input }
   }
 
-  private fastTierOf(modelId: string): string | null {
-    return fastTier(this.knownModels.find((model) => model.id === modelId))
-  }
-
   async prompt(
     sessionId: string,
     prompt: readonly PromptBlock[],
     sent?: (ref: string) => void,
+    options?: PromptOptions,
   ): Promise<PromptResult> {
     const record = this.thread(sessionId)
     if (record.prompting || record.command) {
       throw new AgentRequestError('agent_error', t('agentRun.turnRunning'))
     }
-    const command = parseCommand(prompt)
+    const command = options?.interSession ? null : parseCommand(prompt)
     if (command) return this.runCommand(record, command)
     return this.runTurn(record, async () => {
       await this.listModels()
       const response = await this.call<{ turn: Turn }>(
         'turn/start',
-        this.turnParams(record, userInputs(prompt)),
+        this.turnParams(record, userInputs(prompt, options)),
       )
       sent?.(response.turn.id)
       return response.turn.id
@@ -1567,16 +1614,17 @@ export class CodexConnection implements AgentConnection {
   async steer(
     sessionId: string,
     prompt: readonly PromptBlock[],
+    options?: PromptOptions,
   ): Promise<'injected' | 'promptRequired'> {
     // A command waits for the turn to end and runs as a prompt of its own.
-    if (parseCommand(prompt)) return 'promptRequired'
+    if (!options?.interSession && parseCommand(prompt)) return 'promptRequired'
     const record = this.threads.get(sessionId)
     const turnId = record?.running?.id ?? record?.prompting?.turnId ?? null
     if (!turnId) return 'promptRequired'
     try {
       await this.rpc.request('turn/steer', {
         threadId: sessionId,
-        input: userInputs(prompt),
+        input: userInputs(prompt, options),
         expectedTurnId: turnId,
       })
       return 'injected'
@@ -1633,6 +1681,7 @@ export class CodexConnection implements AgentConnection {
       throw new AgentRequestError('agent_error', t('agentRun.noSession', { id: sessionId }))
     }
     const models = await this.listModels()
+    const previousModel = record.settings.model
     try {
       record.settings = applyOption(record.settings, models, optionId, value)
     } catch (error) {
@@ -1641,28 +1690,53 @@ export class CodexConnection implements AgentConnection {
       }
       throw error
     }
+    if (record.settings.model !== previousModel) {
+      if (record.skills !== null) this.emitCommands(record, models)
+      else if (record.skillsSeq === 0) void this.publishCommands(sessionId)
+    }
     return buildConfig(record.settings, models)
   }
 
   // Commands: Codex's own, which run through app-server instead of going to the model as text.
 
-  /** Sends the session its commands, Codex's and a `$name` for each skill, when they changed. */
+  /** Emits the session's commands for its active model and last read skills, when they changed. */
+  private emitCommands(record: ThreadRecord, models: readonly Model[]): void {
+    if (record.hidden || record.cwd === null || this.parents.has(record.id)) return
+    const target = this.targets.get(record.id)
+    if (!target || this.threads.get(record.id) !== record) return
+    const model = models.find((item) => item.id === record.settings.model)
+    const commands = commandList(record.skills ?? [], model)
+    const key = JSON.stringify(commands)
+    if (record.commands === key) return
+    record.commands = key
+    target.apply({ patches: [{ op: 'session.update', changes: { commands } }], effects: [] })
+  }
+
+  /**
+   * Sends the session its commands, Codex's for the active model and a `$name` for each skill,
+   * when they changed.
+   */
   private async publishCommands(threadId: string): Promise<void> {
     const record = this.threads.get(threadId)
     if (!record || record.hidden || record.cwd === null || this.parents.has(threadId)) return
-    let skills: SkillMetadata[] = []
-    try {
-      skills = await this.skills(record.cwd)
-    } catch (error) {
-      if (this.isClosed) return
-      this.hooks.log('warn', `Could not list Codex's skills: ${(error as Error).message}`)
+    const seq = ++record.skillsSeq
+    const [models, skills] = await Promise.all([
+      this.listModels(),
+      this.skills(record.cwd).catch((error: unknown) => {
+        if (!this.isClosed) {
+          this.hooks.log('warn', `Could not list Codex's skills: ${(error as Error).message}`)
+        }
+        return null
+      }),
+    ])
+    if (this.isClosed || this.threads.get(threadId) !== record) return
+    if (seq === record.skillsSeq) {
+      if (skills !== null) record.skills = skills
+      else if (record.skills === null) record.skills = []
     }
-    const commands = commandList(skills)
-    const key = JSON.stringify(commands)
-    const target = this.targets.get(threadId)
-    if (!target || this.threads.get(threadId) !== record || record.commands === key) return
-    record.commands = key
-    target.apply({ patches: [{ op: 'session.update', changes: { commands } }], effects: [] })
+    // Prefer the latest catalog in case a model list refresh completed while skills were loading.
+    const currentModels = this.knownModels.length > 0 ? this.knownModels : models
+    this.emitCommands(record, currentModels)
   }
 
   private async skills(cwd: string | null): Promise<SkillMetadata[]> {
@@ -1689,6 +1763,10 @@ export class CodexConnection implements AgentConnection {
     switch (name) {
       case 'plan':
         return rest ? this.answer(record, usage) : this.togglePlan(record)
+      case 'fast':
+        return this.answer(record, () => this.speedAnswer(record, 'fast', rest))
+      case 'ultrafast':
+        return this.answer(record, () => this.speedAnswer(record, 'ultrafast', rest))
       case 'compact':
         return this.commandTurn(record, async () => {
           await this.call('thread/compact/start', { threadId: record.id })
@@ -1853,10 +1931,46 @@ export class CodexConnection implements AgentConnection {
     return stopped('end_turn')
   }
 
+  /** `/fast` or `/ultrafast [on|off|status]`: toggles or inspects a speed tier for the current model. */
+  private async speedAnswer(
+    record: ThreadRecord,
+    kind: 'fast' | 'ultrafast',
+    rest: string,
+  ): Promise<string> {
+    const arg = parseFastArg(rest)
+    if (arg === 'invalid') return t(`codex.${kind}.usage`)
+    const models = await this.listModels()
+    const model = models.find((item) => item.id === record.settings.model)
+    const tier = kind === 'fast' ? fastTier(model) : ultrafastTier(model)
+    if (!tier) {
+      return record.settings.model
+        ? t(`codex.${kind}.unsupported`, { model: record.settings.model })
+        : t(`codex.${kind}.unsupportedNoModel`)
+    }
+    const active = resolveServiceTier(record.settings.serviceTier, model)
+    const isOn = active !== null && active.toLowerCase() === tier.toLowerCase()
+    if (arg === 'status') {
+      return t(isOn ? `codex.${kind}.statusOn` : `codex.${kind}.statusOff`)
+    }
+    const next = arg === 'toggle' ? !isOn : arg === 'on'
+    record.settings = applyOption(
+      record.settings,
+      models,
+      SERVICE_TIER_ID,
+      next ? tier : STANDARD_SERVICE_TIER,
+    )
+    this.publishConfig(record, models)
+    return t(next ? `codex.${kind}.on` : `codex.${kind}.off`)
+  }
+
   /** Sets the collaboration mode of the session's next turns, and shows it in its options. */
   private async setCollaboration(record: ThreadRecord, value: 'default' | 'plan'): Promise<void> {
     const models = await this.listModels()
     record.settings = applyOption(record.settings, models, COLLABORATION_ID, value)
+    this.publishConfig(record, models)
+  }
+
+  private publishConfig(record: ThreadRecord, models: readonly Model[]): void {
     const target = this.targets.get(record.id)
     if (!target) return
     const config = buildConfig(record.settings, models)
@@ -2016,7 +2130,7 @@ export class CodexConnection implements AgentConnection {
 
 function listedTitle(thread: Thread): string | null {
   for (const title of [thread.name, thread.preview]) {
-    const collapsed = title?.replace(/\s+/g, ' ').trim() ?? ''
+    const collapsed = title ? unwrapSubagentNotification(title).replace(/\s+/g, ' ').trim() : ''
     if (collapsed !== '') return collapsed
   }
   return null

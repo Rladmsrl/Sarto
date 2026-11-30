@@ -2,9 +2,10 @@ import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { ConfigOption, StopReason } from '@shared/thread'
+import type { ConfigOption, StopReason, ThreadEntry } from '@shared/thread'
 import { agentOptionsFile, AgentOptionsStore } from './agent-options'
 import type { AgentManager } from './agents'
+import { AgentRequestError } from './connection'
 import type { Diagnostics } from './diagnostics'
 import type { LastRequest, OutsideReader } from './outside-sessions'
 import type { Projects } from './projects'
@@ -12,7 +13,7 @@ import type { ScratchFolders } from './scratch'
 import { HostError } from './errors'
 import { SessionManager, type SessionEvents } from './sessions'
 import { returnedFile, sessionsFile, type SessionRecord, type SessionsFile } from './storage'
-import type { StoredThread } from './threads/model'
+import { EMPTY_SESSION, type StoredThread } from './threads/model'
 import type { ThreadStore } from './threads/store'
 
 let dir: string
@@ -65,7 +66,7 @@ function manager(
     portOpen: () => false,
     threads: (extra.threads ?? null) as ThreadStore | null,
     reportsDir: path.join(dir, 'reports'),
-    diagnostics: { log: () => {} } as unknown as Diagnostics,
+    diagnostics: { log: () => {}, event: () => {}, turnEnded: () => {} } as unknown as Diagnostics,
     git: () => null,
     events: new Proxy({}, { get: () => () => {} }) as SessionEvents,
     settings: () => ({ startModes: {}, ...extra.settings }) as never,
@@ -640,6 +641,119 @@ describe('openNew start option guards', () => {
     expect(sentSnap?.session.queuePaused).toBe(false)
     expect(sentSnap?.session.config.find((item) => item.id === 'model')?.value).toBe(
       'custom-provider/my-model',
+    )
+  })
+})
+
+describe('a session whose agent lost its history', () => {
+  it('still fails naming the other configuration folder instead of starting anew', async () => {
+    const repo = path.join(dir, 'repo-other-config')
+    await mkdir(repo, { recursive: true })
+    const newSession = vi.fn(async () => ({ sessionId: 'fresh-id', config: [] }))
+    const connection = {
+      isClosed: false,
+      register: () => {},
+      unregister: () => {},
+      reopen: () => {},
+      newSession,
+      resumeSession: async () => {
+        throw new AgentRequestError(
+          'agent_error',
+          'No conversation found with session ID: s1',
+          -32002,
+        )
+      },
+      prompt: async () => ({ stopReason: 'end_turn' as const, tokens: null, models: [] }),
+    }
+    const runtime = {
+      init: {
+        capabilities: {
+          resumeSession: true,
+          loadSession: false,
+          prompt: { image: true, audio: false, embeddedContext: true },
+        },
+      },
+      connection,
+    }
+    const storedEntry: ThreadEntry = {
+      kind: 'agent',
+      id: 'e:2',
+      markdown: 'Earlier answer.',
+      attachments: [],
+      streaming: false,
+    }
+    const head = { agentId: 'claude-code' as const, acpSessionId: 's1' }
+    const file = sessionsFile(dir, log)
+    file.save({
+      version: 1,
+      sessions: [
+        {
+          id: 'moved-config',
+          agentId: 'claude-code',
+          acpSessionId: 's1',
+          configDir: '/home/ada/.claude-work',
+          projectPath: repo,
+          title: 'Work session',
+          createdAt: 1,
+          updatedAt: 1,
+          lastViewedAt: null,
+          parentId: null,
+          origin: 'user',
+          description: null,
+          branch: null,
+        },
+      ],
+    })
+    await file.flush()
+    const stored = {
+      head,
+      session: EMPTY_SESSION,
+      entries: [storedEntry],
+      from: 0,
+      older: null,
+      plan: null,
+    }
+    const { sessions } = manager(
+      {},
+      {
+        agents: {
+          name: () => 'Claude Code',
+          has: () => true,
+          isDisabled: () => false,
+          status: () => ({ state: 'ready', capabilities: runtime.init.capabilities, limits: [] }),
+          runtime: () => runtime,
+          ensureReady: async () => runtime,
+          runningConfig: () => ({
+            folder: '/home/ada/.claude-personal',
+            chosen: '/home/ada/.claude-personal',
+          }),
+          environmentConfig: () => '/home/ada/.claude',
+          signedIn: () => {},
+          sessionsChanged: () => {},
+          restoreConfig: (_agentId: string, config: unknown) => config,
+        },
+        threads: {
+          page: async () => stored,
+          tail: async () => stored,
+          entry: async () => ({ head, entry: storedEntry }),
+          load: async () => ({
+            head,
+            session: EMPTY_SESSION,
+            entries: [{ pos: 0, entry: storedEntry }],
+            setAside: [],
+          }),
+          write: async () => {},
+        } as unknown as Partial<ThreadStore>,
+      },
+    )
+    await sessions.load()
+    await sessions.queue('moved-config', [{ type: 'text', text: 'Continue' }])
+    await vi.waitFor(async () =>
+      expect((await sessions.snapshot('moved-config')).session.status).toBe('failed'),
+    )
+    expect(newSession).not.toHaveBeenCalled()
+    expect((await sessions.snapshot('moved-config')).session.error?.message).toContain(
+      '/home/ada/.claude-work',
     )
   })
 })

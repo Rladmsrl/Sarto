@@ -54,6 +54,8 @@ export class FakeQuery implements Query {
   readonly process: unknown
   /** The flag settings Claude Code reads from the `settings` file as it starts. */
   readonly flagSettings: Record<string, unknown> | undefined
+  /** The MCP servers Claude Code reads from `--mcp-config` or `options.mcpServers` as it starts. */
+  readonly mcpServers: Record<string, McpServerConfig> | undefined
 
   constructor(
     readonly sdk: FakeClaudeSdk,
@@ -65,14 +67,24 @@ export class FakeQuery implements Query {
       settings === undefined
         ? undefined
         : (JSON.parse(readFileSync(settings, 'utf8')) as Record<string, unknown>)
-    // The SDK starts its Claude Code process as the query starts, with the settings option on its
-    // command line.
+    const mcpConfig = options.extraArgs?.['mcp-config'] ?? undefined
+    this.mcpServers =
+      mcpConfig !== undefined
+        ? (
+            JSON.parse(readFileSync(mcpConfig, 'utf8')) as {
+              mcpServers?: Record<string, McpServerConfig>
+            }
+          ).mcpServers
+        : options.mcpServers
+    // The SDK starts its Claude Code process as the query starts, with the settings and MCP config
+    // file paths on its command line.
     this.process = options.spawnClaudeCodeProcess({
       command: options.pathToClaudeCodeExecutable,
       args: [
         '--output-format',
         'stream-json',
         ...(settings === undefined ? [] : ['--settings', settings]),
+        ...(mcpConfig === undefined ? [] : ['--mcp-config', mcpConfig]),
       ],
       cwd: options.cwd,
       env: options.env,
@@ -154,7 +166,7 @@ export class FakeQuery implements Query {
 
   async interrupt(): Promise<void> {
     this.record('interrupt')
-    this.sdk.onInterrupt(this)
+    await this.sdk.onInterrupt(this)
   }
 
   async setPermissionMode(mode: PermissionMode): Promise<void> {
@@ -307,7 +319,7 @@ export class FakeClaudeSdk implements ClaudeSdk {
     })
     query.finish()
   }
-  onInterrupt: (query: FakeQuery) => void = () => {}
+  onInterrupt: (query: FakeQuery) => void | Promise<void> = () => {}
 
   query(params: { prompt: AsyncIterable<UserInput>; options: QueryOptions }): Query {
     const query = new FakeQuery(this, params.options, params.prompt)
