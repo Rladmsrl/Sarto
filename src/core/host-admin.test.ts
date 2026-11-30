@@ -52,9 +52,33 @@ describe('what a device may change of remote access', () => {
   })
 
   it('still changes the rest of the host settings', async () => {
-    expect(await update({ name: 'Studio', relay: true })).toHaveProperty('result')
+    expect(await update({ name: 'Studio' })).toHaveProperty('result')
     expect(settings.get().remote.name).toBe('Studio')
-    expect(settings.get().remote.relay).toBe(true)
+  })
+
+  it('never changes how devices reach the host: access, direct connections, discovery, relay', async () => {
+    settings.update({ remote: { relay: true, discoverable: true } })
+    const before = structuredClone(settings.get().remote)
+    for (const patch of [
+      { enabled: true },
+      { relay: true },
+      { discoverable: false },
+      { direct: { enabled: true } },
+      { direct: { port: 42000 } },
+      { name: 'Studio', direct: { addresses: [] } },
+    ]) {
+      expect(await update(patch)).toEqual({
+        error: { code: 'invalid_params', message: expect.any(String) },
+      })
+    }
+    expect(settings.get().remote).toEqual(before)
+  })
+
+  it('lets the owner at this computer change them', async () => {
+    const answer = await update({ discoverable: false, direct: { port: 42000 } }, true)
+    expect(answer).toHaveProperty('result')
+    expect(settings.get().remote.discoverable).toBe(false)
+    expect(settings.get().remote.direct.port).toBe(42000)
   })
 
   it('never lets a device change hosting Claude Code for other computers', async () => {
@@ -71,6 +95,50 @@ describe('what a device may change of remote access', () => {
     expect(answer).toHaveProperty('result')
     expect(settings.get().remote.terminal).toBe(true)
     expect(settings.get().remote.relay).toBe(false)
+  })
+})
+
+describe('what a device may do to the host and its other devices', () => {
+  const OTHER = 'b'.repeat(32)
+  let calls: string[]
+
+  beforeEach(() => {
+    calls = []
+    admin = new HostAdmin({
+      settings,
+      remoteAlwaysOn: false,
+      send: () => {},
+      remote: {
+        reset: async () => void calls.push('reset'),
+        removeDevice: async (id: string) => (calls.push(`remove ${id}`), true),
+      },
+    } as unknown as HostAdminDeps)
+  })
+
+  it('never resets remote access, which would drop every device', async () => {
+    expect(await admin.answer(DEVICE, 'remote.reset', undefined)).toEqual({
+      error: { code: 'forbidden', message: expect.any(String) },
+    })
+    expect(calls).toEqual([])
+  })
+
+  it('removes only itself, never another device', async () => {
+    expect(await admin.answer(DEVICE, 'remote.removeDevice', { id: OTHER })).toEqual({
+      error: { code: 'forbidden', message: expect.any(String) },
+    })
+    expect(calls).toEqual([])
+    expect(await admin.answer(DEVICE, 'remote.removeDevice', { id: DEVICE })).toEqual({
+      result: null,
+    })
+    expect(calls).toEqual([`remove ${DEVICE}`])
+  })
+
+  it('lets the owner at this computer reset and remove any device', async () => {
+    expect(await admin.answer(DEVICE, 'remote.reset', undefined, true)).toEqual({ result: null })
+    expect(await admin.answer(DEVICE, 'remote.removeDevice', { id: OTHER }, true)).toEqual({
+      result: null,
+    })
+    expect(calls).toEqual(['reset', `remove ${OTHER}`])
   })
 })
 

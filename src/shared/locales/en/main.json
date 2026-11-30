@@ -197,7 +197,9 @@
     "noRender": "This host does not render pages",
     "noPrint": "This host does not print",
     "noReports": "This host makes no reports",
-    "noSubmit": "This host submits no reports"
+    "noSubmit": "This host submits no reports",
+    "resetHostOnly": "Only the owner on this computer can reset remote access",
+    "removeOtherDeviceHostOnly": "A device can remove only itself; remove other devices on this computer"
   },
   "remoteHost": {
     "notOn": "Remote access is not on",
