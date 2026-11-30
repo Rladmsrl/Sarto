@@ -1700,6 +1700,66 @@ describe('a replay', () => {
       excludeTurns: true,
     })
   })
+
+  const legacyTurns = {
+    turns: [
+      {
+        id: 'turn-1',
+        status: 'completed',
+        error: null,
+        items: [
+          {
+            type: 'userMessage',
+            id: 'u1',
+            content: [{ type: 'text', text: 'Inspect moved repo', text_elements: [] }],
+          },
+          { type: 'agentMessage', id: 'a1', text: 'History preserved.', phase: 'final_answer' },
+        ],
+      },
+    ],
+  }
+
+  it('replays a legacy thread through thread/read', async () => {
+    const { server, connection } = await connect()
+    server.on('thread/resume', (params) => {
+      const { threadId } = params as { threadId: string }
+      const base = threadResponse(threadId)
+      return { ...base, thread: { ...base.thread, historyMode: 'legacy' } }
+    })
+    server.on('thread/items/list', () => {
+      throw new Error('a legacy thread has no paginated items')
+    })
+    server.on('thread/read', () => ({
+      thread: { ...threadResponse('thread-legacy').thread, historyMode: 'legacy', ...legacyTurns },
+    }))
+    const t = threadTarget()
+    t.state.replaying = true
+    connection.register('thread-legacy', t.target)
+    await connection.loadSession('thread-legacy', '/project')
+    expect(server.sent('thread/items/list')).toEqual([])
+    expect(server.sent('thread/read')[0]).toEqual({ threadId: 'thread-legacy', includeTurns: true })
+    const [user, agent] = t.entries()
+    expect(user).toMatchObject({ kind: 'user', id: 'm:u1' })
+    expect(agent).toMatchObject({ kind: 'agent', markdown: 'History preserved.', streaming: false })
+  })
+
+  it('reads turns through thread/read on a Codex without thread/items/list', async () => {
+    const { server, connection } = await connect()
+    server.on('thread/items/list', () => {
+      throw new FakeRpcError(-32601, 'thread/items/list is not supported yet')
+    })
+    server.on('thread/read', () => ({
+      thread: { ...threadResponse('thread-old').thread, ...legacyTurns },
+    }))
+    const t = threadTarget()
+    t.state.replaying = true
+    connection.register('thread-old', t.target)
+    await connection.loadSession('thread-old', '/project')
+    expect(server.sent('thread/read')[0]).toEqual({ threadId: 'thread-old', includeTurns: true })
+    const [user, agent] = t.entries()
+    expect(user).toMatchObject({ kind: 'user', id: 'm:u1' })
+    expect(agent).toMatchObject({ kind: 'agent', markdown: 'History preserved.', streaming: false })
+  })
 })
 
 describe('hidden sessions', () => {
