@@ -13,6 +13,7 @@ import type {
 } from '@shared/usage'
 import type { OverviewRequest, SourceMap, UsageDbStatus } from './db'
 import type { UsageRow } from './model'
+import type { TurnRow } from './record'
 
 export interface ScanRequest {
   agents: AgentId[]
@@ -67,6 +68,10 @@ export type UsageRequest =
       includeRemote?: boolean
     }
   | { id: number; op: 'stats' }
+  /** Answers each recorded turn's `TurnUsage` by its `turn_end` entry id. */
+  | { id: number; op: 'sessionTurnUsage'; sessionId: string }
+  /** Answers a turn's `TurnUsage` at the prices usage is valued at, or null for no tokens. */
+  | { id: number; op: 'priceTurn'; rows: TurnRow[]; subscription?: boolean }
   /** Each agent's quota reading and history, and the latest request of each counted agent. */
   | { id: number; op: 'quotas'; sources: SourceMap }
   /** The agents' live plan limits, as readings of the agent origin. */

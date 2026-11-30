@@ -311,10 +311,11 @@ import {
   type ThreadWrite,
 } from './threads/model'
 import { turnPhase } from '@shared/turn-phase'
+import { isSubscriptionAccount, type TurnUsage } from '@shared/turn-usage'
 import { originOf, originText, restoredOrigins, type StoredOrigin } from './threads/origins'
 import { ThreadStoreError, type ThreadStore } from './threads/store'
 import { normalizeModel, type UsageRow } from './usage/model'
-import { recordRows } from './usage/record'
+import { recordRows, type TurnRow } from './usage/record'
 
 export interface SessionTimings {
   /** Patches of a session are flushed at most this often. */
@@ -496,6 +497,10 @@ export interface SessionManagerDeps {
     record(rows: UsageRow[]): void
     /** Reads what is new in these agents' logs, when Usage on this computer is on. */
     syncAgents(agentIds: AgentId[]): Promise<void>
+    /** A turn's usage at the prices usage is valued at, for its `turn_end`. */
+    priceTurn?(rows: TurnRow[], subscription: boolean | undefined): Promise<TurnUsage | null>
+    /** The recorded usage of a session's turns, for `turn_end` entries stored without it. */
+    sessionTurnUsage?(sessionId: string): Promise<Record<string, TurnUsage>>
   }
   /** Reads how long a session's prompt cache lasts from the agent's own transcript. */
   cacheTtl?: CacheTtlReader
@@ -2980,6 +2985,62 @@ export class SessionManager {
     return thread && this.isCurrent(record, thread.head) ? thread : null
   }
 
+  /**
+   * The recorded usage of the turns whose stored `turn_end` predates carrying it; null, with no
+   * query, when every turn carries its own. The record keeps no account, so whether the turns ran
+   * on a subscription is taken from the agent's account now.
+   */
+  private async missingTurnUsage(
+    sessionId: string,
+    entries: readonly ThreadEntry[],
+  ): Promise<Record<string, TurnUsage> | null> {
+    const usage = this.deps.usage
+    if (!usage?.sessionTurnUsage) return null
+    if (!entries.some((entry) => entry.kind === 'turn_end' && !entry.usage)) return null
+    const byTurn: Record<string, TurnUsage> = await usage
+      .sessionTurnUsage(sessionId)
+      .catch(() => ({}))
+    if (Object.keys(byTurn).length === 0) return null
+    const agentId = this.records.get(sessionId)?.agentId
+    const status =
+      agentId && this.deps.agents.has(agentId) ? this.deps.agents.status(agentId) : null
+    const subscription = agentId
+      ? isSubscriptionAccount(agentId, status?.account, status?.limits)
+      : undefined
+    if (subscription === undefined) return byTurn
+    for (const [id, turn] of Object.entries(byTurn)) {
+      if (turn.subscription === undefined) byTurn[id] = { ...turn, subscription }
+    }
+    return byTurn
+  }
+
+  private async pageWithTurnUsage(
+    sessionId: string,
+    page: ThreadPage | null,
+  ): Promise<ThreadPage | null> {
+    if (!page) return null
+    const byTurn = await this.missingTurnUsage(sessionId, page.entries)
+    if (!byTurn) return page
+    return { ...page, entries: page.entries.map((entry) => withTurnUsage(entry, byTurn)) }
+  }
+
+  private async threadWithTurnUsage(
+    sessionId: string,
+    thread: StoredThread | null,
+  ): Promise<StoredThread | null> {
+    if (!thread) return null
+    const byTurn = await this.missingTurnUsage(
+      sessionId,
+      thread.entries.map((item) => item.entry),
+    )
+    if (!byTurn) return thread
+    const entries = thread.entries.map((item) => {
+      const entry = withTurnUsage(item.entry, byTurn)
+      return entry === item.entry ? item : { ...item, entry }
+    })
+    return { ...thread, entries }
+  }
+
   /** A thread stored for another ACP session is out of date: the agent's history replaces it. */
   private isCurrent(record: SessionRecord, head: StoredThread['head']): boolean {
     return head.agentId === record.agentId && head.acpSessionId === record.acpSessionId
@@ -3004,7 +3065,7 @@ export class SessionManager {
     if (this.live.has(sessionId) || !this.has(sessionId)) {
       return this.snapshot(sessionId, from, images, budget)
     }
-    return this.storedSnapshot(record, page)
+    return this.storedSnapshot(record, await this.pageWithTurnUsage(sessionId, page))
   }
 
   /**
@@ -3153,8 +3214,9 @@ export class SessionManager {
     if (this.live.has(sessionId) || !this.has(sessionId)) {
       return this.page(sessionId, before, from, images, budget)
     }
-    return page
-      ? { entries: page.entries.map(settled), older: page.older }
+    const shown = await this.pageWithTurnUsage(sessionId, page)
+    return shown
+      ? { entries: shown.entries.map(settled), older: shown.older }
       : { entries: [], older: null }
   }
 
@@ -5614,7 +5676,9 @@ export class SessionManager {
       return this.open(sessionId, images, budget)
     if (page) {
       // A program outside Sarto holds the session or wrote to it: it comes back through its revive.
-      if ((await this.outsideState(record)) === 'current') return this.storedSnapshot(record, page)
+      if ((await this.outsideState(record)) === 'current') {
+        return this.storedSnapshot(record, await this.pageWithTurnUsage(sessionId, page))
+      }
       await this.revive(sessionId)
       return this.snapshot(sessionId, undefined, images, budget)
     }
@@ -6470,7 +6534,11 @@ export class SessionManager {
   private async runRevive(sessionId: string): Promise<Live> {
     const tree = [this.recordOf(sessionId), ...this.descendants(sessionId, 'subagent')]
     const threads = await Promise.all(
-      tree.map((record) => (this.live.has(record.id) ? null : this.readThread(record))),
+      tree.map(async (record) =>
+        this.live.has(record.id)
+          ? null
+          : this.threadWithTurnUsage(record.id, await this.readThread(record)),
+      ),
     )
     const existing = this.live.get(sessionId)
     if (existing) return existing
@@ -8810,6 +8878,28 @@ export class SessionManager {
     if (changed) this.saveIndex()
   }
 
+  /**
+   * Puts the turn's tokens and cost on its `turn_end` once the usage worker has priced them, at
+   * the prices the Usage page shows.
+   */
+  private priceTurn(live: Live, turnEntryId: string, rows: TurnRow[]): void {
+    const usage = this.deps.usage
+    if (!usage?.priceTurn || rows.length === 0) return
+    const { agentId } = live.record
+    const status = this.deps.agents.has(agentId) ? this.deps.agents.status(agentId) : null
+    const subscription = isSubscriptionAccount(agentId, status?.account, status?.limits)
+    usage.priceTurn(rows, subscription).then(
+      (priced) => {
+        // A session closed meanwhile gets the usage back from the record when it is read.
+        if (!priced || this.live.get(live.id) !== live) return
+        const entry = live.thread.byId[turnEntryId]
+        if (entry?.kind !== 'turn_end' || entry.usage) return
+        this.emit(live, [{ op: 'entry.update', id: turnEntryId, changes: { usage: priced } }])
+      },
+      () => {},
+    )
+  }
+
   private endTurn(
     live: Live,
     turn: Turn,
@@ -8855,19 +8945,19 @@ export class SessionManager {
       }
     }
     if (turnEntryId && this.deps.usage) {
-      this.deps.usage.record(
-        recordRows({
-          sessionId: live.id,
-          acpSessionId: live.record.acpSessionId,
-          agentId: live.record.agentId,
-          project: live.record.projectPath,
-          turnEntryId,
-          at: now,
-          tokens,
-          models,
-          model: modelOf(live.thread.session.config),
-        }),
-      )
+      const rows = recordRows({
+        sessionId: live.id,
+        acpSessionId: live.record.acpSessionId,
+        agentId: live.record.agentId,
+        project: live.record.projectPath,
+        turnEntryId,
+        at: now,
+        tokens,
+        models,
+        model: usageModelOf(live.thread.session.config),
+      })
+      this.deps.usage.record(rows)
+      this.priceTurn(live, turnEntryId, rows)
     }
     this.update(live, changes)
     if (live.thread.session.usage?.cache) this.scheduleCacheRead(live)
@@ -12132,6 +12222,20 @@ function sumModelTokens(models: ModelTokens[], usage: TokenTotals | null): Token
 function modelOf(config: readonly ConfigOption[]): string | null {
   const option = config.find((o) => o.category === 'model' && typeof o.value === 'string')
   return typeof option?.value === 'string' ? option.value : null
+}
+
+/** The session's model as usage prices it: the chosen choice's `modelId` before its value. */
+function usageModelOf(config: readonly ConfigOption[]): string | null {
+  const option = config.find((o) => o.category === 'model' && typeof o.value === 'string')
+  if (typeof option?.value !== 'string') return null
+  return option.choices?.find((choice) => choice.value === option.value)?.modelId ?? option.value
+}
+
+/** A stored `turn_end` with the recorded usage it lacks. */
+function withTurnUsage(entry: ThreadEntry, byTurn: Record<string, TurnUsage>): ThreadEntry {
+  if (entry.kind !== 'turn_end' || entry.usage) return entry
+  const usage = byTurn[entry.id]
+  return usage ? { ...entry, usage } : entry
 }
 
 /** Which prepared session a request asks for: the agent, the folder and the parent. */

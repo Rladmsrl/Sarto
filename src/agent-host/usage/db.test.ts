@@ -131,3 +131,63 @@ describe("other Macs' synced usage", () => {
     db.close()
   })
 })
+
+describe('UsageDb.sessionTurnUsage', () => {
+  const row = (key: string, model: string, input: number, output: number, cacheRead = 0) => ({
+    key,
+    source: 'sarto' as const,
+    agentId: 'claude-code' as const,
+    sessionId: 'acp-1',
+    project: '/repo',
+    model,
+    at: Date.parse('2026-11-26T12:00:00.000Z'),
+    input,
+    output,
+    reasoning: null,
+    cacheRead,
+    cacheWrite: 0,
+    cacheWrite1h: 0,
+    turn: 1,
+  })
+
+  it('groups the rows Sarto recorded by turn, and leaves out other sessions and imported logs', () => {
+    const db = UsageDb.open(tempFile(), () => {})
+    try {
+      db.write([
+        row('ob:s1:e:4:claude-sonnet-4-5', 'claude-sonnet-4-5', 1000, 400, 8000),
+        row('ob:s1:e:4:claude-haiku-4-5', 'claude-haiku-4-5', 200, 100, 500),
+        row('ob:s1:e:9:unknown-custom-model', 'unknown-custom-model', 600, 200),
+        // A session whose id starts like s1's.
+        row('ob:s10:e:4:claude-sonnet-4-5', 'claude-sonnet-4-5', 9999, 9999),
+        { ...row('ob:s1:e:5:claude-sonnet-4-5', 'claude-sonnet-4-5', 500, 100), source: 'log' },
+      ])
+
+      const byTurn = db.sessionTurnUsage('s1')
+      expect(Object.keys(byTurn).sort()).toEqual(['e:4', 'e:9'])
+      expect(byTurn['e:4']!.models.map((m) => m.model).sort()).toEqual([
+        'claude-haiku-4-5',
+        'claude-sonnet-4-5',
+      ])
+      expect(byTurn['e:4']!.costUsd).toBeGreaterThan(0)
+      expect(byTurn['e:4']!.pricesAsOf).toBe(db.pricing.asOf)
+      expect(byTurn['e:4']!.subscription).toBeUndefined()
+      expect(byTurn['e:9']).toEqual({
+        models: [
+          {
+            model: 'unknown-custom-model',
+            input: 600,
+            output: 200,
+            cacheRead: 0,
+            cacheWrite: 0,
+            costUsd: null,
+          },
+        ],
+        costUsd: null,
+      })
+      expect(db.sessionTurnUsage('')).toEqual({})
+      expect(db.sessionTurnUsage('s2')).toEqual({})
+    } finally {
+      db.close()
+    }
+  })
+})

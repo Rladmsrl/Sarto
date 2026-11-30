@@ -8,6 +8,7 @@ import type { ScanProgress } from '@shared/usage'
 import { UsageDb } from './db'
 import type { LogReader, QuotaContext, ScanContext } from './model'
 import { Pricing } from './pricing'
+import { buildTurnUsage } from './record'
 import type { PriceFiles, ScanRequest, ScanResult, UsageReply, UsageRequest } from './protocol'
 
 /** How often progress notices go out while a scan writes. */
@@ -250,6 +251,16 @@ export function startUsageService(
       return
     }
     if (request.op === 'close') for (const stop of unwatch.splice(0)) stop()
+    // Pricing needs no database, so a turn is priced while the database is unavailable too.
+    if (request.op === 'priceTurn') {
+      answer(() =>
+        buildTurnUsage(request.rows, (model) => pricing.resolve(model)?.prices ?? null, {
+          ...(request.subscription !== undefined ? { subscription: request.subscription } : {}),
+          pricesAsOf: pricing.asOf,
+        }),
+      )
+      return
+    }
     if (!db || !db.open) {
       if (request.op === 'close') {
         answer(() => null)
@@ -314,6 +325,9 @@ export function startUsageService(
         return
       case 'stats':
         answer(() => store.stats())
+        return
+      case 'sessionTurnUsage':
+        answer(() => store.sessionTurnUsage(request.sessionId))
         return
       case 'quotas':
         answer(() => ({ ...store.quotas(), activity: store.activity(request.sources) }))

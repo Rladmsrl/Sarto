@@ -26,6 +26,7 @@ import { isComputerSetupStep } from './computer-use'
 import type { ContextReport } from './context'
 import type { OutputSpeed } from './output-speed'
 import type { MemoryAction, MemoryDraft, MemoryLayer, MemoryWriteStatus } from './memory'
+import { isTurnUsage, type TurnModelUsage, type TurnUsage } from './turn-usage'
 import type { SettingScalar, SettingsSection } from './settings-catalog'
 
 export {
@@ -41,6 +42,7 @@ export {
   type AgentId,
   type HarnessId,
 } from './agents'
+export type { TurnModelUsage, TurnUsage }
 
 export type SessionStatus =
   | 'starting' // agent starting, or session/new, load or resume in flight
@@ -370,6 +372,7 @@ export type ThreadEntry =
       durationMs: number
       after?: string | null // the agent's entry before it, to put it back after a replay
       used?: number // the context in tokens as the turn ended, which an edit after it goes back to
+      usage?: TurnUsage // the turn's tokens and cost by model
     }
   | TakeoverEntry // Sarto's own record of another agent taking the session over
   | GitEntry // Sarto's own observation of the repository, see the git design
@@ -1412,7 +1415,8 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
         typeof value.stopReason === 'string' &&
         typeof value.durationMs === 'number' &&
         (value.after === undefined || value.after === null || typeof value.after === 'string') &&
-        (value.used === undefined || typeof value.used === 'number')
+        (value.used === undefined || typeof value.used === 'number') &&
+        (value.usage === undefined || isTurnUsage(value.usage))
       )
     case 'takeover':
       return (
