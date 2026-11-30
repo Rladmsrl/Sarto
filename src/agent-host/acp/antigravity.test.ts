@@ -813,11 +813,22 @@ describe("agy's ACP mode", () => {
  * `session/resume` starts the session's process again, at agy's own model and in Default, as agy
  * 1.5.9 does. `turn` holds a prompt open until the test lets it end.
  */
-function flaggedAgy(version: string, flag: string | null, refusesFlag = false) {
+function flaggedAgy(
+  version: string,
+  flag: string | null,
+  refusesFlag = false,
+  defaults: { model?: string; thought_level?: string; mode?: string } = {},
+) {
   const sent: { method: string; params: Record<string, unknown> }[] = []
   let turn: Promise<void> = Promise.resolve()
   let during: ((client: AgentContext, sessionId: string) => Promise<void>) | null = null
-  const values = { model: 'gemini', thought_level: 'high', mode: 'default' }
+  let settingConfig: ((configId: string, value: string) => Promise<void> | void) | null = null
+  const baseValues = {
+    model: defaults.model ?? 'gemini',
+    thought_level: defaults.thought_level ?? 'high',
+    mode: defaults.mode ?? 'default',
+  }
+  const values = { ...baseValues }
   const options = () => [
     {
       id: 'model',
@@ -838,6 +849,7 @@ function flaggedAgy(version: string, flag: string | null, refusesFlag = false) {
       currentValue: values.thought_level,
       options: [
         { value: 'low', name: 'Low' },
+        { value: 'medium', name: 'Medium' },
         { value: 'high', name: 'High' },
       ],
     },
@@ -859,12 +871,13 @@ function flaggedAgy(version: string, flag: string | null, refusesFlag = false) {
     })
     .onRequest(methods.agent.session.resume, (ctx) => {
       sent.push({ method: 'resume', params: ctx.params as never })
-      Object.assign(values, { model: 'gemini', thought_level: 'high', mode: 'default' })
+      Object.assign(values, baseValues)
       return { configOptions: options() }
     })
-    .onRequest(methods.agent.session.setConfigOption, (ctx) => {
+    .onRequest(methods.agent.session.setConfigOption, async (ctx) => {
       const { configId, value } = ctx.params as { configId: keyof typeof values; value: string }
       sent.push({ method: `set ${configId}=${value}`, params: ctx.params as never })
+      await settingConfig?.(configId, value)
       values[configId] = value
       return { configOptions: options() }
     })
@@ -890,7 +903,17 @@ function flaggedAgy(version: string, flag: string | null, refusesFlag = false) {
   const send = (run: (client: AgentContext, sessionId: string) => Promise<void>) => {
     during = run
   }
-  return { connection, sent, hold, send, methods: () => sent.map((item) => item.method) }
+  const onSetConfig = (run: ((configId: string, value: string) => Promise<void> | void) | null) => {
+    settingConfig = run
+  }
+  return {
+    connection,
+    sent,
+    hold,
+    send,
+    onSetConfig,
+    methods: () => sent.map((item) => item.method),
+  }
 }
 
 const FULL = 'dangerously-skip-permissions'
@@ -1055,6 +1078,117 @@ describe("agy's full access", () => {
     const mode = target.context().thread.session.config.find((option) => option.id === 'mode')!
     expect(mode.value).toBe(FULL)
     expect(mode.choices!.at(-1)!.value).toBe(FULL)
+    connection.close()
+  })
+
+  it('restores a thought level set just before a full access switch, not the one before it', async () => {
+    const agy = flaggedAgy('1.5.18', '--dangerously-skip-permissions', false, {
+      thought_level: 'medium',
+    })
+    const { connection, sent } = agy
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo', { mcpServers: MCP })
+    sent.length = 0
+
+    let releaseThought: (() => void) | null = null
+    agy.onSetConfig(async (configId, value) => {
+      if (configId !== 'thought_level' || value !== 'high' || releaseThought) return
+      await new Promise<void>((resolve) => (releaseThought = resolve))
+    })
+
+    const settingThought = connection.setConfigOption(sessionId, 'thought_level', 'high')
+    const switchingFull = connection.setConfigOption(sessionId, 'mode', FULL)
+
+    await vi.waitFor(() => expect(releaseThought).not.toBeNull())
+    // The restart waits until thought_level=high has answered.
+    expect(agy.methods()).toEqual(['set thought_level=high'])
+
+    releaseThought!()
+    const [afterThought, afterFull] = await Promise.all([settingThought, switchingFull])
+
+    expect(valueOf(afterThought, 'thought_level')).toBe('high')
+    expect(agy.methods()).toEqual(['set thought_level=high', 'resume', 'set thought_level=high'])
+    expect(valueOf(afterFull, 'thought_level')).toBe('high')
+    expect(valueOf(afterFull, 'mode')).toBe(FULL)
+    connection.close()
+  })
+
+  it('runs a queued full access switch after a change before it fails', async () => {
+    const agy = flaggedAgy('1.5.18', '--dangerously-skip-permissions', false, {
+      thought_level: 'medium',
+    })
+    const { connection, sent } = agy
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo')
+    sent.length = 0
+
+    let releaseFailure: (() => void) | null = null
+    agy.onSetConfig(async (configId, value) => {
+      if (configId !== 'thought_level' || value !== 'high') return
+      await new Promise<void>((resolve) => (releaseFailure = resolve))
+      throw new RequestError(-32603, 'invalid thought level')
+    })
+
+    const failed = connection.setConfigOption(sessionId, 'thought_level', 'high')
+    const switchingFull = connection.setConfigOption(sessionId, 'mode', FULL)
+
+    await vi.waitFor(() => expect(releaseFailure).not.toBeNull())
+    expect(agy.methods()).toEqual(['set thought_level=high'])
+
+    releaseFailure!()
+    await expect(failed).rejects.toThrow(/invalid thought level/)
+    const afterFull = await switchingFull
+
+    expect(agy.methods()).toEqual(['set thought_level=high', 'resume'])
+    expect(valueOf(afterFull, 'thought_level')).toBe('medium')
+    expect(valueOf(afterFull, 'mode')).toBe(FULL)
+    connection.close()
+  })
+
+  it('waits for a change in flight before the full access switch a turn held', async () => {
+    const agy = flaggedAgy('1.5.18', '--dangerously-skip-permissions', false, {
+      thought_level: 'medium',
+    })
+    const { connection, sent } = agy
+    await connection.initialize('1.0.0')
+    const { sessionId, config } = await connection.newSession('/repo')
+    const { target } = threadTarget()
+    target.apply({ patches: [{ op: 'session.update', changes: { config } }], effects: [] })
+    connection.register(sessionId, target)
+    sent.length = 0
+
+    const releaseTurn = agy.hold()
+    const turn = connection.prompt(sessionId, [{ type: 'text', text: 'work' }])
+    await vi.waitFor(() => expect(agy.methods()).toEqual(['prompt']))
+
+    // Asked during the turn, so it waits for the turn's end.
+    await connection.setConfigOption(sessionId, 'mode', FULL)
+
+    let releaseThought: (() => void) | null = null
+    agy.onSetConfig(async (configId, value) => {
+      if (configId !== 'thought_level' || value !== 'high' || releaseThought) return
+      await new Promise<void>((resolve) => (releaseThought = resolve))
+    })
+
+    const settingThought = connection.setConfigOption(sessionId, 'thought_level', 'high')
+    await vi.waitFor(() => expect(releaseThought).not.toBeNull())
+    releaseTurn()
+
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(agy.methods()).toEqual(['prompt', 'set thought_level=high'])
+
+    releaseThought!()
+    await Promise.all([settingThought, turn])
+
+    expect(agy.methods()).toEqual([
+      'prompt',
+      'set thought_level=high',
+      'resume',
+      'set thought_level=high',
+    ])
+    const finalConfig = target.context().thread.session.config
+    expect(valueOf(finalConfig, 'thought_level')).toBe('high')
+    expect(valueOf(finalConfig, 'mode')).toBe(FULL)
     connection.close()
   })
 })

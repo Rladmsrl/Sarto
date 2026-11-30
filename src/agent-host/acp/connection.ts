@@ -464,6 +464,8 @@ export class AcpConnection implements AgentConnection {
   private supportsAdditionalDirectories = false
   /** agy's sessions while it offers full access. */
   private readonly agyAccess = new Map<string, AgyAccess>()
+  /** The last config change queued for each session, which the next one waits for. */
+  private readonly configQueues = new Map<string, Promise<void>>()
   /** The prompts of each agy turn running, for an agy that takes a message into one. */
   private readonly chains = new Map<string, PromptChain>()
   /** agy's commands, by session: the turn's, and those that outlived theirs. */
@@ -832,6 +834,7 @@ export class AcpConnection implements AgentConnection {
   }
 
   close(): void {
+    this.configQueues.clear()
     this.connection.close()
     this.transport.close()
   }
@@ -1231,6 +1234,7 @@ export class AcpConnection implements AgentConnection {
     this.chunkUsage.delete(sessionId)
     this.gooseCalls.delete(sessionId)
     this.agyAccess.delete(sessionId)
+    this.configQueues.delete(sessionId)
     this.agyCommands.delete(sessionId)
     this.agyOpened.delete(sessionId)
     this.subagentParents.delete(sessionId)
@@ -1264,6 +1268,7 @@ export class AcpConnection implements AgentConnection {
     if (this.unprompted.has(sessionId)) {
       throw new Error(`${this.hooks.name ?? 'The agent'}'s hidden sessions are never prompted`)
     }
+    await this.configQueues.get(sessionId)
     await this.agyAccess.get(sessionId)?.restarting
     const planning = this.agy && plansAgy(this.version) && this.targets.has(sessionId)
     if (planning) {
@@ -1564,28 +1569,48 @@ export class AcpConnection implements AgentConnection {
     )
   }
 
-  async setConfigOption(
+  /**
+   * Runs a session's config changes one at a time, so a restart for full access sets again the
+   * values the changes before it settled on. A change that fails holds up none after it.
+   */
+  private serializeConfig<T>(sessionId: string, run: () => Promise<T>): Promise<T> {
+    const previous = this.configQueues.get(sessionId)
+    const result = previous ? previous.then(run) : run()
+    const tail = result.then(
+      () => {},
+      () => {},
+    )
+    this.configQueues.set(sessionId, tail)
+    void tail.finally(() => {
+      if (this.configQueues.get(sessionId) === tail) this.configQueues.delete(sessionId)
+    })
+    return result
+  }
+
+  setConfigOption(
     sessionId: string,
     optionId: string,
     value: string | boolean,
   ): Promise<ConfigOption[]> {
-    const access = this.agyAccess.get(sessionId)
-    if (access) {
-      await access.restarting
-      if (optionId === MODE_OPTION && typeof value === 'string') {
-        const switched = await this.switchAccess(sessionId, access, value)
-        if (switched) return switched
+    return this.serializeConfig(sessionId, async () => {
+      const access = this.agyAccess.get(sessionId)
+      if (access) {
+        await access.restarting
+        if (optionId === MODE_OPTION && typeof value === 'string') {
+          const switched = await this.switchAccess(sessionId, access, value)
+          if (switched) return switched
+        }
       }
-    }
-    if (this.agy && optionId === MODE_OPTION && value === PLAN_MODE) {
-      const config = this.targets.get(sessionId)?.context().thread.session.config ?? []
-      const mode = currentMode(config)
-      if (mode !== null && mode !== PLAN_MODE) this.agyBuildModes.set(sessionId, mode)
-    }
-    const config = await this.requestConfig(sessionId, optionId, value)
-    if (!access) return config
-    access.config = withFullAccess(config, access.full, this.pendingState(sessionId, access))
-    return access.config
+      if (this.agy && optionId === MODE_OPTION && value === PLAN_MODE) {
+        const config = this.targets.get(sessionId)?.context().thread.session.config ?? []
+        const mode = currentMode(config)
+        if (mode !== null && mode !== PLAN_MODE) this.agyBuildModes.set(sessionId, mode)
+      }
+      const config = await this.requestConfig(sessionId, optionId, value)
+      if (!access) return config
+      access.config = withFullAccess(config, access.full, this.pendingState(sessionId, access))
+      return access.config
+    })
   }
 
   private async requestConfig(
@@ -1709,56 +1734,60 @@ export class AcpConnection implements AgentConnection {
   }
 
   /**
-   * Applies a queued mode switch once turn and background work finish; updates the wait reason if
-   * background work still holds it, and rolls back with a thread notice on failure.
+   * Applies a queued mode switch once turn and background work finish, after any config change in
+   * flight; updates the wait reason if background work still holds it, and rolls back with a
+   * thread notice on failure.
    */
   private async switchPending(sessionId: string): Promise<void> {
-    const access = this.agyAccess.get(sessionId)
-    const mode = access?.pending
-    if (!access || !mode) return
-    if (this.prompting.has(sessionId) || this.runsCommands(sessionId)) {
-      const next = this.pendingState(sessionId, access)
-      const prev = access.config.find((option) => option.id === MODE_OPTION)?.pending
-      if (next && (prev?.wait !== next.wait || prev?.value !== next.value)) {
-        access.config = withFullAccess(access.config, access.full, next)
+    if (!this.agyAccess.get(sessionId)?.pending) return
+    await this.serializeConfig(sessionId, async () => {
+      const access = this.agyAccess.get(sessionId)
+      const mode = access?.pending
+      if (!access || !mode) return
+      if (this.prompting.has(sessionId) || this.runsCommands(sessionId)) {
+        const next = this.pendingState(sessionId, access)
+        const prev = access.config.find((option) => option.id === MODE_OPTION)?.pending
+        if (next && (prev?.wait !== next.wait || prev?.value !== next.value)) {
+          access.config = withFullAccess(access.config, access.full, next)
+          this.targets.get(sessionId)?.apply({
+            patches: [{ op: 'session.update', changes: { config: access.config } }],
+            effects: [],
+          })
+        }
+        return
+      }
+      access.pending = null
+      const full = mode === FULL_ACCESS
+      if (full === access.full || this.isClosed) return
+      try {
+        const config = await this.restartAgy(sessionId, access, full, mode)
         this.targets.get(sessionId)?.apply({
-          patches: [{ op: 'session.update', changes: { config: access.config } }],
+          patches: [{ op: 'session.update', changes: { config } }],
           effects: [],
         })
+      } catch (error) {
+        const message = (error as Error).message
+        this.hooks.log('warn', `Could not switch agy session ${sessionId} to ${mode}: ${message}`)
+        const target = this.targets.get(sessionId)
+        if (!target) return
+        const ctx = target.context()
+        const out: MapperOutput = {
+          patches: [{ op: 'session.update', changes: { config: access.config } }],
+          effects: [],
+        }
+        addEntry(ctx, out, {
+          kind: 'notice',
+          id: ctx.nextId(),
+          severity: 'error',
+          title: t(
+            full ? 'antigravity.fullAccess.enterFailed' : 'antigravity.fullAccess.leaveFailed',
+          ),
+          description: message,
+          after: agentEntryBefore(ctx.thread),
+        })
+        target.apply(out)
       }
-      return
-    }
-    access.pending = null
-    const full = mode === FULL_ACCESS
-    if (full === access.full || this.isClosed) return
-    try {
-      const config = await this.restartAgy(sessionId, access, full, mode)
-      this.targets.get(sessionId)?.apply({
-        patches: [{ op: 'session.update', changes: { config } }],
-        effects: [],
-      })
-    } catch (error) {
-      const message = (error as Error).message
-      this.hooks.log('warn', `Could not switch agy session ${sessionId} to ${mode}: ${message}`)
-      const target = this.targets.get(sessionId)
-      if (!target) return
-      const ctx = target.context()
-      const out: MapperOutput = {
-        patches: [{ op: 'session.update', changes: { config: access.config } }],
-        effects: [],
-      }
-      addEntry(ctx, out, {
-        kind: 'notice',
-        id: ctx.nextId(),
-        severity: 'error',
-        title: t(
-          full ? 'antigravity.fullAccess.enterFailed' : 'antigravity.fullAccess.leaveFailed',
-        ),
-        description: message,
-        after: agentEntryBefore(ctx.thread),
-      })
-      target.apply(out)
-    }
+    })
   }
 
   /**
