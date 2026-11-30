@@ -1134,8 +1134,8 @@ function editedList<T extends { id: string; name: string }>(
 
 /**
  * Applies a validated patch. Sections merge key by key; `proxy` is replaced whole. Run in the
- * background and direct connections stay on while remote access is. Throws a `SettingsError`
- * when an edit of the servers or skills would leave two with one name.
+ * background stays on while remote access is. Throws a `SettingsError` when an edit of the
+ * servers or skills would leave two with one name.
  */
 export function mergeSettings(current: SettingsFile, patch: SettingsPatch): SettingsFile {
   const next = structuredClone(current)
@@ -1384,8 +1384,12 @@ export function parseSettingsFile(raw: unknown): LoadedSettings {
   if (raw.agentRegistrationVersion !== undefined && raw.agentRegistrationVersion !== 1) {
     problems.push('"agentRegistrationVersion" must be 1')
   }
-  if (raw.remoteDirectVersion !== undefined && raw.remoteDirectVersion !== 1) {
-    problems.push('"remoteDirectVersion" must be 1')
+  if (
+    raw.remoteDirectVersion !== undefined &&
+    raw.remoteDirectVersion !== 1 &&
+    raw.remoteDirectVersion !== 2
+  ) {
+    problems.push('"remoteDirectVersion" must be 1 or 2')
   }
   for (const section of FIELD_SECTIONS) {
     const value = raw[section]

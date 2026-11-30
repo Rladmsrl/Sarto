@@ -49,6 +49,7 @@ export class FolderConnections<C extends AgentConnection> implements AgentConnec
   protected readonly held: C
   private open: C | null = null
   private opening: Promise<C> | null = null
+  private closedFlag = false
   private appVersion = ''
   /** Which connection runs each session the host opened through this one. */
   private readonly on = new Map<string, C>()
@@ -81,7 +82,7 @@ export class FolderConnections<C extends AgentConnection> implements AgentConnec
   }
 
   get isClosed(): boolean {
-    return this.held.isClosed
+    return this.closedFlag || this.held.isClosed
   }
 
   get hiddenSessions(): boolean {
@@ -97,6 +98,7 @@ export class FolderConnections<C extends AgentConnection> implements AgentConnec
   }
 
   close(): void {
+    this.closedFlag = true
     this.open?.close()
     this.held.close()
   }
@@ -118,11 +120,17 @@ export class FolderConnections<C extends AgentConnection> implements AgentConnec
   private async connectionFor(options: SessionOptions | undefined): Promise<C> {
     // Sarto's own hidden sessions never get a folder's own config.
     if (!options?.projectTrusted || options.hidden) return this.held
+    if (this.closedFlag || this.held.isClosed) {
+      throw new Error('Folder connection is closed')
+    }
     if (this.open && !this.open.isClosed) return this.open
     this.opening ??= (async () => {
       const open = this.options.make(false)
       try {
         await open.initialize(this.appVersion)
+        if (this.closedFlag || this.held.isClosed) {
+          throw new Error('Folder connection is closed')
+        }
       } catch (error) {
         open.close()
         throw error
@@ -152,15 +160,20 @@ export class FolderConnections<C extends AgentConnection> implements AgentConnec
     return this.held
   }
 
-  private attachOn(sessionId: string, connection: C): void {
+  private async attachOn(
+    sessionId: string,
+    connection: C,
+    attach: () => Promise<SessionSetup>,
+  ): Promise<SessionSetup> {
     const other = connection === this.held ? this.open : this.held
-    // The other one lets go of it, so the two never run one session at once.
-    if (other && this.on.get(sessionId) === other) {
-      void other.closeSession(sessionId).catch(() => {})
-    } else if (other && this.options.has?.(other, sessionId)) {
-      void other.closeSession(sessionId).catch(() => {})
+    // The other one lets go of it first, so the two never run one session at once.
+    if (other && (this.on.get(sessionId) === other || this.options.has?.(other, sessionId))) {
+      this.on.delete(sessionId)
+      await other.closeSession(sessionId).catch(() => {})
     }
+    const setup = await attach()
     this.on.set(sessionId, connection)
+    return setup
   }
 
   async newSession(cwd: string, options?: SessionOptions): Promise<OpenedSession> {
@@ -176,8 +189,9 @@ export class FolderConnections<C extends AgentConnection> implements AgentConnec
     options?: SessionOptions,
   ): Promise<SessionSetup> {
     const connection = await this.connectionFor(options)
-    this.attachOn(sessionId, connection)
-    return connection.loadSession(sessionId, cwd, options)
+    return this.attachOn(sessionId, connection, () =>
+      connection.loadSession(sessionId, cwd, options),
+    )
   }
 
   async resumeSession(
@@ -186,8 +200,9 @@ export class FolderConnections<C extends AgentConnection> implements AgentConnec
     options?: SessionOptions,
   ): Promise<SessionSetup> {
     const connection = await this.connectionFor(options)
-    this.attachOn(sessionId, connection)
-    return connection.resumeSession(sessionId, cwd, options)
+    return this.attachOn(sessionId, connection, () =>
+      connection.resumeSession(sessionId, cwd, options),
+    )
   }
 
   async forkSession(

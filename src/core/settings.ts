@@ -64,20 +64,20 @@ export class SettingsStore {
     if (!(read.kind === 'ok' && isRecord(read.value) && 'onboarding' in read.value)) {
       loaded.settings.onboarding = { done: true, step: 'welcome' }
     }
-    // Direct connections now come on with remote access, so the same network is not routed through
-    // the relay. Off was the old default, so a file from before turns them on once, whether remote
-    // access is on now or later; the owner may turn them off again.
+    // Direct connections now default on for LAN peers without the earlier forced-off hold.
+    // Older files (including version 1, written while the hold kept enabled=false) turn them on
+    // once; the owner may turn them off again.
     const needsDirect = !(
       read.kind === 'ok' &&
       isRecord(read.value) &&
-      read.value.remoteDirectVersion === 1
+      read.value.remoteDirectVersion === 2
     )
     if (needsDirect) {
       if (!loaded.settings.remote.direct.enabled) {
         loaded.settings.remote.direct.enabled = true
-        log.info('Turned direct connections on, which now come with remote access')
+        log.info('Turned direct connections on, which now default on for local networks')
       }
-      loaded.settings.remoteDirectVersion = 1
+      loaded.settings.remoteDirectVersion = 2
     }
     // A file that turns direct connections on by hand gets its port as a change would.
     const settings = withDirectPort(loaded.settings, randomDirectPort)

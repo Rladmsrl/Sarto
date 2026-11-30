@@ -77,4 +77,49 @@ describe('hasAgentOutput', () => {
       expect(hasAgentOutput([userEntry(), output, turnEnd('cancelled')])).toBe(true)
     }
   })
+
+  it('returns false when a failed or cancelled turn holds only Sarto cards', () => {
+    const cards: ThreadEntry[] = [
+      {
+        kind: 'project_mcp',
+        id: 'pm:1',
+        servers: [{ name: 'db', target: 'node db.js' }],
+        decision: 'skip',
+        after: null,
+      },
+      {
+        kind: 'project_hooks',
+        id: 'ph:1',
+        hooks: [{ event: 'PreToolUse', target: 'echo hi' }],
+        decision: 'skip',
+        after: null,
+      },
+      { kind: 'git', id: 'g:1', event: 'branch', branch: 'main', after: null },
+      {
+        kind: 'memory',
+        id: 'm:1',
+        layer: 'project',
+        action: 'remember',
+        memoryId: 'mem-1',
+        title: 'Preference',
+        status: 'written',
+        undo: null,
+        draft: null,
+        after: null,
+      },
+      {
+        kind: 'settings_change',
+        id: 'sc:1',
+        items: [],
+        asked: true,
+        expiresAt: null,
+        outcome: { kind: 'declined' },
+        after: null,
+      },
+    ]
+    expect(hasAgentOutput([userEntry(), ...cards, noticeEntry(), turnEnd('cancelled')])).toBe(false)
+    for (const card of cards) {
+      expect(hasAgentOutput([userEntry(), card])).toBe(false)
+    }
+  })
 })

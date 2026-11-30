@@ -80,17 +80,21 @@ export function usedAtEnd(thread: Thread): number | null {
 }
 
 /**
- * Whether `entries` hold anything the agent recorded. A turn that never reached the agent's history
- * holds only prompts, notices and the end of a cancelled turn with no output; any other entry, such
- * as a reply, a tool call or a completed turn's end, shows the agent recorded those turns, so a
- * rewind point missing from its history is still an error.
+ * Whether `entries` hold anything the agent recorded: a reply, thought, tool call, plan,
+ * compaction, subagent, or a non-cancelled turn's end. Sarto's own cards (such as notices,
+ * project-MCP/hooks prompts, git, memory or settings-change entries) do not show the agent
+ * recorded the turn, so a failed turn holding only those can still be rewound locally.
  */
 export function hasAgentOutput(entries: readonly ThreadEntry[]): boolean {
   return entries.some(
     (entry) =>
-      entry.kind !== 'user' &&
-      entry.kind !== 'notice' &&
-      !(entry.kind === 'turn_end' && entry.stopReason === 'cancelled'),
+      entry.kind === 'agent' ||
+      entry.kind === 'thought' ||
+      entry.kind === 'tool' ||
+      entry.kind === 'plan' ||
+      entry.kind === 'compaction' ||
+      entry.kind === 'subagent' ||
+      (entry.kind === 'turn_end' && entry.stopReason !== 'cancelled'),
   )
 }
 

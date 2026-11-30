@@ -8,7 +8,8 @@ import type { CallToolResult, Tool } from '@modelcontextprotocol/sdk/types.js'
 import { CONTROL_WAIT_MS } from '@shared/control'
 import type { SettingFacts, SettingsSnapshot } from '@shared/host-control'
 import type { Platform } from '@shared/platform'
-import type { SettingsPatch } from '@shared/settings'
+import { ownerOnlySetting } from '@shared/remote/host-admin'
+import { DEFAULT_SETTINGS, type SettingsPatch } from '@shared/settings'
 import {
   CATALOG,
   changeable,
@@ -151,7 +152,8 @@ export interface SettingsAsk {
 }
 
 /** The user's answer to a card, or how it ended without one. */
-export type SettingsAnswer = { decision: 'change' } | { decision: 'keep' | 'expired' | 'ended' }
+export type SettingsAnswer =
+  { decision: 'change'; fromDevice?: boolean } | { decision: 'keep' | 'expired' | 'ended' }
 
 /** What the host knows of itself beyond the settings file, for the catalog and its facts. */
 export interface LocalFacts {
@@ -166,7 +168,7 @@ export interface SettingsToolsDeps {
   /** The settings and the owner's facts, from main or the daemon. */
   read(): Promise<SettingsSnapshot>
   /** Applies a patch with the Settings page's checks; throws the owner's reason when refused. */
-  apply(patch: SettingsPatch): Promise<SettingsSnapshot>
+  apply(patch: SettingsPatch, fromDevice?: boolean): Promise<SettingsSnapshot>
   local(): Promise<LocalFacts>
   /** The session's mode is Full access now, and it is a session of the user's own. */
   fullAccess(sessionId: string): boolean
@@ -257,11 +259,48 @@ function stable(value: unknown): string {
   return JSON.stringify(value) ?? 'null'
 }
 
+const cardKey = (sessionId: string, entryId: string): string => `${sessionId}\n${entryId}`
+
 export class SettingsTools {
   /** The cards calls opened, by session. */
   private readonly jobs = new Map<string, CardJob[]>()
+  /** Pending cards by session and entry id, with any owner-only remote setting they touch. */
+  private readonly pendingCards = new Map<
+    string,
+    { ownerOnly: string | null; fromDevice: boolean }
+  >()
 
   constructor(private readonly deps: SettingsToolsDeps) {}
+
+  /** The owner-only remote setting a pending card would change, or null when none or not pending. */
+  pendingOwnerOnly(sessionId: string, entryId: string): string | null {
+    return this.pendingCards.get(cardKey(sessionId, entryId))?.ownerOnly ?? null
+  }
+
+  /** Records whether a pending card's Change answer came from a paired remote device. */
+  noteAnswerOrigin(sessionId: string, entryId: string, fromDevice: boolean): void {
+    const pending = this.pendingCards.get(cardKey(sessionId, entryId))
+    if (pending) pending.fromDevice = fromDevice
+  }
+
+  /** Clears a recorded answer origin if answering the card failed before resolving it. */
+  clearAnswerOrigin(sessionId: string, entryId: string): void {
+    const pending = this.pendingCards.get(cardKey(sessionId, entryId))
+    if (pending) pending.fromDevice = false
+  }
+
+  /** The owner-only remote setting touched by recorded change items, or null when none. */
+  ownerOnlyItems(items: readonly SettingChangeItem[]): string | null {
+    const patches: SettingsPatch[] = []
+    for (const item of items) {
+      const parsed = parseToolId(item.id)
+      if (!parsed) continue
+      const entry = CATALOG[parsed.id]
+      if (!entry?.patch) continue
+      patches.push(entry.patch(item.from.value, DEFAULT_SETTINGS, parsed.item))
+    }
+    return patches.length > 0 ? ownerOnlySetting(mergePatches(patches)) : null
+  }
 
   /** The session's turn ended: a later turn's call with the same changes asks again. */
   turnEnded(sessionId: string): void {
@@ -289,7 +328,15 @@ export class SettingsTools {
   }
 
   /** Sets a change's rows back, unless one of them changed again since. */
-  async undo(items: readonly SettingChangeItem[]): Promise<void> {
+  async undo(items: readonly SettingChangeItem[], fromDevice = false): Promise<void> {
+    if (fromDevice) {
+      const ownerOnly = this.ownerOnlyItems(items)
+      if (ownerOnly) {
+        throw new OwnerOnlySettingError(
+          `A device cannot change ${ownerOnly}; its owner changes it on that computer`,
+        )
+      }
+    }
     const snapshot = await this.deps.read()
     const local = await this.deps.local()
     const ctx = this.context(local)
@@ -303,7 +350,16 @@ export class SettingsTools {
       }
       patches.push(row.entry.patch(item.from.value, snapshot.file, row.item))
     }
-    await this.deps.apply(mergePatches(patches))
+    const patch = mergePatches(patches)
+    if (fromDevice) {
+      const ownerOnly = ownerOnlySetting(patch)
+      if (ownerOnly) {
+        throw new OwnerOnlySettingError(
+          `A device cannot change ${ownerOnly}; its owner changes it on that computer`,
+        )
+      }
+    }
+    await this.deps.apply(patch, fromDevice)
   }
 
   /** The catalog's context on this host, from the owner's snapshot and what the host knows. */
@@ -694,13 +750,14 @@ export class SettingsTools {
       )
     }
     const already = unchanged.length > 0 ? ` ${unchanged.join(', ')} already had that value.` : ''
-    const askAlways = items.some(({ row }) => row.entry.access === 'ask')
+    const previewPatch = mergePatches(
+      items.map(({ row, to }) => row.entry.patch!(to, snapshot.file, row.item)),
+    )
+    const ownerOnly = ownerOnlySetting(previewPatch)
+    const askAlways = items.some(({ row }) => row.entry.access === 'ask') || ownerOnly !== null
     if (this.deps.fullAccess(caller.sessionId) && !askAlways) {
-      const patch = mergePatches(
-        items.map(({ row, to }) => row.entry.patch!(to, snapshot.file, row.item)),
-      )
       try {
-        await this.deps.apply(patch)
+        await this.deps.apply(previewPatch)
       } catch (error) {
         throw new Refusal(`Nothing was changed: ${(error as Error).message}`)
       }
@@ -716,10 +773,16 @@ export class SettingsTools {
     }
     const card = this.deps.ask(caller.sessionId, { items: items.map(({ item }) => item) })
     if (!card) throw new Refusal('This session is not open, so it shows no card.')
+    const pendingKey = cardKey(caller.sessionId, card.entryId)
+    const pending = { ownerOnly, fromDevice: false }
+    this.pendingCards.set(pendingKey, pending)
     const job: CardJob = { key, count: items.length, confirmed: false, result: null! }
     job.result = card.answer.then((answer) => {
+      this.pendingCards.delete(pendingKey)
       job.confirmed = answer.decision === 'change'
-      return this.answered(caller.sessionId, card.entryId, items, answer, already)
+      const fromDevice =
+        pending.fromDevice || (answer.decision === 'change' && answer.fromDevice === true)
+      return this.answered(caller.sessionId, card.entryId, items, answer, already, fromDevice)
     })
     job.result.catch(() => {})
     this.jobs.set(caller.sessionId, [...(this.jobs.get(caller.sessionId) ?? []), job])
@@ -733,6 +796,7 @@ export class SettingsTools {
     items: { row: Row; to: SettingScalar; item: SettingChangeItem }[],
     answer: SettingsAnswer,
     already: string,
+    fromDevice: boolean,
   ): Promise<CallToolResult> {
     if (answer.decision !== 'change') {
       const text =
@@ -748,7 +812,15 @@ export class SettingsTools {
       const patch = mergePatches(
         items.map(({ row, to }) => row.entry.patch!(to, snapshot.file, row.item)),
       )
-      await this.deps.apply(patch)
+      if (fromDevice) {
+        const ownerOnly = ownerOnlySetting(patch)
+        if (ownerOnly) {
+          throw new OwnerOnlySettingError(
+            `A device cannot change ${ownerOnly}; its owner changes it on that computer`,
+          )
+        }
+      }
+      await this.deps.apply(patch, fromDevice)
     } catch (error) {
       const message = (error as Error).message
       this.deps.settle(sessionId, entryId, { kind: 'failed', message })
@@ -794,6 +866,14 @@ export class StaleUndo extends Error {
   constructor(message: string) {
     super(message)
     this.name = 'StaleUndo'
+  }
+}
+
+/** A change refused because only the owner at this computer may make it. */
+export class OwnerOnlySettingError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'OwnerOnlySettingError'
   }
 }
 

@@ -210,7 +210,8 @@ export interface SettingsSnapshot {
   facts: SettingFacts
 }
 
-export type SettingsCall = { kind: 'read' } | { kind: 'change'; patch: SettingsPatch }
+export type SettingsCall =
+  { kind: 'read' } | { kind: 'change'; patch: SettingsPatch; fromDevice?: boolean }
 
 /** The snapshot after the call, or why the owner refused the change, which changed nothing. */
 export type SettingsCallAnswer = { result: SettingsSnapshot } | { error: string }

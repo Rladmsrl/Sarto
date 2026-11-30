@@ -40,8 +40,8 @@ export const LIGHT_MODEL_CHARS = 200
 export interface SettingsFile {
   version: 1
   agentRegistrationVersion?: 1
-  /** Set once direct connections were turned on for a host that already had remote access on. */
-  remoteDirectVersion?: 1
+  /** Migration stamp for default-on LAN direct connections (2: re-enabled after removing the forced-off hold). */
+  remoteDirectVersion?: 1 | 2
   initialSetup: InitialSetup
   general: {
     language: LanguageSetting
@@ -253,7 +253,7 @@ export type ProxySettings =
 export const DEFAULT_SETTINGS: SettingsFile = {
   version: 1,
   agentRegistrationVersion: 1,
-  remoteDirectVersion: 1,
+  remoteDirectVersion: 2,
   initialSetup: { done: false },
   general: {
     language: 'system',

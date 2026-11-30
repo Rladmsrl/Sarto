@@ -116,6 +116,7 @@ import type { CodexRequest } from './marketplace/codex-plugins'
 import { MarketPluginsService, pluginsFile } from './marketplace/plugins'
 import { MarketSkillsService, skillFor, skillsCatalogFile } from './marketplace/skills'
 import {
+  OwnerOnlySettingError,
   SETTINGS_WAIT_MS,
   SettingsTools,
   StaleUndo,
@@ -517,7 +518,7 @@ export class AgentHost {
   private readonly settingsCalls = new Map<number, (answer: SettingsCallAnswer) => void>()
   private nextSettingsCall = 1
   /** The settings tools of Sarto's MCP service. */
-  private readonly settingsTools: SettingsTools
+  readonly settingsTools: SettingsTools
   private lastProcesses = '[]'
   private sentFolders: string | null = null
   private shadowsCleared: Promise<void> = Promise.resolve()
@@ -603,7 +604,8 @@ export class AgentHost {
     this.settingsTools = new SettingsTools({
       platform,
       read: () => this.settingsCall({ kind: 'read' }),
-      apply: (patch) => this.settingsCall({ kind: 'change', patch }),
+      apply: (patch, fromDevice) =>
+        this.settingsCall({ kind: 'change', patch, ...(fromDevice ? { fromDevice: true } : {}) }),
       local: () => this.settingsLocal(),
       fullAccess: (sessionId) => this.sessions.settingsFullAccess(sessionId),
       ask: (sessionId, ask) => this.sessions.settingsAsked(sessionId, ask, SETTINGS_WAIT_MS),
@@ -1690,12 +1692,48 @@ export class AgentHost {
     return true
   }
 
-  /** Undo on a settings line: the rows go back, unless one changed again since. */
-  private async undoSettings(sessionId: string, entryId: string): Promise<void> {
-    const items = this.sessions.settingsChange(sessionId, entryId)
+  /** Answers a settings card, refusing paired remote devices from approving owner-only settings. */
+  private answerSettingsChange(
+    sessionId: string,
+    entryId: string,
+    decision: 'change' | 'keep',
+    device: PortDevice | null,
+  ): void {
+    const remote = isRemoteDevice(device)
+    if (remote && decision === 'change') {
+      const ownerOnly = this.settingsTools.pendingOwnerOnly(sessionId, entryId)
+      if (ownerOnly) {
+        throw new HostError(
+          'forbidden',
+          `A device cannot change ${ownerOnly}; its owner changes it on that computer`,
+        )
+      }
+    }
+    if (decision === 'change') {
+      this.settingsTools.noteAnswerOrigin(sessionId, entryId, remote)
+    }
     try {
-      await this.settingsTools.undo(items)
+      this.sessions.answerSettings(sessionId, entryId, decision, fromDevice(device))
     } catch (error) {
+      if (decision === 'change') this.settingsTools.clearAnswerOrigin(sessionId, entryId)
+      throw error
+    }
+  }
+
+  /** Undo on a settings line: the rows go back, unless one changed again since. */
+  private async undoSettings(
+    sessionId: string,
+    entryId: string,
+    device: PortDevice | null,
+  ): Promise<void> {
+    const items = this.sessions.settingsChange(sessionId, entryId)
+    const remote = isRemoteDevice(device)
+    try {
+      await this.settingsTools.undo(items, remote)
+    } catch (error) {
+      if (error instanceof OwnerOnlySettingError) {
+        throw new HostError('forbidden', error.message)
+      }
       if (error instanceof StaleUndo) {
         this.sessions.settingsSettled(sessionId, entryId, { kind: 'changed', stale: true })
         throw new HostError('conflict', error.message)
@@ -2789,8 +2827,9 @@ export class AgentHost {
         this.marketSkills.repository(id, refresh === true),
       'market.addSkill': ({ source }) => this.marketSkills.add(source),
       'settings.answerChange': ({ sessionId, entryId, decision }, { device }) =>
-        this.sessions.answerSettings(sessionId, entryId, decision, fromDevice(device)),
-      'settings.undoChange': ({ sessionId, entryId }) => this.undoSettings(sessionId, entryId),
+        this.answerSettingsChange(sessionId, entryId, decision, device),
+      'settings.undoChange': ({ sessionId, entryId }, { device }) =>
+        this.undoSettings(sessionId, entryId, device),
       'mcp.retry': async () => {
         await this.mcpService.start()
         this.options.send({ type: 'host:service-port', port: this.mcpService.listeningPort })

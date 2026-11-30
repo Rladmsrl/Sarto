@@ -224,6 +224,23 @@ struct M2ProtocolTests {
         try await term.sendInput(id: "term-1", data: "echo hello\n")
         let evt = await evtTask.value
         #expect(evt == .data(id: "term-1", data: "hello from pty\r\n"))
+
+        // Subscribing again after cancelling an earlier stream must keep receiving events.
+        let cancelledTask = Task {
+            for await _ in term.makeEventStream() {}
+        }
+        cancelledTask.cancel()
+        _ = await cancelledTask.value
+
+        let secondEvtTask = Task<TerminalEvent?, Never> {
+            for await event in term.makeEventStream() {
+                return event
+            }
+            return nil
+        }
+        try await term.sendInput(id: "term-1", data: "echo again\r")
+        let secondEvt = await secondEvtTask.value
+        #expect(secondEvt == .data(id: "term-1", data: "hello from pty\r\n"))
         await term.close()
     }
 

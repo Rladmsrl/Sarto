@@ -594,6 +594,8 @@ interface Turn {
   portId: string | null
   ended: boolean
   cancelRequested: boolean
+  /** The cancel call currently in flight for this turn, shared by concurrent callers. */
+  cancelling: Promise<void> | null
   fallback: ReturnType<typeof setTimeout> | null
   /** The agent reported a request of the session's thread during the turn. */
   requested: boolean
@@ -869,8 +871,8 @@ interface ProjectState {
 
 /** What a card for a folder asks about: servers by digest, and one harness's settings. */
 interface ProjectAsk {
-  servers: (AnsweredServer & { target: string })[]
-  settings: Pick<FolderSettings, 'harness' | 'digest' | 'items'> | null
+  servers: (AnsweredServer & { target: string; files?: string[] })[]
+  settings: (Pick<FolderSettings, 'harness' | 'digest' | 'items'> & { files?: string[] }) | null
   files: string[]
   /** The servers the harness runs itself once the folder's settings may apply. */
   selfRun?: string[]
@@ -881,7 +883,8 @@ interface ProjectCard {
   entryId: string
   folder: string
   servers: AnsweredServer[]
-  settings: { harness: HarnessId; digest: string } | null
+  serverFiles: string[]
+  settings: { harness: HarnessId; digest: string; files: string[] } | null
 }
 
 const CLAUDE_HELPERS: ReadonlySet<string> = new Set(HELPER_SETTINGS)
@@ -1313,8 +1316,8 @@ export class SessionManager {
   private readonly projectCards = new Map<string, ProjectCard>()
   /** The digest of what each session's notice last named. */
   private readonly projectNotices = new Map<string, string>()
-  /** Sessions to let go of their agent as soon as they are idle, with why. */
-  private readonly releaseSoon = new Map<string, string>()
+  /** Serializes `setConfigOption` calls per session so rapid toggles never apply out of order. */
+  private readonly configChains = new Map<string, Promise<void>>()
   /** Memory proposals and writes being answered or taken back, by session and entry, with who. */
   private readonly memoryAnswers = new Map<string, FromDevice | null>()
   /** The forks asked for a session's next-message suggestion, one at a time. */
@@ -1395,8 +1398,8 @@ export class SessionManager {
   /** Each window's prepared sessions, by port. */
   private readonly preparedSlots = new Map<string, PreparedSlot>()
   private emptyRemoval: Promise<void> | null = null
-  /** The state files and threads whose writes fail now for a full disk. */
-  private readonly fullSources = new Set<string>()
+  /** The state files and threads whose writes fail now for a full disk, with when each last failed. */
+  private readonly fullSources = new Map<string, number>()
   /** When the last alert said the disk is full, which a cooldown spaces out. */
   private diskFullAttentionAt = 0
   /** Stops hearing the writes of the files this manager keeps. */
@@ -2937,7 +2940,7 @@ export class SessionManager {
   }
 
   private scheduleFlush(live: Live): void {
-    if (live.timer || live.queue.length === 0) return
+    if (this.stopped || live.timer || live.queue.length === 0) return
     const wait = Math.max(0, live.lastFlushAt + this.timings.flushMs - this.now())
     live.timer = setTimeout(() => {
       live.timer = null
@@ -3091,7 +3094,7 @@ export class SessionManager {
    * for a full disk: the sessions it concerns say so once, and an alert says so, spaced out.
    */
   reportDiskFull(source: string, sessionId?: string): void {
-    this.fullSources.add(source)
+    this.fullSources.set(diskFullSource(source), this.now())
     if (this.stopped) return
     const title = t('notice.diskFull.title')
     const description = t('notice.diskFull.description')
@@ -3160,7 +3163,19 @@ export class SessionManager {
 
   /** A write went through: once no source fails any longer, a full disk is said again next time. */
   noteDiskWriteSucceeded(source: string, sessionId?: string): void {
-    const hadFull = this.fullSources.delete(source)
+    const key = diskFullSource(source)
+    const hadBefore = this.fullSources.size > 0
+    let hadFull = this.fullSources.delete(key)
+    if (hadBefore && this.fullSources.size > 0) {
+      const primary = isNonTrivialDiskSource(key)
+      const cutoff = this.now() - this.timings.diskFullCooldownMs
+      for (const [entry, at] of this.fullSources) {
+        if (at <= cutoff || (primary && !isNonTrivialDiskSource(entry))) {
+          this.fullSources.delete(entry)
+          hadFull = true
+        }
+      }
+    }
     if (this.fullSources.size > 0) return
     if (!hadFull && sessionId) {
       const live = this.live.get(sessionId)
@@ -3168,6 +3183,15 @@ export class SessionManager {
       return
     }
     if (!hadFull) return
+    this.resetDiskFullNotices()
+  }
+
+  private clearDiskFullSource(source: string): void {
+    const hadFull = this.fullSources.delete(diskFullSource(source))
+    if (hadFull && this.fullSources.size === 0) this.resetDiskFullNotices()
+  }
+
+  private resetDiskFullNotices(): void {
     this.diskFullAttentionAt = 0
     for (const live of this.live.values()) live.fullNoticed = false
   }
@@ -4063,6 +4087,7 @@ export class SessionManager {
               harness: 'claude-code',
               digest: hooks.digest,
               items: hooks.hooks.map(hookItem),
+              files: ['.claude/settings.json'],
             },
             files: ['.claude/settings.json'],
           })
@@ -4105,7 +4130,7 @@ export class SessionManager {
       (server) => answers.allowed(folder, server),
       settingsAllowed,
     )
-    if (plan.unanswered.length > 0 || plan.askSettings) {
+    if (!declared.untrusted && (plan.unanswered.length > 0 || plan.askSettings)) {
       this.askProject(sessionId, folder, {
         servers: plan.unanswered,
         settings: plan.askSettings,
@@ -4171,6 +4196,14 @@ export class SessionManager {
   private askProject(sessionId: string, folder: string, ask: ProjectAsk): void {
     const live = this.live.get(sessionId)
     if (!live) return
+    const filesOfServers = (servers: ProjectAsk['servers']): string[] => {
+      const explicit = servers.flatMap((server) => server.files ?? [])
+      if (explicit.length > 0) return explicit
+      return servers.length > 0 && !ask.settings ? ask.files : []
+    }
+    const askSettingsFiles = ask.settings
+      ? [...new Set(ask.settings.files ?? (ask.servers.length === 0 ? ask.files : []))]
+      : []
     const card = this.projectCards.get(sessionId)
     const open = card ? live.thread.byId[card.entryId] : undefined
     if (
@@ -4185,23 +4218,36 @@ export class SessionManager {
         ask.settings && ask.settings.digest !== card.settings?.digest ? ask.settings : null
       if (added.length === 0 && !settings) return
       card.servers.push(...added.map(({ name, digest }) => ({ name, digest })))
-      if (settings) card.settings = { harness: settings.harness, digest: settings.digest }
+      card.serverFiles = [...new Set([...card.serverFiles, ...filesOfServers(added)])]
+      if (settings) {
+        card.settings = {
+          harness: settings.harness,
+          digest: settings.digest,
+          files: askSettingsFiles,
+        }
+      }
+      const files = [...new Set([...card.serverFiles, ...(card.settings?.files ?? [])])]
       const selfRun = [...new Set([...(open.selfRun ?? []), ...(ask.selfRun ?? [])])]
       const changes = {
         servers: [...open.servers, ...added.map(({ name, target }) => ({ name, target }))],
         items: settings ? settings.items : (open.items ?? []),
-        files: [...new Set([...(open.files ?? []), ...ask.files])],
+        files,
         ...(selfRun.length > 0 ? { selfRun } : {}),
       }
       this.emit(live, [{ op: 'entry.update', id: card.entryId, changes }])
       return
     }
+    const serverFiles = [...new Set(filesOfServers(ask.servers))]
+    const files =
+      serverFiles.length > 0 || askSettingsFiles.length > 0
+        ? [...new Set([...serverFiles, ...askSettingsFiles])]
+        : [...new Set(ask.files)]
     const entry: ProjectMcpEntry = {
       kind: 'project_mcp',
       id: this.nextId(live),
       servers: ask.servers.map(({ name, target }) => ({ name, target })),
       items: ask.settings?.items ?? [],
-      files: [...new Set(ask.files)],
+      files,
       ...(ask.selfRun && ask.selfRun.length > 0 ? { selfRun: ask.selfRun } : {}),
       decision: null,
       after: agentEntryBefore(live.thread),
@@ -4210,8 +4256,9 @@ export class SessionManager {
       entryId: entry.id,
       folder,
       servers: ask.servers.map(({ name, digest }) => ({ name, digest })),
+      serverFiles,
       settings: ask.settings
-        ? { harness: ask.settings.harness, digest: ask.settings.digest }
+        ? { harness: ask.settings.harness, digest: ask.settings.digest, files: askSettingsFiles }
         : null,
     })
     this.emit(live, [{ op: 'entry.add', entry }])
@@ -4243,16 +4290,25 @@ export class SessionManager {
     }
     const card = this.projectCards.get(sessionId)
     const answers = this.deps.projectMcp
-    if (card?.entryId !== entryId || !answers) throw notFound(t('session.waiting.mcp.gone'))
-    answers.answer(card.folder, card.servers, decision)
     const hooks = this.deps.projectHooks
-    if (card.settings) {
-      hooks?.answer(card.folder, card.settings.digest, decision, card.settings.harness)
+    if (
+      card?.entryId !== entryId ||
+      (card.servers.length > 0 && !answers) ||
+      (card.settings !== null && !hooks)
+    ) {
+      throw notFound(t('session.waiting.mcp.gone'))
     }
+    if (card.servers.length > 0) {
+      answers!.answer(card.folder, card.servers, decision)
+    }
+    if (card.settings) {
+      hooks!.answer(card.folder, card.settings.digest, decision, card.settings.harness)
+    }
+    const want = decision !== 'skip'
     const settled = (other: ProjectCard): boolean =>
-      other.servers.every((server) => answers.allowed(other.folder, server) !== null) &&
+      other.servers.every((server) => answers?.allowed(other.folder, server) === want) &&
       (!other.settings ||
-        hooks?.allowed(other.folder, other.settings.digest, other.settings.harness) !== null)
+        hooks?.allowed(other.folder, other.settings.digest, other.settings.harness) === want)
     for (const [id, other] of [...this.projectCards]) {
       if (other.folder !== card.folder) continue
       const otherLive = this.live.get(id)
@@ -4271,18 +4327,33 @@ export class SessionManager {
 
   /** Every attached session of the folder lets go of its agent once idle, to attach again. */
   private async reattachFolder(folder: string): Promise<void> {
-    for (const live of [...this.live.values()]) {
-      if (live.prepared || !live.connection) continue
-      let key: string
-      try {
-        key = await this.folderKey(workDir(live.record))
-      } catch {
-        continue
-      }
-      if (key !== folder || this.live.get(live.id) !== live) continue
-      this.releaseSoon.set(live.id, PROJECT_ALLOWED_REASON)
-      this.refreshRelease(live)
-    }
+    await Promise.all(
+      [...this.live.values()].map(async (live) => {
+        if (live.record.origin === 'subagent' || live.closing) return
+        let key: string
+        try {
+          key = await this.folderKey(workDir(live.record))
+        } catch {
+          return
+        }
+        if (key !== folder || this.live.get(live.id) !== live || live.closing) return
+        if (live.prepared) {
+          await this.dropPrepared(live).catch(() => {})
+          return
+        }
+        if (!live.connection && !live.opening && !live.attaching) return
+        if (!this.canReopen(live)) return
+        if (this.releasing.has(live.id)) return
+        if (live.saved && this.holdReason(live) === null) {
+          live.releaseAfterIdle = null
+          this.release(live, PROJECT_ALLOWED_REASON)
+          await this.releasing.get(live.id)
+          return
+        }
+        live.releaseAfterIdle ??= PROJECT_ALLOWED_REASON
+        this.refreshRelease(live)
+      }),
+    )
   }
 
   /**
@@ -4393,7 +4464,7 @@ export class SessionManager {
     }
     this.projectCards.delete(live.id)
     this.projectNotices.delete(live.id)
-    this.releaseSoon.delete(live.id)
+    this.clearDiskFullSource(`threads:${live.id}`)
     this.clearSessionWaits(live.id)
     this.flushPatches(live)
     if (live.checkpointTimer) clearTimeout(live.checkpointTimer)
@@ -5845,7 +5916,7 @@ export class SessionManager {
       const option =
         config.find((o) => o.id === id) ??
         own.find((o) => o.id === id) ??
-        cached.find((o) => o.id === id && o.category !== 'thought_level')
+        cached.find((o) => o.id === id && o.category === 'model')
       return option ? [{ ...option, value }] : []
     })
     const notice = lostValuesNotice(lostValues(wanted, config), { subject: 'start', held: true })
@@ -6154,8 +6225,12 @@ export class SessionManager {
     if (this.live.has(sessionId) || !this.has(sessionId))
       return this.open(sessionId, images, budget)
     if (page) {
-      // A program outside Sarto holds the session or wrote to it: it comes back through its revive.
-      if ((await this.outsideState(record)) === 'current') {
+      // A program outside Sarto holds the session or wrote to it, or another session left a
+      // message waiting for it: it comes back through its revive.
+      if (
+        (await this.outsideState(record)) === 'current' &&
+        (!record.pendingInterSession?.length || this.isArchived(record))
+      ) {
         return this.storedSnapshot(record, await this.pageWithTurnUsage(sessionId, page))
       }
       await this.revive(sessionId)
@@ -6168,6 +6243,9 @@ export class SessionManager {
     }
     const live = this.makeLive(record, true, 'starting')
     await this.runOpening(live)
+    if (live.pendingInterSession.length > 0 && !this.isArchived(live.record)) {
+      this.scheduleInterSessionDelivery(live)
+    }
     return this.snapshot(sessionId, undefined, images, budget)
   }
 
@@ -6592,7 +6670,13 @@ export class SessionManager {
   private async accountChanged(agentId: AgentId): Promise<void> {
     const waits: Promise<void>[] = []
     for (const live of [...this.live.values()]) {
-      if (live.record.agentId !== agentId || live.record.origin === 'subagent') continue
+      if (
+        live.record.agentId !== agentId ||
+        live.record.origin === 'subagent' ||
+        live.record.modelHost
+      ) {
+        continue
+      }
       if (live.prepared) {
         waits.push(this.dropPrepared(live).catch(() => {}))
         continue
@@ -6743,10 +6827,11 @@ export class SessionManager {
     if (live.turn || live.agentTurn) return 'turn'
     if (live.opening || live.attaching) return 'attach'
     if (live.detaching) return 'detach'
-    if (live.rewinding) return 'rewind'
+    if (live.rewinding || live.rewindingTurn) return 'rewind'
     if (live.background) return 'background'
     if (live.scheduled > 0) return 'scheduled'
     if (waitingCount(live) > 0) return 'waiting'
+    if (live.pendingInterSession.length > 0 || live.deliveringInterSession) return 'inter-session'
     if (this.contextRuns.has(live.id)) return 'context'
     const [first] = this.workingSubagents(live)
     if (first) return first.waiting ? 'subagent waiting' : 'subagent'
@@ -6927,8 +7012,6 @@ export class SessionManager {
    */
   private releaseAt(live: Live, now: number): { due: number; why: string } | null {
     if (live.releaseAfterIdle !== null) return { due: now, why: live.releaseAfterIdle }
-    const soon = this.releaseSoon.get(live.id)
-    if (soon !== undefined) return { due: now, why: soon }
     const idleSince = live.idleSince ?? now
     const { releaseHiddenMs, releaseShownMs, releaseUnusedMs } = this.timings
     if (!live.used) return { due: idleSince + releaseUnusedMs, why: 'unused' }
@@ -7085,7 +7168,11 @@ export class SessionManager {
   private release(live: Live, why: string): void {
     if (this.releasing.has(live.id)) return
     live.releaseAfterIdle = null
-    if (harnessOf(live.record.agentId) === 'claude-code' && why !== ACCOUNT_CHANGED_REASON) {
+    if (
+      harnessOf(live.record.agentId) === 'claude-code' &&
+      why !== ACCOUNT_CHANGED_REASON &&
+      why !== PROJECT_ALLOWED_REASON
+    ) {
       this.idleReleased.add(live.id)
     }
     const reason = why === 'unused' && live.typed ? 'typed, nothing sent' : why
@@ -7115,6 +7202,9 @@ export class SessionManager {
       reviving = this.runRevive(sessionId)
         .then((revived) => {
           this.refreshRelease(revived)
+          if (revived.pendingInterSession.length > 0 && !this.isArchived(revived.record)) {
+            this.scheduleInterSessionDelivery(revived)
+          }
           return revived
         })
         .finally(() => this.reviving.delete(sessionId))
@@ -8761,6 +8851,7 @@ export class SessionManager {
       portId,
       ended: false,
       cancelRequested: false,
+      cancelling: null,
       fallback: null,
       requested: false,
       byAgent,
@@ -9223,7 +9314,8 @@ export class SessionManager {
     }
     let connection: AgentConnection
     try {
-      // A release the account change put off goes now, so the turn attaches with the new account.
+      // A deferred release (account change or newly allowed folder settings) goes now so this turn
+      // attaches on a fresh connection.
       if (
         live.releaseAfterIdle !== null &&
         live.connection !== null &&
@@ -9590,14 +9682,14 @@ export class SessionManager {
    */
   private priceTurn(live: Live, turnEntryId: string, rows: TurnRow[]): void {
     const usage = this.deps.usage
-    if (!usage?.priceTurn || rows.length === 0) return
+    if (this.stopped || !usage?.priceTurn || rows.length === 0) return
     const { agentId } = live.record
     const status = this.deps.agents.has(agentId) ? this.deps.agents.status(agentId) : null
     const subscription = isSubscriptionAccount(agentId, status?.account, status?.limits)
     usage.priceTurn(rows, subscription).then(
       (priced) => {
         // A session closed meanwhile gets the usage back from the record when it is read.
-        if (!priced || this.live.get(live.id) !== live) return
+        if (this.stopped || !priced || this.live.get(live.id) !== live) return
         const entry = live.thread.byId[turnEntryId]
         if (entry?.kind !== 'turn_end' || entry.usage) return
         this.emit(live, [{ op: 'entry.update', id: turnEntryId, changes: { usage: priced } }])
@@ -9617,7 +9709,7 @@ export class SessionManager {
       models.length > 0
         ? models
         : tokens
-          ? [{ model: modelOf(live.thread.session.config) ?? '', tokens }]
+          ? [{ model: usageModelOf(live.thread.session.config) ?? '', tokens }]
           : []
     this.deps.events.turnUsage?.(
       live.id,
@@ -9625,15 +9717,15 @@ export class SessionManager {
     )
     // The prompt Send now chose goes next, whether the stop landed or the turn finished first.
     const chosen = live.sendNext && (stopReason === 'cancelled' || stopReason === 'end_turn')
-    const chosenInterSession =
-      live.sendNextInterSession && (stopReason === 'cancelled' || stopReason === 'end_turn')
+    const chosenInterSession = live.sendNextInterSession
     const turnEntryId = this.finishTurn(live, turn, stopReason)
+    const silentEmpty = turn.byAgent && stopReason === 'end_turn' && !turn.hadOutput
     const now = this.now()
     const changes: Partial<SessionView> = {
       status: 'ready',
       turnStartedAt: null,
       turnStartUsed: null,
-      updatedAt: now,
+      ...(silentEmpty ? {} : { updatedAt: now }),
     }
     const turnTokens = models.length > 0 ? sumModelTokens(models, tokens) : tokens
     if (turnTokens) {
@@ -9677,21 +9769,25 @@ export class SessionManager {
     }
     // A session an agent started reports to that agent and shows in its thread, so its turns mark
     // nothing unread until the user writes in it.
-    if (this.inFront(live.id) || startedQuietly(live.record)) live.record.lastViewedAt = now
-    else live.unread = true
+    if (!silentEmpty) {
+      if (this.inFront(live.id) || startedQuietly(live.record)) live.record.lastViewedAt = now
+      else live.unread = true
+    }
     this.persist(live)
     this.touch(live.id)
-    const reply = stopReason === 'end_turn' ? replySummary(live.thread) : null
-    const changed = stopReason === 'end_turn' ? changedFiles(live.thread) : 0
-    const text = reply ?? turnEndText(stopReason)
-    this.deps.events.attention(
-      live.id,
-      'turn-ended',
-      stopReason === 'end_turn'
-        ? t('attention.done', { title: this.titleOf(live) })
-        : this.titleOf(live),
-      changed > 0 ? t('attention.withChanges', { text, count: changed }) : text,
-    )
+    if (!silentEmpty) {
+      const reply = stopReason === 'end_turn' ? replySummary(live.thread) : null
+      const changed = stopReason === 'end_turn' ? changedFiles(live.thread) : 0
+      const text = reply ?? turnEndText(stopReason)
+      this.deps.events.attention(
+        live.id,
+        'turn-ended',
+        stopReason === 'end_turn'
+          ? t('attention.done', { title: this.titleOf(live) })
+          : this.titleOf(live),
+        changed > 0 ? t('attention.withChanges', { text, count: changed }) : text,
+      )
+    }
     // Other sessions' messages go ahead of the user's queue, which a pause does not hold them in.
     if (chosenInterSession) {
       if (!this.drainInterSessionSync(live)) this.drainQueue(live, chosen)
@@ -9702,7 +9798,7 @@ export class SessionManager {
     } else {
       this.pauseQueue(live)
     }
-    this.suggestNext(live, turn, stopReason)
+    if (!silentEmpty) this.suggestNext(live, turn, stopReason)
     this.followAgentTurn(live)
     // An agent that lists its titles sends none in the thread: the turn's end reads the session's.
     this.maybeReadListedTitle(live, this.userMessages(live) === 1)
@@ -9742,7 +9838,7 @@ export class SessionManager {
   }
 
   private scheduleContext(live: Live, delay: number): void {
-    if (!this.contextCurrent(live) || !live.connection?.readContext) return
+    if (this.stopped || !this.contextCurrent(live) || !live.connection?.readContext) return
     const due = this.now() + delay
     if (live.contextTimer && live.contextDueAt <= due) return
     if (live.contextTimer) clearTimeout(live.contextTimer)
@@ -9904,6 +10000,16 @@ export class SessionManager {
         updatedAt: now,
       })
     } else {
+      if (
+        error instanceof AgentRequestError &&
+        unknownSession(error) &&
+        this.canReopen(live) &&
+        this.otherConfig(live, error) === error
+      ) {
+        // The agent lost this session's history while attached: drop the stale connection so the
+        // next turn attaches anew and carries the thread forward.
+        void this.detachStale(live)
+      }
       this.update(live, {
         status: 'ready',
         turnStartedAt: null,
@@ -10109,9 +10215,8 @@ export class SessionManager {
     this.pauseQueue(live)
     const turn = live.turn
     if (turn && !turn.ended) {
-      const ended = new Promise<void>((resolve) => turn.ends.push(resolve))
       await this.cancel(live.id)
-      await ended
+      if (!turn.ended) await new Promise<void>((resolve) => turn.ends.push(resolve))
     }
     this.clearPermissions(live, 'cancelled')
     await this.closeAll(this.descendants(live.id, 'subagent'), true)
@@ -10196,45 +10301,50 @@ export class SessionManager {
     if (live.rewinding || live.rewindingTurn || live.switching || (live.turn && !live.turn.ended)) {
       throw busyError(live.thread.session.status)
     }
-    await this.unstageRewind(live)
-    if (live.record.rewound !== rewound || live.setAside !== aside) {
-      throw new HostError('restricted', t('rewind.nothing'))
+    live.rewindingTurn = true
+    try {
+      await this.unstageRewind(live)
+      if (live.record.rewound !== rewound || live.setAside !== aside) {
+        throw new HostError('restricted', t('rewind.nothing'))
+      }
+      const from = aside[0]?.pos ?? live.nextPos
+      // Entries added since, as a notice, follow the returned ones as they followed the cut.
+      const later = live.thread.order.flatMap((id) => {
+        const entry = live.thread.byId[id]
+        const pos = live.positions.get(id)
+        return entry && pos !== undefined && pos > from ? [{ pos, entry }] : []
+      })
+      if (later[0]) this.emit(live, [{ op: 'thread.truncate', id: later[0].entry.id }])
+      const back = [...aside, ...later].sort((a, b) => a.pos - b.pos)
+      for (const { pos, entry } of back) live.positions.set(entry.id, pos)
+      this.emit(
+        live,
+        back.map(({ entry }): Patch => ({ op: 'entry.add', entry })),
+      )
+      live.cutAt = Math.min(live.cutAt ?? from, from)
+      live.setAside = null
+      live.setAsideDirty = true
+      delete live.record.rewound
+      if (rewound.lastTurn) live.record.lastTurn = rewound.lastTurn
+      const usage = live.thread.session.usage
+      this.update(live, {
+        rewound: null,
+        ...(usage && rewound.used !== null ? { usage: { ...usage, used: rewound.used } } : {}),
+        context: undefined,
+        updatedAt: this.now(),
+      })
+      this.persist(live)
+      this.touch(live.id)
+      this.checkpoint(live)
+      const held = new Set(this.deps.attachments?.held(attachmentIds(rewound.draft)) ?? [])
+      const draft = rewound.draft.filter(
+        (item) =>
+          item.type !== 'ref' || item.ref.kind !== 'attachment' || held.has(item.ref.attachment.id),
+      )
+      return { draft }
+    } finally {
+      live.rewindingTurn = false
     }
-    const from = aside[0]?.pos ?? live.nextPos
-    // Entries added since, as a notice, follow the returned ones as they followed the cut.
-    const later = live.thread.order.flatMap((id) => {
-      const entry = live.thread.byId[id]
-      const pos = live.positions.get(id)
-      return entry && pos !== undefined && pos > from ? [{ pos, entry }] : []
-    })
-    if (later[0]) this.emit(live, [{ op: 'thread.truncate', id: later[0].entry.id }])
-    const back = [...aside, ...later].sort((a, b) => a.pos - b.pos)
-    for (const { pos, entry } of back) live.positions.set(entry.id, pos)
-    this.emit(
-      live,
-      back.map(({ entry }): Patch => ({ op: 'entry.add', entry })),
-    )
-    live.cutAt = Math.min(live.cutAt ?? from, from)
-    live.setAside = null
-    live.setAsideDirty = true
-    delete live.record.rewound
-    if (rewound.lastTurn) live.record.lastTurn = rewound.lastTurn
-    const usage = live.thread.session.usage
-    this.update(live, {
-      rewound: null,
-      ...(usage && rewound.used !== null ? { usage: { ...usage, used: rewound.used } } : {}),
-      context: undefined,
-      updatedAt: this.now(),
-    })
-    this.persist(live)
-    this.touch(live.id)
-    this.checkpoint(live)
-    const held = new Set(this.deps.attachments?.held(attachmentIds(rewound.draft)) ?? [])
-    const draft = rewound.draft.filter(
-      (item) =>
-        item.type !== 'ref' || item.ref.kind !== 'attachment' || held.has(item.ref.attachment.id),
-    )
-    return { draft }
   }
 
   /**
@@ -10452,7 +10562,12 @@ export class SessionManager {
           const priorIds =
             currentAt >= 0 ? live.thread.order.slice(0, currentAt) : live.thread.order
           const hasPriorTurns = priorIds.some((id) => live.thread.byId[id]?.kind === 'user')
-          if (error instanceof RewindPointMissingError && !hasPriorTurns) {
+          const mapped = agentError(error)
+          if (
+            !hasPriorTurns &&
+            mapped.code !== 'auth_required' &&
+            mapped.code !== 'agent_unavailable'
+          ) {
             cut = { sessionId: '' }
           } else if (
             // A missing point means the agent is before the cut already only when the set-aside
@@ -10463,7 +10578,6 @@ export class SessionManager {
           ) {
             cut = { sessionId: from }
           } else {
-            const mapped = agentError(error)
             throw new HostError(
               mapped.code,
               t('rewind.failed', { reason: mapped.message }),
@@ -10555,10 +10669,24 @@ export class SessionManager {
       return
     }
     const turn = live.turn
-    if (!turn || turn.ended || turn.cancelRequested) return
+    if (!turn || turn.ended) return
+    if (turn.cancelling) return turn.cancelling
+    if (turn.cancelRequested) return
     turn.cancelRequested = true
     if (!live.connection) {
       // Still attaching: the prompt never reached the agent.
+      this.endTurn(live, turn, 'cancelled', null)
+      return
+    }
+    const run = this.runCancel(live, turn).finally(() => {
+      if (turn.cancelling === run) turn.cancelling = null
+    })
+    turn.cancelling = run
+    return run
+  }
+
+  private async runCancel(live: Live, turn: Turn): Promise<void> {
+    if (!live.connection) {
       this.endTurn(live, turn, 'cancelled', null)
       return
     }
@@ -11022,6 +11150,7 @@ export class SessionManager {
    * agent had the chance to start one with the answer.
    */
   private afterAnswer(live: Live): void {
+    if (this.stopped) return
     setTimeout(() => {
       if (this.stopped || this.live.get(live.id) !== live || live.turn || live.closing) return
       this.drainQueue(live)
@@ -11072,9 +11201,35 @@ export class SessionManager {
     if (this.recordOf(sessionId).origin === 'subagent') {
       throw new HostError('restricted', t('session.subagent.noConfig'))
     }
+    const previous = this.configChains.get(sessionId) ?? Promise.resolve()
+    const run = previous
+      .catch(() => {})
+      .then(() => this.applyConfigOption(sessionId, optionId, value))
+    const tail = run.then(
+      () => {},
+      () => {},
+    )
+    this.configChains.set(sessionId, tail)
+    void tail.finally(() => {
+      if (this.configChains.get(sessionId) === tail) this.configChains.delete(sessionId)
+    })
+    return run
+  }
+
+  private async applyConfigOption(
+    sessionId: string,
+    optionId: string,
+    value: string | boolean,
+  ): Promise<void> {
+    this.assertRegistered(sessionId)
+    if (this.recordOf(sessionId).origin === 'subagent') {
+      throw new HostError('restricted', t('session.subagent.noConfig'))
+    }
     let live = await this.revive(sessionId)
     const status = live.thread.session.status
-    if ((!live.connection && status !== 'closed') || live.rewinding) throw busyError(status)
+    if ((!live.connection && status !== 'closed') || live.rewinding || live.rewindingTurn) {
+      throw busyError(status)
+    }
     const option = live.thread.session.config.find((o) => o.id === optionId)
     if (!option) throw invalidParams(t('session.noConfigOption', { option: optionId }))
     if (!isValueOf(option, value)) {
@@ -11161,11 +11316,20 @@ export class SessionManager {
         const allow = pending.options.find((o) => o.kind === 'allow_once')
         if (!allow) continue
         this.settlePermission(target, requestId, { optionId: allow.id, kind: allow.kind })
+        target.answered.set(requestId, null)
+        if (target.answered.size > ANSWERS_KEPT) {
+          target.answered.delete(target.answered.keys().next().value!)
+        }
         pending.answer({ optionId: allow.id })
         if (pending.outsideTurn) this.afterAnswer(target)
         changed = true
       }
-      if (changed) this.touch(target.id)
+      if (changed) {
+        if (target.pendingInterSession.length > 0 && this.blockingWaitingCount(target) === 0) {
+          this.scheduleInterSessionDelivery(target, true)
+        }
+        this.touch(target.id)
+      }
     }
   }
 
@@ -11722,6 +11886,9 @@ export class SessionManager {
       !this.stopped &&
       !live.closing &&
       !live.removing &&
+      !live.rewinding &&
+      !live.rewindingTurn &&
+      !live.switching &&
       !live.deliveringInterSession &&
       live.thread.session.status === 'running' &&
       live.turn !== null &&
@@ -11806,9 +11973,13 @@ export class SessionManager {
       this.stopped ||
       live.closing ||
       live.removing ||
+      live.rewinding ||
+      live.rewindingTurn ||
+      live.switching ||
       live.deliveringInterSession ||
       live.pendingInterSession.length === 0 ||
       !this.deps.agents.has(live.record.agentId) ||
+      (!live.record.modelHost && this.deps.agents.isDisabled(live.record.agentId)) ||
       !canSend(live.thread.session.status) ||
       this.waitsForWorktree(live)
     ) {
@@ -11955,25 +12126,38 @@ export class SessionManager {
         : { delivered: 'queued' }
     }
     if (this.canSteerInterSession(live)) {
+      const hadPending = live.pendingInterSession.length > 0
       this.enqueueInterSession(live, item, now)
+      const batch = now || !hadPending ? [item] : this.takeInterSessionBatch(live)
       live.deliveringInterSession = true
-      let outcome: 'injected' | 'promptRequired'
+      let outcome: 'injected' | 'promptRequired' | null = null
+      let reason: string | undefined
       try {
-        outcome = await this.steerInterSessionBatch(live, [item])
+        outcome = await this.steerInterSessionBatch(live, batch)
       } catch (error) {
-        const reason = (error as Error).message
+        reason = (error as Error).message
         this.deps.diagnostics.log('warn', `Could not send a session's message now: ${reason}`)
-        return { delivered: 'queued', ...(now ? { reason } : {}) }
       } finally {
         live.deliveringInterSession = false
       }
+      if (outcome === null) {
+        if (canSend(live.thread.session.status)) {
+          if (this.drainInterSessionSync(live) && sentYet()) return { delivered: 'sent' }
+        } else if (now && live.turn && !live.turn.ended) {
+          live.sendNextInterSession = true
+        }
+        return { delivered: 'queued', ...(now && reason ? { reason } : {}) }
+      }
       if (outcome === 'injected') {
         if (live.pendingInterSession.length > 0) this.scheduleInterSessionDelivery(live)
-        return { delivered: 'steered' }
+        return sentYet() ? { delivered: 'steered' } : { delivered: 'queued' }
       }
       // The turn ended as the message went in: it goes as a turn of its own.
       if (canSend(live.thread.session.status) && this.drainInterSessionSync(live) && sentYet()) {
         return { delivered: 'sent' }
+      }
+      if (now && live.turn && !live.turn.ended) {
+        live.sendNextInterSession = true
       }
       return { delivered: 'queued', ...(now ? { reason: 'its turn was ending' } : {}) }
     }
@@ -12383,7 +12567,7 @@ export class SessionManager {
       live.heldFirst = null
       if (first && canSend(live.thread.session.status)) {
         this.startTurn(live, first.content, this.now(), first.entryId, first.portId)
-      } else {
+      } else if (!this.drainInterSessionSync(live)) {
         this.drainQueue(live)
       }
       this.touch(live.id)
@@ -12718,6 +12902,7 @@ export class SessionManager {
     this.watchers.delete(sessionId)
     this.seqs.delete(sessionId)
     this.idleReleased.delete(sessionId)
+    this.clearDiskFullSource(`threads:${sessionId}`)
     if (known) this.deps.events.removed(sessionId, portIds)
   }
 
@@ -13191,6 +13376,16 @@ export class SessionManager {
     this.followTimer = null
     for (const unsubscribe of this.fileWatchers.splice(0)) unsubscribe()
   }
+}
+
+/** Normalizes per-file ephemeral attachment paths into a single disk-full bucket. */
+function diskFullSource(source: string): string {
+  return /(?:^|[\\/])attachments[\\/]/.test(source) ? 'attachments' : source
+}
+
+/** Whether a successful write of `source` confirms disk space for primary state/thread storage. */
+function isNonTrivialDiskSource(source: string): boolean {
+  return source.startsWith('threads:') || /(?:^|[\\/])sessions\.json$/.test(source)
 }
 
 /** The patches without the title changes in them, dropping a session update left empty. */

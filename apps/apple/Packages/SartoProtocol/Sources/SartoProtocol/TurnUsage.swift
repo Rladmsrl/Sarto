@@ -72,8 +72,11 @@ public struct TurnModelUsage: Codable, Sendable, Equatable, Hashable {
         try checked(try c.decode(Double.self, forKey: key), key, c)
     }
 
+    /// Matches JS `Number.MAX_SAFE_INTEGER` so counts stay exact and never trap on integer conversion.
+    private static let maxSafeCount: Double = 9_007_199_254_740_991
+
     private static func checked(_ value: Double, _ key: CodingKeys, _ c: KeyedDecodingContainer<CodingKeys>) throws -> Double {
-        guard value.isFinite, value >= 0 else {
+        guard value.isFinite, value >= 0, value <= maxSafeCount else {
             throw DecodingError.dataCorruptedError(forKey: key, in: c, debugDescription: "Not a count")
         }
         return value

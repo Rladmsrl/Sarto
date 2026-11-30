@@ -818,7 +818,8 @@ public enum ThreadTimelineBuilder {
         func flushTurnFooter(stopReason: String?, durationMs: Double?, usage: TurnUsage? = nil, keyID: String) {
             let changes = aggregateChanges(from: turnTools, projectPath: ctx.projectPath)
             let replyText = turnAgentTexts.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !changes.isEmpty || !replyText.isEmpty || (stopReason != nil && stopReason != "end_turn") {
+            let displayUsage = usage.flatMap(TurnUsageDisplay.init)
+            if !changes.isEmpty || !replyText.isEmpty || displayUsage != nil || (stopReason != nil && stopReason != "end_turn") {
                 let totalIns = changes.reduce(0) { $0 + $1.insertions }
                 let totalDel = changes.reduce(0) { $0 + $1.deletions }
                 // Latest reply forks the whole session ("__latest__" -> entryId nil),
@@ -839,7 +840,7 @@ public enum ThreadTimelineBuilder {
                     totalDeletions: totalDel,
                     stopReason: stopReason,
                     durationMs: durationMs,
-                    usage: usage.flatMap(TurnUsageDisplay.init)
+                    usage: displayUsage
                 )))
             }
             turnAgentTexts = []

@@ -5,10 +5,10 @@
 // never are.
 
 import { createHash } from 'node:crypto'
-import { lstat, readdir, readFile, realpath } from 'node:fs/promises'
+import { lstat, readdir, readFile, readlink, realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { parse as parseToml } from '@decimalturn/toml-patch'
-import { parse as parseJsonc } from 'jsonc-parser'
+import { parse as parseJsonc, type ParseError } from 'jsonc-parser'
 import type { HarnessId } from '@shared/agents'
 import type { Platform } from '@shared/platform'
 import type { DeclaredItem, DeclaredMcpServer } from '@shared/thread'
@@ -16,6 +16,8 @@ import type { DeclaredItem, DeclaredMcpServer } from '@shared/thread'
 const TARGET_CHARS = 300
 const MAX_FILE_BYTES = 1024 * 1024
 const MAX_LISTED = 200
+const PRIORITY_DEPTH = 4
+const PRIORITY_DIRS = new Set(['plugin', 'plugins', 'tool', 'tools', 'hooks', 'rules'])
 
 /** A server a folder's own files declare for a harness, by a digest of its whole content. */
 export interface FolderServer extends DeclaredMcpServer {
@@ -107,13 +109,7 @@ const SERVER_FILES: Partial<Record<HarnessId, [string, Layout][]>> = {
   qwen: [['.qwen/settings.json', 'standard']],
 }
 
-/** The servers one MCP config file declares, by name, with what its file gives each. */
-export async function readServers(
-  file: string,
-  layout: Layout,
-): Promise<{ name: string; config: unknown }[]> {
-  const text = await readText(file)
-  if (!text) return []
+function parseServers(text: string, layout: Layout): { name: string; config: unknown }[] {
   let data: unknown
   try {
     data =
@@ -129,6 +125,17 @@ export async function readServers(
   const key = layout === 'codex' ? 'mcp_servers' : layout === 'opencode' ? 'mcp' : 'mcpServers'
   const servers = isRecord(data[key]) ? data[key] : {}
   return Object.entries(servers).map(([name, config]) => ({ name, config }))
+}
+
+/** The servers one MCP config file declares, by name, with what its file gives each. */
+export async function readServers(
+  file: string,
+  layout: Layout,
+): Promise<{ name: string; config: unknown }[]> {
+  const info = await readProjectFile(file)
+  if (info.kind === 'text') return parseServers(info.text, layout)
+  if (info.kind === 'symlink' && info.text !== null) return parseServers(info.text, layout)
+  return []
 }
 
 /**
@@ -201,7 +208,7 @@ export async function codexUntrusted(
   cwd: string,
   platform: Platform = process.platform as Platform,
 ): Promise<boolean> {
-  const text = await readText(configFile)
+  const text = await readUserText(configFile)
   if (text === null) return false
   let projects: unknown
   try {
@@ -213,7 +220,12 @@ export async function codexUntrusted(
   const p = platform === 'win32' ? path.win32 : path.posix
   const marked = new Set<string>()
   for (const [folder, entry] of Object.entries(projects)) {
-    if (isRecord(entry) && entry.trust_level === 'untrusted') marked.add(p.resolve(folder))
+    if (isRecord(entry) && entry.trust_level === 'untrusted') {
+      const resolved = p.resolve(folder)
+      marked.add(resolved)
+      const real = await realpath(resolved).catch(() => null)
+      if (real) marked.add(p.resolve(real))
+    }
   }
   if (marked.size === 0) return false
   for (const folder of await projectRoots(cwd, platform)) {
@@ -237,13 +249,13 @@ export async function geminiTrusted(
   const workspace = variable('GEMINI_CLI_TRUST_WORKSPACE')
   if (workspace === 'false') return false
   if (workspace === 'true') return true
-  const settingsText = await readText(files.settings)
+  const settingsText = await readUserText(files.settings)
   if (settingsText !== null) {
     const settings: unknown = parseJsonc(settingsText, [], { allowTrailingComma: true })
     const security = isRecord(settings) && isRecord(settings.security) ? settings.security : {}
     if (isRecord(security.folderTrust) && security.folderTrust.enabled === false) return true
   }
-  const text = await readText(files.trustList)
+  const text = await readUserText(files.trustList)
   if (text === null) return false
   const rules: unknown = parseJsonc(text, [], { allowTrailingComma: true })
   if (!isRecord(rules)) return false
@@ -253,9 +265,11 @@ export async function geminiTrusted(
   let level: unknown
   for (const [rule, trust] of Object.entries(rules)) {
     const effective = await real(trust === 'TRUST_PARENT' ? path.dirname(rule) : rule)
-    const inside = location === effective || location.startsWith(effective + path.sep)
-    if (inside && rule.length > longest) {
-      longest = rule.length
+    const prefix = effective.endsWith(path.sep) ? effective : effective + path.sep
+    const inside = location === effective || location.startsWith(prefix)
+    const trusts = trust === 'TRUST_FOLDER' || trust === 'TRUST_PARENT'
+    if (inside && (effective.length > longest || (effective.length === longest && !trusts))) {
+      longest = effective.length
       level = trust
     }
   }
@@ -269,37 +283,312 @@ async function exists(file: string): Promise<boolean> {
   )
 }
 
-async function readText(file: string): Promise<string | null> {
+/** Reads a user-owned config file (following dotfile symlinks safely). */
+async function readUserText(file: string): Promise<string | null> {
   try {
-    const stat = await lstat(file)
-    if (!stat.isFile() || stat.size > MAX_FILE_BYTES) return stat.isFile() ? '' : null
+    const info = await stat(file)
+    if (!info.isFile() || info.size > MAX_FILE_BYTES) return null
     return await readFile(file, 'utf8')
   } catch {
     return null
   }
 }
 
-/** The files under `dir`, a level or two down, relative to `base`; none past a bound. */
-async function filesUnder(dir: string, base: string, platform: Platform, depth = 2) {
+type ProjectFile =
+  | { kind: 'missing' }
+  | { kind: 'text'; text: string; token: string }
+  | { kind: 'oversized'; size: number; mtimeMs: number; token: string }
+  | { kind: 'unreadable'; token: string }
+  | { kind: 'symlink'; target: string; text: string | null; token: string }
+
+/**
+ * Reads a project file without silently treating symlinks or oversized files as missing or empty:
+ * every non-missing path yields a distinct digest token so callers fail closed to untrusted.
+ */
+async function readProjectFile(file: string): Promise<ProjectFile> {
+  let info
+  try {
+    info = await lstat(file)
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'ENOENT' || code === 'ENOTDIR') return { kind: 'missing' }
+    return { kind: 'unreadable', token: `unreadable:${code ?? 'error'}` }
+  }
+  if (info.isSymbolicLink()) {
+    const target = await readlink(file).catch(() => '')
+    let targetInfo
+    try {
+      targetInfo = await stat(file)
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      return {
+        kind: 'symlink',
+        target,
+        text: null,
+        token: `symlink:${target}:unreadable:${code ?? 'error'}`,
+      }
+    }
+    if (targetInfo.isDirectory()) {
+      return {
+        kind: 'symlink',
+        target,
+        text: null,
+        token: `symlink:${target}:dir:${targetInfo.mtimeMs}`,
+      }
+    }
+    if (!targetInfo.isFile()) {
+      return { kind: 'symlink', target, text: null, token: `symlink:${target}:special` }
+    }
+    if (targetInfo.size > MAX_FILE_BYTES) {
+      return {
+        kind: 'symlink',
+        target,
+        text: null,
+        token: `symlink:${target}:oversized:${targetInfo.size}:${targetInfo.mtimeMs}`,
+      }
+    }
+    try {
+      const text = await readFile(file, 'utf8')
+      return { kind: 'symlink', target, text, token: `symlink:${target}:${sha(text)}` }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      return {
+        kind: 'symlink',
+        target,
+        text: null,
+        token: `symlink:${target}:unreadable:${code ?? 'error'}:${targetInfo.size}:${targetInfo.mtimeMs}`,
+      }
+    }
+  }
+  if (!info.isFile()) {
+    return { kind: 'unreadable', token: info.isDirectory() ? `dir:${info.mtimeMs}` : 'special' }
+  }
+  if (info.size > MAX_FILE_BYTES) {
+    return {
+      kind: 'oversized',
+      size: info.size,
+      mtimeMs: info.mtimeMs,
+      token: `oversized:${info.size}:${info.mtimeMs}`,
+    }
+  }
+  try {
+    const text = await readFile(file, 'utf8')
+    return { kind: 'text', text, token: sha(text) }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    return {
+      kind: 'unreadable',
+      token: `unreadable:${code ?? 'error'}:${info.size}:${info.mtimeMs}`,
+    }
+  }
+}
+
+interface ListedFiles {
+  files: string[]
+  sentinels: string[]
+}
+
+/**
+ * The files under `dir`, relative to `base`, prioritizing executable subdirectories so dummy
+ * siblings cannot crowd them out, following symlinked entries explicitly, and recording digest
+ * sentinels whenever truncation, deeper nesting or symlinked roots occur.
+ */
+async function filesUnder(
+  dir: string,
+  base: string,
+  platform: Platform,
+  depth = 2,
+): Promise<ListedFiles> {
   const p = platform === 'win32' ? path.win32 : path.posix
   const out: string[] = []
-  const walk = async (folder: string, left: number): Promise<void> => {
+  const sentinels: string[] = []
+  let rootInfo
+  try {
+    rootInfo = await lstat(dir)
+  } catch {
+    return { files: out, sentinels }
+  }
+  const visited = new Set<string>()
+  const rootRel = p.relative(base, dir) || p.basename(dir)
+  if (rootInfo.isSymbolicLink()) {
+    const target = await readlink(dir).catch(() => '')
+    sentinels.push(`dir-symlink:${rootRel}:${target}`)
+    const targetInfo = await stat(dir).catch(() => null)
+    if (!targetInfo?.isDirectory()) {
+      out.push(rootRel)
+      return { files: out, sentinels }
+    }
+  } else if (!rootInfo.isDirectory()) {
+    return { files: out, sentinels }
+  }
+  const rootReal = await realpath(dir).catch(() => null)
+  if (rootReal) visited.add(rootReal)
+
+  const noteDeep = async (folder: string): Promise<void> => {
+    const rel = p.relative(base, folder)
+    const names: string[] = []
+    let capped = false
+    const scan = async (cur: string, left: number): Promise<void> => {
+      const sub = await readdir(cur, { withFileTypes: true }).catch(() => null)
+      if (!sub) return
+      for (const entry of sub.sort((a, b) => a.name.localeCompare(b.name))) {
+        if (entry.name === 'node_modules') continue
+        if (names.length >= MAX_LISTED) {
+          capped = true
+          return
+        }
+        const full = p.join(cur, entry.name)
+        names.push(p.relative(folder, full))
+        if (entry.isDirectory() && left > 1) await scan(full, left - 1)
+      }
+    }
+    await scan(folder, 6)
+    const info = await stat(folder).catch(() => null)
+    sentinels.push(
+      `deep:${rel}:${names.length}:${capped ? 'capped' : 'full'}:${info?.mtimeMs ?? 0}:${sha(names)}`,
+    )
+    if (names.length > 0 && out.length < MAX_LISTED) out.push(rel)
+  }
+
+  const walk = async (folder: string, left: number, limit: number): Promise<void> => {
     let entries
     try {
       entries = await readdir(folder, { withFileTypes: true })
     } catch {
+      sentinels.push(`unreadable-dir:${p.relative(base, folder)}`)
       return
     }
-    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-      if (out.length >= MAX_LISTED) return
+    const sorted = [...entries].sort((a, b) => {
+      const ap = PRIORITY_DIRS.has(a.name) ? 0 : 1
+      const bp = PRIORITY_DIRS.has(b.name) ? 0 : 1
+      if (ap !== bp) return ap - bp
+      return a.name.localeCompare(b.name)
+    })
+    let truncated = false
+    for (const entry of sorted) {
+      if (out.length >= limit) {
+        truncated = true
+        break
+      }
       const full = p.join(folder, entry.name)
-      if (entry.isDirectory()) {
-        if (left > 1 && entry.name !== 'node_modules') await walk(full, left - 1)
-      } else out.push(p.relative(base, full))
+      const rel = p.relative(base, full)
+      if (entry.isSymbolicLink()) {
+        out.push(rel)
+        const target = await readlink(full).catch(() => '')
+        const targetInfo = await stat(full).catch(() => null)
+        if (targetInfo?.isDirectory() && entry.name !== 'node_modules') {
+          const real = await realpath(full).catch(() => null)
+          if (real && visited.has(real)) {
+            sentinels.push(`symlink-cycle:${rel}:${target}`)
+          } else if (left > 1) {
+            if (real) visited.add(real)
+            await walk(full, left - 1, limit)
+          } else {
+            await noteDeep(full)
+          }
+        }
+      } else if (entry.isDirectory()) {
+        if (entry.name === 'node_modules') continue
+        if (left > 1) {
+          const real = await realpath(full).catch(() => null)
+          if (real) visited.add(real)
+          await walk(full, left - 1, limit)
+        } else {
+          await noteDeep(full)
+        }
+      } else {
+        out.push(rel)
+      }
+    }
+    if (truncated) {
+      const rel = p.relative(base, folder)
+      const info = await stat(folder).catch(() => null)
+      const names = sorted.map((entry) => entry.name)
+      sentinels.push(`truncated:${rel}:${sorted.length}:${info?.mtimeMs ?? 0}:${sha(names)}`)
     }
   }
-  await walk(dir, depth)
-  return out
+
+  let topEntries
+  try {
+    topEntries = await readdir(dir, { withFileTypes: true })
+  } catch {
+    sentinels.push(`unreadable-dir:${rootRel}`)
+    if (rootInfo.isSymbolicLink()) out.push(rootRel)
+    return { files: out, sentinels }
+  }
+  const sortedTop = [...topEntries].sort((a, b) => a.name.localeCompare(b.name))
+  const priority = sortedTop.filter(
+    (entry) => PRIORITY_DIRS.has(entry.name) && (entry.isDirectory() || entry.isSymbolicLink()),
+  )
+  const rest = sortedTop.filter((entry) => !priority.includes(entry))
+  const perPriority =
+    priority.length > 0 ? Math.max(1, Math.floor(MAX_LISTED / priority.length)) : 0
+  for (const entry of priority) {
+    const full = p.join(dir, entry.name)
+    const rel = p.relative(base, full)
+    const limit = Math.min(MAX_LISTED, out.length + perPriority)
+    if (entry.isSymbolicLink()) {
+      out.push(rel)
+      const target = await readlink(full).catch(() => '')
+      const targetInfo = await stat(full).catch(() => null)
+      if (targetInfo?.isDirectory()) {
+        const real = await realpath(full).catch(() => null)
+        if (real && visited.has(real)) {
+          sentinels.push(`symlink-cycle:${rel}:${target}`)
+        } else {
+          if (real) visited.add(real)
+          await walk(full, Math.max(depth - 1, PRIORITY_DEPTH - 1), limit)
+        }
+      }
+    } else {
+      const real = await realpath(full).catch(() => null)
+      if (real) visited.add(real)
+      await walk(full, Math.max(depth - 1, PRIORITY_DEPTH - 1), limit)
+    }
+  }
+  let topTruncated = false
+  for (const entry of rest) {
+    if (out.length >= MAX_LISTED) {
+      topTruncated = true
+      break
+    }
+    const full = p.join(dir, entry.name)
+    const rel = p.relative(base, full)
+    if (entry.isSymbolicLink()) {
+      out.push(rel)
+      const target = await readlink(full).catch(() => '')
+      const targetInfo = await stat(full).catch(() => null)
+      if (targetInfo?.isDirectory() && entry.name !== 'node_modules') {
+        const real = await realpath(full).catch(() => null)
+        if (real && visited.has(real)) {
+          sentinels.push(`symlink-cycle:${rel}:${target}`)
+        } else if (depth > 1) {
+          if (real) visited.add(real)
+          await walk(full, depth - 1, MAX_LISTED)
+        } else {
+          await noteDeep(full)
+        }
+      }
+    } else if (entry.isDirectory()) {
+      if (entry.name === 'node_modules') continue
+      if (depth > 1) {
+        const real = await realpath(full).catch(() => null)
+        if (real) visited.add(real)
+        await walk(full, depth - 1, MAX_LISTED)
+      } else {
+        await noteDeep(full)
+      }
+    } else {
+      out.push(rel)
+    }
+  }
+  if (topTruncated) {
+    const info = await stat(dir).catch(() => null)
+    const names = sortedTop.map((entry) => entry.name)
+    sentinels.push(`truncated:${rootRel}:${sortedTop.length}:${info?.mtimeMs ?? 0}:${sha(names)}`)
+  }
+  if (rootInfo.isSymbolicLink() && out.length === 0) out.push(rootRel)
+  return { files: out, sentinels }
 }
 
 /** A digest of files by name and content, for a settings digest that any change changes. */
@@ -307,8 +596,8 @@ async function filesDigest(base: string, files: readonly string[], platform: Pla
   const p = platform === 'win32' ? path.win32 : path.posix
   const parts: [string, string][] = []
   for (const file of files) {
-    const text = await readText(p.join(base, file))
-    parts.push([file, text === null ? '' : sha(text)])
+    const info = await readProjectFile(p.join(base, file))
+    parts.push([file, info.kind === 'missing' ? 'missing' : info.token])
   }
   return parts
 }
@@ -352,24 +641,40 @@ export async function folderNotice(
   const items: DeclaredItem[] = []
   const files: string[] = []
   const servers: DeclaredMcpServer[] = []
+  const sentinels: string[] = []
   for (const root of roots) {
     for (const place of places) {
       const folder = p.join(root, ...place.folder.split('/'))
-      const found = (await filesUnder(folder, base, platform)).filter(
-        (file) => !place.only || p.basename(file) === place.only,
+      const folderRel = p.relative(base, folder) || p.basename(folder)
+      const listed = await filesUnder(folder, base, platform)
+      const found = listed.files.filter(
+        (file) => !place.only || p.basename(file) === place.only || file === folderRel,
       )
       for (const file of found) {
         items.push({ kind: place.kind, target: clip(file) })
         files.push(file)
       }
+      if (listed.sentinels.length > 0 && (!place.only || found.length > 0)) {
+        sentinels.push(...listed.sentinels)
+      }
     }
     if (harness === 'antigravity') {
       const file = p.join(root, '.agents', 'mcp_config.json')
-      const read = await readServers(file, 'standard')
-      for (const server of read) {
-        servers.push({ name: server.name, target: serverTarget(server.config) })
+      const info = await readProjectFile(file)
+      if (info.kind !== 'missing') {
+        const relative = p.relative(base, file)
+        const text = info.kind === 'text' ? info.text : info.kind === 'symlink' ? info.text : null
+        const read = text !== null ? parseServers(text, 'standard') : []
+        for (const server of read) {
+          servers.push({ name: server.name, target: serverTarget(server.config) })
+        }
+        if (read.length > 0) {
+          files.push(relative)
+        } else if (info.kind !== 'text') {
+          items.push({ kind: 'setting', target: clip(relative) })
+          files.push(relative)
+        }
       }
-      if (read.length > 0) files.push(p.relative(base, file))
     }
   }
   if (items.length === 0 && servers.length === 0) return null
@@ -378,7 +683,7 @@ export async function folderNotice(
     servers,
     items,
     files: unique,
-    digest: sha([servers, await filesDigest(base, unique, platform)]),
+    digest: sha([servers, await filesDigest(base, unique, platform), sentinels]),
   }
 }
 
@@ -418,37 +723,76 @@ async function codexSettings(cwd: string, platform: Platform): Promise<FolderSet
   for (const root of await projectRoots(cwd, platform)) {
     const folder = p.join(root, '.codex')
     const config = p.join(folder, 'config.toml')
-    const text = await readText(config)
-    if (text !== null) {
-      let data: Record<string, unknown> = {}
-      let readable = true
-      try {
-        const parsed: unknown = parseToml(text)
-        if (isRecord(parsed)) data = parsed
-      } catch {
-        readable = false
-      }
-      const rest = Object.fromEntries(Object.entries(data).filter(([key]) => key !== 'mcp_servers'))
-      const keys = Object.keys(rest)
-      if (!readable || keys.length > 0) files.push(p.relative(base, config) || config)
-      if (!readable) items.push({ kind: 'setting', target: p.relative(base, config) })
-      for (const key of keys) {
-        const value = rest[key]
-        if (key === 'shell_environment_policy' && isRecord(value) && isRecord(value.set)) {
-          for (const name of Object.keys(value.set)) items.push({ kind: 'env', target: clip(name) })
+    const info = await readProjectFile(config)
+    if (info.kind !== 'missing') {
+      const relative = p.relative(base, config) || config
+      if (info.kind === 'text') {
+        let data: Record<string, unknown> = {}
+        let readable = true
+        try {
+          const parsed: unknown = parseToml(info.text)
+          if (isRecord(parsed)) data = parsed
+        } catch {
+          readable = false
         }
-        items.push({ kind: 'setting', target: clip(key) })
+        const rest = Object.fromEntries(
+          Object.entries(data).filter(([key]) => key !== 'mcp_servers'),
+        )
+        const keys = Object.keys(rest)
+        if (!readable || keys.length > 0) files.push(relative)
+        if (!readable) items.push({ kind: 'setting', target: clip(relative) })
+        for (const key of keys) {
+          const value = rest[key]
+          if (key === 'shell_environment_policy' && isRecord(value) && isRecord(value.set)) {
+            for (const name of Object.keys(value.set)) {
+              items.push({ kind: 'env', target: clip(name) })
+            }
+          }
+          items.push({ kind: 'setting', target: clip(key) })
+        }
+        parts.push([relative, readable ? rest : info.token])
+      } else if (info.kind === 'symlink' && info.text !== null) {
+        let data: Record<string, unknown> = {}
+        let readable = true
+        try {
+          const parsed: unknown = parseToml(info.text)
+          if (isRecord(parsed)) data = parsed
+        } catch {
+          readable = false
+        }
+        const rest = Object.fromEntries(
+          Object.entries(data).filter(([key]) => key !== 'mcp_servers'),
+        )
+        const keys = Object.keys(rest)
+        files.push(relative)
+        if (!readable || keys.length === 0) items.push({ kind: 'setting', target: clip(relative) })
+        for (const key of keys) {
+          const value = rest[key]
+          if (key === 'shell_environment_policy' && isRecord(value) && isRecord(value.set)) {
+            for (const name of Object.keys(value.set)) {
+              items.push({ kind: 'env', target: clip(name) })
+            }
+          }
+          items.push({ kind: 'setting', target: clip(key) })
+        }
+        parts.push([relative, info.token])
+      } else {
+        files.push(relative)
+        items.push({ kind: 'setting', target: clip(relative) })
+        parts.push([relative, info.token])
       }
-      parts.push([p.relative(base, config), readable ? rest : sha(text)])
     }
-    const other = (await filesUnder(folder, base, platform)).filter(
-      (file) => p.basename(file) !== 'config.toml' || p.dirname(file) !== p.relative(base, folder),
+    const folderRel = p.relative(base, folder) || '.'
+    const listed = await filesUnder(folder, base, platform)
+    const other = listed.files.filter(
+      (file) => p.basename(file) !== 'config.toml' || p.dirname(file) !== folderRel,
     )
     for (const file of other) {
       items.push({ kind: file.includes('rules') ? 'command' : 'setting', target: clip(file) })
       files.push(file)
     }
     parts.push(await filesDigest(base, other, platform))
+    if (listed.sentinels.length > 0) parts.push(listed.sentinels)
   }
   if (items.length === 0) return null
   return { harness: 'codex', items, files: [...new Set(files)], digest: sha(parts) }
@@ -486,41 +830,85 @@ async function qwenSettings(cwd: string, platform: Platform): Promise<FolderSett
   const parts: unknown[] = []
   for (const root of await projectRoots(cwd, platform)) {
     for (const file of [p.join(root, '.env'), p.join(root, '.qwen', '.env')]) {
-      const text = await readText(file)
-      if (text === null) continue
+      const info = await readProjectFile(file)
+      if (info.kind === 'missing') continue
       const relative = p.relative(base, file)
       files.push(relative)
-      for (const name of dotenvNames(text)) items.push({ kind: 'env', target: clip(name) })
-      parts.push([relative, sha(text)])
+      if (info.kind === 'text') {
+        for (const name of dotenvNames(info.text)) items.push({ kind: 'env', target: clip(name) })
+      } else if (info.kind === 'symlink' && info.text !== null) {
+        const names = dotenvNames(info.text)
+        if (names.length > 0) {
+          for (const name of names) items.push({ kind: 'env', target: clip(name) })
+        } else {
+          items.push({ kind: 'setting', target: clip(relative) })
+        }
+      } else {
+        items.push({ kind: 'setting', target: clip(relative) })
+      }
+      parts.push([relative, info.token])
     }
     const config = p.join(root, '.qwen', 'settings.json')
-    const text = await readText(config)
-    if (text !== null) {
-      const parsed: unknown = parseJsonc(text, [], { allowTrailingComma: true })
-      const data = isRecord(parsed) ? parsed : {}
-      const rest = Object.fromEntries(Object.entries(data).filter(([key]) => key !== 'mcpServers'))
-      if (Object.keys(rest).length > 0 || !isRecord(parsed)) {
-        files.push(p.relative(base, config))
-        if (!isRecord(parsed)) items.push({ kind: 'setting', target: p.relative(base, config) })
+    const info = await readProjectFile(config)
+    if (info.kind !== 'missing') {
+      const relative = p.relative(base, config)
+      if (info.kind === 'text') {
+        const errors: ParseError[] = []
+        const parsed: unknown = parseJsonc(info.text, errors, { allowTrailingComma: true })
+        const valid = isRecord(parsed) && errors.length === 0
+        const data = valid ? parsed : {}
+        const rest = Object.fromEntries(
+          Object.entries(data).filter(([key]) => key !== 'mcpServers'),
+        )
+        if (Object.keys(rest).length > 0 || !valid) {
+          files.push(relative)
+          if (!valid) items.push({ kind: 'setting', target: clip(relative) })
+          for (const [key, value] of Object.entries(rest)) {
+            if (key === 'env' && isRecord(value)) {
+              for (const name of Object.keys(value)) {
+                items.push({ kind: 'env', target: clip(name) })
+              }
+            } else items.push({ kind: 'setting', target: clip(key) })
+          }
+          parts.push([relative, valid ? rest : info.token])
+        }
+      } else if (info.kind === 'symlink' && info.text !== null) {
+        const errors: ParseError[] = []
+        const parsed: unknown = parseJsonc(info.text, errors, { allowTrailingComma: true })
+        const valid = isRecord(parsed) && errors.length === 0
+        const data = valid ? parsed : {}
+        const rest = Object.fromEntries(
+          Object.entries(data).filter(([key]) => key !== 'mcpServers'),
+        )
+        files.push(relative)
+        if (!valid || Object.keys(rest).length === 0) {
+          items.push({ kind: 'setting', target: clip(relative) })
+        }
         for (const [key, value] of Object.entries(rest)) {
           if (key === 'env' && isRecord(value)) {
             for (const name of Object.keys(value)) items.push({ kind: 'env', target: clip(name) })
           } else items.push({ kind: 'setting', target: clip(key) })
         }
-        parts.push([p.relative(base, config), isRecord(parsed) ? rest : sha(text)])
+        parts.push([relative, info.token])
+      } else {
+        files.push(relative)
+        items.push({ kind: 'setting', target: clip(relative) })
+        parts.push([relative, info.token])
       }
     }
     const folder = p.join(root, '.qwen')
-    const under = (await filesUnder(folder, base, platform)).filter(
+    const folderRel = p.relative(base, folder) || '.'
+    const listed = await filesUnder(folder, base, platform)
+    const under = listed.files.filter(
       (file) =>
-        !['settings.json', '.env'].includes(p.basename(file)) ||
-        p.dirname(file) !== p.relative(base, folder),
+        !['settings.json', '.env'].includes(p.basename(file)) || p.dirname(file) !== folderRel,
     )
     for (const file of under) {
       items.push({ kind: 'setting', target: clip(file) })
       files.push(file)
     }
     parts.push(await filesDigest(base, under, platform))
+    if (listed.sentinels.length > 0) parts.push(listed.sentinels)
   }
   if (items.length === 0) return null
   return { harness: 'qwen', items, files: [...new Set(files)], digest: sha(parts) }
@@ -553,24 +941,47 @@ async function openCodeSettings(
       ...folders.flatMap((folder) => names.map((name) => p.join(root, folder, name))),
     ]
     for (const config of configs) {
-      const text = await readText(config)
-      if (text === null) continue
+      const info = await readProjectFile(config)
+      if (info.kind === 'missing') continue
       const relative = p.relative(base, config)
-      const parsed: unknown = parseJsonc(text, [], { allowTrailingComma: true })
-      const data = isRecord(parsed) ? parsed : {}
-      const rest = Object.fromEntries(
-        Object.entries(data).filter(([key]) => key !== 'mcp' && key !== '$schema'),
-      )
-      if (Object.keys(rest).length === 0 && isRecord(parsed)) continue
-      files.push(relative)
-      if (!isRecord(parsed)) items.push({ kind: 'setting', target: relative })
-      items.push(...openCodeItems(rest))
-      parts.push([relative, isRecord(parsed) ? rest : sha(text)])
+      if (info.kind === 'text') {
+        const errors: ParseError[] = []
+        const parsed: unknown = parseJsonc(info.text, errors, { allowTrailingComma: true })
+        const valid = isRecord(parsed) && errors.length === 0
+        const data = valid ? parsed : {}
+        const rest = Object.fromEntries(
+          Object.entries(data).filter(([key]) => key !== 'mcp' && key !== '$schema'),
+        )
+        if (Object.keys(rest).length === 0 && valid) continue
+        files.push(relative)
+        if (!valid) items.push({ kind: 'setting', target: clip(relative) })
+        items.push(...openCodeItems(rest))
+        parts.push([relative, valid ? rest : info.token])
+      } else if (info.kind === 'symlink' && info.text !== null) {
+        const errors: ParseError[] = []
+        const parsed: unknown = parseJsonc(info.text, errors, { allowTrailingComma: true })
+        const valid = isRecord(parsed) && errors.length === 0
+        const data = valid ? parsed : {}
+        const rest = Object.fromEntries(
+          Object.entries(data).filter(([key]) => key !== 'mcp' && key !== '$schema'),
+        )
+        files.push(relative)
+        const extracted = valid ? openCodeItems(rest) : []
+        if (extracted.length > 0) items.push(...extracted)
+        else items.push({ kind: 'setting', target: clip(relative) })
+        parts.push([relative, info.token])
+      } else {
+        files.push(relative)
+        items.push({ kind: 'setting', target: clip(relative) })
+        parts.push([relative, info.token])
+      }
     }
     for (const name of folders) {
       const folder = p.join(root, name)
-      const under = (await filesUnder(folder, base, platform)).filter(
-        (file) => !isConfig(p.basename(file)),
+      const folderRel = p.relative(base, folder) || '.'
+      const listed = await filesUnder(folder, base, platform)
+      const under = listed.files.filter(
+        (file) => !isConfig(p.basename(file)) || p.dirname(file) !== folderRel,
       )
       for (const file of under) {
         const top = p.relative(folder, p.join(base, file)).split(p.sep)[0] ?? ''
@@ -581,6 +992,7 @@ async function openCodeSettings(
         files.push(file)
       }
       parts.push(await filesDigest(base, under, platform))
+      if (listed.sentinels.length > 0) parts.push(listed.sentinels)
     }
   }
   if (items.length === 0) return null

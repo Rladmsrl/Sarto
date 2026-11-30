@@ -225,8 +225,8 @@ function invalid(message: string): MemoryError {
 }
 
 function args(name: string, input: unknown): Args {
-  if (input === undefined) return {}
-  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+  if (input === undefined || input === null) return {}
+  if (typeof input !== 'object' || Array.isArray(input)) {
     throw invalid('The arguments must be an object.')
   }
   const unknown = Object.keys(input).find((key) => !ALLOWED[name]!.includes(key))

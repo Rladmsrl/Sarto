@@ -100,7 +100,7 @@ public struct TurnUsageDisplay: Sendable, Equatable {
     }
 
     private static func exactCount(_ value: Double) -> String {
-        Int(value.rounded()).formatted(.number.grouping(.automatic))
+        value.rounded().formatted(.number.precision(.fractionLength(0)).grouping(.automatic))
     }
 
     private static func percent(_ rate: Double) -> String {
@@ -200,9 +200,21 @@ private struct TurnUsagePopover: View {
                 stat(l10n.tr("thread.turnUsage.cacheHit"), usage.hitRate ?? "—", help: nil)
             }
 
-            ForEach(usage.models) { model in
-                Rectangle().fill(tokens.borderEtched).frame(height: 1)
-                modelSection(model)
+            if usage.models.count > 4 {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 11) {
+                        ForEach(usage.models) { model in
+                            Rectangle().fill(tokens.borderEtched).frame(height: 1)
+                            modelSection(model)
+                        }
+                    }
+                }
+                .frame(maxHeight: 260)
+            } else {
+                ForEach(usage.models) { model in
+                    Rectangle().fill(tokens.borderEtched).frame(height: 1)
+                    modelSection(model)
+                }
             }
 
             if usage.isEstimate && usage.cost != nil {

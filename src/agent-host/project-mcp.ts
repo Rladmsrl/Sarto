@@ -71,6 +71,17 @@ export class ProjectMcpAnswers {
   answer(folder: string, servers: readonly AnsweredServer[], decision: ProjectMcpDecision): void {
     const before = this.of(folder) ?? { servers: {} }
     const allowed = decision !== 'skip'
+    let named = before.named
+    if (named) {
+      if (decision === 'all') {
+        named = undefined
+      } else if (servers.length > 0) {
+        const answered = new Set(servers.map((server) => server.name))
+        const use = named.use.filter((name) => !answered.has(name))
+        const skip = named.skip.filter((name) => !answered.has(name))
+        named = use.length > 0 || skip.length > 0 ? { use, skip } : undefined
+      }
+    }
     this.set(folder, {
       ...before,
       ...(decision === 'all' || before.all ? { all: true as const } : {}),
@@ -78,6 +89,7 @@ export class ProjectMcpAnswers {
         ...before.servers,
         ...Object.fromEntries(servers.map((server) => [server.digest, allowed])),
       },
+      named,
     })
   }
 

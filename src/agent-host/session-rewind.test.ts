@@ -1,10 +1,17 @@
 import { mkdir, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
-import type { ThreadEntry } from '@shared/thread'
+import type { StopReason, ThreadEntry } from '@shared/thread'
+import type { AgentManager } from './agents'
 import { ClaudeConnection } from './claude/connection'
 import type { TranscriptRecord } from './claude/rewind'
+import { AgentRequestError, type AgentConnection } from './connection'
+import { Diagnostics } from './diagnostics'
 import type { HostedDriver } from './driver'
+import type { Projects } from './projects'
+import type { ScratchFolders } from './scratch'
+import { SessionManager, type SessionEvents } from './sessions'
+import { returnedFile, sessionsFile } from './storage'
 import { FakeAppServer, FakeRpcError, threadResponse, turn } from './testing/fake-app-server'
 import { FakeChild, FakeClaudeSdk } from './testing/fake-claude-sdk'
 import { startTestHost, type TestHost, type TestPort } from './testing/harness'
@@ -1113,4 +1120,245 @@ it('preserves remapped Claude Code agentRefs across consecutive rewinds, restart
   await sendOn(window2, forked.id, 'two v3 in fork')
   expect(said(window2.entries(forked.id))).toEqual(['one', 'two v3 in fork'])
   expect(window2.thread(forked.id).session.rewound).toBeNull()
+})
+
+it('starts a fresh session when cutting before the first prompt fails with a generic agent error, while still rethrowing auth_required', async () => {
+  const { server, started, window, id } = await session(['first'])
+  const firstThread = started.get('first')!.threadId
+  const firstEntry = entryOf(window, id, 'first')
+
+  // Simulate Codex/OpenCode throwing a generic RPC error on an unpersisted first turn.
+  server.on('thread/turns/list', () => {
+    throw new FakeRpcError(-32603, 'thread has no persisted turns')
+  })
+
+  await window.request('sessions.rewind', { sessionId: id, entryId: firstEntry.id, draft: [] })
+  await window.request('sessions.queue', {
+    sessionId: id,
+    content: [{ type: 'text', text: 'first rewritten' }],
+  })
+  await vi.waitFor(() => expect(started.has('first rewritten')).toBe(true))
+  const next = started.get('first rewritten')!
+  expect(next.threadId).not.toBe(firstThread)
+  server.notify('turn/completed', { threadId: next.threadId, turn: turn(next.turnId, 'completed') })
+  await window.until(
+    () =>
+      said(window.entries(id)).includes('first rewritten') &&
+      window.summary(id)?.status === 'ready',
+  )
+  expect(said(window.entries(id))).toEqual(['first rewritten'])
+  expect(window.thread(id).session.rewound).toBeNull()
+
+  // auth_required during cutAgentSession must still fail rather than silently starting anew.
+  const unitDir = await tempFolder('sarto-rewind-auth-')
+  extraDirs.push(unitDir)
+  let seq = 0
+  const connection = {
+    isClosed: false,
+    closed: new Promise<void>(() => {}),
+    register: () => {},
+    unregister: () => {},
+    reopen: () => {},
+    newSession: async () => ({ sessionId: `acp-${++seq}`, config: [] }),
+    resumeSession: async () => ({ config: [] }),
+    prompt: async () => ({ stopReason: 'end_turn' as StopReason, tokens: null, models: [] }),
+    cancel: async () => {},
+    rewindSession: async () => {
+      throw new AgentRequestError('auth_required', 'Please sign in first')
+    },
+  } as unknown as AgentConnection
+  const runtime = {
+    agentId: 'codex' as const,
+    sarto: false,
+    init: {
+      capabilities: {
+        rewind: true,
+        resumeSession: true,
+        loadSession: false,
+        closeSession: false,
+        prompt: { image: false, audio: false, embeddedContext: false },
+      },
+    },
+    connection,
+  }
+  const agents = {
+    has: () => true,
+    isDisabled: () => false,
+    assertEnabled: () => {},
+    name: () => 'Codex',
+    runningConfig: () => null,
+    sessionsChanged: () => {},
+    restoreConfig: (_id: string, config: unknown[]) => config,
+    status: () => ({ capabilities: runtime.init.capabilities, limits: [] }),
+    whileOpening: (_id: string, p: Promise<unknown>) => p,
+    runtime: () => runtime,
+    ensureReady: async () => runtime,
+    signedIn: () => {},
+    authRequired: () => {},
+    hasContext: () => false,
+    refreshLimits: async () => {},
+  } as unknown as AgentManager
+  const sessions = new SessionManager({
+    platform: 'darwin',
+    agents,
+    projects: {
+      list: () => [],
+      resolveDirectory: async (folder: string) => folder,
+      add: async () => {},
+    } as unknown as Projects,
+    scratch: { contains: () => false } as unknown as ScratchFolders,
+    file: sessionsFile(unitDir, () => {}),
+    returned: returnedFile(unitDir, () => {}),
+    portOpen: () => false,
+    threads: null,
+    reportsDir: path.join(unitDir, 'reports'),
+    diagnostics: new Diagnostics(),
+    git: () => null,
+    events: new Proxy({}, { get: () => () => {} }) as SessionEvents,
+    settings: () => ({ startModes: {} }) as never,
+  })
+  try {
+    await sessions.load()
+    const created = await sessions.create({ agentId: 'codex', projectPath: '/repo' })
+    await sessions.prompt(created.id, [{ type: 'text', text: 'first auth check' }])
+    await vi.waitFor(() => expect(sessions.summary(created.id).status).toBe('ready'))
+    const user = (await sessions.open(created.id)).entries.find((e) => e.kind === 'user')!
+    await sessions.rewind(created.id, user.id, [])
+    await sessions.queue(created.id, [{ type: 'text', text: 'retry while signed out' }])
+    await vi.waitFor(() => expect(sessions.summary(created.id).status).toBe('auth_required'))
+    expect((await sessions.open(created.id)).session.rewound).toEqual({ turns: 1 })
+  } finally {
+    sessions.shutdown()
+  }
+})
+
+it('does not deadlock rewind when an in-flight cancel rejects, and serializes putBack with rewindingTurn', async () => {
+  const unitDir = await tempFolder('sarto-rewind-lock-')
+  extraDirs.push(unitDir)
+
+  let resolvePrompt!: (value: { stopReason: StopReason; tokens: null; models: [] }) => void
+  let rejectFirstCancel!: (error: Error) => void
+  let resolveUnstage!: () => void
+  let cancelCalls = 0
+  let unstageCalls = 0
+
+  const connection = {
+    isClosed: false,
+    closed: new Promise<void>(() => {}),
+    register: () => {},
+    unregister: () => {},
+    reopen: () => {},
+    newSession: async () => ({ sessionId: 'acp-lock-1', config: [] }),
+    resumeSession: async () => ({ config: [] }),
+    prompt: () =>
+      new Promise<{ stopReason: StopReason; tokens: null; models: [] }>((resolve) => {
+        resolvePrompt = resolve
+      }),
+    cancel: () => {
+      cancelCalls++
+      if (cancelCalls === 1) {
+        return new Promise<void>((_resolve, reject) => {
+          rejectFirstCancel = reject
+        })
+      }
+      resolvePrompt({ stopReason: 'cancelled', tokens: null, models: [] })
+      return Promise.resolve()
+    },
+    stageRewind: async () => {},
+    unstageRewind: () => {
+      unstageCalls++
+      return new Promise<void>((resolve) => {
+        resolveUnstage = resolve
+      })
+    },
+    rewindSession: async () => ({ sessionId: 'acp-lock-1' }),
+  } as unknown as AgentConnection
+
+  const runtime = {
+    agentId: 'opencode' as const,
+    sarto: false,
+    init: {
+      capabilities: {
+        rewind: true,
+        rewindFiles: true,
+        resumeSession: true,
+        loadSession: false,
+        closeSession: false,
+        prompt: { image: false, audio: false, embeddedContext: false },
+      },
+    },
+    connection,
+  }
+  const agents = {
+    has: () => true,
+    isDisabled: () => false,
+    assertEnabled: () => {},
+    name: () => 'OpenCode',
+    runningConfig: () => null,
+    sessionsChanged: () => {},
+    restoreConfig: (_id: string, config: unknown[]) => config,
+    status: () => ({ capabilities: runtime.init.capabilities, limits: [] }),
+    whileOpening: (_id: string, p: Promise<unknown>) => p,
+    runtime: () => runtime,
+    ensureReady: async () => runtime,
+    signedIn: () => {},
+    authRequired: () => {},
+    hasContext: () => false,
+    refreshLimits: async () => {},
+  } as unknown as AgentManager
+
+  const sessions = new SessionManager({
+    platform: 'darwin',
+    agents,
+    projects: {
+      list: () => [],
+      resolveDirectory: async (folder: string) => folder,
+      add: async () => {},
+    } as unknown as Projects,
+    scratch: { contains: () => false } as unknown as ScratchFolders,
+    file: sessionsFile(unitDir, () => {}),
+    returned: returnedFile(unitDir, () => {}),
+    portOpen: () => false,
+    threads: null,
+    reportsDir: path.join(unitDir, 'reports'),
+    diagnostics: new Diagnostics(),
+    git: () => null,
+    events: new Proxy({}, { get: () => () => {} }) as SessionEvents,
+    settings: () => ({ startModes: {} }) as never,
+  })
+
+  try {
+    await sessions.load()
+    const created = await sessions.create({ agentId: 'opencode', projectPath: '/repo' })
+    await sessions.prompt(created.id, [{ type: 'text', text: 'turn to stop' }])
+    await vi.waitFor(() => expect(resolvePrompt).toBeDefined())
+    const user = (await sessions.open(created.id)).entries.find((e) => e.kind === 'user')!
+
+    // Start a cancel that is still in flight when rewind arrives.
+    const cancelPromise = sessions.cancel(created.id)
+    await vi.waitFor(() => expect(rejectFirstCancel).toBeDefined())
+    const rewindWhileCancelling = sessions.rewind(created.id, user.id, [])
+
+    // Failing the in-flight cancel must reject both callers cleanly without deadlocking rewind.
+    rejectFirstCancel(new Error('interrupt failed'))
+    await expect(cancelPromise).rejects.toThrow(/interrupt failed/)
+    await expect(rewindWhileCancelling).rejects.toThrow(/interrupt failed/)
+
+    // Now a subsequent rewind succeeds (rewindingTurn was released).
+    await sessions.rewind(created.id, user.id, [])
+    expect((await sessions.open(created.id)).session.rewound).toEqual({ turns: 1 })
+
+    // While putBack awaits unstageRewind, concurrent putBack and rewind must be rejected as busy.
+    const firstPutBack = sessions.putBack(created.id)
+    await vi.waitFor(() => expect(resolveUnstage).toBeDefined())
+    await expect(sessions.putBack(created.id)).rejects.toThrow()
+    await expect(sessions.rewind(created.id, user.id, [])).rejects.toThrow()
+    expect(unstageCalls).toBe(1)
+
+    resolveUnstage()
+    await firstPutBack
+    expect((await sessions.open(created.id)).session.rewound).toBeNull()
+  } finally {
+    sessions.shutdown()
+  }
 })

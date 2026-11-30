@@ -2,15 +2,16 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { StopReason, ThreadEntry } from '@shared/thread'
+import type { ConfigOption, StopReason, ThreadEntry } from '@shared/thread'
 import type { AgentManager } from './agents'
 import type { AgentConnection, PromptBlock, SessionTarget } from './connection'
 import { Diagnostics } from './diagnostics'
 import { Projects } from './projects'
 import { combineReportTexts } from './session-tools'
-import { SessionManager, type SessionEvents } from './sessions'
+import { SessionManager, type SessionEvents, type SessionTimings } from './sessions'
 import { returnedFile, sessionsFile } from './storage'
 import type { ScratchFolders } from './scratch'
+import type { PrepareState, WorktreeManager } from './worktrees/manager'
 
 interface Deferred<T> {
   promise: Promise<T>
@@ -45,45 +46,50 @@ function createFakeConnection(steering: boolean) {
   }[] = []
   const steers: { acpSessionId: string; text: string }[] = []
   const cancels: string[] = []
+  const closedSessions: string[] = []
   let steerOutcome: 'injected' | 'promptRequired' = 'injected'
+  let steerHandler:
+    ((acpSessionId: string, text: string) => Promise<'injected' | 'promptRequired'>) | null = null
+  const sessionModes = new Map<string, string>()
+
+  const modeOption = (value: string): ConfigOption => ({
+    id: 'mode',
+    name: 'Mode',
+    category: 'mode',
+    type: 'select',
+    value,
+    choices: [
+      { value: 'read-only', name: 'Read-only' },
+      { value: 'agent-full-access', name: 'Full access' },
+    ],
+  })
 
   const connection = {
+    isClosed: false,
     register(acpSessionId: string, target: SessionTarget) {
       targets.set(acpSessionId, target)
     },
     unregister(acpSessionId: string) {
       targets.delete(acpSessionId)
     },
+    reopen() {},
     async newSession() {
       seq += 1
+      const id = `acp-${seq}`
+      sessionModes.set(id, 'read-only')
       return {
-        sessionId: `acp-${seq}`,
-        config: [
-          {
-            id: 'mode',
-            name: 'Mode',
-            category: 'mode',
-            type: 'select',
-            value: 'read-only',
-            options: [{ value: 'read-only', name: 'Read-only' }],
-          },
-        ],
+        sessionId: id,
+        config: [modeOption('read-only')],
       }
     },
     async resumeSession(acpSessionId: string) {
       return {
         sessionId: acpSessionId,
-        config: [
-          {
-            id: 'mode',
-            name: 'Mode',
-            category: 'mode',
-            type: 'select',
-            value: 'read-only',
-            options: [{ value: 'read-only', name: 'Read-only' }],
-          },
-        ],
+        config: [modeOption(sessionModes.get(acpSessionId) ?? 'read-only')],
       }
+    },
+    async closeSession(acpSessionId: string) {
+      closedSessions.push(acpSessionId)
     },
     prompt(acpSessionId: string, blocks: readonly PromptBlock[]) {
       const done = deferred<{ stopReason: StopReason }>()
@@ -91,7 +97,9 @@ function createFakeConnection(steering: boolean) {
       return done.promise
     },
     async steer(acpSessionId: string, blocks: readonly PromptBlock[]) {
-      steers.push({ acpSessionId, text: blocksText(blocks) })
+      const text = blocksText(blocks)
+      steers.push({ acpSessionId, text })
+      if (steerHandler) return steerHandler(acpSessionId, text)
       return steerOutcome
     },
     async cancel(acpSessionId: string) {
@@ -99,8 +107,12 @@ function createFakeConnection(steering: boolean) {
       const active = [...prompts].reverse().find((entry) => entry.acpSessionId === acpSessionId)
       active?.done.resolve({ stopReason: 'cancelled' })
     },
-    async setConfigOption() {
-      return []
+    async setConfigOption(acpSessionId: string, optionId: string, value: string | boolean) {
+      if (optionId === 'mode' && typeof value === 'string') {
+        sessionModes.set(acpSessionId, value)
+        return [modeOption(value)]
+      }
+      return [modeOption(sessionModes.get(acpSessionId) ?? 'read-only')]
     },
   } as unknown as AgentConnection
 
@@ -110,10 +122,23 @@ function createFakeConnection(steering: boolean) {
     prompts,
     steers,
     cancels,
+    closedSessions,
     setSteerOutcome(outcome: 'injected' | 'promptRequired') {
       steerOutcome = outcome
     },
-    capabilities: { steering, listSessions: false, loadSession: false, resumeSession: true },
+    setSteerHandler(
+      handler:
+        ((acpSessionId: string, text: string) => Promise<'injected' | 'promptRequired'>) | null,
+    ) {
+      steerHandler = handler
+    },
+    capabilities: {
+      steering,
+      listSessions: false,
+      loadSession: false,
+      resumeSession: true,
+      closeSession: true,
+    },
   }
 }
 
@@ -129,8 +154,16 @@ afterEach(async () => {
   await rm(dir, { recursive: true, force: true })
 })
 
-function setup(steering: boolean) {
+function setup(
+  steering: boolean,
+  extra: {
+    dataDir?: string
+    timings?: Partial<SessionTimings>
+    worktrees?: Partial<WorktreeManager>
+  } = {},
+) {
   const fake = createFakeConnection(steering)
+  const dataDir = extra.dataDir ?? dir
   const runtime = {
     agentId: 'codex' as const,
     sarto: false,
@@ -164,11 +197,11 @@ function setup(steering: boolean) {
       add: async () => {},
     } as unknown as Projects,
     scratch: { contains: () => false } as unknown as ScratchFolders,
-    file: sessionsFile(dir, () => {}),
-    returned: returnedFile(dir, () => {}),
+    file: sessionsFile(dataDir, () => {}),
+    returned: returnedFile(dataDir, () => {}),
     portOpen: () => false,
     threads: null,
-    reportsDir: path.join(dir, 'reports'),
+    reportsDir: path.join(dataDir, 'reports'),
     diagnostics: new Diagnostics(),
     git: () => null,
     events: new Proxy({}, { get: () => () => {} }) as SessionEvents,
@@ -177,6 +210,8 @@ function setup(steering: boolean) {
         startModes: {},
         startedSessions: { working: 10, daily: 100, reports: 20 },
       }) as never,
+    ...(extra.timings ? { timings: extra.timings } : {}),
+    ...(extra.worktrees ? { worktrees: extra.worktrees as WorktreeManager } : {}),
   })
   managers.push(sessions)
   return { sessions, fake }
@@ -505,5 +540,262 @@ describe('independent inter-session communication channel', () => {
     // User's queued message stays safely in session.queue without being lost or overwritten.
     expect((await sessions.open(childId)).session.queue).toHaveLength(1)
     fake.prompts[1]!.done.resolve({ stopReason: 'end_turn' })
+  })
+
+  it('drains a pending inter-session message if steer throws while the active turn finishes', async () => {
+    const { sessions, fake } = setup(true)
+    await sessions.load()
+
+    const caller = await sessions.create({ agentId: 'codex', projectPath: '/repo' })
+    const childId = await sessions.startFromTool(caller.id, {
+      prompt: 'Initial task',
+      options: {},
+      report: false,
+    })
+    await vi.waitFor(() => expect(fake.prompts).toHaveLength(1))
+    const activeTurn = fake.prompts[0]!
+
+    const steerGate = deferred<'injected' | 'promptRequired'>()
+    fake.setSteerHandler(() => steerGate.promise)
+
+    const sending = sessions.sendFromTool(
+      childId,
+      'Follow-up after steer error',
+      { sessionId: caller.id, title: 'Caller', report: false },
+      false,
+    )
+    await vi.waitFor(() => expect(fake.steers).toHaveLength(1))
+
+    // The active turn ends while steer is in flight, then steer fails.
+    activeTurn.done.resolve({ stopReason: 'end_turn' })
+    await vi.waitFor(() => expect(sessions.summary(childId).status).toBe('ready'))
+    steerGate.reject(new Error('turn already closed'))
+
+    const delivery = await sending
+    expect(delivery).toEqual({ delivered: 'sent' })
+    await vi.waitFor(() => expect(fake.prompts).toHaveLength(2))
+    expect(fake.prompts[1]!.text).toBe('Follow-up after steer error')
+    expect(sessions.pendingInterSessionOf(childId)).toEqual([])
+    fake.prompts[1]!.done.resolve({ stopReason: 'end_turn' })
+  })
+
+  it('preserves FIFO order when sendFromTool runs while an earlier inter-session message is already pending', async () => {
+    const { sessions, fake } = setup(true)
+    await sessions.load()
+
+    const caller = await sessions.create({ agentId: 'codex', projectPath: '/repo' })
+    await sessions.prompt(caller.id, [{ type: 'text', text: 'Coordinate worker' }])
+    await vi.waitFor(() => expect(fake.prompts).toHaveLength(1))
+
+    // Start a worker child whose completion report enters caller.pendingInterSession on the 80ms
+    // coalescing timer while caller is actively steerable.
+    const workerId = await sessions.startFromTool(caller.id, {
+      prompt: 'Quick report A',
+      options: {},
+      report: true,
+    })
+    await vi.waitFor(() => expect(fake.prompts).toHaveLength(2))
+    fake.prompts[1]!.done.resolve({ stopReason: 'end_turn' })
+    await vi.waitFor(() => expect(sessions.pendingInterSessionOf(caller.id)).toHaveLength(1))
+
+    // While Report A is still queued at the front of pendingInterSession, sendFromTool(now: false)
+    // arrives for Message B: it must steer Report A first instead of jumping B ahead of A.
+    const bRes = await sessions.sendFromTool(
+      caller.id,
+      'Message B',
+      { sessionId: workerId, title: 'Worker', report: false },
+      false,
+    )
+    expect(bRes).toEqual({ delivered: 'queued' })
+
+    await vi.waitFor(() => expect(fake.steers).toHaveLength(2))
+    expect(fake.steers[0]!.text).toContain(workerId)
+    expect(fake.steers[1]!.text).toBe('Message B')
+    fake.prompts[0]!.done.resolve({ stopReason: 'end_turn' })
+  })
+
+  it('delivers a now:true inter-session message after promptRequired even when the active turn ends with non-end_turn stopReason', async () => {
+    const { sessions, fake } = setup(true)
+    await sessions.load()
+
+    const caller = await sessions.create({ agentId: 'codex', projectPath: '/repo' })
+    const childId = await sessions.startFromTool(caller.id, {
+      prompt: 'Turn hitting max_tokens',
+      options: {},
+      report: false,
+    })
+    await vi.waitFor(() => expect(fake.prompts).toHaveLength(1))
+
+    fake.setSteerOutcome('promptRequired')
+    const delivery = await sessions.sendFromTool(
+      childId,
+      'Urgent follow-up',
+      { sessionId: caller.id, title: 'Caller', report: false },
+      true,
+    )
+    expect(delivery).toEqual({ delivered: 'queued', reason: 'its turn was ending' })
+
+    // Active turn finishes with max_tokens (not end_turn); urgent message must still run next.
+    fake.prompts[0]!.done.resolve({ stopReason: 'max_tokens' })
+    await vi.waitFor(() => expect(fake.prompts).toHaveLength(2))
+    expect(fake.prompts[1]!.text).toBe('Urgent follow-up')
+    expect(sessions.pendingInterSessionOf(childId)).toEqual([])
+    fake.prompts[1]!.done.resolve({ stopReason: 'end_turn' })
+  })
+
+  it('drains pending inter-session messages when worktree preparation finishes', async () => {
+    let emitPrepare!: (state: PrepareState) => void
+    const worktreePath = path.join(dir, 'wt-1')
+    const { sessions, fake } = setup(true, {
+      worktrees: {
+        settings: () => ({ waitForSetup: true }),
+        create: async () => ({
+          path: worktreePath,
+          branch: 'feat/wt',
+          base: 'main',
+          baseOid: 'abc123',
+        }),
+        prepare: async (_project: string, _wt: unknown, onState: (state: PrepareState) => void) => {
+          emitPrepare = onState
+          onState({ state: 'setup' })
+        },
+        recreate: async () => {},
+      } as unknown as Partial<WorktreeManager>,
+    })
+    await sessions.load()
+
+    const caller = await sessions.create({ agentId: 'codex', projectPath: '/repo' })
+    const worker = await sessions.create({
+      agentId: 'codex',
+      projectPath: '/repo',
+      worktree: { base: 'main' },
+    })
+    await vi.waitFor(() => expect(emitPrepare).toBeDefined())
+
+    const res = await sessions.sendFromTool(
+      worker.id,
+      'Work once worktree is ready',
+      { sessionId: caller.id, title: 'Caller', report: false },
+      false,
+    )
+    expect(res).toEqual({ delivered: 'queued' })
+    expect(fake.prompts).toHaveLength(0)
+
+    emitPrepare({ state: 'ready' })
+    await vi.waitFor(() => expect(fake.prompts).toHaveLength(1))
+    expect(fake.prompts[0]!.text).toBe('Work once worktree is ready')
+    fake.prompts[0]!.done.resolve({ stopReason: 'end_turn' })
+  })
+
+  it('holds idle release while pendingInterSession is non-empty and delivers persisted messages on revive after restart', async () => {
+    const sharedDir = await mkdtemp(path.join(tmpdir(), 'sarto-inter-session-restart-'))
+    try {
+      const first = setup(false, {
+        dataDir: sharedDir,
+        timings: { releaseHiddenMs: 25, releaseShownMs: 25, releaseUnusedMs: 25 },
+      })
+      await first.sessions.load()
+
+      const caller = await first.sessions.create({ agentId: 'codex', projectPath: '/repo' })
+      const childId = await first.sessions.startFromTool(caller.id, {
+        prompt: 'First turn',
+        options: {},
+        report: false,
+      })
+      await vi.waitFor(() => expect(first.fake.prompts).toHaveLength(1))
+
+      // Buffer a non-steering inter-session message while the child turn is running, then cancel
+      // the turn so the child becomes idle with pendingInterSession still non-empty.
+      await first.sessions.sendFromTool(
+        childId,
+        'Persisted across restart',
+        { sessionId: caller.id, title: 'Caller', report: false },
+        false,
+      )
+      const childAcpId = first.fake.prompts[0]!.acpSessionId
+      first.fake.prompts[0]!.done.resolve({ stopReason: 'cancelled' })
+      await vi.waitFor(() => expect(first.sessions.summary(childId).status).toBe('ready'))
+      expect(first.sessions.pendingInterSessionOf(childId)).toHaveLength(1)
+
+      // Wait longer than the 25ms idle timeout; the idle child must NOT be released while pending exists.
+      await new Promise((resolve) => setTimeout(resolve, 60))
+      expect(first.fake.closedSessions).not.toContain(childAcpId)
+
+      // Shut down so pendingInterSession persists in sessions.json.
+      first.sessions.shutdown()
+      await first.sessions.flush()
+
+      // Restart a fresh SessionManager from the same data folder and open/revive the child session.
+      const second = setup(false, { dataDir: sharedDir })
+      await second.sessions.load()
+      expect(second.sessions.pendingInterSessionOf(childId)).toHaveLength(1)
+
+      await second.sessions.open(childId)
+      await vi.waitFor(() => expect(second.fake.prompts).toHaveLength(1))
+      expect(second.fake.prompts[0]!.text).toBe('Persisted across restart')
+      expect(second.sessions.pendingInterSessionOf(childId)).toEqual([])
+      second.fake.prompts[0]!.done.resolve({ stopReason: 'end_turn' })
+    } finally {
+      await rm(sharedDir, { recursive: true, force: true })
+    }
+  })
+
+  it('wakes pending inter-session messages immediately when upgrading mode to full access settles blocking permissions', async () => {
+    const { sessions, fake } = setup(true)
+    await sessions.load()
+
+    const caller = await sessions.create({ agentId: 'codex', projectPath: '/repo' })
+    await sessions.prompt(caller.id, [{ type: 'text', text: 'Run command then take report' }])
+    await vi.waitFor(() => expect(fake.prompts).toHaveLength(1))
+    const callerTarget = fake.targets.get(fake.prompts[0]!.acpSessionId)!
+
+    const permPromise = callerTarget.requestPermission(
+      {
+        toolCallId: 'exec-1',
+        toolEntryId: 'tool-exec-1',
+        output: {
+          patches: [
+            {
+              op: 'entry.add',
+              entry: {
+                kind: 'tool',
+                id: 'tool-exec-1',
+                title: 'Run shell command',
+                toolKind: 'execute',
+                status: 'in_progress',
+                content: [],
+                locations: [],
+                permission: null,
+                permissionResult: null,
+              },
+            },
+          ],
+          effects: [],
+        },
+        options: [{ id: 'allow', name: 'Allow once', kind: 'allow_once' }],
+      },
+      new AbortController().signal,
+    )
+
+    const childId = await sessions.startFromTool(caller.id, {
+      prompt: 'Finish while caller awaits tool approval',
+      options: {},
+      report: true,
+    })
+    await vi.waitFor(() => expect(fake.prompts).toHaveLength(2))
+    fake.prompts[1]!.done.resolve({ stopReason: 'end_turn' })
+
+    await vi.waitFor(() => expect(sessions.pendingInterSessionOf(caller.id)).toHaveLength(1))
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    expect(fake.steers).toHaveLength(0)
+
+    // Upgrading caller to full access settles the blocking tool card and wakes the waiting report.
+    await sessions.setConfigOption(caller.id, 'mode', 'agent-full-access')
+    expect(await permPromise).toEqual({ optionId: 'allow' })
+
+    await vi.waitFor(() => expect(fake.steers).toHaveLength(1))
+    expect(fake.steers[0]!.text).toContain(childId)
+    expect(sessions.pendingInterSessionOf(caller.id)).toEqual([])
+    fake.prompts[0]!.done.resolve({ stopReason: 'end_turn' })
   })
 })

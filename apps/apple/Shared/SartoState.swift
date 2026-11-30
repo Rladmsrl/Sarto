@@ -408,6 +408,7 @@ public final class SartoState {
     public var remoteAppUpdateStatusByHost: [String: AppUpdateStatusInfo] = [:]
     @ObservationIgnored public var onHostAppUpdateCommand: ((String) -> Void)? = nil
     @ObservationIgnored public var onLocalDaemonAttached: (() -> Void)? = nil
+    @ObservationIgnored public var onFocusTerminalTab: ((String, String?) -> Void)? = nil
     @ObservationIgnored var hostPool: [String: HostPoolSlot] = [:]
     /// Where `sessions` stands in the host in front's index, for reading only its changes again.
     @ObservationIgnored var sessionsCursor: SessionsCursorInfo? = nil

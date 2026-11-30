@@ -71,6 +71,10 @@ public struct FolderSettingsEntryCardView: View {
 
             if payload.notice {
                 noticeText
+                let rows = rows
+                if !rows.isEmpty {
+                    rowList(rows)
+                }
             } else {
                 Text(l10n.tr("thread.folder.from", joined(files)))
                     .font(.system(size: 12))

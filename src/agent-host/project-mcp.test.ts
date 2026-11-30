@@ -110,6 +110,35 @@ describe("a folder's own MCP servers", () => {
     expect(again.allowed('/repo', { name: 'db', digest: 'd-other' })).toBeNull()
   })
 
+  it('prunes answered legacy v1 names on answer() and clears named on all', async () => {
+    await mkdir(path.join(dir, 'state'), { recursive: true })
+    await writeFile(
+      path.join(dir, 'state', 'project-mcp.json'),
+      JSON.stringify({
+        version: 1,
+        folders: {
+          '/repo': { use: ['db', 'old'], skip: ['web'] },
+          '/clear': { use: ['db'], skip: ['web'] },
+        },
+      }),
+    )
+    const store = await answers()
+    // Answer by digest without calling allowed() first; stale v1 name entry must be pruned.
+    store.answer('/repo', [db, web], 'skip')
+    expect(store.allowed('/repo', { name: 'db', digest: 'd-changed' })).toBeNull()
+    expect(store.allowed('/repo', { name: 'web', digest: 'd-web-changed' })).toBeNull()
+    // Unanswered legacy names still carry over once.
+    expect(store.allowed('/repo', old)).toBe(true)
+
+    // Decision 'all' clears legacy named entries completely.
+    store.answer('/clear', [db], 'all')
+    await store.flush()
+    const saved = JSON.parse(await readFile(path.join(dir, 'state', 'project-mcp.json'), 'utf8'))
+    expect(saved.folders['/repo'].named).toBeUndefined()
+    expect(saved.folders['/clear'].named).toBeUndefined()
+    expect(store.allowed('/clear', { name: 'web', digest: 'd-web-new' })).toBe(true)
+  })
+
   it('migrate a version 1 file without losing a folder', () => {
     const migrated = migrate(
       { version: 1, folders: { '/a': { all: true, use: ['x'], skip: [] }, '/b': 'bad' } },

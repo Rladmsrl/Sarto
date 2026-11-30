@@ -17,6 +17,8 @@ final class ExtensionsProtocolTests: XCTestCase {
           "agentAsks": false,
           "control": { "kind": "agent", "acting": true },
           "waiting": "password",
+          "waitingPrompt": "1/2 Publishable key (pk_test_):",
+          "waitingContext": ["Sandbox ready", "Paste your key below."],
           "shell": "/bin/zsh",
           "busy": true,
           "exitCode": null,
@@ -36,6 +38,8 @@ final class ExtensionsProtocolTests: XCTestCase {
         XCTAssertEqual(rich.control.acting, true)
         XCTAssertEqual(rich.waiting, "password")
         XCTAssertTrue(rich.isWaitingForPassword)
+        XCTAssertEqual(rich.waitingPrompt, "1/2 Publishable key (pk_test_):")
+        XCTAssertEqual(rich.waitingContext, ["Sandbox ready", "Paste your key below."])
 
         let minimalJson = """
         {
@@ -52,6 +56,8 @@ final class ExtensionsProtocolTests: XCTestCase {
         XCTAssertFalse(minimal.agentAllowed)
         XCTAssertEqual(minimal.control, .idle)
         XCTAssertFalse(minimal.isWaitingForPassword)
+        XCTAssertNil(minimal.waitingPrompt)
+        XCTAssertNil(minimal.waitingContext)
     }
 
     func testHostEventsDecodeSettingsOpenMemoryAndMarketplaceEvents() throws {

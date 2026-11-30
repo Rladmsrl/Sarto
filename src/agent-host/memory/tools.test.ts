@@ -279,5 +279,8 @@ describe('MemoryTools', () => {
     })
     expect(missingLayer.isError).toBe(true)
     expect(missingLayer.structuredContent).toMatchObject({ code: 'invalid' })
+    const listedWithNullInput = await tools.call(inA, LIST_MEMORIES_TOOL, null)
+    expect(listedWithNullInput.isError).toBeUndefined()
+    expect(text(listedWithNullInput)).toContain('Run vitest')
   })
 })

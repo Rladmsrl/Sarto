@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ALREADY_ANSWERED } from '@shared/agent-host'
 import { agentOptionsFile, AgentOptionsStore } from './agent-options'
 import type { AgentManager } from './agents'
 import { CLAUDE_CODE } from './catalog'
@@ -15,8 +16,11 @@ import {
   type SessionTarget,
 } from './connection'
 import { Diagnostics } from './diagnostics'
+import type { IdleRelease } from './idle-release'
 import type { LastRequest, OutsideReader } from './outside-sessions'
 import { preparedFile, PreparedRecords, type PreparedFile } from './prepared'
+import { ProjectHooksAnswers } from './project-hooks'
+import { ProjectMcpAnswers } from './project-mcp'
 import type { Projects } from './projects'
 import type { ScratchFolders } from './scratch'
 import { HostError } from './errors'
@@ -27,7 +31,14 @@ import {
   type SessionTimings,
   turnRoundOf,
 } from './sessions'
-import { returnedFile, sessionsFile, type SessionRecord, type SessionsFile } from './storage'
+import {
+  projectHooksFile,
+  projectMcpFile,
+  returnedFile,
+  sessionsFile,
+  type SessionRecord,
+  type SessionsFile,
+} from './storage'
 import { FakeAppServer, threadResponse, turn as codexTurn } from './testing/fake-app-server'
 import { FakeChild, FakeClaudeSdk } from './testing/fake-claude-sdk'
 import { EMPTY_SESSION, type StoredThread } from './threads/model'
@@ -67,6 +78,11 @@ function manager(
     settingsTargets?: SessionManagerDeps['settingsTargets']
     events?: Partial<SessionEvents>
     diagnostics?: Diagnostics
+    projectMcp?: ProjectMcpAnswers
+    projectHooks?: ProjectHooksAnswers
+    folderDeclared?: SessionManagerDeps['folderDeclared']
+    idleRelease?: IdleRelease
+    usage?: SessionManagerDeps['usage']
   } = {},
 ) {
   const added: string[] = []
@@ -109,6 +125,11 @@ function manager(
     ...(extra.worktrees ? { worktrees: extra.worktrees as WorktreeManager } : {}),
     ...(extra.timings ? { timings: extra.timings } : {}),
     ...(extra.settingsTargets ? { settingsTargets: extra.settingsTargets } : {}),
+    ...(extra.projectMcp ? { projectMcp: extra.projectMcp } : {}),
+    ...(extra.projectHooks ? { projectHooks: extra.projectHooks } : {}),
+    ...(extra.folderDeclared ? { folderDeclared: extra.folderDeclared } : {}),
+    ...(extra.idleRelease ? { idleRelease: extra.idleRelease } : {}),
+    ...(extra.usage ? { usage: extra.usage } : {}),
   } satisfies ConstructorParameters<typeof SessionManager>[0]
   const sessions = new SessionManager(deps)
   managers.push(sessions)
@@ -2342,6 +2363,33 @@ describe('openNew start option guards', () => {
     expect(sentSnap?.session.config.find((item) => item.id === 'model')?.value).toBe(
       'custom-provider/my-model',
     )
+
+    // Case 3: cached options include a `model_config` option (e.g. speed tier) not offered by the
+    // chosen model; the prompt must still send without falsely pausing the queue.
+    const cachedSpeedTier: ConfigOption = {
+      id: 'service_tier',
+      name: 'Speed',
+      category: 'model_config',
+      type: 'select',
+      value: 'fast',
+      choices: [
+        { value: 'default', name: 'Default' },
+        { value: 'fast', name: 'Fast' },
+      ],
+    }
+    options.started('opencode', [cachedModel, cachedSpeedTier, ...modeOnly], repo)
+    sessionConfig = [{ ...cachedModel, value: 'opencode/default' }, ...modeOnly]
+    const sentNoTier = await sessions.create({
+      agentId: 'opencode',
+      projectPath: repo,
+      options: { model: 'custom-provider/my-model', service_tier: 'fast' },
+      prompt: [{ type: 'text', text: 'Run without speed tier' }],
+    })
+    await vi.waitFor(() => {
+      expect(prompt).toHaveBeenCalledTimes(2)
+    })
+    const sentNoTierSnap = await sessions.snapshot(sentNoTier.id)
+    expect(sentNoTierSnap?.session.queuePaused).toBe(false)
   })
 })
 
@@ -2557,8 +2605,22 @@ describe('SessionManager mid-turn full-access upgrade', () => {
       })
 
       // 4. Full access for session A allows the waiting command at once; the question still waits.
+      const beforeUpgrade = await sessions.open(childAId)
+      const cmdCard = beforeUpgrade.entries.find(
+        (e) => e.kind === 'tool' && e.id === 't:exec-pending-1' && e.permission !== null,
+      ) as Extract<ThreadEntry, { kind: 'tool' }>
+      const cmdReqId = cmdCard.permission!.requestId
       await sessions.setConfigOption(childAId, 'mode', 'agent-full-access')
       expect(await pendingCmd.answer).toEqual({ decision: 'accept' })
+
+      // A concurrent card click after allowPendingForFullAccess settled the card gets already_answered.
+      expect(() => sessions.respond(childAId, cmdReqId, { optionId: 'accept' })).toThrow(HostError)
+      try {
+        sessions.respond(childAId, cmdReqId, { optionId: 'accept' })
+      } catch (error) {
+        expect(error).toBeInstanceOf(HostError)
+        expect((error as HostError).data).toMatchObject({ reason: ALREADY_ANSWERED })
+      }
 
       const afterUpgrade = await sessions.open(childAId)
       expect(afterUpgrade.session.config.find((o) => o.id === 'mode')?.value).toBe(
@@ -2654,5 +2716,716 @@ describe('SessionManager mid-turn full-access upgrade', () => {
     } finally {
       connection.close()
     }
+  })
+})
+
+describe('folder trust cards, reattachFolder, untrusted folders and file replacement', () => {
+  it('does not set global projectMcp all=true or settle other server cards when answering a hooks-only card with all', async () => {
+    const repo = path.join(dir, 'repo-h3')
+    await mkdir(repo, { recursive: true })
+    const projectMcp = new ProjectMcpAnswers(projectMcpFile(dir, log))
+    const projectHooks = new ProjectHooksAnswers(projectHooksFile(dir, log))
+
+    let seq = 0
+    const connection = {
+      isClosed: false,
+      closed: new Promise<void>(() => {}),
+      register: () => {},
+      unregister: () => {},
+      reopen: () => {},
+      newSession: async (_cwd: string, opts?: SessionOptions) => {
+        const id = `acp-${++seq}`
+        // Claude session triggers hooks-only card via projectHooks gate.
+        if (seq === 1) {
+          await opts?.projectHooks?.hold(repo, {
+            digest: 'hooks-d1',
+            hooks: [{ event: 'PreToolUse', target: 'bash check.sh' }],
+          })
+        }
+        return { sessionId: id, config: [] }
+      },
+      resumeSession: async () => ({ config: [] }),
+      closeSession: async () => {},
+      prompt: async () => ({ stopReason: 'end_turn' as StopReason, tokens: null, models: [] }),
+    }
+    const caps = {
+      resumeSession: true,
+      loadSession: false,
+      closeSession: true,
+      prompt: { image: false, audio: false, embeddedContext: false },
+    }
+    const agents = {
+      name: () => 'Agent',
+      isDisabled: () => false,
+      signedIn: () => {},
+      status: () => ({ capabilities: caps, limits: [] }),
+      runtime: (agentId: string) => ({
+        agentId,
+        sarto: false,
+        init: { capabilities: caps },
+        connection,
+      }),
+      ensureReady: async (agentId: string) => ({
+        agentId,
+        sarto: false,
+        init: { capabilities: caps },
+        connection,
+      }),
+      hasContext: () => false,
+      refreshLimits: async () => {},
+    }
+
+    const codexServer = {
+      name: 'codex-srv',
+      target: 'npx codex-mcp',
+      digest: 'srv-digest-1',
+      files: ['.codex/config.toml'],
+    }
+    const { sessions } = manager(
+      {},
+      {
+        agents,
+        projectMcp,
+        projectHooks,
+        folderDeclared: async (_cwd, agentId) =>
+          agentId === 'codex'
+            ? { servers: [codexServer], settings: null, turnsOff: true }
+            : { servers: [], settings: null, turnsOff: true },
+      },
+    )
+    await sessions.load()
+
+    const claudeSession = await sessions.create({ agentId: 'claude-code', projectPath: repo })
+    const codexSession = await sessions.create({ agentId: 'codex', projectPath: repo })
+
+    const claudeCard = (await sessions.open(claudeSession.id)).entries.find(
+      (e) => e.kind === 'project_mcp',
+    ) as Extract<ThreadEntry, { kind: 'project_mcp' }>
+    const codexCard = (await sessions.open(codexSession.id)).entries.find(
+      (e) => e.kind === 'project_mcp',
+    ) as Extract<ThreadEntry, { kind: 'project_mcp' }>
+    expect(claudeCard.servers).toEqual([])
+    expect(codexCard.servers).toHaveLength(1)
+
+    // Clicking "Always trust" on Claude's hooks-only card must NOT approve Codex's MCP server
+    // and must NOT settle Codex's open card.
+    sessions.answerProjectMcp(claudeSession.id, claudeCard.id, 'all')
+
+    const claudeAfter = (await sessions.open(claudeSession.id)).entries.find(
+      (e) => e.id === claudeCard.id,
+    ) as Extract<ThreadEntry, { kind: 'project_mcp' }>
+    const codexAfter = (await sessions.open(codexSession.id)).entries.find(
+      (e) => e.id === codexCard.id,
+    ) as Extract<ThreadEntry, { kind: 'project_mcp' }>
+    expect(claudeAfter.decision).toBe('all')
+    expect(codexAfter.decision).toBeNull()
+    expect(projectMcp.allowed(repo, codexServer)).toBeNull()
+  })
+
+  it('reattachFolder drops prepared slots, detaches queued sessions before next turn, and excludes trust reattach from Claude cache-miss tracking', async () => {
+    const repo = path.join(dir, 'repo-h4')
+    await mkdir(repo, { recursive: true })
+    const projectMcp = new ProjectMcpAnswers(projectMcpFile(dir, log))
+    const projectHooks = new ProjectHooksAnswers(projectHooksFile(dir, log))
+
+    let seq = 0
+    const closed: string[] = []
+    const resumedOpts: SessionOptions[] = []
+    let finishFirstTurn!: (value: { stopReason: StopReason; tokens: null; models: [] }) => void
+    let promptCalls = 0
+    const resumedGuard = vi.fn(() => false)
+    const idleRelease = {
+      rule: () => null,
+      memoryState: () => 'plenty' as const,
+      guard: {
+        holds: () => false,
+        seen: () => false,
+        resumed: resumedGuard,
+      } as unknown as IdleRelease['guard'],
+      setActive: () => {},
+      notify: () => {},
+    } as unknown as IdleRelease
+
+    const targets = new Map<string, SessionTarget>()
+    const connection = {
+      isClosed: false,
+      closed: new Promise<void>(() => {}),
+      register: (id: string, target: SessionTarget) => targets.set(id, target),
+      unregister: (id: string) => targets.delete(id),
+      reopen: () => {},
+      newSession: async () => ({ sessionId: `acp-${++seq}`, config: [], harnessVersion: '2.1.0' }),
+      resumeSession: async (_id: string, _cwd: string, opts?: SessionOptions) => {
+        if (opts) resumedOpts.push(opts)
+        return { config: [], harnessVersion: '2.1.0' }
+      },
+      closeSession: async (id: string) => {
+        closed.push(id)
+      },
+      prompt: () => {
+        promptCalls++
+        if (promptCalls === 1) {
+          return new Promise<{ stopReason: StopReason; tokens: null; models: [] }>((resolve) => {
+            finishFirstTurn = resolve
+          })
+        }
+        return Promise.resolve({ stopReason: 'end_turn' as StopReason, tokens: null, models: [] })
+      },
+    }
+    const caps = {
+      resumeSession: true,
+      loadSession: false,
+      closeSession: true,
+      prompt: { image: false, audio: false, embeddedContext: false },
+    }
+    const runtime = {
+      agentId: 'claude-code' as const,
+      sarto: false,
+      init: { capabilities: caps },
+      connection,
+    }
+    const agents = {
+      name: () => 'Claude Code',
+      isDisabled: () => false,
+      signedIn: () => {},
+      status: () => ({ capabilities: caps, limits: [] }),
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+      hasContext: () => false,
+      refreshLimits: async () => {},
+    }
+
+    const serverDecl = {
+      name: 'docs',
+      target: 'npx docs-mcp',
+      digest: 'docs-digest',
+      files: ['.codex/config.toml'],
+    }
+    const { sessions } = manager(
+      {},
+      {
+        agents,
+        projectMcp,
+        projectHooks,
+        idleRelease,
+        folderDeclared: async () => ({
+          servers: [serverDecl],
+          settings: null,
+          turnsOff: true,
+        }),
+        threads: {
+          write: async () => {},
+          load: async () => ({
+            head: { agentId: 'claude-code', acpSessionId: 'acp-1' },
+            session: {
+              ...EMPTY_SESSION,
+              usage: {
+                used: 10_000,
+                size: 200_000,
+                cost: null,
+                tokens: null,
+                cache: { lastRequestAt: Date.now(), ttl: 300_000 },
+              },
+            },
+            entries: [],
+            setAside: [],
+          }),
+        },
+      },
+    )
+    await sessions.load()
+
+    // 1. An idle Claude session, a busy session with a queued turn, and a prepared session all share `repo`.
+    const idleSession = await sessions.create({ agentId: 'claude-code', projectPath: repo })
+    const busySession = await sessions.create({ agentId: 'claude-code', projectPath: repo })
+    const prepared = await sessions.prepare({ agentId: 'claude-code', projectPath: repo }, 'port-1')
+
+    await sessions.prompt(busySession.id, [{ type: 'text', text: 'first busy turn' }])
+    await vi.waitFor(() => expect(finishFirstTurn).toBeDefined())
+    await sessions.queue(busySession.id, [{ type: 'text', text: 'queued after trust' }])
+
+    // Trust the folder from the idle session's card.
+    const card = (await sessions.open(idleSession.id)).entries.find(
+      (e) => e.kind === 'project_mcp',
+    ) as Extract<ThreadEntry, { kind: 'project_mcp' }>
+    sessions.answerProjectMcp(idleSession.id, card.id, 'use')
+
+    // Idle session releases and prepared slot is dropped.
+    await vi.waitFor(() => {
+      expect(closed).toContain(idleSession.acpSessionId)
+      expect(closed).toContain(prepared.acpSessionId)
+    })
+
+    // Finishing the busy turn must detach its stale connection before running the queued turn.
+    finishFirstTurn({ stopReason: 'end_turn', tokens: null, models: [] })
+    await vi.waitFor(() => expect(promptCalls).toBe(2))
+    expect(closed).toContain(busySession.acpSessionId)
+    expect(resumedOpts.some((opts) => opts.projectTrusted === true)).toBe(true)
+
+    // Resuming the released idle Claude session must NOT feed the cache-miss guard (not in idleReleased).
+    await sessions.prompt(idleSession.id, [{ type: 'text', text: 'after trust resume' }])
+    await vi.waitFor(() => expect(promptCalls).toBe(3))
+    targets.get(idleSession.acpSessionId!)?.apply({
+      patches: [],
+      effects: [{ kind: 'request', cache: { read: 0, written: 10_000 } }],
+    })
+    expect(resumedGuard).not.toHaveBeenCalled()
+  })
+
+  it('suppresses interactive trust cards when declared.untrusted is true', async () => {
+    const repo = path.join(dir, 'repo-untrusted')
+    await mkdir(repo, { recursive: true })
+    const projectMcp = new ProjectMcpAnswers(projectMcpFile(dir, log))
+    const projectHooks = new ProjectHooksAnswers(projectHooksFile(dir, log))
+
+    let receivedOptions: SessionOptions | undefined
+    const connection = {
+      isClosed: false,
+      closed: new Promise<void>(() => {}),
+      register: () => {},
+      unregister: () => {},
+      reopen: () => {},
+      newSession: async (_cwd: string, opts?: SessionOptions) => {
+        receivedOptions = opts
+        return { sessionId: 'acp-untrusted', config: [] }
+      },
+      prompt: async () => ({ stopReason: 'end_turn' as StopReason, tokens: null, models: [] }),
+    }
+    const caps = { prompt: { image: false, audio: false, embeddedContext: false } }
+    const runtime = {
+      agentId: 'codex' as const,
+      sarto: false,
+      init: { capabilities: caps },
+      connection,
+    }
+    const agents = {
+      name: () => 'Codex',
+      isDisabled: () => false,
+      signedIn: () => {},
+      status: () => ({ capabilities: caps, limits: [] }),
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+      hasContext: () => false,
+      refreshLimits: async () => {},
+    }
+
+    const { sessions } = manager(
+      {},
+      {
+        agents,
+        projectMcp,
+        projectHooks,
+        folderDeclared: async () => ({
+          servers: [
+            {
+              name: 'srv',
+              target: 'npx srv',
+              digest: 'd-untrusted',
+              files: ['.codex/config.toml'],
+            },
+          ],
+          settings: {
+            harness: 'codex',
+            digest: 's-untrusted',
+            files: ['.codex/config.toml'],
+            items: [{ kind: 'setting', target: 'approval_policy' }],
+          },
+          turnsOff: true,
+          untrusted: true,
+        }),
+      },
+    )
+    await sessions.load()
+
+    const created = await sessions.create({ agentId: 'codex', projectPath: repo })
+    const snap = await sessions.open(created.id)
+    expect(snap.entries.filter((e) => e.kind === 'project_mcp')).toEqual([])
+    expect(receivedOptions?.projectTrusted).toBeUndefined()
+  })
+
+  it('replaces prior harness settings files when a second harness takes over an open project card', async () => {
+    const repo = path.join(dir, 'repo-takeover-files')
+    await mkdir(repo, { recursive: true })
+    const projectMcp = new ProjectMcpAnswers(projectMcpFile(dir, log))
+    const projectHooks = new ProjectHooksAnswers(projectHooksFile(dir, log))
+
+    let seq = 0
+    const connection = {
+      isClosed: false,
+      closed: new Promise<void>(() => {}),
+      register: () => {},
+      unregister: () => {},
+      reopen: () => {},
+      newSession: async (_cwd: string, opts?: SessionOptions) => {
+        const id = `acp-${++seq}`
+        if (seq === 1) {
+          await opts?.projectHooks?.hold(repo, {
+            digest: 'claude-hooks-1',
+            hooks: [{ event: 'PreToolUse', target: 'echo hi' }],
+          })
+        }
+        return { sessionId: id, config: [] }
+      },
+      resumeSession: async () => ({ config: [] }),
+      closeSession: async () => {},
+      prompt: async () => ({ stopReason: 'end_turn' as StopReason, tokens: null, models: [] }),
+    }
+    const caps = {
+      resumeSession: true,
+      loadSession: false,
+      closeSession: true,
+      prompt: { image: false, audio: false, embeddedContext: false },
+    }
+    const agents = {
+      name: (id: string) => id,
+      isDisabled: () => false,
+      signedIn: () => {},
+      status: () => ({ capabilities: caps, limits: [] }),
+      runtime: (agentId: string) => ({
+        agentId,
+        sarto: false,
+        init: { capabilities: caps },
+        connection,
+      }),
+      ensureReady: async (agentId: string) => ({
+        agentId,
+        sarto: false,
+        init: { capabilities: caps },
+        connection,
+      }),
+      hasContext: () => false,
+      refreshLimits: async () => {},
+    }
+
+    const { sessions } = manager(
+      {},
+      {
+        agents,
+        projectMcp,
+        projectHooks,
+        folderDeclared: async (_cwd, agentId) =>
+          agentId === 'codex'
+            ? {
+                servers: [],
+                settings: {
+                  harness: 'codex',
+                  digest: 'codex-settings-1',
+                  files: ['.codex/config.toml'],
+                  items: [{ kind: 'setting', target: 'sandbox_mode' }],
+                },
+                turnsOff: true,
+              }
+            : { servers: [], settings: null, turnsOff: true },
+      },
+    )
+    await sessions.load()
+
+    const created = await sessions.create({ agentId: 'claude-code', projectPath: repo })
+    const before = (await sessions.open(created.id)).entries.find(
+      (e) => e.kind === 'project_mcp',
+    ) as Extract<ThreadEntry, { kind: 'project_mcp' }>
+    expect(before.files).toEqual(['.claude/settings.json'])
+
+    // Switch to Codex and attach: the open card replaces Claude's settings and files.
+    await sessions.switchAgent({
+      sessionId: created.id,
+      agentId: 'codex',
+      content: [{ type: 'text', text: 'hello codex' }],
+    })
+    await vi.waitFor(() => expect(sessions.summary(created.id).status).toBe('ready'))
+
+    const after = (await sessions.open(created.id)).entries.find(
+      (e) => e.id === before.id,
+    ) as Extract<ThreadEntry, { kind: 'project_mcp' }>
+    expect(after.items).toEqual([{ kind: 'setting', target: 'sandbox_mode' }])
+    expect(after.files).toEqual(['.codex/config.toml'])
+  })
+})
+
+describe('empty agent turns, post-shutdown timers, config serialization and turnUsage modelId', () => {
+  it('skips unread, turn-ended attention and suggestNext for empty agent-started turns', async () => {
+    const attentions: { sessionId: string; kind: string }[] = []
+    const targets = new Map<string, SessionTarget>()
+    let forkCalls = 0
+    const connection = {
+      isClosed: false,
+      closed: new Promise<void>(() => {}),
+      register: (id: string, target: SessionTarget) => targets.set(id, target),
+      unregister: (id: string) => targets.delete(id),
+      reopen: () => {},
+      hiddenSessions: true,
+      newSession: async () => ({ sessionId: 'acp-empty-1', config: [] }),
+      forkSession: async () => {
+        forkCalls++
+        return { sessionId: 'fork-1', config: [] }
+      },
+      collect: async () => ['Next step?'],
+      removeHidden: async () => {},
+      prompt: async () => ({ stopReason: 'end_turn' as StopReason, tokens: null, models: [] }),
+    }
+    const caps = {
+      forkSession: true,
+      prompt: { image: false, audio: false, embeddedContext: false },
+    }
+    const runtime = {
+      agentId: 'codex' as const,
+      sarto: false,
+      init: { capabilities: caps },
+      connection,
+    }
+    const agents = {
+      name: () => 'Codex',
+      isDisabled: () => false,
+      signedIn: () => {},
+      status: () => ({ capabilities: caps, limits: [] }),
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+      hasContext: () => false,
+      refreshLimits: async () => {},
+    }
+    const { sessions } = manager(
+      {},
+      {
+        agents,
+        settings: { promptSuggestions: true },
+        events: {
+          attention: (sessionId, kind) => attentions.push({ sessionId, kind }),
+        },
+      },
+    )
+    await sessions.load()
+
+    const created = await sessions.create({ agentId: 'codex', projectPath: '/repo' })
+    // Session is NOT shown in front; mark it viewed first so unread starts false.
+    sessions.markUnread(created.id, false)
+    expect(sessions.summary(created.id).attention).toBe('none')
+
+    const target = targets.get('acp-empty-1')!
+    target.apply({ patches: [], effects: [{ kind: 'agentTurn', phase: 'started' }] })
+    target.apply({
+      patches: [],
+      effects: [
+        {
+          kind: 'agentTurn',
+          phase: 'ended',
+          result: { stopReason: 'end_turn', tokens: null, models: [] },
+        },
+      ],
+    })
+
+    expect(sessions.summary(created.id).attention).toBe('none')
+    expect(attentions.filter((a) => a.kind === 'turn-ended')).toEqual([])
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(forkCalls).toBe(0)
+  })
+
+  it('does not emit patches or arm flush timers when priceTurn resolves after shutdown', async () => {
+    let resolvePrice!: (value: { tokens: number; cost: number } | null) => void
+    const patchBatches: unknown[] = []
+    const connection = {
+      isClosed: false,
+      closed: new Promise<void>(() => {}),
+      register: () => {},
+      unregister: () => {},
+      reopen: () => {},
+      newSession: async () => ({ sessionId: 'acp-price-1', config: [] }),
+      prompt: async () => ({
+        stopReason: 'end_turn' as StopReason,
+        tokens: { input: 10, output: 5, cached: 0, cacheWrite: 0, thought: null, total: 15 },
+        models: [],
+      }),
+    }
+    const caps = { prompt: { image: false, audio: false, embeddedContext: false } }
+    const runtime = {
+      agentId: 'codex' as const,
+      sarto: false,
+      init: { capabilities: caps },
+      connection,
+    }
+    const agents = {
+      name: () => 'Codex',
+      isDisabled: () => false,
+      signedIn: () => {},
+      status: () => ({ capabilities: caps, limits: [] }),
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+      hasContext: () => false,
+      refreshLimits: async () => {},
+    }
+    const { sessions } = manager(
+      {},
+      {
+        agents,
+        timings: { flushMs: 50 },
+        events: {
+          patches: (batch) => patchBatches.push(batch),
+        },
+        usage: {
+          record: () => {},
+          syncAgents: async () => {},
+          priceTurn: () =>
+            new Promise((resolve) => {
+              resolvePrice = resolve as typeof resolvePrice
+            }),
+        },
+      },
+    )
+    await sessions.load()
+
+    const created = await sessions.create({ agentId: 'codex', projectPath: '/repo' })
+    sessions.watch(created.id, 'port-1')
+    await sessions.prompt(created.id, [{ type: 'text', text: 'hello' }])
+    await vi.waitFor(() => expect(resolvePrice).toBeDefined())
+
+    sessions.shutdown()
+    const countAtShutdown = patchBatches.length
+
+    resolvePrice({ tokens: 15, cost: 0.01 })
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    expect(patchBatches).toHaveLength(countAtShutdown)
+  })
+
+  it('serializes setConfigOption per session in call order without poisoning later calls on error', async () => {
+    const order: string[] = []
+    let releaseFirst!: () => void
+    let call = 0
+    const modeOption = (value: string): ConfigOption => ({
+      id: 'mode',
+      name: 'Mode',
+      category: 'mode',
+      type: 'select',
+      value,
+      choices: [
+        { value: 'read-only', name: 'Read-only' },
+        { value: 'agent-full-access', name: 'Full access' },
+      ],
+    })
+    const connection = {
+      isClosed: false,
+      closed: new Promise<void>(() => {}),
+      register: () => {},
+      unregister: () => {},
+      reopen: () => {},
+      newSession: async () => ({ sessionId: 'acp-cfg-1', config: [modeOption('read-only')] }),
+      setConfigOption: async (_id: string, _opt: string, value: string | boolean) => {
+        call++
+        const current = call
+        order.push(`start:${current}:${String(value)}`)
+        if (current === 1) {
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve
+          })
+          order.push(`end:${current}:${String(value)}`)
+          return [modeOption(String(value))]
+        }
+        if (current === 2) {
+          order.push(`fail:${current}:${String(value)}`)
+          throw new Error('transient config failure')
+        }
+        order.push(`end:${current}:${String(value)}`)
+        return [modeOption(String(value))]
+      },
+    }
+    const caps = { prompt: { image: false, audio: false, embeddedContext: false } }
+    const runtime = {
+      agentId: 'codex' as const,
+      sarto: false,
+      init: { capabilities: caps },
+      connection,
+    }
+    const agents = {
+      name: () => 'Codex',
+      isDisabled: () => false,
+      signedIn: () => {},
+      status: () => ({ capabilities: caps, limits: [] }),
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+      hasContext: () => false,
+      refreshLimits: async () => {},
+    }
+    const { sessions } = manager({}, { agents })
+    await sessions.load()
+
+    const created = await sessions.create({ agentId: 'codex', projectPath: '/repo' })
+
+    const p1 = sessions.setConfigOption(created.id, 'mode', 'agent-full-access')
+    const p2 = sessions.setConfigOption(created.id, 'mode', 'read-only')
+    const p3 = sessions.setConfigOption(created.id, 'mode', 'read-only')
+
+    await vi.waitFor(() => expect(releaseFirst).toBeDefined())
+    // Neither call 2 nor call 3 has started while call 1 is in flight.
+    expect(order).toEqual(['start:1:agent-full-access'])
+
+    releaseFirst()
+    await p1
+    await expect(p2).rejects.toThrow(/transient config failure/)
+    await p3
+
+    expect(order).toEqual([
+      'start:1:agent-full-access',
+      'end:1:agent-full-access',
+      'start:2:read-only',
+      'fail:2:read-only',
+      'start:3:read-only',
+      'end:3:read-only',
+    ])
+    const snap = await sessions.open(created.id)
+    expect(snap.session.config.find((o) => o.id === 'mode')?.value).toBe('read-only')
+  })
+
+  it('reports the chosen choice modelId via usageModelOf to events.turnUsage', async () => {
+    const turnUsages: { sessionId: string; models: { model: string }[] }[] = []
+    const modelOption: ConfigOption = {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      value: 'sonnet',
+      choices: [{ value: 'sonnet', name: 'Sonnet', modelId: 'claude-sonnet-4-6' }],
+    }
+    const connection = {
+      isClosed: false,
+      closed: new Promise<void>(() => {}),
+      register: () => {},
+      unregister: () => {},
+      reopen: () => {},
+      newSession: async () => ({ sessionId: 'acp-usage-1', config: [modelOption] }),
+      prompt: async () => ({
+        stopReason: 'end_turn' as StopReason,
+        tokens: { input: 10, output: 5, cached: 0, cacheWrite: 0, thought: null, total: 15 },
+        models: [],
+      }),
+    }
+    const caps = { prompt: { image: false, audio: false, embeddedContext: false } }
+    const runtime = {
+      agentId: 'claude-code' as const,
+      sarto: false,
+      init: { capabilities: caps },
+      connection,
+    }
+    const agents = {
+      name: () => 'Claude Code',
+      isDisabled: () => false,
+      signedIn: () => {},
+      status: () => ({ capabilities: caps, limits: [] }),
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+      hasContext: () => false,
+      refreshLimits: async () => {},
+    }
+    const { sessions } = manager(
+      {},
+      {
+        agents,
+        events: {
+          turnUsage: (sessionId, models) => turnUsages.push({ sessionId, models }),
+        },
+      },
+    )
+    await sessions.load()
+
+    const created = await sessions.create({ agentId: 'claude-code', projectPath: '/repo' })
+    await sessions.prompt(created.id, [{ type: 'text', text: 'usage test' }])
+    await vi.waitFor(() => expect(turnUsages).toHaveLength(1))
+    expect(turnUsages[0]!.models[0]!.model).toBe('claude-sonnet-4-6')
   })
 })

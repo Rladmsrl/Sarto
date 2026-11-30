@@ -862,6 +862,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     settingsCall: (call) =>
       answerSettingsCall(call, {
         settings,
+        remoteAlwaysOn: true,
         facts: () => ({
           'remote.devices': hosts?.remoteAccess().devices.length ?? null,
           'advanced.data-folder': options.dataPath,

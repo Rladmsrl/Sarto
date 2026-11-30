@@ -572,3 +572,91 @@ it('recovers editing the first turn when it streamed partial output before stopp
   expect(said(window.entries(id))).toEqual(['first retried cleanly'])
   expect(window.thread(id).session.rewound).toBeNull()
 })
+
+it('detaches a stale attached Claude session after a mid-session unknown-session prompt error and carries history on retry', async () => {
+  const received: { sessionId: string; text: string }[] = []
+  let failOnceWithMissing = true
+  const claude = await scriptedClaude({
+    onPrompt: (query, input, helpers) => {
+      const text = promptTextOf(input)
+      received.push({ sessionId: query.sessionId, text: fullPromptTextOf(input) })
+      if (text === 'second turn' && failOnceWithMissing) {
+        failOnceWithMissing = false
+        claude.transcripts.delete(query.sessionId)
+        query.running()
+        query.finish({
+          subtype: 'error_during_execution',
+          is_error: true,
+          errors: [`No conversation found with session ID: ${query.sessionId}`],
+        })
+        return
+      }
+      query.running()
+      const replyText = `reply:${text}`
+      void helpers.recordTurn(query.sessionId, input.uuid, text, replyText).then((replyUuid) => {
+        query.emit({
+          type: 'assistant',
+          message: {
+            id: `msg_${replyUuid}`,
+            model: 'claude-opus-5',
+            content: [{ type: 'text', text: replyText }],
+          },
+          parent_tool_use_id: null,
+          uuid: replyUuid,
+          session_id: query.sessionId,
+        })
+        query.finish()
+      })
+    },
+  })
+
+  const host = await startTestHost({
+    fakeAs: ['claude-code'],
+    protocols: { 'claude-code': 'claude-sdk' },
+    drivers: { 'claude-sdk': claude.driver },
+    sessionTimings: { checkpointMs: 10 },
+  })
+  hosts.push(host)
+  const window = host.connect()
+  const { id } = await window.request('sessions.create', {
+    agentId: 'claude-code',
+    projectPath: host.project,
+  })
+  await window.open(id)
+  await window.untilStatus(id, 'ready')
+
+  await window.request('sessions.queue', {
+    sessionId: id,
+    content: [{ type: 'text', text: 'first turn' }],
+  })
+  await window.until(
+    () => said(window.entries(id)).includes('first turn') && window.summary(id)?.status === 'ready',
+  )
+  const originalAcpId = window.thread(id).session.acpSessionId!
+
+  // Second turn hits a mid-session "No conversation found" error while still attached.
+  await window.request('sessions.queue', {
+    sessionId: id,
+    content: [{ type: 'text', text: 'second turn' }],
+  })
+  await window.until(
+    () =>
+      window.summary(id)?.status === 'ready' &&
+      window.entries(id).some((entry) => entry.kind === 'notice' && entry.severity === 'error'),
+  )
+
+  // Sending the follow-up must re-enter attachStored, renew the session, and carry earlier turns.
+  await window.request('sessions.queue', {
+    sessionId: id,
+    content: [{ type: 'text', text: 'third turn' }],
+  })
+  await window.until(
+    () => said(window.entries(id)).includes('third turn') && window.summary(id)?.status === 'ready',
+  )
+  const recovered = received.at(-1)!
+  expect(recovered.sessionId).not.toBe(originalAcpId)
+  expect(recovered.text).toContain('<earlier_conversation>')
+  expect(recovered.text).toContain('first turn')
+  expect(recovered.text).toContain('reply:first turn')
+  expect(recovered.text.match(/third turn/g)).toHaveLength(1)
+})

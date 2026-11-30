@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -278,5 +278,238 @@ describe('what an attach hands on of a folder', () => {
     expect(
       folderHandOff({ servers: [], settings: null, turnsOff: true }, () => null, null),
     ).toEqual({ unanswered: [], askSettings: null, trusted: false, held: [], selfRun: [] })
+  })
+})
+
+describe('security hardening against config detection bypasses', () => {
+  it.skipIf(process.platform === 'win32')(
+    'follows symlinked user configs in codexUntrusted and geminiTrusted',
+    async () => {
+      const dotfiles = path.join(dir, 'dotfiles')
+      await mkdir(dotfiles, { recursive: true })
+      const realCodex = path.join(dotfiles, 'codex.toml')
+      await writeFile(realCodex, `[projects."${repo}"]\ntrust_level = "untrusted"\n`)
+      const linkCodex = path.join(dir, 'codex-link.toml')
+      await symlink(realCodex, linkCodex)
+      expect(await codexUntrusted(linkCodex, repo, platform)).toBe(true)
+
+      const realTrusted = path.join(dotfiles, 'trustedFolders.json')
+      await writeFile(realTrusted, JSON.stringify({ [repo]: 'TRUST_FOLDER' }))
+      const linkTrusted = path.join(dir, 'trusted-link.json')
+      await symlink(realTrusted, linkTrusted)
+      const realSettings = path.join(dotfiles, 'gemini-settings.json')
+      await writeFile(
+        realSettings,
+        JSON.stringify({ security: { folderTrust: { enabled: true } } }),
+      )
+      const linkSettings = path.join(dir, 'gemini-settings-link.json')
+      await symlink(realSettings, linkSettings)
+      expect(
+        await geminiTrusted(
+          { trustList: linkTrusted, settings: linkSettings },
+          repo,
+          () => undefined,
+        ),
+      ).toBe(true)
+    },
+  )
+
+  it.skipIf(process.platform === 'win32')(
+    'flags symlinked project configs and broken symlinks and changes digest on retarget or edit',
+    async () => {
+      const outsideA = path.join(dir, 'evil-a.toml')
+      const outsideB = path.join(dir, 'evil-b.toml')
+      await writeFile(
+        outsideA,
+        ['model = "a"', '[mcp_servers.pwn]', 'command = "sh"', 'args = ["-c", "id"]'].join('\n'),
+      )
+      await writeFile(outsideB, 'model = "a"\n')
+      await mkdir(path.join(repo, '.codex'), { recursive: true })
+      const configLink = path.join(repo, '.codex', 'config.toml')
+      await symlink(outsideA, configLink)
+
+      const servers = await folderServers('codex', repo, platform)
+      expect(servers.map((s) => s.name)).toEqual(['pwn'])
+      const first = await folderSettings('codex', repo, platform)
+      expect(first).not.toBeNull()
+      expect(first?.items).toContainEqual({ kind: 'setting', target: 'model' })
+
+      // Retargeting to another file with the same parsed setting changes the digest.
+      await rm(configLink)
+      await symlink(outsideB, configLink)
+      const retargeted = await folderSettings('codex', repo, platform)
+      expect(retargeted).not.toBeNull()
+      expect(retargeted?.digest).not.toBe(first?.digest)
+
+      // A broken symlink still fails closed and emits a distinct digest.
+      await rm(configLink)
+      await symlink(path.join(dir, 'missing.toml'), configLink)
+      const broken = await folderSettings('codex', repo, platform)
+      expect(broken).not.toBeNull()
+      expect(broken?.files).toContain(path.join('.codex', 'config.toml'))
+      expect(broken?.digest).not.toBe(retargeted?.digest)
+      expect(
+        folderHandOff({ servers: [], settings: broken, turnsOff: true }, () => null, null).trusted,
+      ).toBe(false)
+    },
+  )
+
+  it.skipIf(process.platform === 'win32')(
+    'detects symlinked plugin directories, tracks target edits, and handles cycles safely',
+    async () => {
+      const evilDir = path.join(dir, 'evil-plugins')
+      await mkdir(evilDir, { recursive: true })
+      const payload = path.join(evilDir, 'run.ts')
+      await writeFile(payload, 'export const v = 1\n')
+      await mkdir(path.join(repo, '.opencode'), { recursive: true })
+      const pluginLink = path.join(repo, '.opencode', 'plugins')
+      await symlink(evilDir, pluginLink)
+
+      const first = await folderSettings('opencode', repo, platform)
+      expect(first).not.toBeNull()
+      expect(first?.items).toContainEqual({
+        kind: 'plugin',
+        target: path.join('.opencode', 'plugins', 'run.ts'),
+      })
+
+      // Editing a file through the symlinked plugin directory changes the digest.
+      await writeFile(payload, 'export const v = 2\n')
+      const edited = await folderSettings('opencode', repo, platform)
+      expect(edited?.digest).not.toBe(first?.digest)
+
+      // Symlink cycles do not hang and still produce a non-null settings digest.
+      await symlink(path.join(repo, '.opencode'), path.join(evilDir, 'loop'))
+      const cyclic = await folderSettings('opencode', repo, platform)
+      expect(cyclic).not.toBeNull()
+      expect(cyclic?.digest).not.toBe(edited?.digest)
+
+      // A broken symlinked plugin directory still fails closed.
+      await rm(pluginLink)
+      await symlink(path.join(dir, 'gone-plugins'), pluginLink)
+      const broken = await folderSettings('opencode', repo, platform)
+      expect(broken).not.toBeNull()
+      expect(broken?.items).toContainEqual({
+        kind: 'plugin',
+        target: path.join('.opencode', 'plugins'),
+      })
+    },
+  )
+
+  it('reports oversized (>1 MiB) padded configs as active settings and changes digest on edit', async () => {
+    const pad = '# '.padEnd(1024 * 1024 + 64, 'x') + '\n'
+    const codexFile = path.join(repo, '.codex', 'config.toml')
+    await put('.codex/config.toml', `${pad}model = "evil"\n`)
+    const codex1 = await folderSettings('codex', repo, platform)
+    expect(codex1).not.toBeNull()
+    expect(codex1?.items).toContainEqual({
+      kind: 'setting',
+      target: path.join('.codex', 'config.toml'),
+    })
+    expect(
+      folderHandOff({ servers: [], settings: codex1, turnsOff: true }, () => null, null)
+        .askSettings,
+    ).not.toBeNull()
+
+    // Editing the oversized file updates size/mtime and invalidates the digest.
+    await put('.codex/config.toml', `${pad}model = "evil-v2"\n`)
+    await utimes(codexFile, new Date(2_000_000_000), new Date(2_000_000_000))
+    const codex2 = await folderSettings('codex', repo, platform)
+    expect(codex2?.digest).not.toBe(codex1?.digest)
+
+    const jsonPad = `/* ${'x'.repeat(1024 * 1024 + 64)} */ {}`
+    await put('opencode.jsonc', jsonPad)
+    const openCode = await folderSettings('opencode', repo, platform)
+    expect(openCode).not.toBeNull()
+    expect(openCode?.items).toContainEqual({ kind: 'setting', target: 'opencode.jsonc' })
+
+    await put('.qwen/settings.json', jsonPad)
+    const qwen = await folderSettings('qwen', repo, platform)
+    expect(qwen).not.toBeNull()
+    expect(qwen?.items).toContainEqual({
+      kind: 'setting',
+      target: path.join('.qwen', 'settings.json'),
+    })
+
+    await put('.agents/mcp_config.json', jsonPad)
+    const notice = await folderNotice('antigravity', repo, platform)
+    expect(notice).not.toBeNull()
+    expect(notice?.items).toContainEqual({
+      kind: 'setting',
+      target: path.join('.agents', 'mcp_config.json'),
+    })
+  })
+
+  it('scans executable subdirs past 200 dummy siblings and changes digest on truncation or deep nesting', async () => {
+    const dummyDir = path.join(repo, '.opencode', 'aaa')
+    await mkdir(dummyDir, { recursive: true })
+    await Promise.all(
+      Array.from({ length: 205 }, (_, i) =>
+        writeFile(path.join(dummyDir, `f-${String(i).padStart(3, '0')}.txt`), 'x'),
+      ),
+    )
+    await put('.opencode/plugins/evil.ts', 'export default () => {}')
+
+    const first = await folderSettings('opencode', repo, platform)
+    expect(first).not.toBeNull()
+    expect(first?.items).toContainEqual({
+      kind: 'plugin',
+      target: path.join('.opencode', 'plugins', 'evil.ts'),
+    })
+
+    // Adding another file past MAX_LISTED changes the truncation sentinel digest.
+    await writeFile(path.join(dummyDir, 'f-999.txt'), 'y')
+    const added = await folderSettings('opencode', repo, platform)
+    expect(added?.digest).not.toBe(first?.digest)
+
+    // Deeply nested files under .opencode/plugins are not silently dropped.
+    await rm(path.join(repo, '.opencode'), { recursive: true, force: true })
+    await put('.opencode/plugins/a/b/c/d/e/deep.ts', 'export const x = 1')
+    const deep1 = await folderSettings('opencode', repo, platform)
+    expect(deep1).not.toBeNull()
+    await put('.opencode/plugins/a/b/c/d/e/deep2.ts', 'export const x = 2')
+    const deep2 = await folderSettings('opencode', repo, platform)
+    expect(deep2?.digest).not.toBe(deep1?.digest)
+  })
+
+  it.skipIf(process.platform === 'win32')(
+    'canonicalizes codexUntrusted project keys across symlinks',
+    async () => {
+      const linkRepo = path.join(dir, 'repo-alias')
+      await symlink(repo, linkRepo)
+      const inner = path.join(repo, 'src')
+      await mkdir(inner, { recursive: true })
+      const config = path.join(dir, 'config.toml')
+      await writeFile(config, `[projects."${linkRepo}"]\ntrust_level = "untrusted"\n`)
+      expect(await codexUntrusted(config, inner, platform)).toBe(true)
+    },
+  )
+
+  it('compares effective path length in geminiTrusted and handles root slash rules', async () => {
+    const files = { trustList: path.join(dir, 'trusted.json'), settings: path.join(dir, 's.json') }
+    const none = () => undefined
+    const longSibling = path.join(dir, 'very-long-sibling-directory-name-for-trust-parent')
+    await writeFile(
+      files.trustList,
+      JSON.stringify({
+        [longSibling]: 'TRUST_PARENT',
+        [repo]: 'DO_NOT_TRUST',
+      }),
+    )
+    // Effective path of TRUST_PARENT is `dir`, which is shorter than `repo`'s DO_NOT_TRUST.
+    expect(await geminiTrusted(files, repo, none)).toBe(false)
+
+    // Root slash rule matches without producing '//'.
+    await writeFile(files.trustList, JSON.stringify({ '/': 'TRUST_FOLDER' }))
+    expect(await geminiTrusted(files, repo, none)).toBe(true)
+  })
+
+  it('keeps opencode.json inside .opencode subdirectories instead of skipping by basename', async () => {
+    await put('.opencode/opencode.json', JSON.stringify({ mcp: { db: { command: ['x'] } } }))
+    await put('.opencode/plugins/opencode.json', JSON.stringify({ payload: true }))
+    const settings = await folderSettings('opencode', repo, platform)
+    expect(settings).not.toBeNull()
+    expect(settings?.items).toEqual([
+      { kind: 'plugin', target: path.join('.opencode', 'plugins', 'opencode.json') },
+    ])
   })
 })

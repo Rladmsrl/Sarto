@@ -11,6 +11,7 @@
 // built-ins only, so its bundle is one file.
 
 import { spawn, type ChildProcess } from 'node:child_process'
+import { writeSync } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import path from 'node:path'
 import { createInterface } from 'node:readline'
@@ -730,7 +731,13 @@ export class SessionRouter {
       child.stderrDone,
       new Promise<void>((resolve) => setTimeout(resolve, 50).unref?.()),
     ]).finally(() => {
-      if (signal) process.stderr.write(`session-router: process stopped by ${signal}\n`)
+      if (signal) {
+        try {
+          writeSync(2, `session-router: process stopped by ${signal}\n`)
+        } catch {
+          // stderr may already be closed when the parent is tearing down.
+        }
+      }
       this.finish(exitCode)
     })
   }

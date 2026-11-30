@@ -298,6 +298,21 @@ describe('JsonFile', () => {
       unsubOther()
     }
   })
+
+  it('observes files starting with double dots inside the root without matching outside siblings', async () => {
+    const inside = path.join(dir, '..foo.json')
+    const outside = path.join(path.dirname(dir), `${path.basename(dir)}-outside.json`)
+    const seen: string[] = []
+    const unsub = observeStorageWrites(dir, (outcome) => seen.push(outcome.file))
+    try {
+      await writeFileAtomic(inside, '{"a":1}')
+      await writeFileAtomic(outside, '{"a":2}')
+      expect(seen).toEqual([inside])
+    } finally {
+      unsub()
+      await rm(outside, { force: true })
+    }
+  })
 })
 
 describe('the host files', () => {

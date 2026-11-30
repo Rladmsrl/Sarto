@@ -600,9 +600,9 @@ public struct ProjectMcpEntryPayload: Codable, Sendable, Equatable {
         try c.encodeIfPresent(files, forKey: .files)
         if !selfRun.isEmpty { try c.encode(selfRun, forKey: .selfRun) }
         if notice { try c.encode(true, forKey: .notice) }
-        try c.encodeIfPresent(decision, forKey: .decision)
+        try c.encode(decision, forKey: .decision)
         try c.encodeIfPresent(device, forKey: .device)
-        try c.encodeIfPresent(after, forKey: .after)
+        try c.encode(after, forKey: .after)
     }
 }
 

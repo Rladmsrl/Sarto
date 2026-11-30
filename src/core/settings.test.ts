@@ -694,11 +694,23 @@ describe('direct connections', () => {
     expect(store.get().remote.direct.enabled).toBe(false)
   })
 
-  it('keep a stored off on load without the relay', async () => {
+  it('upgrades a v1 stored off once when moving past the forced-off hold', async () => {
     const direct = { enabled: false, port: 50555, addresses: [] }
     await save({
       version: 1,
       remoteDirectVersion: 1,
+      remote: { enabled: true, relay: false, direct },
+    })
+    const loaded = (await SettingsStore.load(dir)).get()
+    expect(loaded.remoteDirectVersion).toBe(2)
+    expect(loaded.remote.direct).toEqual({ ...direct, enabled: true })
+  })
+
+  it('keep a stored off on load without the relay', async () => {
+    const direct = { enabled: false, port: 50555, addresses: [] }
+    await save({
+      version: 1,
+      remoteDirectVersion: 2,
       remote: { enabled: true, relay: false, direct },
     })
     expect((await SettingsStore.load(dir)).get().remote.direct).toEqual(direct)

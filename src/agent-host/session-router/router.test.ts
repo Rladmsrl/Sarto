@@ -320,4 +320,66 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     expect(code).toBe(42)
     expect(stderr).toContain('ENOSPC: no space left on device')
   })
+
+  it.skipIf(process.platform === 'win32')(
+    'flushes the signal notice to piped stderr before exiting when a child is killed by a signal',
+    async () => {
+      const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'sarto-router-signal-')))
+      dirs.push(dir)
+      const killedChild = path.join(dir, 'signal.mjs')
+      await writeFile(
+        killedChild,
+        `
+import { createInterface } from 'node:readline'
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const message = JSON.parse(line)
+  if (message.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { protocolVersion: 1, agentCapabilities: {} } }) + '\\n')
+    return
+  }
+  if (message.method === 'session/new') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { sessionId: 's-sig' } }) + '\\n')
+    return
+  }
+  if (message.method === 'session/prompt') {
+    process.kill(process.pid, 'SIGKILL')
+  }
+})
+`,
+      )
+      const router = spawn(process.execPath, [ROUTER, process.execPath, killedChild], {
+        cwd: dir,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      })
+      routers.push(router)
+      let stderr = ''
+      const stderrClosed = new Promise<void>((resolve) => {
+        router.stderr?.setEncoding('utf8').on('data', (chunk: string) => {
+          stderr += chunk
+        })
+        router.stderr?.once('end', resolve)
+      })
+      const exited = new Promise<number | null>((resolve) =>
+        router.once('exit', (code) => resolve(code)),
+      )
+      const waiting = new Map<number, () => void>()
+      createInterface({ input: router.stdout! }).on('line', (line) => {
+        const msg = JSON.parse(line) as { id?: number }
+        if (msg.id !== undefined) waiting.get(msg.id)?.()
+      })
+      const send = (id: number, method: string, params: unknown) =>
+        new Promise<void>((resolve) => {
+          waiting.set(id, resolve)
+          router.stdin!.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`)
+        })
+      await send(1, 'initialize', { protocolVersion: 1 })
+      await send(2, 'session/new', { cwd: dir, mcpServers: [] })
+      router.stdin!.write(
+        `${JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'session/prompt', params: { sessionId: 's-sig', prompt: [] } })}\n`,
+      )
+      const [code] = await Promise.all([exited, stderrClosed])
+      expect(code).toBe(1)
+      expect(stderr).toContain('session-router: process stopped by SIGKILL')
+    },
+  )
 })

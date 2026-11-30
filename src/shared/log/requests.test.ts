@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { writeLog } from './process-log'
 import {
   isReadMethod,
+  isUnloggedMethod,
   LARGE_ANSWER_BYTES,
+  logDeviceAnswer,
   logDeviceDelivery,
   logDeviceLiveUpdate,
   logRequest,
@@ -168,6 +170,33 @@ describe('how the remote host delivered to a device', () => {
       bytes: 128,
       error: 'busy',
     })
+  })
+
+  it('never logs terminal input or flow control deliveries or answers', () => {
+    expect(isUnloggedMethod('terminals.input')).toBe(true)
+    expect(isUnloggedMethod('terminals.ack')).toBe(true)
+    expect(isUnloggedMethod('sessions.list')).toBe(false)
+    for (const method of ['terminals.input', 'terminals.ack']) {
+      logDeviceDelivery(method, {
+        device: 'd',
+        ms: SLOW_ANSWER_MS * 2,
+        hostMs: 10,
+        queueMs: 10,
+        writeMs: 10,
+        queuedBytes: LARGE_ANSWER_BYTES,
+        bytes: LARGE_ANSWER_BYTES,
+        error: 'internal',
+      })
+      logDeviceAnswer(method, {
+        device: 'd',
+        ms: SLOW_ANSWER_MS * 2,
+        waitedMs: 0,
+        bytes: LARGE_ANSWER_BYTES,
+        shared: false,
+        error: 'internal',
+      })
+    }
+    expect(written()).toEqual([])
   })
 
   it('logs a live update with its merged batches and session, and nothing of its content', () => {

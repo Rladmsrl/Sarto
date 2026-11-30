@@ -6,7 +6,17 @@
 // links sent to an agent point to.
 
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, readdir, readFile, realpath, rm, stat, utimes, writeFile } from 'node:fs/promises'
+import {
+  mkdir,
+  readdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  stat,
+  utimes,
+  writeFile,
+} from 'node:fs/promises'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type { AttachmentBytes, PromptCapabilities } from '@shared/agent-host'
@@ -535,14 +545,7 @@ export class Attachments {
    */
   async sentLink(record: AttachmentRecord, data: Uint8Array): Promise<string> {
     const file = path.join(this.sentDir, fileName(record))
-    try {
-      await mkdir(this.sentDir, { recursive: true, mode: 0o700 })
-      await writeFile(file, data, { mode: 0o600 })
-      notifyStorageWrite(file, true)
-    } catch (error) {
-      notifyStorageWrite(file, false, error)
-      throw error
-    }
+    await this.writeBytesAtomic(this.sentDir, file, data)
     const at = new Date(this.now())
     await utimes(file, at, at)
     return pathToFileURL(file).href
@@ -582,15 +585,23 @@ export class Attachments {
   private async saveBytes(data: Uint8Array, named: Omit<Named, 'hash'>): Promise<string> {
     const hash = createHash('sha256').update(data).digest('hex')
     const file = this.bytesPath({ ...named, hash })
+    await this.writeBytesAtomic(this.dir, file, data)
+    return hash
+  }
+
+  /** Writes via a same-directory temp file and atomic rename so ENOSPC leaves no partial file. */
+  private async writeBytesAtomic(dir: string, file: string, data: Uint8Array): Promise<void> {
+    const tmp = path.join(dir, `.${path.basename(file)}.${randomUUID()}.tmp`)
     try {
-      await mkdir(this.dir, { recursive: true, mode: 0o700 })
-      await writeFile(file, data, { mode: 0o600 })
+      await mkdir(dir, { recursive: true, mode: 0o700 })
+      await writeFile(tmp, data, { mode: 0o600 })
+      await rename(tmp, file)
       notifyStorageWrite(file, true)
     } catch (error) {
+      await rm(tmp, { force: true }).catch(() => {})
       notifyStorageWrite(file, false, error)
       throw error
     }
-    return hash
   }
 
   /** Removes the saved bytes of these records that no record still holds. */

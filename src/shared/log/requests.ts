@@ -81,6 +81,10 @@ const READS = new Set([
 // Keystrokes and flow control: too many to log, and a terminal's input is never logged.
 const UNLOGGED = new Set(['terminals.input', 'terminals.ack'])
 
+export function isUnloggedMethod(method: string): boolean {
+  return UNLOGGED.has(method)
+}
+
 export function isReadMethod(method: string): boolean {
   const action = method.slice(method.lastIndexOf('.') + 1)
   return READS.has(action)
@@ -139,6 +143,7 @@ export interface DeviceAnswer {
  * splits into the host's time and the network's. Call it under the request's operation.
  */
 export function logDeviceAnswer(method: string, answer: DeviceAnswer): void {
+  if (UNLOGGED.has(method)) return
   if (answer.ms < SLOW_ANSWER_MS && answer.bytes < LARGE_ANSWER_BYTES) return
   const { device, ms, waitedMs, bytes, shared, error } = answer
   writeLog('info', 'request', `${method} answered`, {
@@ -193,6 +198,7 @@ export interface DeviceLiveUpdate {
  * much else or failed, at `debug` otherwise.
  */
 export function logDeviceDelivery(method: string, delivery: DeviceDelivery): void {
+  if (UNLOGGED.has(method)) return
   const { device, ms, hostMs, queueMs, writeMs, queuedBytes, bytes, error } = delivery
   const notable =
     ms >= SLOW_ANSWER_MS ||

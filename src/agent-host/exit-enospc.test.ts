@@ -28,6 +28,8 @@ import {
   type AgentProcessesFile,
   type SessionsFile,
 } from './storage'
+import type { ThreadStore } from './threads/store'
+import { ThreadStoreError } from './threads/store'
 import type { ProcessControl } from './process-tree'
 
 const ENOSPC = (): NodeJS.ErrnoException =>
@@ -56,6 +58,7 @@ afterEach(async () => {
 
 interface HarnessOptions {
   sessionsWrite?: (file: string, contents: string) => Promise<void>
+  threads?: Partial<ThreadStore> | null
   agentName?: string
   now?: () => number
   timings?: Partial<SessionTimings>
@@ -158,7 +161,7 @@ function createHarness(options: HarnessOptions = {}) {
     file: sessionsJson,
     returned: returnedFile(dir, () => {}),
     portOpen: () => true,
-    threads: null,
+    threads: (options.threads ?? null) as ThreadStore | null,
     reportsDir: path.join(dir, 'reports'),
     diagnostics,
     git: () => null,
@@ -430,5 +433,45 @@ describe('state-file ENOSPC disk-full notices and deduplication', () => {
     await h.sessionsJson.flushWritten()
 
     expect(h.attentions.filter((a) => a.body.includes('the disk is full'))).toHaveLength(1)
+  })
+
+  it('buckets ephemeral attachment ENOSPC paths and clears isDiskFull after a state or attachment write succeeds', async () => {
+    const h = createHarness()
+    const sessionId = await h.startRunningTurn()
+
+    // One-shot attachment filename hits ENOSPC.
+    h.sessions.reportDiskFull(path.join(dir, 'attachments', 'deadbeef-1.png'))
+    expect(h.sessions.isDiskFull).toBe(true)
+
+    // A different attachment filename succeeding clears the shared 'attachments' bucket.
+    h.sessions.noteDiskWriteSucceeded(path.join(dir, 'attachments', 'sent', 'cafebabe-2.png'))
+    expect(h.sessions.isDiskFull).toBe(false)
+
+    // Another one-shot attachment ENOSPC is also cleared when sessions.json writes cleanly.
+    h.sessions.reportDiskFull(path.join(dir, 'attachments', 'deadbeef-3.png'))
+    expect(h.sessions.isDiskFull).toBe(true)
+    h.sessions.rename(sessionId, 'Recovered write')
+    await h.sessionsJson.flushWritten()
+    expect(h.sessions.isDiskFull).toBe(false)
+  })
+
+  it('clears a session thread ENOSPC source when the session closes or is deleted', async () => {
+    let failWrite = true
+    const h = createHarness({
+      timings: { checkpointMs: 10 },
+      threads: {
+        write: async () => {
+          if (failWrite) throw new ThreadStoreError('SQLITE_FULL: database or disk is full', 'full')
+        },
+        remove: async () => {},
+      },
+    })
+    const sessionId = await h.startRunningTurn()
+    await vi.waitFor(() => expect(h.sessions.isDiskFull).toBe(true))
+
+    // Deleting the session clears `threads:${sessionId}` so isDiskFull does not stay latched.
+    failWrite = false
+    await h.sessions.delete(sessionId)
+    expect(h.sessions.isDiskFull).toBe(false)
   })
 })

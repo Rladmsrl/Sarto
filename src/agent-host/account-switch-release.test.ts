@@ -3,6 +3,9 @@
 // release deferred by a busy turn or a permission card, queued follow-up reconnection,
 // auth_required retry reconnection, and prepared session invalidation.
 
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 import {
   agent,
   methods,
@@ -14,7 +17,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
 import { inProcessTransport } from './acp/connection'
 import type { ExitInfo } from './agent-process'
-import type { AgentLauncher } from './agents'
+import type { AgentLauncher, AgentManager, AgentSessionHooks } from './agents'
+import type { AgentConnection } from './connection'
+import { Diagnostics } from './diagnostics'
+import type { Projects } from './projects'
+import type { ScratchFolders } from './scratch'
+import { SessionManager, type SessionEvents } from './sessions'
+import { returnedFile, sessionsFile } from './storage'
 import { startTestHost, type TestHost } from './testing/harness'
 
 vi.setConfig({ testTimeout: 30_000 })
@@ -729,5 +738,122 @@ describe('releasing live sessions on account switch', () => {
     expect(primary.resumedSessions).toEqual([
       { sessionId: session.acpSessionId, generation: 2, account: 'account-b@example.com' },
     ])
+  })
+
+  it('skips remote modelHost sessions when the local agent account changes', async () => {
+    const dataDir = await mkdtemp(path.join(tmpdir(), 'sarto-account-modelhost-'))
+    let hooks: AgentSessionHooks | null = null
+    const localClosed: string[] = []
+    const remoteClosed: string[] = []
+    let seq = 0
+
+    const makeConnection = (closed: string[]) =>
+      ({
+        isClosed: false,
+        closed: new Promise<void>(() => {}),
+        register: () => {},
+        unregister: () => {},
+        reopen: () => {},
+        newSession: async () => ({ sessionId: `s-${++seq}`, config: [] }),
+        resumeSession: async () => ({ config: [] }),
+        closeSession: async (id: string) => {
+          closed.push(id)
+        },
+        prompt: async () => ({ stopReason: 'end_turn' as const, tokens: null, models: [] }),
+      }) as unknown as AgentConnection
+
+    const localConn = makeConnection(localClosed)
+    const remoteConn = makeConnection(remoteClosed)
+    const caps = {
+      resumeSession: true,
+      loadSession: false,
+      closeSession: true,
+      prompt: { image: false, audio: false, embeddedContext: false },
+    }
+    const localRuntime = {
+      agentId: 'claude-code' as const,
+      sarto: false,
+      init: { capabilities: caps },
+      connection: localConn,
+    }
+    const remoteRuntime = {
+      agentId: 'claude-code' as const,
+      sarto: false,
+      init: { capabilities: caps },
+      connection: remoteConn,
+    }
+    const agents = {
+      get hooks() {
+        return hooks!
+      },
+      set hooks(next: AgentSessionHooks) {
+        hooks = next
+      },
+      has: () => true,
+      isDisabled: () => false,
+      assertEnabled: () => {},
+      name: () => 'Claude Code',
+      runningConfig: () => null,
+      sessionsChanged: () => {},
+      restoreConfig: (_id: string, config: unknown[]) => config,
+      status: () => ({ capabilities: caps, limits: [] }),
+      whileOpening: (_id: string, p: Promise<unknown>) => p,
+      runtime: () => localRuntime,
+      ensureReady: async () => localRuntime,
+      signedIn: () => {},
+      hasContext: () => false,
+      refreshLimits: async () => {},
+    } as unknown as AgentManager
+
+    const sessions = new SessionManager({
+      platform: 'darwin',
+      agents,
+      remoteClaude: {
+        ensureReady: async () => remoteRuntime as never,
+        hostName: () => 'Work Mac',
+        readModels: async () => null,
+      },
+      projects: {
+        list: () => [],
+        resolveDirectory: async (folder: string) => folder,
+        add: async () => {},
+      } as unknown as Projects,
+      scratch: { contains: () => false } as unknown as ScratchFolders,
+      file: sessionsFile(dataDir, () => {}),
+      returned: returnedFile(dataDir, () => {}),
+      portOpen: () => false,
+      threads: null,
+      reportsDir: path.join(dataDir, 'reports'),
+      diagnostics: new Diagnostics(),
+      git: () => null,
+      events: new Proxy({}, { get: () => () => {} }) as SessionEvents,
+      settings: () => ({ startModes: {} }) as never,
+    })
+
+    try {
+      await sessions.load()
+      const localSession = await sessions.create({
+        agentId: 'claude-code',
+        projectPath: '/repo',
+      })
+      const remoteSession = await sessions.create({
+        agentId: 'claude-code',
+        projectPath: '/repo',
+        modelHostId: 'host-work',
+      })
+      expect(sessions.summary(localSession.id).status).toBe('ready')
+      expect(sessions.summary(remoteSession.id).status).toBe('ready')
+
+      await hooks!.accountChanged('claude-code')
+
+      expect(sessions.summary(localSession.id).status).toBe('closed')
+      expect(localClosed).toEqual([localSession.acpSessionId])
+      expect(sessions.summary(remoteSession.id).status).toBe('ready')
+      expect(remoteClosed).toEqual([])
+    } finally {
+      sessions.shutdown()
+      await sessions.flush()
+      await rm(dataDir, { recursive: true, force: true })
+    }
   })
 })

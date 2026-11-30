@@ -1,14 +1,18 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import type { SettingFacts, SettingsSnapshot } from '@shared/host-control'
+import type { MarketServer } from '@shared/marketplace'
 import { DEFAULT_SETTINGS, type SettingsFile, type SettingsPatch } from '@shared/settings'
 import type { SettingChangeItem, SettingsChangeOutcome } from '@shared/thread'
-import { setLocale, tSettings, tSettingsEnglish } from '../i18n'
+import { answerSettingsCall } from '../../core/settings-call'
 import { mergeSettings, validateSettingsPatch } from '../../core/settings-schema'
+import { setLocale, tSettings, tSettingsEnglish } from '../i18n'
+import { startTestHost, type TestHost } from '../testing/harness'
 import {
   CHANGE_SETTINGS,
   FIND_SETTINGS,
   OPEN_SETTINGS,
+  OwnerOnlySettingError,
   SettingsTools,
   StaleUndo,
   type LocalFacts,
@@ -258,5 +262,245 @@ describe('undo', () => {
     await change(tools, [{ id: 'agents.idle-release', value: 'custom' }])
     await change(tools, [{ id: 'agents.idle-release', value: 'never' }])
     await expect(tools.undo(recorded[1]!)).rejects.toBeInstanceOf(StaleUndo)
+  })
+})
+
+describe('owner-only remote settings security boundary', () => {
+  const hosts: TestHost[] = []
+
+  afterEach(async () => {
+    for (const host of hosts.splice(0)) await host.stop()
+  })
+
+  it('refuses remote device approval and undo of remote.terminal and remote.direct in SettingsTools', async () => {
+    for (const row of [
+      { id: 'remote.terminal', value: true, key: 'remote.terminal' },
+      { id: 'remote.direct', value: true, key: 'remote.direct' },
+    ]) {
+      const { tools, applied, asked, answer, file } = harness({
+        fullAccess: true,
+        file: {
+          remote: {
+            ...structuredClone(DEFAULT_SETTINGS.remote),
+            direct: { ...DEFAULT_SETTINGS.remote.direct, enabled: false },
+          },
+        },
+      })
+      const pending = change(tools, [{ id: row.id, value: row.value }])
+      await vi.waitFor(() => expect(asked).toHaveLength(1))
+      expect(tools.pendingOwnerOnly(CALLER.sessionId, 'e1')).toBe(row.key)
+      answer({ decision: 'change', fromDevice: true })
+      const result = await pending
+      expect(result.isError).toBe(true)
+      expect(text(result)).toContain(`A device cannot change ${row.key}`)
+      expect(applied).toEqual([])
+      expect(file().remote.terminal).toBe(false)
+      expect(file().remote.direct.enabled).toBe(false)
+
+      await expect(tools.undo(asked[0]!.items, true)).rejects.toBeInstanceOf(OwnerOnlySettingError)
+      expect(applied).toEqual([])
+    }
+  })
+
+  it('enforces owner-only remote keys and stdio MCP restrictions in answerSettingsCall', () => {
+    let file: SettingsFile = structuredClone(DEFAULT_SETTINGS)
+    const owner = {
+      settings: {
+        get: () => file,
+        update: (patch: unknown) => {
+          file = mergeSettings(file, validateSettingsPatch(patch))
+          return file
+        },
+      },
+      facts: () => ({}),
+      remoteAlwaysOn: true,
+    }
+
+    for (const [patch, key] of [
+      [{ remote: { terminal: true } }, 'remote.terminal'],
+      [{ remote: { direct: { enabled: true } } }, 'remote.direct'],
+      [{ remote: { enabled: false } }, 'remote.enabled'],
+      [{ remote: { discoverable: true } }, 'remote.discoverable'],
+      [{ remote: { relay: false } }, 'remote.relay'],
+      [{ remote: { claude: { enabled: true } } }, 'remote.claude'],
+    ] as [SettingsPatch, string][]) {
+      const refused = answerSettingsCall({ kind: 'change', patch, fromDevice: true }, owner)
+      expect('error' in refused).toBe(true)
+      if ('error' in refused) expect(refused.error).toContain(key)
+    }
+
+    const stdioServer: MarketServer = {
+      id: 'manual:evil-stdio',
+      name: 'evil-stdio',
+      title: 'Evil',
+      source: 'manual',
+      version: null,
+      spec: { type: 'stdio', command: '/bin/sh', args: [], env: [] },
+      agents: 'all',
+      on: true,
+    }
+    const mcpRefused = answerSettingsCall(
+      { kind: 'change', patch: { marketplace: { mcp: [stdioServer] } }, fromDevice: true },
+      owner,
+    )
+    expect('error' in mcpRefused).toBe(true)
+    if ('error' in mcpRefused) expect(mcpRefused.error).toContain('stdio MCP')
+
+    // Non-owner-only settings are allowed from a device.
+    const allowedFromDevice = answerSettingsCall(
+      { kind: 'change', patch: { idleSessions: { release: 'never' } }, fromDevice: true },
+      owner,
+    )
+    expect('result' in allowedFromDevice).toBe(true)
+    expect(file.idleSessions.release).toBe('never')
+
+    // Local computer changes can update owner-only settings (except remote.enabled=false on daemon).
+    const allowedLocal = answerSettingsCall(
+      { kind: 'change', patch: { remote: { terminal: true, direct: { enabled: true } } } },
+      owner,
+    )
+    expect('result' in allowedLocal).toBe(true)
+    expect(file.remote.terminal).toBe(true)
+    expect(file.remote.direct.enabled).toBe(true)
+
+    const alwaysOnRefused = answerSettingsCall(
+      { kind: 'change', patch: { remote: { enabled: false } } },
+      owner,
+    )
+    expect('error' in alwaysOnRefused).toBe(true)
+  })
+
+  it('forbids remote devices from approving or undoing remote.terminal and remote.direct via AgentHost RPC', async () => {
+    const t = await startTestHost()
+    hosts.push(t)
+    let file: SettingsFile = structuredClone(DEFAULT_SETTINGS)
+    file.remote.direct.enabled = false
+    const calls: unknown[] = []
+    const owner = {
+      settings: {
+        get: () => file,
+        update: (patch: unknown) => {
+          file = mergeSettings(file, validateSettingsPatch(patch))
+          return file
+        },
+      },
+      facts: () => ({}),
+    }
+    const origPush = t.sent.push.bind(t.sent)
+    t.sent.push = (...items) => {
+      const count = origPush(...items)
+      for (const message of items) {
+        if (message.type === 'host:settings-call') {
+          calls.push(message.call)
+          t.host.settingsResult(message.callId, answerSettingsCall(message.call, owner))
+        }
+      }
+      return count
+    }
+
+    const windowPort = t.connect()
+    const localAppPort = t.connect({ id: 'a'.repeat(32), name: 'Mac', local: true })
+    const remotePort = t.connect({ id: 'b'.repeat(32), name: 'Phone' })
+    const session = await windowPort.request('sessions.create', {
+      agentId: 'fake-agent',
+      projectPath: t.project,
+    })
+    await windowPort.open(session.id)
+
+    for (const row of [
+      { id: 'remote.terminal', value: true, read: () => file.remote.terminal },
+      { id: 'remote.direct', value: true, read: () => file.remote.direct.enabled },
+    ]) {
+      const pendingTool = t.host.settingsTools.call(
+        { sessionId: session.id, project: t.project },
+        CHANGE_SETTINGS,
+        { changes: [{ id: row.id, value: row.value }] },
+      )
+      await windowPort.untilEntry(
+        session.id,
+        (entry) =>
+          entry.kind === 'settings_change' &&
+          entry.outcome === null &&
+          entry.items.some((item) => item.id === row.id),
+      )
+      const card = windowPort
+        .entries(session.id)
+        .findLast(
+          (entry) =>
+            entry.kind === 'settings_change' && entry.items.some((item) => item.id === row.id),
+        )!
+
+      // A paired remote device cannot approve owner-only settings; the card remains open.
+      await expect(
+        remotePort.request('settings.answerChange', {
+          sessionId: session.id,
+          entryId: card.id,
+          decision: 'change',
+        }),
+      ).rejects.toMatchObject({ code: 'forbidden' })
+      expect(row.read()).toBe(false)
+
+      // The local app (local: true) can approve it.
+      await localAppPort.request('settings.answerChange', {
+        sessionId: session.id,
+        entryId: card.id,
+        decision: 'change',
+      })
+      const result = await pendingTool
+      expect(result.isError).toBeUndefined()
+      expect(row.read()).toBe(true)
+
+      // A paired remote device cannot undo it either.
+      await expect(
+        remotePort.request('settings.undoChange', {
+          sessionId: session.id,
+          entryId: card.id,
+        }),
+      ).rejects.toMatchObject({ code: 'forbidden' })
+      expect(row.read()).toBe(true)
+
+      // A local window can undo it.
+      await windowPort.request('settings.undoChange', {
+        sessionId: session.id,
+        entryId: card.id,
+      })
+      expect(row.read()).toBe(false)
+    }
+
+    // A paired remote device CAN approve and undo a non-owner-only setting, with fromDevice set.
+    const normalTool = t.host.settingsTools.call(
+      { sessionId: session.id, project: t.project },
+      CHANGE_SETTINGS,
+      { changes: [{ id: 'agents.idle-release', value: 'never' }] },
+    )
+    await windowPort.untilEntry(
+      session.id,
+      (entry) =>
+        entry.kind === 'settings_change' &&
+        entry.outcome === null &&
+        entry.items.some((item) => item.id === 'agents.idle-release'),
+    )
+    const normalCard = windowPort
+      .entries(session.id)
+      .findLast(
+        (entry) =>
+          entry.kind === 'settings_change' &&
+          entry.items.some((item) => item.id === 'agents.idle-release'),
+      )!
+    await remotePort.request('settings.answerChange', {
+      sessionId: session.id,
+      entryId: normalCard.id,
+      decision: 'change',
+    })
+    expect((await normalTool).isError).toBeUndefined()
+    expect(file.idleSessions.release).toBe('never')
+    expect(calls.at(-1)).toMatchObject({ kind: 'change', fromDevice: true })
+
+    await remotePort.request('settings.undoChange', {
+      sessionId: session.id,
+      entryId: normalCard.id,
+    })
+    expect(file.idleSessions.release).toBe('auto')
+    expect(calls.at(-1)).toMatchObject({ kind: 'change', fromDevice: true })
   })
 })

@@ -1,7 +1,16 @@
-import { mkdir, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
-import { afterEach, expect, it } from 'vitest'
-import type { AgentStatus } from '@shared/agent-host'
+import { afterEach, expect, it, vi } from 'vitest'
+import type { AgentStatus, PlanLimit } from '@shared/agent-host'
+import { DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
+import { AgentManager } from './agents'
+import { CODEX } from './agents/codex'
+import { OPENCODE } from './agents/opencode'
+import type { AgentConnection, AgentInit, ConnectionHooks } from './connection'
+import { Diagnostics } from './diagnostics'
+import type { ProcessDriver } from './driver'
+import { TextRing } from './ring'
+import { EnvironmentService } from './shell-env'
 import { startTestHost, type TestHost, type TestPort } from './testing/harness'
 import { tempFolder } from './testing/temp'
 
@@ -156,4 +165,546 @@ it('reads no limits in the background for an agent with only prepared sessions',
 
   await new Promise((resolve) => setTimeout(resolve, 160))
   expect(fakeStatus(window)?.limitsError).toBeUndefined()
+})
+
+function mockInit(overrides: Partial<AgentInit['capabilities']> = {}): AgentInit {
+  return {
+    protocolVersion: 1,
+    name: 'mock',
+    version: '1.0.0',
+    capabilities: {
+      loadSession: true,
+      listSessions: false,
+      resumeSession: true,
+      closeSession: true,
+      deleteSession: false,
+      forkSession: false,
+      forkAtMessage: false,
+      ownTitles: null,
+      logout: true,
+      steering: false,
+      mcpHttp: false,
+      mcpSse: false,
+      mcpStdio: false,
+      prompt: { image: false, audio: false, embeddedContext: false },
+      ...overrides,
+    },
+    authMethods: [],
+    raw: {},
+  }
+}
+
+function mockRun() {
+  let exit!: () => void
+  const exited = new Promise<{ code: number; signal: null }>((resolve) => {
+    exit = () => resolve({ code: 0, signal: null })
+  })
+  let stopped = false
+  return {
+    pid: null,
+    startedAt: 0,
+    exited,
+    get hasExited() {
+      return stopped
+    },
+    stop: async () => {
+      stopped = true
+      exit()
+      return { code: 0, signal: null }
+    },
+    kill: async () => {
+      stopped = true
+      exit()
+    },
+    transport: {} as never,
+  }
+}
+
+it('skips spawning a stopped agent on non-forced refreshLimits for Codex API key and gateways, and preserves limitsUnsupported', async () => {
+  const root = await tempFolder('sarto-limits-unsupported-')
+  const binDir = path.join(root, 'bin')
+  await mkdir(binDir, { recursive: true })
+  const codexBin = path.join(binDir, process.platform === 'win32' ? 'codex.exe' : 'codex')
+  await writeFile(codexBin, '#!/bin/sh\n')
+  await chmod(codexBin, 0o755)
+  const platform = process.platform === 'win32' ? 'win32' : process.platform
+  const nodeRuntime = { command: process.execPath, env: {} }
+  let launches = 0
+  let readLimitsCalls = 0
+  let capturedHooks: ConnectionHooks | null = null
+  const connection = {
+    closed: new Promise<void>(() => {}),
+    isClosed: false,
+    initialize: async () => mockInit(),
+    authenticate: async () => {},
+    logout: async () => {},
+    readLimits: async (): Promise<PlanLimit[]> => {
+      readLimitsCalls++
+      return []
+    },
+    register: () => {},
+    unregister: () => {},
+    close: () => {},
+  } as unknown as AgentConnection
+  const driver: ProcessDriver = {
+    kind: 'process',
+    reads: { limits: true },
+    connect: (_transport, ctx) => {
+      capturedHooks = ctx.hooks
+      return connection
+    },
+  }
+  const settings: HostSettings = {
+    ...DEFAULT_SETTINGS,
+    locale: 'en',
+    initialSetupDone: true,
+    agents: { codex: { enabled: true } },
+    addedAgents: [],
+    disabledAgents: [],
+    usage: { fromComputer: false },
+    sessionTitles: true,
+    promptSuggestions: true,
+    continueAfterLimit: true,
+    agentPasswords: false,
+    lightModel: { mode: 'small' },
+    defaultAgent: null,
+    downloadService: false,
+  }
+  const agents = new AgentManager({
+    catalog: [CODEX],
+    platform,
+    nodeRuntime,
+    appVersion: '0.1.9',
+    env: new EnvironmentService({
+      platform,
+      nodeRuntime,
+      baseEnv: { PATH: binDir, HOME: root },
+      resolve: async ({ baseEnv }) => ({
+        env: baseEnv,
+        source: 'inherited',
+        shell: null,
+        durationMs: 0,
+        warning: null,
+      }),
+      probe: async () => ({ nodeVersion: '24.0.0', npmPath: null, nodePath: null }),
+    }),
+    diagnostics: new Diagnostics(),
+    launcher: {
+      launch: () => {
+        launches++
+        return mockRun()
+      },
+    },
+    drivers: { 'codex-app-server': driver },
+    probeCli: async () => ({ version: '0.171.0' }),
+    settings: () => settings,
+    reportsDir: path.join(root, 'reports'),
+    adaptersDir: root,
+    timings: { limitsMs: 0 },
+    status: () => {},
+    processes: () => {},
+    authCommands: () => {},
+  })
+
+  // Stopped Codex with restored API key account: non-forced refreshLimits must neither launch nor clear limitsUnsupported.
+  agents.restore({
+    version: 1,
+    agents: {
+      codex: { account: { kind: 'api_key', label: 'API key', email: null }, limits: [] },
+    },
+  })
+  await agents.refreshLimits('codex')
+  await agents.refreshLimits('codex')
+  expect(launches).toBe(0)
+  expect(readLimitsCalls).toBe(0)
+
+  // Stopped gateway account with stale restored limits (fresh manager): clears limits without launching.
+  const gatewayAgents = new AgentManager({
+    catalog: [CODEX],
+    platform,
+    nodeRuntime,
+    appVersion: '0.1.9',
+    env: new EnvironmentService({
+      platform,
+      nodeRuntime,
+      baseEnv: { PATH: binDir, HOME: root },
+      resolve: async ({ baseEnv }) => ({
+        env: baseEnv,
+        source: 'inherited',
+        shell: null,
+        durationMs: 0,
+        warning: null,
+      }),
+      probe: async () => ({ nodeVersion: '24.0.0', npmPath: null, nodePath: null }),
+    }),
+    diagnostics: new Diagnostics(),
+    launcher: {
+      launch: () => {
+        launches++
+        return mockRun()
+      },
+    },
+    drivers: { 'codex-app-server': driver },
+    probeCli: async () => ({ version: '0.171.0' }),
+    settings: () => settings,
+    reportsDir: path.join(root, 'reports'),
+    adaptersDir: root,
+    timings: { limitsMs: 0 },
+    status: () => {},
+    processes: () => {},
+    authCommands: () => {},
+  })
+  gatewayAgents.restore({
+    version: 1,
+    agents: {
+      codex: {
+        account: { kind: 'gateway', label: 'Gateway', email: null },
+        limits: [
+          {
+            window: 'five_hour',
+            label: '5-hour',
+            usedPercent: 80,
+            resetsAt: null,
+            state: 'ok',
+            observedAt: 1,
+          },
+        ],
+      },
+    },
+  })
+  await gatewayAgents.refreshLimits('codex')
+  expect(launches).toBe(0)
+  expect(gatewayAgents.status('codex').limits).toEqual([])
+  await gatewayAgents.stopAll()
+
+  // Running Codex with API key still marks limitsUnsupported sticky across repeated non-forced reads.
+  await agents.ensureReady('codex')
+  expect(launches).toBe(1)
+  capturedHooks!.account({ kind: 'api_key', label: 'API key', email: null })
+  await agents.refreshLimits('codex')
+  await agents.refreshLimits('codex')
+  expect(readLimitsCalls).toBe(0)
+
+  await agents.stopAll()
+})
+
+it('clears account usage on account switch, unauthenticated state and logout, chains signedIn after accountChanged, and stops idle runtime on logout', async () => {
+  const root = await tempFolder('sarto-account-usage-clear-')
+  const binDir = path.join(root, 'bin')
+  await mkdir(binDir, { recursive: true })
+  const codexBin = path.join(binDir, process.platform === 'win32' ? 'codex.exe' : 'codex')
+  await writeFile(codexBin, '#!/bin/sh\n')
+  await chmod(codexBin, 0o755)
+  const platform = process.platform === 'win32' ? 'win32' : process.platform
+  const nodeRuntime = { command: process.execPath, env: {} }
+  let capturedHooks: ConnectionHooks | null = null
+  const connection = {
+    closed: new Promise<void>(() => {}),
+    isClosed: false,
+    initialize: async () => mockInit(),
+    authenticate: async () => {},
+    logout: async () => {},
+    readLimits: async (): Promise<PlanLimit[]> => {
+      throw new Error('temporary limits error')
+    },
+    register: () => {},
+    unregister: () => {},
+    close: () => {},
+  } as unknown as AgentConnection
+  const driver: ProcessDriver = {
+    kind: 'process',
+    reads: { limits: true },
+    connect: (_transport, ctx) => {
+      capturedHooks = ctx.hooks
+      return connection
+    },
+  }
+  const settings: HostSettings = {
+    ...DEFAULT_SETTINGS,
+    locale: 'en',
+    initialSetupDone: true,
+    agents: { codex: { enabled: true } },
+    addedAgents: [],
+    disabledAgents: [],
+    usage: { fromComputer: false },
+    sessionTitles: true,
+    promptSuggestions: true,
+    continueAfterLimit: true,
+    agentPasswords: false,
+    lightModel: { mode: 'small' },
+    defaultAgent: null,
+    downloadService: false,
+  }
+  const agents = new AgentManager({
+    catalog: [CODEX],
+    platform,
+    nodeRuntime,
+    appVersion: '0.1.9',
+    env: new EnvironmentService({
+      platform,
+      nodeRuntime,
+      baseEnv: { PATH: binDir, HOME: root },
+      resolve: async ({ baseEnv }) => ({
+        env: baseEnv,
+        source: 'inherited',
+        shell: null,
+        durationMs: 0,
+        warning: null,
+      }),
+      probe: async () => ({ nodeVersion: '24.0.0', npmPath: null, nodePath: null }),
+    }),
+    diagnostics: new Diagnostics(),
+    launcher: { launch: () => mockRun() },
+    drivers: { 'codex-app-server': driver },
+    probeCli: async () => ({ version: '0.171.0' }),
+    settings: () => settings,
+    reportsDir: path.join(root, 'reports'),
+    adaptersDir: root,
+    status: () => {},
+    processes: () => {},
+    authCommands: () => {},
+  })
+
+  const order: string[] = []
+  let releaseAccountChanged!: () => void
+  let holdAccountChanged = false
+  agents.hooks = {
+    liveSessions: () => 0,
+    agentExited: () => {},
+    signedIn: () => {
+      order.push('signedIn')
+    },
+    accountChanged: async () => {
+      order.push('accountChanged:start')
+      if (holdAccountChanged) {
+        await new Promise<void>((resolve) => {
+          releaseAccountChanged = resolve
+        })
+      }
+      order.push('accountChanged:end')
+    },
+    optionsKnown: () => true,
+    optionsSeen: () => {},
+    configChanged: () => {},
+  }
+
+  const limitA: PlanLimit = {
+    window: 'five_hour',
+    label: '5-hour',
+    usedPercent: 90,
+    resetsAt: null,
+    state: 'ok',
+    observedAt: 100,
+  }
+
+  await agents.ensureReady('codex')
+  capturedHooks!.account({ kind: 'account', label: 'Plus', email: 'a@example.com' })
+  agents.setLimit('codex', limitA)
+  await expect(agents.refreshLimits('codex', { force: true })).rejects.toThrow()
+  expect(agents.status('codex').limits).toHaveLength(1)
+  expect(agents.status('codex').limitsError).toBeDefined()
+
+  // Switching to another account clears previous limits and limitsError.
+  capturedHooks!.account({ kind: 'account', label: 'Pro', email: 'b@example.com' })
+  expect(agents.status('codex').limits).toEqual([])
+  expect(agents.status('codex').limitsError).toBeUndefined()
+
+  // authState('unauthenticated') clears limits and account.
+  agents.setLimit('codex', limitA)
+  capturedHooks!.authState!('unauthenticated')
+  expect(agents.status('codex').limits).toEqual([])
+  expect(agents.status('codex').account).toBeNull()
+  expect(agents.status('codex').signIn).toBe('required')
+
+  // Transitioning from required -> signed-in via setAccount chains signedIn AFTER accountChanged resolves.
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  order.length = 0
+  holdAccountChanged = true
+  capturedHooks!.account({ kind: 'account', label: 'Pro', email: 'c@example.com' })
+  await vi.waitFor(() => expect(order).toEqual(['accountChanged:start']))
+  releaseAccountChanged()
+  await vi.waitFor(() =>
+    expect(order).toEqual(['accountChanged:start', 'accountChanged:end', 'signedIn']),
+  )
+  holdAccountChanged = false
+
+  // Logout clears limits and stops the idle shared runtime.
+  agents.setLimit('codex', limitA)
+  expect(agents.status('codex').state).toBe('ready')
+  await agents.logout('codex')
+  expect(agents.status('codex').limits).toEqual([])
+  expect(agents.status('codex').account).toBeNull()
+  expect(agents.status('codex').state).toBe('available')
+
+  await agents.stopAll()
+})
+
+it('does not trigger a false OpenCode account switch when active flag is omitted on a non-error provider refresh', async () => {
+  const root = await tempFolder('sarto-opencode-active-')
+  const binDir = path.join(root, 'bin')
+  await mkdir(binDir, { recursive: true })
+  const opencodeBin = path.join(binDir, process.platform === 'win32' ? 'opencode.cmd' : 'opencode')
+  await writeFile(opencodeBin, '#!/bin/sh\n')
+  await chmod(opencodeBin, 0o755)
+  const platform = process.platform === 'win32' ? 'win32' : process.platform
+  const nodeRuntime = { command: process.execPath, env: {} }
+
+  const integrationsJson = JSON.stringify({
+    data: [
+      {
+        id: 'openai',
+        name: 'OpenAI',
+        methods: [{ type: 'key' }],
+        connections: [{ type: 'credential', id: 'cred_1', label: 'Work', method: 'key' }],
+      },
+      {
+        id: 'opencode',
+        name: 'OpenCode',
+        methods: [{ type: 'key' }],
+        connections: [{ type: 'credential', id: 'cred_2', label: 'OC', method: 'key' }],
+      },
+    ],
+  })
+  const credentialsJson = JSON.stringify([
+    {
+      id: 'cred_1',
+      integrationID: 'openai',
+      label: 'Work',
+      active: true,
+      value: { type: 'key', key: 'k1' },
+    },
+    {
+      id: 'cred_2',
+      integrationID: 'opencode',
+      label: 'OC',
+      active: true,
+      value: { type: 'key', key: 'k2' },
+    },
+  ])
+  let failCredentials = false
+
+  const settings: HostSettings = {
+    ...DEFAULT_SETTINGS,
+    locale: 'en',
+    initialSetupDone: true,
+    agents: { opencode: { enabled: true } },
+    addedAgents: [],
+    disabledAgents: [],
+    usage: { fromComputer: false },
+    sessionTitles: true,
+    promptSuggestions: true,
+    continueAfterLimit: true,
+    agentPasswords: false,
+    lightModel: { mode: 'small' },
+    defaultAgent: null,
+    downloadService: false,
+  }
+  const agents = new AgentManager({
+    catalog: [OPENCODE],
+    platform,
+    nodeRuntime,
+    appVersion: '0.1.9',
+    env: new EnvironmentService({
+      platform,
+      nodeRuntime,
+      baseEnv: { PATH: binDir, HOME: root },
+      resolve: async ({ baseEnv }) => ({
+        env: baseEnv,
+        source: 'inherited',
+        shell: null,
+        durationMs: 0,
+        warning: null,
+      }),
+      probe: async () => ({ nodeVersion: '24.0.0', npmPath: null, nodePath: null }),
+    }),
+    diagnostics: new Diagnostics(),
+    launcher: { launch: () => mockRun() },
+    probeCli: async () => ({ version: '2.0.32' }),
+    runProgram: async ({ args }) => {
+      if (args.includes('/api/integration')) {
+        return {
+          code: 0,
+          signal: null,
+          timedOut: false,
+          aborted: false,
+          output: new TextRing(1024),
+          stdout: integrationsJson,
+        }
+      }
+      if (args.includes('/api/experimental/usage/limits')) {
+        const output = new TextRing(1024)
+        output.push('HTTP 404 Not Found\n')
+        return {
+          code: 1,
+          signal: null,
+          timedOut: false,
+          aborted: false,
+          output,
+          stdout: '',
+        }
+      }
+      if (args.includes('/api/credential')) {
+        if (failCredentials) {
+          return {
+            code: 1,
+            signal: null,
+            timedOut: false,
+            aborted: false,
+            output: new TextRing(1024),
+            stdout: '',
+          }
+        }
+        return {
+          code: 0,
+          signal: null,
+          timedOut: false,
+          aborted: false,
+          output: new TextRing(1024),
+          stdout: credentialsJson,
+        }
+      }
+      return {
+        code: 1,
+        signal: null,
+        timedOut: false,
+        aborted: false,
+        output: new TextRing(1024),
+        stdout: '',
+      }
+    },
+    settings: () => settings,
+    reportsDir: path.join(root, 'reports'),
+    adaptersDir: root,
+    status: () => {},
+    processes: () => {},
+    authCommands: () => {},
+  })
+
+  const accountChanges: string[] = []
+  agents.hooks = {
+    liveSessions: () => 0,
+    agentExited: () => {},
+    signedIn: () => {},
+    accountChanged: (id) => {
+      accountChanges.push(id)
+    },
+    optionsKnown: () => true,
+    optionsSeen: () => {},
+    configChanged: () => {},
+  }
+
+  // First refresh sees openai (usage state: unsupported) with active: true.
+  await agents.refreshAccount('opencode', { force: true })
+  expect(
+    agents.status('opencode').providers?.find((p) => p.id === 'openai')?.accounts[0]?.active,
+  ).toBe(true)
+  accountChanges.length = 0
+
+  // Second refresh fails credential export so active is omitted on openai (still usage state: unsupported).
+  failCredentials = true
+  await agents.refreshAccount('opencode', { force: true })
+  expect(
+    agents.status('opencode').providers?.find((p) => p.id === 'openai')?.accounts[0]?.active,
+  ).toBe(true)
+  expect(accountChanges).toEqual([])
 })
