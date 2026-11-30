@@ -40,6 +40,8 @@ enum GameFormatting {
         let needMaterial: Int
         let materialKey: String
         let canAfford: Bool
+        /// Simulated power change of the merge, after the game service refills the freed slots.
+        var powerDelta: Int = 0
     }
 
     struct EquipDeltaSimulation {
@@ -1085,7 +1087,54 @@ enum GameFormatting {
                 if lhs.tier != rhs.tier { return lhs.tier > rhs.tier }
                 return lhs.school < rhs.school
             }
-        return candidates.first
+        guard var best = candidates.first else { return nil }
+        best.powerDelta = simulateMergeDelta(in: state, cardIds: best.cardIds)
+        return best
+    }
+
+    /// Mirrors the game service's merge: the forged card takes the first slot the three held and
+    /// each other freed slot gets the bench card that raises power most, if any does.
+    static func simulateMergeDelta(in state: GameStateInfo, cardIds: [String]) -> Int {
+        let merged = cardIds.compactMap { id in state.cards.first { $0.id == id } }
+        guard merged.count == 3, let first = merged.first else { return 0 }
+        let count = max(1, min(8, state.slotCount))
+        let currentSlots: [GameCardInfo?] = (0..<count).map { $0 < state.slots.count ? state.slots[$0] : nil }
+        let before = simulateMainEffectivePower(in: state, slotsOverride: currentSlots)
+
+        let preferred = merged.first { resolveSpec(for: $0).kind == "copyRight" }
+            ?? merged.first { resolveSpec(for: $0).kind == "retrigger" }
+            ?? merged.first { resolveSpec(for: $0).kind == "xmult" }
+            ?? first
+        let bestEdition = merged.max { editionRank($0.edition) < editionRank($1.edition) }?.edition ?? "none"
+        var forged = preferred
+        forged.id = "merge-preview"
+        forged.tier = first.tier + 1
+        forged.edition = nextEdition(bestEdition) ?? bestEdition
+
+        var slots = currentSlots
+        let freed = slots.indices.filter { idx in
+            guard let card = slots[idx] else { return false }
+            return cardIds.contains(card.id)
+        }
+        guard let firstFreed = freed.first else { return 0 }
+        for idx in freed { slots[idx] = nil }
+        slots[firstFreed] = forged
+        for idx in freed.dropFirst() {
+            let equipped = Set(slots.compactMap { $0?.id })
+            var bestCard: GameCardInfo?
+            var bestPower = simulateMainEffectivePower(in: state, slotsOverride: slots)
+            for card in state.cards where !equipped.contains(card.id) && !cardIds.contains(card.id) {
+                var next = slots
+                next[idx] = card
+                let power = simulateMainEffectivePower(in: state, slotsOverride: next)
+                if power > bestPower {
+                    bestPower = power
+                    bestCard = card
+                }
+            }
+            slots[idx] = bestCard
+        }
+        return simulateMainEffectivePower(in: state, slotsOverride: slots) - before
     }
 
     /// Returns how many chips of the same (school, tier) the player currently owns,

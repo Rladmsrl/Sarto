@@ -16,6 +16,7 @@ struct BalatroLoadoutSection: View {
     var animator: BalatroScoringAnimator
 
     @State private var inspectedSlot: Int? = nil
+    @State private var pendingLossyMerge: GameFormatting.MergeCandidate? = nil
 
     private typealias BenchEntry = GameStore.LoadoutAnalysisCache.BenchEntry
 
@@ -280,6 +281,14 @@ struct BalatroLoadoutSection: View {
         .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(tokens.borderEtched, lineWidth: 1))
     }
 
+    private func sendMerge(_ candidate: GameFormatting.MergeCandidate) {
+        Task {
+            await store.send("merge", args: [
+                "cardIds": .array(candidate.cardIds.map(JSONValue.string)),
+            ])
+        }
+    }
+
     private func mergeBannerView(_ candidate: GameFormatting.MergeCandidate) -> some View {
         let costLine: String = {
             if candidate.needMaterial > 0 {
@@ -307,19 +316,46 @@ struct BalatroLoadoutSection: View {
                 Text(costLine)
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(tokens.secondaryForeground)
+                if candidate.powerDelta != 0 {
+                    Text(l10n.tr(
+                        "game.balatro.mergePowerDelta",
+                        (candidate.powerDelta > 0 ? "+" : "-") + GameFormatting.formatCompact(abs(candidate.powerDelta))
+                    ))
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(candidate.powerDelta > 0 ? tokens.success : tokens.danger)
+                }
             }
             Spacer()
             GameActionButton(
                 title: l10n.tr("game.balatro.mergeOneClick"),
-                prominent: candidate.canAfford,
+                prominent: candidate.canAfford && candidate.powerDelta >= 0,
                 disabled: store.busy || !candidate.canAfford
             ) {
-                Task {
-                    await store.send("merge", args: [
-                        "cardIds": .array(candidate.cardIds.map(JSONValue.string)),
-                    ])
+                if candidate.powerDelta < 0 {
+                    pendingLossyMerge = candidate
+                } else {
+                    sendMerge(candidate)
                 }
             }
+        }
+        .alert(
+            l10n.tr("game.balatro.mergeLossTitle"),
+            isPresented: Binding(
+                get: { pendingLossyMerge != nil },
+                set: { if !$0 { pendingLossyMerge = nil } }
+            ),
+            presenting: pendingLossyMerge
+        ) { pending in
+            Button(l10n.tr("game.balatro.mergeLossConfirm"), role: .destructive) {
+                // The state may have moved on while the alert was open.
+                guard !store.busy, let latest = store.state,
+                      store.loadoutAnalysis(for: latest).mergeGroup?.cardIds == pending.cardIds
+                else { return }
+                sendMerge(pending)
+            }
+            Button(l10n.tr("game.balatro.mergeLossCancel"), role: .cancel) {}
+        } message: { pending in
+            Text(l10n.tr("game.balatro.mergeLossMessage", GameFormatting.formatCompact(abs(pending.powerDelta))))
         }
         .padding(10)
         .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(tokens.prismAmber.opacity(0.13)))
