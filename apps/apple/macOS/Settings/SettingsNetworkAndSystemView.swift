@@ -1727,10 +1727,16 @@ struct RemoteCloudSettingsSectionView: View {
             if outcome.accepted {
                 if action == "check" {
                     let current = state.remoteAppUpdateStatusByHost[host.id]
+                    if current?.state == "off" {
+                        checkedRemoteHostIDs.remove(host.id)
+                        clearPendingRemoteCheck(for: host.id)
+                        store.showError(l10n.tr("settings.updates.offDevelopment"))
+                        return
+                    }
                     if current?.mode == "unavailable" {
                         checkedRemoteHostIDs.remove(host.id)
                         clearPendingRemoteCheck(for: host.id)
-                        store.showError(l10n.tr("settings.remote.updateAppNotRunning"))
+                        store.showError(l10n.tr("settings.remote.updateUnsupportedOldHost"))
                         return
                     }
                     checkedRemoteHostIDs.remove(host.id)

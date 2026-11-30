@@ -1333,12 +1333,19 @@ public extension SartoState {
                 publishBackgroundSnapshot(for: hostId)
             }
             if result.accepted {
-                // Older headless daemons (<=0.3.5) could accept `app.requestUpdate` via an internal
-                // sync socket even when no desktop app or self-updater was active (`mode == unavailable`).
+                if result.status.state == "off" {
+                    return (false, l10n.tr("settings.updates.offDevelopment"))
+                }
+                // Older hosts (<=0.3.5) could accept `app.requestUpdate` via an internal sync
+                // socket while rejecting local desktop `app.reportUpdateState`, leaving `mode`
+                // stuck at `unavailable`. They need one local update before remote upgrades work.
                 if result.status.mode == "unavailable" {
-                    return (false, l10n.tr("settings.remote.updateAppNotRunning"))
+                    return (false, l10n.tr("settings.remote.updateUnsupportedOldHost"))
                 }
                 return (true, nil)
+            }
+            if result.status.state == "off" {
+                return (false, l10n.tr("settings.updates.offDevelopment"))
             }
             switch result.reason {
             case "app_not_running":

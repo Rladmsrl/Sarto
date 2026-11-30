@@ -3131,7 +3131,8 @@ export class AgentHost {
         this.filesCall(projectPath, (root) => this.files.delete(root, paths, permanently === true)),
       'files.preview': ({ sessionId, path }, { device }) => {
         // Served on this computer's loopback address, which only its own browser reaches.
-        if (device) throw new HostError('forbidden', 'Only a window may call "files.preview"')
+        if (isRemoteDevice(device))
+          throw new HostError('forbidden', 'Only a window may call "files.preview"')
         return this.htmlPreviews.url(sessionId, path)
       },
       'media.open': async ({ projectPath, path, sessionId }) => {
@@ -3141,7 +3142,7 @@ export class AgentHost {
       },
       'media.authorize': async ({ projectPath, path, sessionId }, { device }) => {
         // A window has the media scheme; only a device's remote host streams from the path.
-        if (!device) {
+        if (!isRemoteDevice(device)) {
           throw new HostError('forbidden', 'Only a paired device may call "media.authorize"')
         }
         const root = await projects.resolveDirectory(projectPath)
@@ -3252,7 +3253,7 @@ export class AgentHost {
       },
       'computer.show': async ({ sessionId }, { device }) => {
         // The window comes forward on this computer, for someone in front of it.
-        if (device) throw new HostError('forbidden', t('hostError.showHere'))
+        if (isRemoteDevice(device)) throw new HostError('forbidden', t('hostError.showHere'))
         await this.computer?.show(sessionId)
       },
       'computer.declineSetup': ({ sessionId, entryId }, { device }) => {
@@ -3293,7 +3294,7 @@ export class AgentHost {
       'devices.forget': ({ deviceId }) => this.deviceAccess.remove(deviceId),
       'app.updateStatus': () => this.resolvedAppUpdateStatus(),
       'app.reportUpdateState': (status, { portId, device }) => {
-        if (device)
+        if (isRemoteDevice(device))
           throw new HostError('forbidden', 'Only the local desktop app may report update state')
         this.appUpdatePorts.add(portId)
         this.appUpdateState = status
@@ -3307,7 +3308,7 @@ export class AgentHost {
       'remoteClaude.disconnectAll': () => this.remoteClaudeHost.disconnectAll(),
       'remoteClaude.status': () => this.remoteClaudeHost.status(),
       'remoteClaude.open': async (params, { portId, device }) => {
-        if (!device) {
+        if (!isRemoteDevice(device)) {
           throw new HostError(
             'forbidden',
             'remoteClaude.open is only accepted from paired devices.',
@@ -3317,7 +3318,7 @@ export class AgentHost {
         return this.remoteClaudeHost.open(portId, device, params)
       },
       'remoteClaude.prompt': (params, { portId, device }) => {
-        if (!device) {
+        if (!isRemoteDevice(device)) {
           throw new HostError(
             'forbidden',
             'remoteClaude.prompt is only accepted from paired devices.',
@@ -3326,7 +3327,7 @@ export class AgentHost {
         return this.remoteClaudeHost.prompt(portId, params)
       },
       'remoteClaude.cancel': ({ runId }, { portId, device }) => {
-        if (!device) {
+        if (!isRemoteDevice(device)) {
           throw new HostError(
             'forbidden',
             'remoteClaude.cancel is only accepted from paired devices.',
@@ -3335,7 +3336,7 @@ export class AgentHost {
         return this.remoteClaudeHost.cancel(portId, runId)
       },
       'remoteClaude.setConfig': (params, { portId, device }) => {
-        if (!device) {
+        if (!isRemoteDevice(device)) {
           throw new HostError(
             'forbidden',
             'remoteClaude.setConfig is only accepted from paired devices.',
@@ -3344,7 +3345,7 @@ export class AgentHost {
         return this.remoteClaudeHost.setConfig(portId, params)
       },
       'remoteClaude.close': ({ runId }, { portId, device }) => {
-        if (!device) {
+        if (!isRemoteDevice(device)) {
           throw new HostError(
             'forbidden',
             'remoteClaude.close is only accepted from paired devices.',
@@ -3353,7 +3354,7 @@ export class AgentHost {
         return this.remoteClaudeHost.close(portId, runId)
       },
       'remoteClaude.mcpAnswer': (params, { portId, device }) => {
-        if (!device) {
+        if (!isRemoteDevice(device)) {
           throw new HostError(
             'forbidden',
             'remoteClaude.mcpAnswer is only accepted from paired devices.',
@@ -3362,7 +3363,7 @@ export class AgentHost {
         this.remoteClaudeHost.mcpAnswer(portId, params)
       },
       'remoteClaude.permissionAnswer': (params, { portId, device }) => {
-        if (!device) {
+        if (!isRemoteDevice(device)) {
           throw new HostError(
             'forbidden',
             'remoteClaude.permissionAnswer is only accepted from paired devices.',

@@ -355,6 +355,71 @@ describe('AgentHost authorization boundaries', () => {
     expect(afterClose.reason).toBe('app_not_running')
   })
 
+  it('routes app.requestUpdate to local desktop ports identified with local: true and blocks paired devices from reporting', async () => {
+    const testHost = await startTestHost()
+    hosts.push(testHost)
+
+    const syncLink = testHost.connect()
+    await syncLink.request('events.select', { types: ['agent.options'] })
+    const localDesktop = testHost.connect({
+      id: 'b'.repeat(32),
+      name: 'Sarto',
+      local: true,
+      browser: true,
+      imageRefs: true,
+      toolDigests: true,
+    })
+    const remote = testHost.connect(DEVICE)
+
+    await expect(
+      remote.request('app.reportUpdateState', {
+        currentVersion: '0.3.6',
+        state: 'idle',
+        mode: 'install',
+        canInstall: true,
+        updatedAt: 1_000,
+      }),
+    ).rejects.toMatchObject({ code: 'forbidden' })
+
+    await localDesktop.request('app.reportUpdateState', {
+      currentVersion: '0.3.6',
+      state: 'idle',
+      mode: 'install',
+      canInstall: true,
+      updatedAt: 1_000,
+    })
+
+    const accepted = await remote.request('app.requestUpdate', { action: 'check' })
+    expect(accepted.accepted).toBe(true)
+    expect(accepted.status).toMatchObject({
+      currentVersion: '0.3.6',
+      state: 'idle',
+      mode: 'install',
+      canInstall: true,
+    })
+    expect(localDesktop.events).toContainEqual({ type: 'app.updateCommand', action: 'check' })
+    expect(syncLink.events.some((e) => e.type === 'app.updateCommand')).toBe(false)
+
+    // Local desktop ports are also allowed local-only methods and refused paired-device-only ones.
+    await expect(
+      localDesktop.request('computer.show', { sessionId: 'missing' }),
+    ).resolves.toBeUndefined()
+    await expect(
+      localDesktop.request('media.authorize', { projectPath: testHost.project, path: 'a.png' }),
+    ).rejects.toMatchObject({ code: 'forbidden' })
+    await expect(
+      localDesktop.request('remoteClaude.cancel', { runId: 'r1' }),
+    ).rejects.toMatchObject({ code: 'forbidden' })
+
+    localDesktop.disconnect()
+    await remote.until(() =>
+      remote.events.some((e) => e.type === 'app.updateState' && e.status.mode === 'unavailable'),
+    )
+    const afterClose = await remote.request('app.requestUpdate', { action: 'check' })
+    expect(afterClose.accepted).toBe(false)
+    expect(afterClose.reason).toBe('app_not_running')
+  })
+
   it('routes app.requestUpdate to the parent standalone daemon when no desktop app is attached', async () => {
     const testHost = await startTestHost()
     hosts.push(testHost)

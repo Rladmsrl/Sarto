@@ -202,7 +202,7 @@ export class PortHub {
   private takes(portId: string, event: HostEvent): boolean {
     const selected = this.eventTypes.get(portId)
     if (SELECTED_ONLY.has(event.type)) {
-      return !this.devices.has(portId) && selected?.has(event.type) === true
+      return !isRemoteDevice(this.devices.get(portId)) && selected?.has(event.type) === true
     }
     return selected?.has(event.type) ?? true
   }
@@ -214,7 +214,7 @@ export class PortHub {
 
   /** Open ports belonging to local desktop windows (not paired remote devices). */
   localPorts(): string[] {
-    return [...this.ports.keys()].filter((portId) => !this.devices.has(portId))
+    return [...this.ports.keys()].filter((portId) => !isRemoteDevice(this.devices.get(portId)))
   }
 
   /** The latest open port of `deviceId` that runs browser calls, or null when it has none. */
