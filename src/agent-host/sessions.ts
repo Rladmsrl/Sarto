@@ -8050,6 +8050,10 @@ export class SessionManager {
       portId === null ? null : { portId, device: this.deps.portDevice?.(portId) ?? null }
     live.scope = newTurnScope()
     live.failure = null
+    // A new turn supersedes the last one's ending or error that was not seen.
+    live.unread = false
+    live.errorSeen = true
+    this.deps.events.seen(live.id)
     // A running turn has no ending, so a list never shows the last one's on it.
     delete live.record.lastTurn
     this.clearContinueTimer(live.id)

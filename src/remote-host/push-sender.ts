@@ -248,7 +248,8 @@ export class PushSender {
       v: 1 as const,
       host: hostId,
       hostName: this.options.hostName(),
-      at: this.now(),
+      // When it happened, which a notice merged or told late still says.
+      at: job.type === 'alert' ? (job.occurredAt ?? this.now()) : this.now(),
       tag,
     }
     const seal = async (content: PushContent): Promise<string | null> => {
