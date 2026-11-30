@@ -3,7 +3,7 @@ import type { TerminalCall, TerminalCallAnswer } from '@shared/terminal-agent'
 import type { TerminalInfo } from '@shared/terminal-host'
 import { ProjectRegistry } from './projects'
 import type { TtyModes } from './password'
-import { type PtyProcess, TerminalManager } from './terminals'
+import { type PtyProcess, TerminalError, TerminalManager } from './terminals'
 
 class FakePty implements PtyProcess {
   readonly pid = 4242
@@ -534,11 +534,115 @@ describe('a terminal waiting for a password', () => {
   it('is told when a program reads one, and no longer once output goes on', async () => {
     const { manager, ptys } = host({ echo: false, icanon: true })
     const id = terminalOf(await replyRun(manager, ptys))
-    await prompts(ptys[0]!, 'sudo', '[sudo] password for me: ')
-    expect((await manager.list())[0]).toMatchObject({ id, waiting: 'password' })
+    await prompts(
+      ptys[0]!,
+      'sudo',
+      '\r\nSandbox setup\r\nPlease paste your key.\r\n[sudo] password for me: ',
+    )
+    expect((await manager.list())[0]).toMatchObject({
+      id,
+      waiting: 'password',
+      waitingPrompt: '[sudo] password for me:',
+      waitingContext: ['Sandbox setup', 'Please paste your key.'],
+    })
     ptys[0]!.emit('\r\n')
     await vi.advanceTimersByTimeAsync(10)
-    expect((await manager.list())[0]).toMatchObject({ waiting: null })
+    expect((await manager.list())[0]).toMatchObject({
+      waiting: null,
+      waitingPrompt: null,
+      waitingContext: null,
+    })
+  })
+
+  it('strips echoed wrapped command lines and shell prompts from waitingContext', async () => {
+    const { manager, ptys } = host({ echo: false, icanon: true })
+    const cmd = `python3 -c 'import getpass; print("Stripe Demo"); getpass.getpass("1/2 pk: ")'`
+    terminalOf(await manager.agentCall({ ...RUN, command: cmd }))
+    await promptShown(ptys[0]!)
+    await prompts(
+      ptys[0]!,
+      'python3',
+      `zhengru@mac proj % python3 -c 'import getpass; print("Stripe Demo");\r\ngetpass.getpass("1/2 pk: ")'\r\nStripe Demo\r\nPaste your test key.\r\n1/2 pk: `,
+    )
+    expect((await manager.list())[0]).toMatchObject({
+      waiting: 'password',
+      waitingPrompt: '1/2 pk:',
+      waitingContext: ['Stripe Demo', 'Paste your test key.'],
+    })
+  })
+
+  it('clears waiting immediately when the user submits a password, and detects a follow-up prompt', async () => {
+    let modes: TtyModes = { echo: false, icanon: true }
+    const projects = new ProjectRegistry('darwin', async (p) => p)
+    projects.set(['/work/app'])
+    const ptys: FakePty[] = []
+    const infos: TerminalInfo[] = []
+    const manager = new TerminalManager({
+      platform: 'darwin',
+      appVersion: '0.0.0',
+      env: { SHELL: '/bin/zsh' },
+      projects,
+      findOnPath: async () => null,
+      loadPty: async () => () => {
+        const pty = new FakePty()
+        ptys.push(pty)
+        return pty
+      },
+      sink: {
+        data: () => undefined,
+        replay: () => undefined,
+        info: (i) => infos.push(i),
+        removed: () => undefined,
+      },
+      ttyModes: async () => modes,
+    })
+    const id = terminalOf(await manager.agentCall(RUN))
+    await promptShown(ptys[0]!)
+    await prompts(ptys[0]!, 'python3', '\r\n1/2 Publishable key (pk_test_): ')
+    expect((await manager.list())[0]).toMatchObject({
+      waiting: 'password',
+      waitingPrompt: '1/2 Publishable key (pk_test_):',
+    })
+
+    // Submitting clears waiting immediately, even before the program writes output.
+    manager.input(id, 'pk_test_123\r')
+    expect((await manager.list())[0]).toMatchObject({
+      waiting: null,
+      waitingPrompt: null,
+      waitingContext: null,
+    })
+
+    // Program advances to the second secret prompt.
+    ptys[0]!.emit('\r\n2/2 Secret key (sk_test_): ')
+    await vi.advanceTimersByTimeAsync(400)
+    expect((await manager.list())[0]).toMatchObject({
+      waiting: 'password',
+      waitingPrompt: '2/2 Secret key (sk_test_):',
+    })
+
+    // Program accepts silently (echo restored, no output printed): waiting stays null.
+    modes = { echo: true, icanon: true }
+    manager.input(id, 'sk_test_456\r', 'password')
+    await vi.advanceTimersByTimeAsync(400)
+    expect((await manager.list())[0]).toMatchObject({
+      waiting: null,
+      waitingPrompt: null,
+    })
+
+    // Once waiting has ended, guarded password input is refused instead of leaking into the shell.
+    const writtenBefore = ptys[0]!.written.length
+    expect(() => manager.input(id, 'late-secret\r', 'password')).toThrow(TerminalError)
+    expect(ptys[0]!.written.length).toBe(writtenBefore)
+  })
+
+  it('rejects multi-line or control-character password submissions when guarded by ifWaiting', async () => {
+    const { manager, ptys } = host({ echo: false, icanon: true })
+    const id = terminalOf(await replyRun(manager, ptys))
+    await prompts(ptys[0]!, 'sudo', '[sudo] password for me: ')
+    const writtenBefore = ptys[0]!.written.length
+    expect(() => manager.input(id, 'pass\nrm -rf ~\r', 'password')).toThrow(TerminalError)
+    expect(() => manager.input(id, 'pass\x03\r', 'password')).toThrow(TerminalError)
+    expect(ptys[0]!.written.length).toBe(writtenBefore)
   })
 
   it('is not a full-screen program, the shell at its prompt or a line that ended', async () => {

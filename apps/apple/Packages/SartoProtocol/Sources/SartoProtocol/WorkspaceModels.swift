@@ -455,6 +455,8 @@ public struct TerminalInfo: Codable, Sendable, Equatable, Identifiable {
     public let agentAsks: Bool
     public let control: TerminalControlInfo
     public let waiting: String?
+    public let waitingPrompt: String?
+    public let waitingContext: [String]?
 
     public init(
         id: String,
@@ -471,7 +473,9 @@ public struct TerminalInfo: Codable, Sendable, Equatable, Identifiable {
         agentAllowed: Bool = false,
         agentAsks: Bool = false,
         control: TerminalControlInfo = .idle,
-        waiting: String? = nil
+        waiting: String? = nil,
+        waitingPrompt: String? = nil,
+        waitingContext: [String]? = nil
     ) {
         self.id = id
         self.projectPath = projectPath
@@ -488,6 +492,8 @@ public struct TerminalInfo: Codable, Sendable, Equatable, Identifiable {
         self.agentAsks = agentAsks
         self.control = control
         self.waiting = waiting
+        self.waitingPrompt = waitingPrompt
+        self.waitingContext = waitingContext
     }
 
     public init(from decoder: Decoder) throws {
@@ -507,6 +513,8 @@ public struct TerminalInfo: Codable, Sendable, Equatable, Identifiable {
         self.agentAsks = try c.decodeIfPresent(Bool.self, forKey: .agentAsks) ?? false
         self.control = try c.decodeIfPresent(TerminalControlInfo.self, forKey: .control) ?? .idle
         self.waiting = try c.decodeIfPresent(String.self, forKey: .waiting)
+        self.waitingPrompt = try c.decodeIfPresent(String.self, forKey: .waitingPrompt)
+        self.waitingContext = try c.decodeIfPresent([String].self, forKey: .waitingContext)
     }
 
     public var displayTitle: String {

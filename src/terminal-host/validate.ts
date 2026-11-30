@@ -100,7 +100,7 @@ export const validators: Validators = {
   },
   'terminals.attach': (raw) => ({ id: string(object(raw, ['id']), 'id', MAX_ID) }),
   'terminals.input': (raw) => {
-    const params = object(raw, ['id', 'data'])
+    const params = object(raw, ['id', 'data', 'ifWaiting'])
     const id = string(params, 'id', MAX_ID)
     const data = params.data
     if (typeof data !== 'string' || Buffer.byteLength(data) > TERMINAL_FLOW.maxInputBytes) {
@@ -108,7 +108,10 @@ export const validators: Validators = {
         `"data" must be a string of at most ${TERMINAL_FLOW.maxInputBytes} bytes`,
       )
     }
-    return { id, data }
+    if (params.ifWaiting !== undefined && params.ifWaiting !== 'password') {
+      throw new ValidationError('"ifWaiting" must be "password"')
+    }
+    return params.ifWaiting === undefined ? { id, data } : { id, data, ifWaiting: params.ifWaiting }
   },
   'terminals.resize': (raw) => {
     const params = object(raw, ['id', 'cols', 'rows'])

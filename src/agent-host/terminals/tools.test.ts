@@ -335,7 +335,7 @@ describe('passwords in the terminal tools', () => {
     await terminalTools.call(caller, 'terminal_stop', { terminalId: 't1' })
     expect(calls.map((call) => 'passwords' in call)).toEqual([false, false])
     expect(text(typed)).toContain(
-      'waits for the user to type a password in it; ask them to, then call terminal_wait',
+      'waits for a password; Sarto prompts the user securely — call terminal_wait until it goes on',
     )
     const input = TERMINAL_TOOLS.find((tool) => tool.name === 'terminal_input')!
     expect(input.description).toContain('Never types a password: only the user does.')
@@ -357,7 +357,7 @@ describe('passwords in the terminal tools', () => {
     ])
     expect('passwords' in calls[2]!).toBe(false)
     expect(text(typed)).toContain(
-      "waits for a password; type it with terminal_input if the user gave it to you for that or the project's files hold it, otherwise ask the user to type it there, then call terminal_wait",
+      "waits for a password; type it with terminal_input if the user gave it to you for that or the project's files hold it, otherwise Sarto prompts the user securely — call terminal_wait",
     )
     const listed = terminalTools.listed(TERMINAL_TOOLS)
     expect(listed.map((tool) => tool.name)).toEqual(TERMINAL_TOOLS.map((tool) => tool.name))

@@ -89,6 +89,10 @@ public struct WorkbenchDrawerView: View {
                                         .padding(.horizontal, 5)
                                         .padding(.vertical, 1)
                                         .background(Capsule().fill(selected ? tokens.primarySoft : tokens.surface2))
+                                } else if tab == .terminal && !workspace.waitingPasswordTerminals.isEmpty && !selected {
+                                    Circle()
+                                        .fill(tokens.warning)
+                                        .frame(width: 5.5, height: 5.5)
                                 } else if tab == .preview && previewHasActivity && !selected {
                                     Circle()
                                         .fill(tokens.primary)
@@ -2824,8 +2828,15 @@ public struct TerminalWorkbenchView: View {
             Rectangle().fill(tokens.borderEtched).frame(height: 1)
 
             // Isolated Command Input Strip (typing never invalidates terminal output lines)
-            TerminalCommandInputBar { cmd in
-                Task { await workspace.sendTerminalInput(cmd + "\n") }
+            TerminalCommandInputBar(
+                isPasswordMode: workspace.activeTerminal?.info.isWaitingForPassword == true
+            ) { cmd in
+                if let active = workspace.activeTerminal, active.info.isWaitingForPassword {
+                    let targetID = active.id
+                    Task { try? await workspace.submitTerminalSecret(cmd, terminalID: targetID) }
+                } else {
+                    Task { await workspace.sendTerminalInput(cmd + "\r") }
+                }
             }
         }
         .task {
@@ -2871,6 +2882,24 @@ public struct TerminalWorkbenchView: View {
             }
 
             Spacer(minLength: 6)
+
+            if info.isWaitingForPassword, let openPrompt = workspace.onOpenTerminalSecretPrompt {
+                Button {
+                    openPrompt(info.id)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "key.fill")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text(l10n.tr("workbench.terminal.openSecretPrompt"))
+                            .font(.system(size: 10.5, weight: .semibold))
+                    }
+                    .foregroundStyle(tokens.inverseInk)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3.5)
+                    .background(Capsule().fill(tokens.warning))
+                }
+                .buttonStyle(.plain)
+            }
 
             if info.control.isAgent {
                 Button(l10n.tr("workbench.terminal.takeOver")) {
@@ -3096,32 +3125,51 @@ private struct TerminalCommandInputBar: View {
     @Environment(\.prismTypography) private var typography
     @State private var commandDraft: String = ""
 
+    let isPasswordMode: Bool
     let onSubmitCommand: (String) -> Void
 
     var body: some View {
         HStack(spacing: 8) {
-            Text("$")
-                .font(typography.terminalFont(weight: .bold))
-                .foregroundStyle(tokens.prismCobalt)
-            TextField(l10n.tr("workbench.terminalPlaceholder"), text: $commandDraft)
-                .textFieldStyle(.plain)
-                .font(typography.terminalFont())
-                .foregroundStyle(tokens.foreground)
-                .onSubmit {
-                    submit()
-                }
+            if isPasswordMode {
+                Image(systemName: "lock.fill")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(tokens.warning)
+                SecureField(l10n.tr("workbench.terminal.passwordInputPlaceholder"), text: $commandDraft)
+                    .textFieldStyle(.plain)
+                    .font(typography.terminalFont())
+                    .foregroundStyle(tokens.foreground)
+                    .onSubmit {
+                        submit()
+                    }
+            } else {
+                Text("$")
+                    .font(typography.terminalFont(weight: .bold))
+                    .foregroundStyle(tokens.prismCobalt)
+                TextField(l10n.tr("workbench.terminalPlaceholder"), text: $commandDraft)
+                    .textFieldStyle(.plain)
+                    .font(typography.terminalFont())
+                    .foregroundStyle(tokens.foreground)
+                    .onSubmit {
+                        submit()
+                    }
+            }
             Button(action: submit) {
                 Image(systemName: "return")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(tokens.secondaryForeground)
+                    .foregroundStyle(isPasswordMode ? tokens.warning : tokens.secondaryForeground)
                     .frame(width: 24, height: 24)
-                    .background(Circle().fill(tokens.hoverWash))
+                    .background(Circle().fill(isPasswordMode ? tokens.warningSoft : tokens.hoverWash))
             }
             .buttonStyle(.plain)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(tokens.surface1.opacity(0.65))
+        .background(isPasswordMode ? tokens.warningSoft.opacity(0.45) : tokens.surface1.opacity(0.65))
+        .onChange(of: isPasswordMode) { oldValue, newValue in
+            if oldValue && !newValue {
+                commandDraft = ""
+            }
+        }
     }
 
     private func submit() {

@@ -149,7 +149,7 @@ describe('what the guide says about passwords', () => {
   it('leaves them to the user by default', () => {
     const terminals = guideText('terminals', off)!
     expect(terminals).toContain(
-      'When a terminal waits for a password, ask the user to type it in that terminal, then call `terminal_wait` until it goes on. Never type a password yourself and never ask for one in the thread; you never see what the user types there.',
+      'When a terminal waits for a password, Sarto pops up a secure password prompt for the user — let them enter it there and call `terminal_wait` until it goes on. Never type a password yourself and never ask for one in the thread; you never see what the user types there.',
     )
     expect(terminals).toContain(
       'Your `terminal_input` and `terminal_stop` wait while they have it or type a password; when one returns saying they still do, call it again.',

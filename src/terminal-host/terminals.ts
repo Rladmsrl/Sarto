@@ -120,9 +120,74 @@ const WAIT_POLL_MS = 200
 const IDLE_AFTER_MS = 1500
 // The output kept to read the line the cursor waits on.
 const TAIL_CHARS = 1024
+// Limits for the prompt text and context lines carried in `TerminalInfo`.
+const MAX_PROMPT_LINE_CHARS = 240
+const MAX_PROMPT_CONTEXT_LINES = 4
 // An agent's command and text are typed as they are; a control character could act as a key.
 // eslint-disable-next-line no-control-regex
 const AGENT_CONTROL = /[\x00-\x08\x0a-\x1f\x7f]/
+
+const SHELL_PROMPT_ONLY = /^[%$#>❯➜λ]+$/
+const SHELL_PROMPT_PREFIX = /^(?:[^\s]+@[^\s]+|(?:~|\/)[^\s]*)\s+.*[%$#❯➜λ](?:\s|$)/
+
+function normalizeSpaces(text: string): string {
+  return text.replace(/\s+/g, ' ').trim()
+}
+
+/**
+ * Whether `line` looks like the shell prompt or the shell's echo of the command that launched the
+ * current program, so prompt context stops before it and shows only the program's own output.
+ */
+function isCommandEchoLine(line: string, lastCommand: string | null, title: string): boolean {
+  const cleaned = normalizeSpaces(line)
+  if (!cleaned) return true
+  if (SHELL_PROMPT_ONLY.test(cleaned) || SHELL_PROMPT_PREFIX.test(cleaned)) return true
+
+  const candidates = [lastCommand, title.replace(/…$/, '')]
+    .filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
+    .map(normalizeSpaces)
+
+  for (const cmd of candidates) {
+    if (cleaned === cmd || cleaned.endsWith(` ${cmd}`)) return true
+    if (cmd.length >= 8 && cleaned.includes(cmd)) return true
+    if (cleaned.length >= 8 && cmd.startsWith(cleaned)) return true
+    if (cleaned.length >= 4 && cmd.endsWith(cleaned)) return true
+  }
+  return false
+}
+
+/**
+ * Extracts the current prompt line and up to `MAX_PROMPT_CONTEXT_LINES` preceding non-empty lines
+ * from `tail`, stripping ANSI escapes and stopping at the echoed command line or shell prompt.
+ * Returns null when the cursor is not waiting on a partial line.
+ */
+function passwordPromptDetails(
+  tail: string,
+  lastCommand: string | null = null,
+  title = '',
+): { prompt: string; context: string[] } | null {
+  const lastNewline = tail.lastIndexOf('\n')
+  const rawPrompt = lastNewline === -1 ? tail : tail.slice(lastNewline + 1)
+  const prompt = plainTail(rawPrompt, 1).trim().slice(0, MAX_PROMPT_LINE_CHARS)
+  if (!prompt) return null
+  const context: string[] = []
+  if (lastNewline > 0) {
+    // Drop a CR that belonged to the CRLF pair ending the line before the prompt, or plainTail's
+    // carriage-return settling would erase that line.
+    const beforeRaw = tail.slice(0, lastNewline).replace(/\r$/, '')
+    const before = plainTail(beforeRaw, MAX_PROMPT_CONTEXT_LINES * 4)
+    const lines = before
+      .split('\n')
+      .map((raw) => raw.trim())
+      .filter((cleaned) => cleaned.length > 0)
+    for (let i = lines.length - 1; i >= 0 && context.length < MAX_PROMPT_CONTEXT_LINES; i--) {
+      const line = lines[i]!
+      if (isCommandEchoLine(line, lastCommand, title)) break
+      context.unshift(line.slice(0, MAX_PROMPT_LINE_CHARS))
+    }
+  }
+  return { prompt, context }
+}
 
 interface Terminal {
   info: TerminalInfo
@@ -144,6 +209,7 @@ interface Terminal {
   shellProcess: string | null // the foreground name at the shell's first output
   program: string | null // the foreground program the title names, while it runs
   command: TerminalCommand | null // typed once the shell is ready
+  lastCommand: string | null // last non-secret command typed, to filter its shell echo from prompt context
   agentCommand: boolean // the command is an agent's, which runs: Enter follows it
   readyTimer: NodeJS.Timeout | null
   readyLimit: NodeJS.Timeout | null
@@ -254,6 +320,8 @@ export class TerminalManager {
         agentAllowed: false,
         control: { kind: 'idle' },
         waiting: null,
+        waitingPrompt: null,
+        waitingContext: null,
       },
       cwd,
       shell,
@@ -273,6 +341,7 @@ export class TerminalManager {
       shellProcess: null,
       program: null,
       command: params.command ?? null,
+      lastCommand: null,
       agentCommand: owner !== null && params.command !== undefined,
       readyTimer: null,
       readyLimit: null,
@@ -329,14 +398,47 @@ export class TerminalManager {
 
   /**
    * A window's or device's keys: while an agent's turn uses the terminal, only Ctrl+C goes in, and
-   * a password its program waits for, which only the user can type.
+   * a password its program waits for, which only the user can type. When `ifWaiting` is
+   * `'password'`, refuses to write unless the terminal is still waiting for a password and rejects
+   * multi-line or control-character payloads so a secret never leaks into a live shell prompt.
    */
-  input(id: string, data: string): void {
+  input(id: string, data: string, ifWaiting?: 'password'): void {
     const terminal = this.get(id)
+    if (ifWaiting === 'password') {
+      if (terminal.info.waiting !== 'password') {
+        throw new TerminalError(
+          'conflict',
+          t('terminal.notWaitingForPassword'),
+          'Terminal is no longer waiting for password input',
+        )
+      }
+      const body = data.replace(/(?:\r\n|\r|\n)$/, '')
+      // eslint-disable-next-line no-control-regex
+      if (/[\x00-\x08\x0a-\x1f\x7f]/.test(body)) {
+        throw new TerminalError(
+          'invalid_params',
+          t('terminal.invalidPasswordInput'),
+          'Password input must be a single line without control characters',
+        )
+      }
+    }
     if (this.controls.holdsInput(id) && data !== CTRL_C && terminal.info.waiting !== 'password') {
       return
     }
+    const submittedPassword =
+      terminal.info.waiting === 'password' && (data.includes('\r') || data.includes('\n'))
     terminal.pty?.write(data)
+    if (submittedPassword) {
+      // Clear waiting state immediately on Enter so a silent program does not leave the UI stuck,
+      // then re-check TTY modes in case the program stayed at a password prompt without echoing.
+      terminal.quietSeq++
+      this.clearWaiting(terminal)
+      if (terminal.quietTimer) clearTimeout(terminal.quietTimer)
+      terminal.quietTimer = setTimeout(() => {
+        terminal.quietTimer = null
+        void this.checkPassword(terminal)
+      }, PASSWORD_CHECK_MS)
+    }
   }
 
   /** The user's Take over; false when no agent's turn uses the terminal. */
@@ -706,12 +808,15 @@ export class TerminalManager {
       owner: null,
       agentAllowed: false,
       waiting: null,
+      waitingPrompt: null,
+      waitingContext: null,
     })
     delete terminal.info.agentAsks
     // The new shell is the user's: no agent started it, and the user allowed none to use it yet.
     this.controls.forget(id)
     terminal.agentCommand = false
     terminal.command = null
+    terminal.lastCommand = null
     terminal.shellProcess = null
     terminal.program = null
     terminal.tail = ''
@@ -838,15 +943,27 @@ export class TerminalManager {
     }
   }
 
+  /** Clears any active password waiting state and notifies listeners if it changed. */
+  private clearWaiting(terminal: Terminal): void {
+    if (
+      terminal.info.waiting === null &&
+      terminal.info.waitingPrompt === null &&
+      terminal.info.waitingContext === null
+    ) {
+      return
+    }
+    terminal.info.waiting = null
+    terminal.info.waitingPrompt = null
+    terminal.info.waitingContext = null
+    this.options.sink.info(this.view(terminal))
+  }
+
   /** New output answers any password prompt; once it stops, asks whether another waits. */
   private outputArrived(terminal: Terminal, data: string): void {
     terminal.tail = (terminal.tail + data).slice(-TAIL_CHARS)
     terminal.lastOutputAt = this.now()
     terminal.quietSeq++
-    if (terminal.info.waiting !== null) {
-      terminal.info.waiting = null
-      this.options.sink.info(this.view(terminal))
-    }
+    this.clearWaiting(terminal)
     if (terminal.quietTimer) clearTimeout(terminal.quietTimer)
     terminal.quietTimer = setTimeout(() => {
       terminal.quietTimer = null
@@ -858,14 +975,28 @@ export class TerminalManager {
     const { pty } = terminal
     const seq = terminal.quietSeq
     // A prompt leaves the cursor after its words; a program that printed whole lines asks nothing.
-    const line = plainTail(terminal.tail.slice(terminal.tail.lastIndexOf('\n') + 1), 1)
-    if (!pty || terminal.info.exitCode !== null || !line) return
+    const details = passwordPromptDetails(terminal.tail, terminal.lastCommand, terminal.info.title)
+    if (!pty || terminal.info.exitCode !== null || !details) return
     this.refreshInfo(terminal)
     if (!terminal.info.busy || !this.options.ttyModes) return
     const modes = await this.options.ttyModes(pty)
     const waits = modes !== null && readsPassword(modes)
-    if (!waits || terminal.quietSeq !== seq || terminal.pty !== pty) return
+    if (terminal.quietSeq !== seq || terminal.pty !== pty) return
+    if (!waits) {
+      this.clearWaiting(terminal)
+      return
+    }
+    const nextContext = details.context.length > 0 ? details.context : null
+    if (
+      terminal.info.waiting === 'password' &&
+      terminal.info.waitingPrompt === details.prompt &&
+      sameStringList(terminal.info.waitingContext ?? null, nextContext)
+    ) {
+      return
+    }
     terminal.info.waiting = 'password'
+    terminal.info.waitingPrompt = details.prompt
+    terminal.info.waitingContext = nextContext
     this.options.sink.info(this.view(terminal))
   }
 
@@ -919,6 +1050,7 @@ export class TerminalManager {
       typed?.(false)
       return
     }
+    terminal.lastCommand = command.text
     if (terminal.agentCommand && command.text.includes('\n')) {
       const ok = terminal.scanner.bracketedPaste
       if (ok) {
@@ -957,6 +1089,8 @@ export class TerminalManager {
     terminal.info.exitCode = signal ? 128 + signal : exitCode
     terminal.info.busy = false
     terminal.info.waiting = null
+    terminal.info.waitingPrompt = null
+    terminal.info.waitingContext = null
     terminal.info.title = terminal.shell.name
     this.options.sink.info(this.view(terminal))
   }
@@ -1007,6 +1141,12 @@ function agentView(terminal: Terminal): AgentTerminal {
     opener: owner === null ? 'user' : owner.fromReply ? 'reply' : 'agent',
     usable: owner !== null || agentAllowed,
   }
+}
+
+function sameStringList(a: string[] | null, b: string[] | null): boolean {
+  if (a === b) return true
+  if (!a || !b || a.length !== b.length) return false
+  return a.every((value, index) => value === b[index])
 }
 
 function failure(code: TerminalCallErrorCode, message: string): TerminalCallAnswer {

@@ -320,6 +320,7 @@ struct SartoMacApp: App {
     @State private var didBootstrapBoundDaemon = false
     @State private var announcedApprovals = AnnouncedApprovals()
     @State private var syncApprovalPanel = SyncApprovalPanelController()
+    @State private var terminalSecretPanel = TerminalSecretPromptPanelController()
     @State private var pushSyncTask: Task<Void, Never>? = nil
     @State private var lastObservedIslandSettings: UsageIslandSettings? = nil
 
@@ -340,6 +341,18 @@ struct SartoMacApp: App {
             }
             .onChange(of: appState.appIconStyle) { _, next in
                 SartoAppIconManager.apply(next)
+            }
+            .onChange(of: appState.palette) { _, _ in
+                terminalSecretPanel.refreshAppearance(state: appState)
+            }
+            .onChange(of: appState.accentMode) { _, _ in
+                terminalSecretPanel.refreshAppearance(state: appState)
+            }
+            .onChange(of: appState.language) { _, _ in
+                terminalSecretPanel.refreshAppearance(state: appState)
+            }
+            .onChange(of: appState.motionTier) { _, _ in
+                terminalSecretPanel.refreshAppearance(state: appState)
             }
         }
         .windowStyle(.hiddenTitleBar)
@@ -419,6 +432,18 @@ struct SartoMacApp: App {
             }
             .onChange(of: appState.appIconStyle) { _, next in
                 SartoAppIconManager.apply(next)
+            }
+            .onChange(of: appState.palette) { _, _ in
+                terminalSecretPanel.refreshAppearance(state: appState)
+            }
+            .onChange(of: appState.accentMode) { _, _ in
+                terminalSecretPanel.refreshAppearance(state: appState)
+            }
+            .onChange(of: appState.language) { _, _ in
+                terminalSecretPanel.refreshAppearance(state: appState)
+            }
+            .onChange(of: appState.motionTier) { _, _ in
+                terminalSecretPanel.refreshAppearance(state: appState)
             }
         }
         .windowStyle(.titleBar)
@@ -579,6 +604,13 @@ struct SartoMacApp: App {
                 return prefs.permissionNeeded || prefs.turnEnded || prefs.error
             }
         )
+        appState.workspace.onWaitingPasswordTerminalsChanged = { [terminalSecretPanel, appState] waiting in
+            terminalSecretPanel.sync(waitingTerminals: waiting, state: appState)
+        }
+        appState.workspace.onOpenTerminalSecretPrompt = { [terminalSecretPanel, appState] terminalID in
+            terminalSecretPanel.reopen(terminalID: terminalID, state: appState)
+        }
+
         wireWorkspaceSyncBridge()
 
         bootstrapBoundDaemonIfNeeded()

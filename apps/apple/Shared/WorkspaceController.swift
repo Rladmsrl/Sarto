@@ -776,6 +776,10 @@ public final class WorkspaceController {
     public var terminals: [TerminalTabBuffer] = []
     public var activeTerminalID: String?
     public var activeSessionID: String?
+    /// All terminals across the active host currently waiting for hidden/password input.
+    public private(set) var waitingPasswordTerminals: [TerminalInfo] = []
+    @ObservationIgnored public var onWaitingPasswordTerminalsChanged: (([TerminalInfo]) -> Void)? = nil
+    @ObservationIgnored public var onOpenTerminalSecretPrompt: ((String) -> Void)? = nil
     public var isGeneratingCommitMessage: Bool = false
 
     private(set) var projectGeneration: UInt64 = 0
@@ -784,6 +788,9 @@ public final class WorkspaceController {
     private(set) weak var hostSession: SartoHostSession?
     private var terminalSession: SartoTerminalSession?
     private var terminalEventTask: Task<Void, Never>?
+    @ObservationIgnored private var attachedTerminalIDs: Set<String> = []
+    @ObservationIgnored private var attachingTerminalIDs: Set<String> = []
+    @ObservationIgnored private var hostTerminalsByID: [String: TerminalInfo] = [:]
     @ObservationIgnored private var watchedFilesProjectPath: String?
     @ObservationIgnored private weak var watchedFilesHostSession: SartoHostSession?
     @ObservationIgnored private var filesChangedDebounceTask: Task<Void, Never>?
@@ -860,8 +867,21 @@ public final class WorkspaceController {
         terminalAckTask = nil
         appliedTerminalGrids.removeAll()
         if let terminal {
+            let terminalChanged = self.terminalSession !== terminal
             self.terminalSession = terminal
-            startTerminalEventLoop(terminal)
+            if terminalChanged {
+                attachedTerminalIDs.removeAll()
+                attachingTerminalIDs.removeAll()
+                hostTerminalsByID.removeAll()
+                terminals.removeAll { $0.isRemote }
+                if let active = activeTerminalID, !terminals.contains(where: { $0.id == active }) {
+                    activeTerminalID = terminals.first?.id
+                }
+                rebuildWaitingPasswordTerminals()
+            }
+            if terminalChanged || terminalEventTask == nil {
+                startTerminalEventLoop(terminal)
+            }
             Task { @MainActor [weak self] in
                 await self?.syncRemoteTerminals()
             }
@@ -869,6 +889,14 @@ public final class WorkspaceController {
             terminalEventTask?.cancel()
             terminalEventTask = nil
             terminalSession = nil
+            attachedTerminalIDs.removeAll()
+            attachingTerminalIDs.removeAll()
+            hostTerminalsByID.removeAll()
+            terminals.removeAll { $0.isRemote }
+            if let active = activeTerminalID, !terminals.contains(where: { $0.id == active }) {
+                activeTerminalID = terminals.first?.id
+            }
+            rebuildWaitingPasswordTerminals()
         }
     }
 
@@ -911,7 +939,8 @@ public final class WorkspaceController {
         }
         async let gitTask: Void = refreshGit()
         async let filesTask: Void = refreshFiles()
-        _ = await (gitTask, filesTask)
+        async let terminalsTask: Void = syncRemoteTerminals()
+        _ = await (gitTask, filesTask, terminalsTask)
     }
 
     private func resetProjectFilesState() {
@@ -2192,17 +2221,183 @@ public final class WorkspaceController {
 
     public func syncRemoteTerminals() async {
         guard let term = terminalSession else { return }
-        guard let list = try? await term.listTerminals(projectPath: activeProjectPath) else { return }
-        for info in list {
+        guard let allHostTerminals = try? await term.listTerminals() else { return }
+        guard self.terminalSession === term else { return }
+
+        var nextByID: [String: TerminalInfo] = [:]
+        for info in allHostTerminals {
+            nextByID[info.id] = info
+        }
+        hostTerminalsByID = nextByID
+        rebuildWaitingPasswordTerminals()
+
+        let aliveIDs = Set(nextByID.keys)
+        terminals.removeAll { $0.isRemote && !aliveIDs.contains($0.id) }
+        attachedTerminalIDs.formIntersection(aliveIDs)
+
+        let relevant = allHostTerminals.filter { info in
+            if !activeProjectPath.isEmpty && info.projectPath == activeProjectPath { return true }
+            if let sid = activeSessionID, info.sessionId == sid { return true }
+            return terminals.contains(where: { $0.id == info.id })
+        }
+
+        for info in relevant {
             if let idx = terminals.firstIndex(where: { $0.id == info.id }) {
                 terminals[idx].info = info
+                if !attachedTerminalIDs.contains(info.id) {
+                    await attachRemoteTerminal(id: info.id, session: term)
+                }
             } else {
-                let replay = (try? await term.attach(id: info.id)) ?? ""
-                terminals.append(TerminalTabBuffer(id: info.id, info: info, rawOutput: replay, isRemote: true))
+                terminals.append(TerminalTabBuffer(id: info.id, info: info, rawOutput: "", isRemote: true))
+                await attachRemoteTerminal(id: info.id, session: term)
             }
         }
         if activeTerminalID == nil || !terminals.contains(where: { $0.id == activeTerminalID }) {
             activeTerminalID = terminals.first?.id
+        }
+    }
+
+    private func attachRemoteTerminal(id: String, session: SartoTerminalSession) async {
+        guard !attachedTerminalIDs.contains(id), !attachingTerminalIDs.contains(id) else { return }
+        attachingTerminalIDs.insert(id)
+        defer { attachingTerminalIDs.remove(id) }
+        guard let replay = try? await session.attach(id: id) else { return }
+        guard self.terminalSession === session else { return }
+        attachedTerminalIDs.insert(id)
+        if let idx = terminals.firstIndex(where: { $0.id == id }), !replay.isEmpty {
+            terminals[idx].resetOutput(with: replay)
+        }
+    }
+
+    public func terminalInfo(for id: String) -> TerminalInfo? {
+        hostTerminalsByID[id] ?? terminals.first(where: { $0.id == id })?.info
+    }
+
+    /// Fallback prompt/context extracted from the local terminal buffer when connected to an older
+    /// daemon that does not yet populate `waitingPrompt` / `waitingContext`.
+    public func fallbackPasswordPromptDetails(for id: String) -> (prompt: String?, context: [String]?) {
+        guard let tab = terminals.first(where: { $0.id == id }) else { return (nil, nil) }
+        let nonEmpty = tab.renderedLines
+            .map { $0.spans.map(\.text).joined().trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard let last = nonEmpty.last else { return (nil, nil) }
+        let prompt = String(last.prefix(240))
+        let titlePrefix = tab.info.title
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "…", with: "")
+        var context: [String] = []
+        for raw in nonEmpty.dropLast().reversed() {
+            if Self.looksLikeCommandEchoOrShellPrompt(raw, titlePrefix: titlePrefix) {
+                break
+            }
+            context.insert(String(raw.prefix(240)), at: 0)
+            if context.count >= 4 { break }
+        }
+        return (prompt, context.isEmpty ? nil : context)
+    }
+
+    private static func looksLikeCommandEchoOrShellPrompt(_ line: String, titlePrefix: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return true }
+        let promptChars = CharacterSet(charactersIn: "%$#>❯➜λ")
+        if trimmed.unicodeScalars.allSatisfy({ promptChars.contains($0) }) { return true }
+        if trimmed.contains("@") && (trimmed.contains(" % ") || trimmed.contains(" $ ") || trimmed.contains(" ❯ ") || trimmed.hasSuffix(" %") || trimmed.hasSuffix(" $")) {
+            return true
+        }
+        if !titlePrefix.isEmpty {
+            if trimmed == titlePrefix || trimmed.hasSuffix(" \(titlePrefix)") { return true }
+            if titlePrefix.count >= 8 && trimmed.contains(titlePrefix) { return true }
+            if trimmed.count >= 8 && (titlePrefix.hasPrefix(trimmed) || titlePrefix.hasSuffix(trimmed)) { return true }
+        }
+        // Wrapped tail of an inline script command (e.g. `python3 -c '...'`) echoed by the shell.
+        if (titlePrefix.contains("-c ") || titlePrefix.hasPrefix("python") || titlePrefix.hasPrefix("node "))
+            && (trimmed.hasSuffix(")'") || trimmed.hasSuffix(")\"") || trimmed.hasSuffix("')") || trimmed.hasSuffix("\")")) {
+            return true
+        }
+        return false
+    }
+
+    public func focusTerminal(id: String) async {
+        if let idx = terminals.firstIndex(where: { $0.id == id }) {
+            activeTerminalID = terminals[idx].id
+            if terminals[idx].isRemote, !attachedTerminalIDs.contains(id), let term = terminalSession {
+                await attachRemoteTerminal(id: id, session: term)
+            }
+            return
+        }
+        if let info = hostTerminalsByID[id] {
+            terminals.append(TerminalTabBuffer(id: info.id, info: info, rawOutput: "", isRemote: true))
+            activeTerminalID = info.id
+            if let term = terminalSession {
+                await attachRemoteTerminal(id: info.id, session: term)
+            }
+            return
+        }
+        await syncRemoteTerminals()
+        if terminals.contains(where: { $0.id == id }) {
+            activeTerminalID = id
+        }
+    }
+
+    /// Sends a single-line secret/password directly to a waiting terminal, refusing if the prompt
+    /// already ended so secrets never leak into a live shell prompt or command history.
+    public func submitTerminalSecret(_ secret: String, terminalID: String) async throws {
+        // Strip embedded newlines and control chars so a multi-line paste never executes shell commands.
+        let sanitized = String(secret.unicodeScalars.filter { scalar in
+            let v = scalar.value
+            return v == 0x09 || (v >= 0x20 && v != 0x7F)
+        })
+        guard terminalInfo(for: terminalID)?.isWaitingForPassword == true else {
+            throw PortRPCError(code: "conflict", message: l10n.tr("terminalSecret.noLongerWaiting"))
+        }
+        let payload = sanitized + "\r"
+        if let term = terminalSession, hostTerminalsByID[terminalID] != nil || terminals.first(where: { $0.id == terminalID })?.isRemote == true {
+            do {
+                try await term.sendInput(id: terminalID, data: payload, ifWaiting: "password")
+                return
+            } catch let error as PortRPCError
+                where error.code == "invalid_params" && error.message.contains("ifWaiting") {
+                // Backward compatibility with an older daemon that predates `ifWaiting`.
+                guard terminalInfo(for: terminalID)?.isWaitingForPassword == true else {
+                    throw PortRPCError(code: "conflict", message: l10n.tr("terminalSecret.noLongerWaiting"))
+                }
+                try await term.sendInput(id: terminalID, data: payload)
+                return
+            }
+        }
+        #if os(macOS)
+        if let pty = localPTYs[terminalID] {
+            pty.write(payload)
+            return
+        }
+        #endif
+        throw HostRPCError.disconnected(l10n.tr("workbench.terminal.remoteUnavailable"))
+    }
+
+    /// Sends Ctrl+C to a waiting terminal to cancel its current prompt/command.
+    public func cancelTerminalSecretPrompt(terminalID: String) async {
+        if let term = terminalSession, hostTerminalsByID[terminalID] != nil || terminals.first(where: { $0.id == terminalID })?.isRemote == true {
+            try? await term.sendInput(id: terminalID, data: "\u{0003}")
+            return
+        }
+        #if os(macOS)
+        localPTYs[terminalID]?.write("\u{0003}")
+        #endif
+    }
+
+    private func rebuildWaitingPasswordTerminals() {
+        let next = hostTerminalsByID.values
+            .filter { $0.isWaitingForPassword && $0.exitCode == nil }
+            .sorted { lhs, rhs in
+                let lhsCurrent = lhs.sessionId != nil && lhs.sessionId == activeSessionID
+                let rhsCurrent = rhs.sessionId != nil && rhs.sessionId == activeSessionID
+                if lhsCurrent != rhsCurrent { return lhsCurrent }
+                if lhs.createdAt != rhs.createdAt { return lhs.createdAt > rhs.createdAt }
+                return lhs.id < rhs.id
+            }
+        if waitingPasswordTerminals != next {
+            waitingPasswordTerminals = next
+            onWaitingPasswordTerminalsChanged?(next)
         }
     }
 
@@ -2233,7 +2428,9 @@ public final class WorkspaceController {
             agentAllowed: old.agentAllowed,
             agentAsks: old.agentAsks,
             control: old.control,
-            waiting: old.waiting
+            waiting: old.waiting,
+            waitingPrompt: old.waitingPrompt,
+            waitingContext: old.waitingContext
         )
     }
 
@@ -2296,6 +2493,8 @@ public final class WorkspaceController {
                     runCommand: runCommand
                 )
                 let replay = (try? await term.attach(id: info.id)) ?? ""
+                attachedTerminalIDs.insert(info.id)
+                hostTerminalsByID[info.id] = info
                 let tab = TerminalTabBuffer(id: info.id, info: info, rawOutput: replay, isRemote: true)
                 terminals.append(tab)
                 appliedTerminalGrids[info.id] = grid
@@ -2426,6 +2625,9 @@ public final class WorkspaceController {
         localPTYs.removeValue(forKey: id)
         #endif
         terminals.removeAll { $0.id == id }
+        attachedTerminalIDs.remove(id)
+        hostTerminalsByID.removeValue(forKey: id)
+        rebuildWaitingPasswordTerminals()
         appliedTerminalGrids.removeValue(forKey: id)
         pendingTerminalAcks.removeValue(forKey: id)
         if activeTerminalID == id {
@@ -2435,9 +2637,11 @@ public final class WorkspaceController {
 
     private func startTerminalEventLoop(_ session: SartoTerminalSession) {
         terminalEventTask?.cancel()
+        let stream = session.makeEventStream()
         terminalEventTask = Task { [weak self] in
-            for await event in session.events {
+            for await event in stream {
                 guard let self, !Task.isCancelled else { break }
+                guard self.terminalSession === session else { break }
                 switch event {
                 case .data(let id, let chunk):
                     self.appendTerminalOutput(id: id, chunk: chunk)
@@ -2448,22 +2652,33 @@ public final class WorkspaceController {
                         self.terminals[idx].resetOutput(with: replay)
                     }
                 case .info(let info):
+                    self.hostTerminalsByID[info.id] = info
+                    self.rebuildWaitingPasswordTerminals()
                     if let idx = self.terminals.firstIndex(where: { $0.id == info.id }) {
                         self.terminals[idx].info = info
-                    } else if info.projectPath == self.activeProjectPath || info.sessionId == self.activeSessionID {
+                        if !self.attachedTerminalIDs.contains(info.id) {
+                            Task { @MainActor [weak self] in
+                                await self?.attachRemoteTerminal(id: info.id, session: session)
+                            }
+                        }
+                    } else if (!self.activeProjectPath.isEmpty && info.projectPath == self.activeProjectPath)
+                        || (self.activeSessionID != nil && info.sessionId == self.activeSessionID) {
                         self.terminals.append(TerminalTabBuffer(id: info.id, info: info, isRemote: true))
                         if info.owner != nil || self.activeTerminalID == nil {
                             self.activeTerminalID = info.id
                         }
                         Task { @MainActor [weak self] in
-                            guard let self, let replay = try? await session.attach(id: info.id) else { return }
-                            if let idx = self.terminals.firstIndex(where: { $0.id == info.id }), !replay.isEmpty {
-                                self.terminals[idx].resetOutput(with: replay)
-                            }
+                            await self?.attachRemoteTerminal(id: info.id, session: session)
                         }
                     }
                 case .removed(let id):
+                    self.hostTerminalsByID.removeValue(forKey: id)
+                    self.attachedTerminalIDs.remove(id)
                     self.terminals.removeAll { $0.id == id }
+                    if self.activeTerminalID == id {
+                        self.activeTerminalID = self.terminals.first?.id
+                    }
+                    self.rebuildWaitingPasswordTerminals()
                 case .unknown:
                     break
                 }

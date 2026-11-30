@@ -37,6 +37,13 @@ describe('terminal request validators', () => {
       id: 't',
       data: '\x03',
     })
+    expect(
+      validators['terminals.input']({ id: 't', data: 'secret\r', ifWaiting: 'password' }),
+    ).toEqual({
+      id: 't',
+      data: 'secret\r',
+      ifWaiting: 'password',
+    })
     expect(validators['terminals.resize']({ id: 't', cols: 1000, rows: 1 })).toEqual({
       id: 't',
       cols: 1000,
@@ -78,6 +85,7 @@ describe('terminal request validators', () => {
     ['terminals.input', { id: 't', data: 'x'.repeat(64 * 1024 + 1) }],
     ['terminals.input', { id: 't', data: 'é'.repeat(32 * 1024 + 1) }],
     ['terminals.input', { id: 't' }],
+    ['terminals.input', { id: 't', data: 'secret\r', ifWaiting: 'other' }],
     ['terminals.resize', { id: 't', cols: 80, rows: -1 }],
     ['terminals.ack', { id: 't', chars: -1 }],
     ['terminals.kill', { id: '' }],

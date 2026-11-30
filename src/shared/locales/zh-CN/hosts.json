@@ -42,6 +42,8 @@
     "shellExited": "Shell 已退出",
     "noSuchTerminal": "这个会话里没有终端“{{id}}”",
     "terminalGone": "没有终端“{{id}}”",
+    "notWaitingForPassword": "这个终端已经不在等待密码输入",
+    "invalidPasswordInput": "密码输入必须是单行且不能包含控制字符",
     "unavailable": "终端用不了：{{reason}}",
     "startFailed": "没能启动 {{shell}}：{{reason}}",
     "blockCannotRun": "这段代码没法运行：{{problem}}",

@@ -35,6 +35,7 @@
 		4A73A5189E55F6182A9689E4 /* game-sprites.json in Resources */ = {isa = PBXBuildFile; fileRef = 280873BED15C2F663AD6E371 /* game-sprites.json */; };
 		5453E816E88EB4552BFAE04C /* SettingsExtensionsSectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC8B1C288F030BC639CB1CFB /* SettingsExtensionsSectionView.swift */; };
 		54681CF48E18C0017AC97EB6 /* ThreadRichContentViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = C6A5916E183DA224F2D8574F /* ThreadRichContentViews.swift */; };
+		58C2B1C3C83C567B12198BF7 /* TerminalSecretPromptPanelController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5886D34B383B30C64CE1F9B1 /* TerminalSecretPromptPanelController.swift */; };
 		5915C1703CCD8B3E87B2082E /* SessionMarkdownExporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A13A053ABC104FF18DA711D /* SessionMarkdownExporter.swift */; };
 		5B10054F5ABEF726B43867BE /* SartoState+AgentAvailability.swift in Sources */ = {isa = PBXBuildFile; fileRef = 85C2A422633CB24769BDDF5C /* SartoState+AgentAvailability.swift */; };
 		5B42EF668C5ADFD683A0591F /* ComposerAttachments.swift in Sources */ = {isa = PBXBuildFile; fileRef = A25E840CE058002EEEDF82DA /* ComposerAttachments.swift */; };
@@ -136,6 +137,7 @@
 		4FC00846A8CF74C358324F2B /* RailGameStrip.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RailGameStrip.swift; sourceTree = "<group>"; };
 		529CC156A8D0B2B380210FA5 /* FolderSettingsEntryCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FolderSettingsEntryCardView.swift; sourceTree = "<group>"; };
 		57911F287D767C7028EA8A51 /* SartoState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SartoState.swift; sourceTree = "<group>"; };
+		5886D34B383B30C64CE1F9B1 /* TerminalSecretPromptPanelController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalSecretPromptPanelController.swift; sourceTree = "<group>"; };
 		592032CA7B05DB2AF7078ADE /* UpdateInstallFlow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateInstallFlow.swift; sourceTree = "<group>"; };
 		5A06334DD56851E93AF99149 /* DesktopPresenceMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopPresenceMonitor.swift; sourceTree = "<group>"; };
 		5A13A053ABC104FF18DA711D /* SessionMarkdownExporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionMarkdownExporter.swift; sourceTree = "<group>"; };
@@ -361,6 +363,7 @@
 				70F21ACDBB51B4C78F02C882 /* SartoAppPaths.swift */,
 				AA1D753FDC726C09F4AB3CA9 /* SartoMacApp.swift */,
 				6B748B129F3FA2A2C7B95F84 /* SyncApprovalPanelController.swift */,
+				5886D34B383B30C64CE1F9B1 /* TerminalSecretPromptPanelController.swift */,
 				A426059FD80B245979239C90 /* DynamicIsland */,
 				772C2E16A1906CFB3F90A4B9 /* Game */,
 				F23F8E0205D449304D062BF5 /* MenuBar */,
@@ -620,6 +623,7 @@
 				07ECB6489628855792DF74D9 /* SidebarTreeModel.swift in Sources */,
 				F00E6F448C8232D9AE584AFB /* SyncApprovalPanelController.swift in Sources */,
 				5B7F4DE1DE8B1F727245A907 /* SystemAlertNotifier.swift in Sources */,
+				58C2B1C3C83C567B12198BF7 /* TerminalSecretPromptPanelController.swift in Sources */,
 				3E78179362D653E9D48FDC05 /* ThreadEntryCardsView.swift in Sources */,
 				54681CF48E18C0017AC97EB6 /* ThreadRichContentViews.swift in Sources */,
 				1D6F9737EB949294ECD6127E /* ThreadTimelineModel.swift in Sources */,

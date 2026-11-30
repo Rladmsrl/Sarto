@@ -362,8 +362,8 @@ function describe(terminal: AgentTerminal, passwords: boolean): string {
       ? `the shell exited with code ${terminal.exitCode}`
       : terminal.password
         ? passwords
-          ? `${terminal.title} waits for a password; type it with terminal_input if the user gave it to you for that or the project's files hold it, otherwise ask the user to type it there, then call terminal_wait`
-          : `${terminal.title} waits for the user to type a password in it; ask them to, then call terminal_wait`
+          ? `${terminal.title} waits for a password; type it with terminal_input if the user gave it to you for that or the project's files hold it, otherwise Sarto prompts the user securely — call terminal_wait`
+          : `${terminal.title} waits for a password; Sarto prompts the user securely — call terminal_wait until it goes on`
         : terminal.busy
           ? `running ${terminal.title}`
           : 'idle at the prompt'

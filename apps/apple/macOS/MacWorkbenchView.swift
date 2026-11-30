@@ -250,6 +250,27 @@ struct MacWorkbenchView: View {
                     relayOrigin: state.relayOrigin
                 )
             }
+            state.onFocusTerminalTab = { [weak state] terminalID, sessionID in
+                Task { @MainActor in
+                    guard let state else { return }
+                    if let sessionID, state.selectedSessionID != sessionID,
+                       state.sessionSummary(for: sessionID) != nil {
+                        await state.selectSession(sessionID)
+                    }
+                    NSApp.activate(ignoringOtherApps: true)
+                    if let mainWindow = NSApp.windows.first(where: {
+                        $0.isVisible && $0.identifier?.rawValue != "settings" && !($0 is NSPanel)
+                    }) {
+                        mainWindow.makeKeyAndOrderFront(nil)
+                    }
+                    let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                    withAnimation(PrismSpringSpec.default.animation(tier: state.motionTier, reduceMotion: reduceMotion)) {
+                        activeWorkbenchTab = .terminal
+                        showWorkbenchDrawer = true
+                    }
+                    await state.workspace.focusTerminal(id: terminalID)
+                }
+            }
             await state.workspace.refreshGit()
             if !state.relayOrigin.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 await state.probeRelay()
@@ -1174,6 +1195,35 @@ struct MacWorkbenchView: View {
                     .buttonStyle(.plain)
                     .prismHoverTooltip(l10n.tr("session.exportMarkdown"))
                 }
+            }
+
+            if let waitingTerminal = state.workspace.waitingPasswordTerminals.first {
+                Button {
+                    state.workspace.onOpenTerminalSecretPrompt?(waitingTerminal.id)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "key.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(l10n.tr("terminalSecret.topBarPill"))
+                            .font(.system(size: 11, weight: .semibold))
+                            .lineLimit(1)
+                        if state.workspace.waitingPasswordTerminals.count > 1 {
+                            Text("\(state.workspace.waitingPasswordTerminals.count)")
+                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                .monospacedDigit()
+                                .padding(.horizontal, 4.5)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(tokens.warning.opacity(0.22)))
+                        }
+                    }
+                    .foregroundStyle(tokens.warning)
+                    .padding(.horizontal, 9.5)
+                    .frame(height: 26)
+                    .background(Capsule().fill(tokens.warningSoft))
+                    .overlay(Capsule().strokeBorder(tokens.warning.opacity(0.32), lineWidth: 1))
+                    .fixedSize()
+                }
+                .buttonStyle(.plain)
             }
 
             // Quick Pixel Arcade entry in top bar whenever the right running rail is not showing it
@@ -3893,6 +3943,10 @@ struct MacWorkbenchView: View {
                         .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                         .monospacedDigit()
                         .foregroundStyle(active ? tokens.primary : tokens.mutedForeground)
+                } else if tab == .terminal && !state.workspace.waitingPasswordTerminals.isEmpty {
+                    Circle()
+                        .fill(tokens.warning)
+                        .frame(width: 5.5, height: 5.5)
                 } else if tab == .preview && (
                     state.browser.hasUnseenActivity(for: state.selectedSessionSummary?.id)
                     || state.devices.hasAnyActivity(sessionId: state.selectedSessionSummary?.id)

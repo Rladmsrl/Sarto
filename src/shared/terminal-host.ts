@@ -45,6 +45,10 @@ export interface TerminalInfo {
   control: SurfaceControl
   /** What its program waits for the user to type: a password, or nothing known. */
   waiting: 'password' | null
+  /** The trimmed prompt line the cursor waits on when `waiting` is set; null otherwise. */
+  waitingPrompt?: string | null
+  /** Up to four recent non-empty lines above `waitingPrompt` for context; null when none. */
+  waitingContext?: string[] | null
 }
 
 export interface TerminalContract {
@@ -64,7 +68,7 @@ export interface TerminalContract {
   'terminals.assign': { params: { projectPath: string; sessionId: string }; result: void }
   'terminals.list': { params: { projectPath?: string }; result: TerminalInfo[] }
   'terminals.attach': { params: { id: string }; result: { replay: string } }
-  'terminals.input': { params: { id: string; data: string }; result: void }
+  'terminals.input': { params: { id: string; data: string; ifWaiting?: 'password' }; result: void }
   'terminals.resize': { params: { id: string; cols: number; rows: number }; result: void }
   'terminals.ack': { params: { id: string; chars: number }; result: void }
   'terminals.kill': { params: { id: string }; result: void }

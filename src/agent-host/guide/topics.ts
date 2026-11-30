@@ -162,8 +162,8 @@ The terminal tools run commands in a terminal tab of this session, which the use
 
 ${
   passwords
-    ? "When a terminal waits for a password, type it with `terminal_input` only when the user gave it to you for that or the project's files hold it, such as a test account's. Otherwise ask the user to type it in that terminal, then call `terminal_wait` until it goes on; you never see what the user types there. Never guess a password and never ask for one in the thread."
-    : 'When a terminal waits for a password, ask the user to type it in that terminal, then call `terminal_wait` until it goes on. Never type a password yourself and never ask for one in the thread; you never see what the user types there.'
+    ? "When a terminal waits for a password, type it with `terminal_input` only when the user gave it to you for that or the project's files hold it, such as a test account's. Otherwise Sarto pops up a secure password prompt for the user — tell them briefly if needed and call `terminal_wait` until it goes on; you never see what the user types there. Never guess a password and never ask for one in the thread."
+    : 'When a terminal waits for a password, Sarto pops up a secure password prompt for the user — let them enter it there and call `terminal_wait` until it goes on. Never type a password yourself and never ask for one in the thread; you never see what the user types there.'
 }
 
 ## Who is operating

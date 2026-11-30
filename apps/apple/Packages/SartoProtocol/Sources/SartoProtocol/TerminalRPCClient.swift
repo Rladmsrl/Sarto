@@ -1,8 +1,14 @@
 import Foundation
+import Synchronization
 
 /// Typed RPC & PTY streaming client for Sarto's `terminal-host` (`src/shared/terminal-host.ts`).
 /// Speaks over either a local POSIX `AF_UNIX` terminal socket or a remote Noise_IK channel.
 public actor SartoTerminalSession {
+    private struct EventHubState: Sendable {
+        var closed = false
+        var subscribers: [UUID: AsyncStream<TerminalEvent>.Continuation] = [:]
+    }
+
     private struct QueuedSend {
         let id: Int
         let payload: Data
@@ -36,14 +42,10 @@ public actor SartoTerminalSession {
     private var closeError: Error = HostRPCError.disconnected("Terminal disconnected")
     private var listenerTask: Task<Void, Never>?
 
-    private let eventStream: AsyncStream<TerminalEvent>
-    private let eventContinuation: AsyncStream<TerminalEvent>.Continuation
+    private let eventHub = Mutex(EventHubState())
 
     public init(transport: any SartoPortTransport) {
         self.transport = transport
-        var cont: AsyncStream<TerminalEvent>.Continuation!
-        self.eventStream = AsyncStream { cont = $0 }
-        self.eventContinuation = cont
 
         Task {
             await self.startListening()
@@ -52,10 +54,32 @@ public actor SartoTerminalSession {
 
     deinit {
         listenerTask?.cancel()
-        eventContinuation.finish()
         if !isClosed {
             let transport = self.transport
             Task { await transport.close() }
+        }
+        finishAllEventSubscribers()
+    }
+
+    private nonisolated func yieldEvent(_ event: TerminalEvent) {
+        let targets = eventHub.withLock { state -> [AsyncStream<TerminalEvent>.Continuation] in
+            guard !state.closed else { return [] }
+            return Array(state.subscribers.values)
+        }
+        for cont in targets {
+            cont.yield(event)
+        }
+    }
+
+    private nonisolated func finishAllEventSubscribers() {
+        let targets = eventHub.withLock { state -> [AsyncStream<TerminalEvent>.Continuation] in
+            state.closed = true
+            let all = Array(state.subscribers.values)
+            state.subscribers.removeAll()
+            return all
+        }
+        for cont in targets {
+            cont.finish()
         }
     }
 
@@ -77,8 +101,30 @@ public actor SartoTerminalSession {
         }
     }
 
+    /// Returns an independent event stream so re-attaching or multiple observers never steal events.
+    public nonisolated func makeEventStream() -> AsyncStream<TerminalEvent> {
+        let id = UUID()
+        return AsyncStream { continuation in
+            let closed = eventHub.withLock { state -> Bool in
+                if state.closed { return true }
+                state.subscribers[id] = continuation
+                return false
+            }
+            if closed {
+                continuation.finish()
+                return
+            }
+            continuation.onTermination = { [weak self] _ in
+                guard let self else { return }
+                self.eventHub.withLock { state in
+                    _ = state.subscribers.removeValue(forKey: id)
+                }
+            }
+        }
+    }
+
     public nonisolated var events: AsyncStream<TerminalEvent> {
-        eventStream
+        makeEventStream()
     }
 
     public func close() async {
@@ -90,7 +136,7 @@ public actor SartoTerminalSession {
         outboundQueue.removeAll()
         await transport.close()
         failAllPending(with: closeError)
-        eventContinuation.finish()
+        finishAllEventSubscribers()
     }
 
     public func request(_ method: String, params: JSONValue = .object([:])) async throws -> JSONValue {
@@ -163,11 +209,15 @@ public actor SartoTerminalSession {
         return res.objectValue?["replay"]?.stringValue ?? ""
     }
 
-    public func sendInput(id: String, data: String) async throws {
-        _ = try await request("terminals.input", params: .object([
+    public func sendInput(id: String, data: String, ifWaiting: String? = nil) async throws {
+        var params: [String: JSONValue] = [
             "id": .string(id),
             "data": .string(data),
-        ]))
+        ]
+        if let ifWaiting {
+            params["ifWaiting"] = .string(ifWaiting)
+        }
+        _ = try await request("terminals.input", params: .object(params))
     }
 
     public func resize(id: String, cols: Int, rows: Int) async throws {
@@ -270,9 +320,9 @@ public actor SartoTerminalSession {
             }
         case "event":
             if let evt = TerminalEvent.decode(fromEnvelopeData: data) {
-                eventContinuation.yield(evt)
+                yieldEvent(evt)
             } else if let evtEnv = try? decoder.decode(EventEnvelope.self, from: data) {
-                eventContinuation.yield(TerminalEvent.decode(from: evtEnv.event))
+                yieldEvent(TerminalEvent.decode(from: evtEnv.event))
             }
         default:
             break
@@ -290,7 +340,7 @@ public actor SartoTerminalSession {
         }
         outboundQueue.removeAll()
         failAllPending(with: closeError)
-        eventContinuation.finish()
+        finishAllEventSubscribers()
     }
 
     private func cancelPendingRequest(id: Int) {

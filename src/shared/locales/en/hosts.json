@@ -42,6 +42,8 @@
     "shellExited": "The shell has exited",
     "noSuchTerminal": "This session has no terminal \"{{id}}\"",
     "terminalGone": "No terminal \"{{id}}\"",
+    "notWaitingForPassword": "This terminal is no longer waiting for password input",
+    "invalidPasswordInput": "Password input must be a single line without control characters",
     "unavailable": "Terminals are unavailable: {{reason}}",
     "startFailed": "Could not start {{shell}}: {{reason}}",
     "blockCannotRun": "The code block cannot run: {{problem}}",
