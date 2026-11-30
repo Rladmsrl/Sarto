@@ -16,7 +16,7 @@
 [![iOS TestFlight](https://img.shields.io/badge/iOS-TestFlight%20公测-0A84FF?logo=apple&logoColor=white)](https://testflight.apple.com/join/U477bmyH)
 [![Agents](https://img.shields.io/badge/agents-46-2F80ED)](#支持的-agent)
 [![Telemetry](https://img.shields.io/badge/telemetry-none-2EA043)](./PRIVACY.zh-CN.md)
-[![Version](https://img.shields.io/badge/version-0.3.5-7C5CFF)](https://sarto.1o.ink/releases/latest)
+[![Version](https://img.shields.io/badge/version-0.3.6-7C5CFF)](https://sarto.1o.ink/releases/latest)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue)](./LICENSE)
 
 [下载](https://sarto.1o.ink/releases/latest) · [iOS TestFlight](https://testflight.apple.com/join/U477bmyH) · [双循环理念](#双循环左边硬核交付右边轻松挂机) · [46 个 Agent](#主舞台严肃硬核的多-agent-ade) · [像素街机](#像素街机边-coding-边挂机) · [安全](./SECURITY.zh-CN.md) · [隐私](./PRIVACY.zh-CN.md) · [English](./README.md)
@@ -24,7 +24,7 @@
 </div>
 
 > [!NOTE]
-> Sarto 处于早期快速开发阶段：当前版本 v0.3.5，支持 macOS 15+（Apple 芯片）、支持 macOS 与 Linux（`x64` / `arm64`，glibc 2.28+）的独立无头 daemon，以及现已开放 [TestFlight 公开测试](https://testflight.apple.com/join/U477bmyH) 的 **Sarto for iOS**（iOS 18+）。
+> Sarto 处于早期快速开发阶段：当前版本 v0.3.6，支持 macOS 15+（Apple 芯片）、支持 macOS 与 Linux（`x64` / `arm64`，glibc 2.28+）的独立无头 daemon，以及现已开放 [TestFlight 公开测试](https://testflight.apple.com/join/U477bmyH) 的 **Sarto for iOS**（iOS 18+）。
 
 ## 双循环：左边硬核交付，右边轻松挂机
 

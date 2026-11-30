@@ -16,7 +16,7 @@ Pure SwiftUI & Metal · Notch Dynamic Island · Remote Claude Code · Zero Elect
 [![iOS TestFlight](https://img.shields.io/badge/iOS-TestFlight%20Beta-0A84FF?logo=apple&logoColor=white)](https://testflight.apple.com/join/U477bmyH)
 [![Agents](https://img.shields.io/badge/agents-46-2F80ED)](#supported-agents)
 [![Telemetry](https://img.shields.io/badge/telemetry-none-2EA043)](./PRIVACY.md)
-[![Version](https://img.shields.io/badge/version-0.3.5-7C5CFF)](https://sarto.1o.ink/releases/latest)
+[![Version](https://img.shields.io/badge/version-0.3.6-7C5CFF)](https://sarto.1o.ink/releases/latest)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue)](./LICENSE)
 
 [Download](https://sarto.1o.ink/releases/latest) · [iOS TestFlight](https://testflight.apple.com/join/U477bmyH) · [How It Works](#the-dual-loop-ship-code-level-up) · [46 Agents](#main-stage-a-serious-multi-agent-ade) · [Pixel Arcade](#pixel-arcade-grind-while-you-code) · [Security](./SECURITY.md) · [Privacy](./PRIVACY.md) · [简体中文](./README.zh-CN.md)
@@ -24,7 +24,7 @@ Pure SwiftUI & Metal · Notch Dynamic Island · Remote Claude Code · Zero Elect
 </div>
 
 > [!NOTE]
-> Sarto is in early, active development: v0.3.5 for macOS 15+ (Apple silicon), a standalone headless daemon for macOS & Linux (`x64` / `arm64`, glibc 2.28+), and **Sarto for iOS** (iOS 18+, now open in [public TestFlight beta](https://testflight.apple.com/join/U477bmyH)).
+> Sarto is in early, active development: v0.3.6 for macOS 15+ (Apple silicon), a standalone headless daemon for macOS & Linux (`x64` / `arm64`, glibc 2.28+), and **Sarto for iOS** (iOS 18+, now open in [public TestFlight beta](https://testflight.apple.com/join/U477bmyH)).
 
 ## The dual loop: ship code, level up
 
