@@ -616,6 +616,12 @@
 "thread.diagram.source" = "源码";
 "thread.diagram.zoom" = "放大查看";
 "thread.diagram.downloadSvg" = "保存 SVG";
+"thread.diagram.zoomOut" = "缩小";
+"thread.diagram.zoomIn" = "放大";
+"thread.diagram.actualSize" = "实际大小 (100%)";
+"thread.diagram.fitWindow" = "适应窗口";
+"thread.diagram.fit" = "适应";
+"thread.diagram.panHint" = "拖拽平移 · 捏合或 ⌘+滚轮缩放";
 "thread.code.runInTerminal" = "在终端中运行";
 "thread.quoteReply" = "引用回复";
 "thread.jumpNewReply" = "有新回复";

@@ -616,6 +616,12 @@
 "thread.diagram.source" = "Source";
 "thread.diagram.zoom" = "Inspect larger";
 "thread.diagram.downloadSvg" = "Save SVG";
+"thread.diagram.zoomOut" = "Zoom out";
+"thread.diagram.zoomIn" = "Zoom in";
+"thread.diagram.actualSize" = "Actual size (100%)";
+"thread.diagram.fitWindow" = "Fit to window";
+"thread.diagram.fit" = "Fit";
+"thread.diagram.panHint" = "Drag to pan · Pinch or ⌘+Scroll to zoom";
 "thread.code.runInTerminal" = "Run in Terminal";
 "thread.quoteReply" = "Quote";
 "thread.jumpNewReply" = "New reply";

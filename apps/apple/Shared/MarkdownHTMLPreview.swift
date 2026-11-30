@@ -437,16 +437,13 @@ struct GitHubMarkdownHTMLRenderer {
             overflow: hidden;
           }
           .md-diagram-body {
-            display: flex;
-            justify-content: center;
-            align-items: center;
             padding: 14px 16px;
             overflow-x: auto;
           }
           .md-diagram-body svg {
-            max-width: 100%;
-            height: auto;
             display: block;
+            margin: 0 auto;
+            height: auto;
           }
           .md-math-body {
             display: flex;
