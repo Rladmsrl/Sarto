@@ -38,6 +38,8 @@ export const MEMORY_TOOL_NAMES = [
 
 /** Entries per layer in one list_memories call: a page fits any harness's tool output. */
 export const LIST_PAGE = 100
+/** The longest query list_memories takes. */
+const QUERY_CHARS = 200
 
 export function isMemoryToolName(name: string): boolean {
   return (MEMORY_TOOL_NAMES as readonly string[]).includes(name)
@@ -78,13 +80,20 @@ export const MEMORY_TOOLS: Tool[] = [
     title: 'List memories',
     description:
       "Lists the entries of Sarto's memory with their ids and when each was last updated, " +
-      `${LIST_PAGE} per layer at a time, newest first: when the index the session started with ` +
-      'says some were left out or may be out of date, and to go through a whole layer when ' +
-      'remember says it is full.',
+      `${LIST_PAGE} per layer at a time, newest first: to find entries by words with query, when ` +
+      'the index the session started with says some were left out or may be out of date, and to ' +
+      'go through a whole layer when remember says it is full.',
     inputSchema: {
       type: 'object',
       properties: {
         layer: { ...LAYER, description: 'One layer; both when left out.' },
+        query: {
+          type: 'string',
+          maxLength: QUERY_CHARS,
+          description:
+            'Keeps the entries whose id, title, description or body holds every word of it, ' +
+            'ignoring case and accents; every entry when left out.',
+        },
         offset: {
           type: 'integer',
           minimum: 0,
@@ -99,7 +108,10 @@ export const MEMORY_TOOLS: Tool[] = [
     name: READ_MEMORY_TOOL,
     title: 'Read a memory',
     description:
-      "Reads an entry of Sarto's memory in full, when its line in the index bears on the task.",
+      "Reads an entry of Sarto's memory in full, when its line in the index bears on the task. " +
+      'Give both layer (the heading it is listed under: project or global) and id (the text in ' +
+      'brackets before its line, such as {"layer": "project", "id": "relay"}); there is no slug ' +
+      'or name argument.',
     inputSchema: {
       type: 'object',
       properties: { layer: LAYER, id: ID },
@@ -201,7 +213,7 @@ export interface MemoryToolsDeps {
 type Args = Record<string, unknown>
 
 const ALLOWED: Record<string, readonly string[]> = {
-  [LIST_MEMORIES_TOOL]: ['layer', 'offset'],
+  [LIST_MEMORIES_TOOL]: ['layer', 'query', 'offset'],
   [READ_MEMORY_TOOL]: ['layer', 'id'],
   [REMEMBER_TOOL]: ['layer', 'title', 'description', 'body'],
   [UPDATE_MEMORY_TOOL]: ['layer', 'id', 'title', 'description', 'body'],
@@ -256,18 +268,50 @@ function offsetOf(o: Args): number {
   return o.offset
 }
 
+/** The query's words, folded; null when there is no query. */
+function queryOf(o: Args): string[] | null {
+  if (o.query === undefined || o.query === null) return null
+  if (typeof o.query !== 'string') throw invalid('query must be a string.')
+  if (o.query.length > QUERY_CHARS) {
+    throw invalid(`query must be at most ${QUERY_CHARS} characters.`)
+  }
+  const words = fold(o.query)
+    .split(/\s+/)
+    .filter((word) => word !== '')
+  return words.length === 0 ? null : words
+}
+
+/** Lower case without accents, so a query matches whatever case and accents an entry uses. */
+function fold(text: string): string {
+  return text.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase()
+}
+
+function matches(entry: MemoryEntry, words: string[]): boolean {
+  const text = fold([entry.id, entry.title, entry.description, entry.body].join('\n'))
+  return words.every((word) => text.includes(word))
+}
+
 function listed(
   heading: string,
   layer: MemoryLayer,
-  entries: MemoryEntry[],
+  all: MemoryEntry[],
   offset: number,
+  words: string[] | null,
 ): string[] {
-  if (entries.length === 0) return [heading, '(none yet)']
+  if (all.length === 0) return [heading, '(none yet)']
+  const query = words === null ? null : JSON.stringify(words.join(' '))
+  const entries = words === null ? all : all.filter((entry) => matches(entry, words))
+  if (entries.length === 0) {
+    return [heading, `(none of its ${all.length} entries matches ${query})`]
+  }
   const page = entries.slice(offset, offset + LIST_PAGE)
   if (page.length === 0) {
-    return [heading, `(it holds ${entries.length} entries, all before offset ${offset})`]
+    const what = query === null ? 'entries' : `entries matching ${query}`
+    return [heading, `(it holds ${entries.length} ${what}, all before offset ${offset})`]
   }
-  const range = `entries ${offset + 1} to ${offset + page.length} of ${entries.length}`
+  const range =
+    `entries ${offset + 1} to ${offset + page.length} of ${entries.length}` +
+    (query === null ? '' : ` matching ${query}`)
   const lines = [
     `${heading.replace(/:$/, '')}, ${range}:`,
     ...page.map((entry) => {
@@ -278,8 +322,9 @@ function listed(
   const next = offset + page.length
   if (next < entries.length) {
     lines.push(
-      `(${entries.length - next} more; ${LIST_MEMORIES_TOOL} with layer ${layer} and offset ` +
-        `${next} shows the next page)`,
+      `(${entries.length - next} more; ${LIST_MEMORIES_TOOL} with layer ${layer}` +
+        (query === null ? '' : `, query ${query}`) +
+        ` and offset ${next} shows the next page)`,
     )
   }
   return lines
@@ -343,7 +388,7 @@ export class MemoryTools {
       const o = args(name, input)
       switch (name) {
         case LIST_MEMORIES_TOOL:
-          return await this.list(caller, layerOf(o, null), offsetOf(o))
+          return await this.list(caller, layerOf(o, null), queryOf(o), offsetOf(o))
         case READ_MEMORY_TOOL:
           return await this.read(caller, layerOf(o, null), idOf(o))
         case REMEMBER_TOOL:
@@ -383,6 +428,7 @@ export class MemoryTools {
   private async list(
     caller: Caller,
     layer: MemoryLayer | null,
+    words: string[] | null,
     offset: number,
   ): Promise<CallToolResult> {
     const project = this.deps.projectOf(caller)
@@ -390,11 +436,11 @@ export class MemoryTools {
     const lines: string[] = []
     if (layer !== 'global' && project !== null) {
       const entries = await this.deps.service.list({ layer: 'project', project })
-      lines.push(...listed('Project memory:', 'project', entries, offset))
+      lines.push(...listed('Project memory:', 'project', entries, offset, words))
     }
     if (layer !== 'project') {
       const entries = await this.deps.service.list({ layer: 'global' })
-      lines.push(...listed('Global memory (about the user):', 'global', entries, offset))
+      lines.push(...listed('Global memory (about the user):', 'global', entries, offset, words))
     }
     return done(lines.join('\n'))
   }
