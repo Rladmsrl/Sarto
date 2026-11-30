@@ -3143,6 +3143,77 @@ describe('sessions', () => {
     })
   })
 
+  it('decodes split multi-byte UTF-8 startup stderr chunks without replacement characters', async () => {
+    const s = await setup()
+    const payload = Buffer.from('错误详情: 会话未找到 — failed', 'utf8')
+    s.sdk.initError = (query) => {
+      const child = query.process as FakeChild
+      // Split right inside a 3-byte UTF-8 character.
+      child.stderr.write(payload.subarray(0, 7))
+      child.stderr.write(payload.subarray(7, 17))
+      child.stderr.write(payload.subarray(17))
+      return new Error('Claude Code process exited with code 1')
+    }
+    const error = await s.connection.newSession('/repo').catch((e: unknown) => e)
+    expect(error).toMatchObject({
+      kind: 'agent_error',
+      message: expect.stringContaining('错误详情: 会话未找到 — failed'),
+    })
+    expect((error as Error).message).not.toContain('\uFFFD')
+  })
+
+  it('falls back to a fresh session only when an unprompted session loses its query on reopen', async () => {
+    const s = await setup()
+    const { sessionId } = await s.connection.newSession('/repo')
+    s.sdk.last.close()
+    await settle()
+
+    // Resume fails with RESOURCE_NOT_FOUND; because no prompt was sent yet, reopen starts fresh.
+    s.sdk.initError = (query) => {
+      s.sdk.initError = null
+      return new Error(`No conversation found with session ID: ${query.options.resume}`)
+    }
+    await expect(
+      s.connection.prompt(sessionId, [{ type: 'text', text: 'First prompt' }]),
+    ).resolves.toMatchObject({ stopReason: 'end_turn' })
+    expect(s.sdk.last.options.resume).toBeUndefined()
+    expect(s.sdk.last.options.sessionId).toBe(sessionId)
+
+    // Once prompted, losing the query must rethrow RESOURCE_NOT_FOUND rather than opening blank.
+    s.sdk.last.close()
+    await settle()
+    s.sdk.initError = (query) => {
+      s.sdk.initError = null
+      return new Error(`No conversation found with session ID: ${query.options.resume}`)
+    }
+    const queriesBefore = s.sdk.queries.length
+    const error = await s.connection
+      .prompt(sessionId, [{ type: 'text', text: 'Second prompt' }])
+      .catch((e: unknown) => e)
+    expect(error).toMatchObject({ kind: 'agent_error', code: -32002 })
+    expect(s.sdk.queries).toHaveLength(queriesBefore + 1)
+    expect(s.sdk.last.options.resume).toBe(sessionId)
+  })
+
+  it('rethrows RESOURCE_NOT_FOUND instead of falling back when a resumed session loses its query', async () => {
+    const s = await setup()
+    await s.connection.resumeSession('existing-1', '/repo')
+    s.sdk.last.close()
+    await settle()
+
+    s.sdk.initError = (query) => {
+      s.sdk.initError = null
+      return new Error(`No conversation found with session ID: ${query.options.resume}`)
+    }
+    const queriesBefore = s.sdk.queries.length
+    const error = await s.connection
+      .prompt('existing-1', [{ type: 'text', text: 'Continue' }])
+      .catch((e: unknown) => e)
+    expect(error).toMatchObject({ kind: 'agent_error', code: -32002 })
+    expect(s.sdk.queries).toHaveLength(queriesBefore + 1)
+    expect(s.sdk.last.options.resume).toBe('existing-1')
+  })
+
   it('forks from a reply by its message, as this connection or the history knows it', async () => {
     const s = await setup()
     const target = new Target()

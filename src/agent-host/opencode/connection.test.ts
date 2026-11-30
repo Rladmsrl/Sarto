@@ -443,6 +443,38 @@ describe('options', () => {
     )
     expect(loaded.config.find((option) => option.id === 'effort')?.value).toBe('high')
   })
+
+  it('caps plugin polling on plugin-less servers once agents are already populated', async () => {
+    const setup = await connect(new FakeServer(), { offerRetryMs: 1 })
+    let pluginPolls = 0
+    setup.server.on('GET', /^\/api\/plugin\?/, () => {
+      pluginPolls++
+      return { data: [] }
+    })
+
+    const { config } = await setup.connection.newSession(CWD, { hidden: 'options' })
+    expect(pluginPolls).toBe(10)
+    expect(config.find((option) => option.id === 'model')?.value).toBe('deepseek/deepseek-flash')
+  })
+
+  it('aborts offer retry sleep immediately when the connection closes', async () => {
+    const setup = await connect(new FakeServer(), { offerRetryMs: 5_000 })
+    let modelReads = 0
+    setup.server.on('GET', /^\/api\/plugin\?/, () => ({ data: [] }))
+    setup.server.on('GET', /^\/api\/model\?/, () => {
+      modelReads++
+      return { data: [] }
+    })
+
+    const start = Date.now()
+    const pending = setup.connection.newSession(CWD, { hidden: 'options' })
+    await settle()
+    setup.connection.close()
+
+    await expect(pending).rejects.toMatchObject({ kind: 'closed' })
+    expect(Date.now() - start).toBeLessThan(500)
+    expect(modelReads).toBe(0)
+  })
 })
 
 describe('what Sarto adds to a session', () => {

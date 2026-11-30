@@ -634,4 +634,46 @@ describe('readQoderUsage', () => {
       readQoderUsage('/nonexistent-qoder-binary-sarto-test', ['--sdk'], process.env, 10, 500),
     ).rejects.toThrow()
   })
+
+  it('rejects cleanly when stdout exceeds the 1 MiB NDJSON buffer cap without newlines', async () => {
+    const dir = makeTempDir()
+    const countPath = path.join(dir, 'spawns.txt')
+    const floodScript = `
+      const fs = require('node:fs');
+      fs.appendFileSync(process.env.COUNT_PATH, '1\\n');
+      const chunk = 'x'.repeat(256 * 1024);
+      process.stdin.once('data', () => {
+        for (let i = 0; i < 6; i++) process.stdout.write(chunk);
+      });
+    `
+
+    await expect(
+      readQoderUsage(
+        process.execPath,
+        nodeArgs(floodScript),
+        { ...process.env, COUNT_PATH: countPath },
+        10,
+        2_000,
+      ),
+    ).rejects.toThrow('Invalid JSON-RPC frame')
+    expect(readFileSync(countPath, 'utf8').trim().split('\n')).toHaveLength(1)
+  })
+
+  it('preserves a specific v2 protocol error when legacy fallback fails with a generic badFrame', async () => {
+    const script = `
+      process.stdin.once('data', () => {
+        process.stdout.write(
+          JSON.stringify({
+            type: 'protocol_error',
+            code: 'UNSUPPORTED_PROTOCOL',
+            message: 'daemon requires protocol v3',
+          }) + '\\r\\n\\r\\n',
+        );
+      });
+    `
+
+    await expect(
+      readQoderUsage(process.execPath, nodeArgs(script), process.env, 10, 2_000),
+    ).rejects.toThrow('daemon requires protocol v3')
+  })
 })

@@ -285,12 +285,30 @@ export interface CliVersionsOptions {
  * either way, a wrapper or shim script whose own `stat` does not change included.
  */
 export class CliVersions {
-  private readonly answers = new Map<string, Promise<CliVersion>>()
+  private readonly answers = new Map<
+    string,
+    { program: string; file: string; answer: Promise<CliVersion> }
+  >()
 
   constructor(private readonly options: CliVersionsOptions) {}
 
-  clear(): void {
-    this.answers.clear()
+  clear(programs?: Iterable<string>): void {
+    if (!programs) {
+      this.answers.clear()
+      return
+    }
+    const norm = (value: string) =>
+      this.options.platform === 'win32' ? value.toLowerCase() : value
+    const targets = new Set<string>()
+    for (const program of programs) {
+      if (program) targets.add(norm(program))
+    }
+    if (targets.size === 0) return
+    for (const [key, entry] of this.answers) {
+      if (targets.has(norm(entry.program)) || targets.has(norm(entry.file))) {
+        this.answers.delete(key)
+      }
+    }
   }
 
   async probe(program: string, env: Env, words: readonly string[] = []): Promise<CliVersion> {
@@ -299,19 +317,19 @@ export class CliVersions {
     const info = await (this.options.stat ?? ((file) => stat(file).catch(() => null)))(file)
     if (!info) return { error: t('agent.program.fileNotFound', { file }) }
     const key = [program, ...words, info.size, info.mtimeMs].join('\0')
-    let answer = this.answers.get(key)
-    if (!answer) {
+    let entry = this.answers.get(key)
+    if (!entry) {
       const asked: Promise<CliVersion> = this.ask(program, words, env).then(async (first) => {
         if (!first.transient) return first.answer
         const second = await this.ask(program, words, env)
         const kept = !second.transient || second.transient === first.transient
-        if (!kept && this.answers.get(key) === asked) this.answers.delete(key)
+        if (!kept && this.answers.get(key)?.answer === asked) this.answers.delete(key)
         return second.answer
       })
-      answer = asked
-      this.answers.set(key, answer)
+      entry = { program, file, answer: asked }
+      this.answers.set(key, entry)
     }
-    return answer
+    return entry.answer
   }
 
   /** The answer, and how it failed when asking again might well answer otherwise. */

@@ -89,6 +89,8 @@ const OFFER_TTL_MS = 60_000
 /** A folder the server has just opened activates its plugins a moment later: how often it is asked. */
 const OFFER_RETRIES = 60
 const OFFER_RETRY_MS = 100
+/** Extra polls to wait for plugins once built-in agents are already listed. */
+const PLUGIN_SETTLE_RETRIES = 10
 /** Extra polls to wait for models to settle once built-in agents are already listed. */
 const MODEL_SETTLE_RETRIES = 10
 /** How far the clock that stamps OpenCode's messages may be from the one that times the stream. */
@@ -553,6 +555,8 @@ export class OpenCodeConnection implements AgentConnection {
     this.stream.abort()
     for (const timer of this.refreshing.values()) clearTimeout(timer)
     this.refreshing.clear()
+    this.offers.clear()
+    this.offerGenerations.clear()
     for (const session of this.sessions.values()) {
       this.withdraw(session, 'OpenCode stopped')
       session.turn?.reject(new AgentRequestError('closed', 'OpenCode stopped'))
@@ -702,8 +706,20 @@ export class OpenCodeConnection implements AgentConnection {
     const known = this.offers.get(key)
     if (known && !fresh && Date.now() - known.at < OFFER_TTL_MS) return known.offer
     const query = locationQuery(cwd)
-    const waitRetry = (): Promise<void> =>
-      new Promise((resolve) => setTimeout(resolve, this.offerRetryMs))
+    const waitRetry = (): Promise<void> => {
+      if (this.done || this.stream.signal.aborted) return Promise.resolve()
+      return new Promise((resolve) => {
+        const onAbort = (): void => {
+          clearTimeout(timer)
+          resolve()
+        }
+        const timer = setTimeout(() => {
+          this.stream.signal.removeEventListener('abort', onAbort)
+          resolve()
+        }, this.offerRetryMs)
+        this.stream.signal.addEventListener('abort', onAbort, { once: true })
+      })
+    }
     const list = async <T>(route: string): Promise<T[]> => {
       const answer = await this.loaded(() =>
         this.api.request<{ data?: T[] }>('GET', `${route}?${query}`),
@@ -761,11 +777,17 @@ export class OpenCodeConnection implements AgentConnection {
     for (let pass = 0; ; pass++) {
       const generation = this.offerGeneration(key)
       // OpenCode activates built-in and configured provider plugins asynchronously on a cold
-      // folder; wait until plugins finish settling before trusting the model snapshot.
+      // folder; wait until plugins finish settling before trusting the model snapshot, but cap
+      // the wait once built-in agents are already listed so plugin-less servers do not stall.
+      let pluginSettleTries = 0
       for (let tries = 0; tries < OFFER_RETRIES && !this.done; tries++) {
         if (await pluginsReady()) break
+        if (this.done) break
+        const listedAgents = await listAgents().catch(() => [])
+        if (listedAgents.length > 0 && ++pluginSettleTries >= PLUGIN_SETTLE_RETRIES) break
         await waitRetry()
       }
+      if (this.done) throw new AgentRequestError('closed', 'OpenCode stopped')
       let [models, agents, commands, standard] = await readSnapshot()
       // Every folder has OpenCode's own agents, so an empty agent list, a missing default model,
       // or a momentarily empty model list indicates the folder's catalog is still settling.
@@ -777,8 +799,10 @@ export class OpenCodeConnection implements AgentConnection {
         if (agents.length > 0 && !settlingModels) break
         if (agents.length > 0 && (models.length === 0 || missingDefault)) settleTries++
         await waitRetry()
+        if (this.done) throw new AgentRequestError('closed', 'OpenCode stopped')
         ;[models, agents, commands, standard] = await readSnapshot()
       }
+      if (this.done) throw new AgentRequestError('closed', 'OpenCode stopped')
       const offer: Offer = {
         models,
         agents,

@@ -506,6 +506,10 @@ class Harness {
   binaryProgram: string | null = null
   /** The `--version` question that fills `binaryVersion`, while or once it is asked. */
   binaryVersionAsked: Promise<void> | null = null
+  /** Monotonic token incremented on every `--version` probe or reset so stale answers drop. */
+  binaryVersionToken = 0
+  /** Programs probed through `cliVersions` for this harness, for targeted cache invalidation. */
+  probedPrograms = new Set<string>()
   /** The `--version` failure already logged, so a repeated detection logs it once. */
   binaryVersionFailure: string | null = null
   /** The program's install routes, found at detection. */
@@ -1102,7 +1106,7 @@ export class AgentManager {
       versions: this.versionChoice(h),
       manifestRule: this.rule(h),
       isExecutable,
-      probeCli: (program, cliEnv, words) => this.askVersion(program, cliEnv, words),
+      probeCli: (program, cliEnv, words) => this.askVersion(h, program, cliEnv, words),
     })
     const adapter = detection.state === 'available' ? detection.adapter : null
     const running = adapter?.current ?? adapter?.fallback
@@ -1146,6 +1150,7 @@ export class AgentManager {
       h.binaryVersion = null
       h.binaryVersionFailure = null
       h.binaryVersionAsked = null
+      h.binaryVersionToken++
     }
     for (const slot of this.agentsOf(h)) {
       // A running, installing, failed or recovering agent keeps its lifecycle state.
@@ -1156,7 +1161,10 @@ export class AgentManager {
       }
     }
     this.emit(this.home(h))
-    if (program) h.binaryVersionAsked = this.askBinaryVersion(h, program, env)
+    if (program) {
+      const token = ++h.binaryVersionToken
+      h.binaryVersionAsked = this.askBinaryVersion(h, program, env, token)
+    }
   }
 
   /**
@@ -1203,7 +1211,13 @@ export class AgentManager {
   }
 
   /** A program's `--version` answer: the test's probe, or the cache the CLIs are asked through. */
-  private askVersion(program: string, env: Env, words?: readonly string[]): Promise<CliVersion> {
+  private askVersion(
+    h: Harness,
+    program: string,
+    env: Env,
+    words?: readonly string[],
+  ): Promise<CliVersion> {
+    h.probedPrograms.add(words?.at(-1) ?? program)
     return this.deps.probeCli
       ? this.deps.probeCli(program, env, words)
       : this.cliVersions.probe(program, env, words)
@@ -1213,15 +1227,20 @@ export class AgentManager {
    * A binary agent's version from `--version`, asked in the background as detection finds the
    * program: Settings shows it before the agent starts, and `initialize` reports its own after.
    */
-  private async askBinaryVersion(h: Harness, program: string, env: Env): Promise<void> {
+  private async askBinaryVersion(
+    h: Harness,
+    program: string,
+    env: Env,
+    token: number,
+  ): Promise<void> {
     let answer: CliVersion
     try {
-      answer = await this.askVersion(program, env)
+      answer = await this.askVersion(h, program, env)
     } catch (error) {
       answer = { error: (error as Error).message }
     }
-    // A detection that moved on to another program has asked its own version.
-    if (h.binaryProgram !== program) return
+    // A newer detection or another program has superseded this probe.
+    if (h.binaryVersionToken !== token || h.binaryProgram !== program) return
     if ('error' in answer) {
       h.binaryVersion = null
       // The same failure is logged once, however often detection asks again.
@@ -1237,6 +1256,25 @@ export class AgentManager {
       h.binaryVersionFailure = null
     }
     this.emit(this.home(h))
+  }
+
+  /** Invalidates cached `--version` entries for `harnesses` alone, or globally for all harnesses. */
+  private clearCliVersions(harnesses: readonly Harness[], extra: readonly string[] = []): void {
+    if (harnesses.length >= this.harnesses.size) {
+      for (const h of this.harnesses.values()) h.probedPrograms.clear()
+      this.cliVersions.clear()
+      return
+    }
+    const programs = new Set<string>(extra)
+    for (const h of harnesses) {
+      for (const program of h.probedPrograms) programs.add(program)
+      if (h.binaryProgram) programs.add(h.binaryProgram)
+      if (h.detection?.cli?.path) programs.add(h.detection.cli.path)
+      const override = this.deps.settings().agents[h.def.id]?.binaryPath
+      if (override) programs.add(override)
+      h.probedPrograms.clear()
+    }
+    if (programs.size > 0) this.cliVersions.clear(programs)
   }
 
   async list(): Promise<AgentStatus[]> {
@@ -1259,7 +1297,7 @@ export class AgentManager {
    * that report versions or compare them against updates see what is on disk now.
    */
   private async refreshHarnesses(harnesses: readonly Harness[]): Promise<void> {
-    this.cliVersions.clear()
+    this.clearCliVersions(harnesses)
     await Promise.all(harnesses.map((h) => this.detect(h)))
     await Promise.all(harnesses.map((h) => h.binaryVersionAsked))
   }
@@ -1688,7 +1726,7 @@ export class AgentManager {
 
   private async findCliAgain(slot: Slot, spec: LaunchSpec, gone: string): Promise<string> {
     const { h } = slot
-    this.cliVersions.clear()
+    this.clearCliVersions([h], [gone])
     await this.detect(h)
     const detection = h.detection
     let reason: string
@@ -3672,8 +3710,9 @@ export class AgentManager {
         if (failure) throw new Error(failure)
         // The script adds its folder to PATH in shell startup files, which a new login shell reads.
         await this.deps.env.reload()
-        this.cliVersions.clear()
-        await Promise.all([...this.harnesses.values()].map((other) => this.detect(other)))
+        const allHarnesses = [...this.harnesses.values()]
+        this.clearCliVersions(allHarnesses)
+        await Promise.all(allHarnesses.map((other) => this.detect(other)))
         if (this.programRuns(h)) return
         const folder = await installedFolder(plan, installs, {
           platform,
@@ -4086,12 +4125,12 @@ export class AgentManager {
         else if (state === 'unauthenticated') {
           slot.signIn = 'required'
           slot.account = null
+          this.clearAccountUsage(slot)
         }
+        const changed = accountIdentityChanged(before, accountSnapshot(slot))
+        if (changed && state !== 'unauthenticated') this.resetLimitsBackoff(slot)
         this.emit(slot)
-        if (accountIdentityChanged(before, accountSnapshot(slot))) {
-          this.resetLimitsBackoff(slot)
-          void this.hooks.accountChanged(slot.id)
-        }
+        if (changed) this.fireAccountChanged(slot)
       },
       ignored: (sessionId, what) => diagnostics.ignored(agentId, sessionId, what),
       log: (level, message) => diagnostics.log(level, `${slot.name}: ${message}`),
@@ -4100,6 +4139,56 @@ export class AgentManager {
         slot.accountRefused = true
         this.emit(slot)
       },
+    }
+  }
+
+  /** Clears limits, balances, reset credits and read backoff belonging to a previous account. */
+  private clearAccountUsage(slot: Slot): void {
+    slot.limits.clear()
+    slot.balances = []
+    slot.balance = null
+    slot.balanceRoute = null
+    slot.balanceReadAt = 0
+    slot.limitsReadAt = 0
+    slot.limitsError = null
+    this.resetLimitsBackoff(slot)
+    slot.resets = null
+    slot.resetsError = null
+    slot.resetsReadAt = 0
+    if (slot.resetsRetry) {
+      clearTimeout(slot.resetsRetry)
+      slot.resetsRetry = null
+    }
+  }
+
+  /** Notifies the session layer of an account change from a synchronous hook, logging errors. */
+  private fireAccountChanged(slot: Slot, onResolved?: () => void): void {
+    let run: Promise<void>
+    try {
+      run = Promise.resolve(this.hooks.accountChanged(slot.id))
+    } catch (error) {
+      this.deps.diagnostics.log(
+        'warn',
+        `${slot.name}: releasing sessions after account change failed: ${(error as Error).message}`,
+      )
+      return
+    }
+    void run
+      .then(() => {
+        onResolved?.()
+      })
+      .catch((error: unknown) => {
+        this.deps.diagnostics.log(
+          'warn',
+          `${slot.name}: releasing sessions after account change failed: ${(error as Error).message}`,
+        )
+      })
+  }
+
+  /** Stops a shared runtime once all of its sessions have been released after an account change. */
+  private async stopIdleAfterAccountChange(slot: Slot): Promise<void> {
+    if (slot.runtime && this.liveCount(slot.id) === 0 && !slot.signInAbort) {
+      await this.stopProcess(slot)
     }
   }
 
@@ -4118,18 +4207,23 @@ export class AgentManager {
     // A gateway has no plan: windows kept from a sign-in before it would show as its limits.
     if (named.kind === 'gateway') slot.limits.clear()
     slot.signIn = named.kind === 'none' ? 'required' : 'signed-in'
-    // Another way of signing in may read limits the last one could not, or the other way round.
-    if (
-      before?.kind !== slot.account?.kind ||
-      accountIdentityChanged(beforeSnapshot, accountSnapshot(slot))
-    ) {
+    const identityChanged = accountIdentityChanged(beforeSnapshot, accountSnapshot(slot))
+    if (identityChanged) {
+      this.clearAccountUsage(slot)
+    } else if (before?.kind !== slot.account?.kind) {
+      // Another way of signing in may read limits the last one could not, or the other way round.
       this.resetLimitsBackoff(slot)
     }
     this.emit(slot)
-    if (accountIdentityChanged(beforeSnapshot, accountSnapshot(slot))) {
-      void this.hooks.accountChanged(slot.id)
+    const shouldNotifySignedIn = wasRequired && slot.signIn === 'signed-in'
+    if (identityChanged) {
+      this.fireAccountChanged(
+        slot,
+        shouldNotifySignedIn ? () => this.hooks.signedIn(slot.id) : undefined,
+      )
+    } else if (shouldNotifySignedIn) {
+      this.hooks.signedIn(slot.id)
     }
-    if (wasRequired && slot.signIn === 'signed-in') this.hooks.signedIn(slot.id)
     if (slot.def.id === 'claude-code' && account.kind === 'account') {
       void this.readTier(slot, slot.account)
     }
@@ -4266,8 +4360,14 @@ export class AgentManager {
     slot.limitsRun = this.afterOpenings(slot)
       .then(() => this.limitedRead(slot, this.readLimits(slot, force)))
       .then(
-        () => {
-          this.resetLimitsBackoff(slot)
+        (outcome) => {
+          if (outcome === 'unsupported') {
+            slot.limitsFailures = 0
+            slot.limitsNextReadAt = 0
+            slot.limitsUnsupported = true
+          } else {
+            this.resetLimitsBackoff(slot)
+          }
           this.limitsReadEnded(slot, null)
         },
         (error: unknown) => {
@@ -4317,7 +4417,7 @@ export class AgentManager {
    * A limits read that fails once `limitsReadMs` pass, so a read the agent never answers holds
    * the refreshes that share it only that long; a later refresh starts a read of its own.
    */
-  private limitedRead(slot: Slot, read: Promise<void>): Promise<void> {
+  private limitedRead<T>(slot: Slot, read: Promise<T>): Promise<T> {
     const ms = this.timings.limitsReadMs
     let timer: ReturnType<typeof setTimeout> | null = null
     const late = new Promise<never>((_, reject) => {
@@ -4378,17 +4478,37 @@ export class AgentManager {
   }
 
   /** The limits from the connection when it reads them, else from the agent's report. */
-  private async readLimits(slot: Slot, force = false): Promise<void> {
+  private async readLimits(slot: Slot, force = false): Promise<'ok' | 'unsupported'> {
+    if (throughGateway(slot)) {
+      slot.limitsReadAt = Date.now()
+      slot.limitsError = null
+      slot.limits.clear()
+      this.emit(slot)
+      return 'ok'
+    }
+    if (!force && codexWithoutChatGptAuth(slot)) {
+      slot.limitsUnsupported = true
+      return 'unsupported'
+    }
     const stored = storedSignInReader(slot.def.id)
-    if (stored) return this.readWithStoredSignIn(slot, stored)
-    if (slot.def.id === 'antigravity') return this.readAntigravityLimits(slot)
+    if (stored) {
+      await this.readWithStoredSignIn(slot, stored)
+      return 'ok'
+    }
+    if (slot.def.id === 'antigravity') {
+      await this.readAntigravityLimits(slot)
+      return 'ok'
+    }
     const runtime = await this.ensureReady(slot.id)
     const { connection } = runtime
-    if (slot.def.id === 'grok') return this.readGrokLimits(slot, runtime, force)
+    if (slot.def.id === 'grok') {
+      await this.readGrokLimits(slot, runtime, force)
+      return 'ok'
+    }
     if (connection.request && slot.def.id === 'mistral-vibe') {
       const now = Date.now()
       const version = runtime.init.version ?? slot.h.binaryVersion
-      if (!version || compareVersions(version, '3.1.0') < 0) return
+      if (!version || compareVersions(version, '3.1.0') < 0) return 'ok'
       let hiddenSession: string | null = null
       let reply: unknown
       try {
@@ -4400,14 +4520,16 @@ export class AgentManager {
       const usage = parseMistralAccount(reply, now)
       if (!usage) throw this.limitsError(slot, new Error(t('agent.unknownUsageReply')))
       this.applyVendorUsage(slot, usage, now)
-      return
+      return 'ok'
     }
     if (['copilot', 'qoder', 'qoder-cn', 'kilo', 'auggie'].includes(slot.def.id)) {
       const version = runtime.init.version ?? slot.h.binaryVersion
-      if (slot.def.id === 'copilot' && !versionAtLeast(version, '1.0.112')) return
-      if (['qoder', 'qoder-cn'].includes(slot.def.id) && !versionAtLeast(version, '1.1.89')) return
-      if (slot.def.id === 'auggie' && !versionAtLeast(version, '0.36.0')) return
-      if (slot.def.id === 'kilo' && (!version || compareVersions(version, '7.8.28') < 0)) return
+      if (slot.def.id === 'copilot' && !versionAtLeast(version, '1.0.112')) return 'ok'
+      if (['qoder', 'qoder-cn'].includes(slot.def.id) && !versionAtLeast(version, '1.1.89'))
+        return 'ok'
+      if (slot.def.id === 'auggie' && !versionAtLeast(version, '0.36.0')) return 'ok'
+      if (slot.def.id === 'kilo' && (!version || compareVersions(version, '7.8.28') < 0))
+        return 'ok'
       const command = this.display(slot)
       const env = { ...this.deps.env.agentEnv(slot.id), ...command.env } as NodeJS.ProcessEnv
       const args = command.args.filter((arg) => arg !== '--acp')
@@ -4428,27 +4550,27 @@ export class AgentManager {
           new Error(t('agent.unknownAccountReply', { agent: slot.name })),
         )
       this.applyVendorUsage(slot, usage, now)
-      return
+      return 'ok'
     }
     const report = limitsReport(slot.def.id)
     if (!connection.readLimits && report) {
       const version = runtime.init.version ?? slot.h.binaryVersion
-      if (report.version !== undefined && !versionAtLeast(version, report.version)) return
+      if (report.version !== undefined && !versionAtLeast(version, report.version)) return 'ok'
       const read = await this.reportLimits(slot, runtime, report)
       if (read) this.applyVendorUsage(slot, read.usage, read.now)
-      return
+      return 'ok'
     }
-    if (!connection.readLimits) return
+    if (!connection.readLimits) return 'ok'
     if (throughGateway(slot)) {
       slot.limitsReadAt = Date.now()
       slot.limitsError = null
       slot.limits.clear()
       this.emit(slot)
-      return
+      return 'ok'
     }
     if (!force && codexWithoutChatGptAuth(slot)) {
       slot.limitsUnsupported = true
-      return
+      return 'unsupported'
     }
     let limits: PlanLimit[]
     try {
@@ -4465,6 +4587,7 @@ export class AgentManager {
     this.emit(slot)
     // The windows do not wait for the reset credits, which arrive in a status of their own.
     if (slot.def.id === 'codex') void this.readResets(slot)
+    return 'ok'
   }
 
   /** Where Codex keeps its ChatGPT sign-in; null for another agent or an unchecked version. */
@@ -4784,13 +4907,10 @@ export class AgentManager {
     const before = accountSnapshot(slot)
     slot.signIn = 'required'
     slot.account = null
-    slot.limits.clear()
-    slot.balances = []
-    slot.resets = null
-    slot.resetsError = null
+    this.clearAccountUsage(slot)
     this.emit(slot)
     if (accountIdentityChanged(before, accountSnapshot(slot))) {
-      void this.hooks.accountChanged(slot.id)
+      this.fireAccountChanged(slot)
     }
   }
 
@@ -5098,6 +5218,7 @@ export class AgentManager {
     // The sessions that run under the account read before go with it, to sign in anew.
     if (accountIdentityChanged(before, accountSnapshot(slot))) {
       await this.hooks.accountChanged(slot.id)
+      await this.stopIdleAfterAccountChange(slot)
     }
     if (hasError) throw failed
   }
@@ -5243,14 +5364,16 @@ export class AgentManager {
         const sameAccounts = previous
           ? sameOpenCodeAccounts(previous.accounts, provider.accounts)
           : false
-        if (provider.usage?.state === 'error' && previous?.usage && sameAccounts) {
+        if (!sameAccounts || !previous) return provider
+        const accounts = provider.accounts.map((account, index) =>
+          account.active === undefined && previous.accounts[index]?.active !== undefined
+            ? { ...account, active: previous.accounts[index]!.active }
+            : account,
+        )
+        if (provider.usage?.state === 'error' && previous.usage) {
           return {
             ...provider,
-            accounts: provider.accounts.map((account, index) =>
-              account.active === undefined && previous.accounts[index]?.active !== undefined
-                ? { ...account, active: previous.accounts[index]!.active }
-                : account,
-            ),
+            accounts,
             usage: {
               ...provider.usage,
               limits: previous.usage.limits,
@@ -5259,7 +5382,7 @@ export class AgentManager {
             },
           }
         }
-        return provider
+        return { ...provider, accounts }
       })
       slot.providers = providers.map((provider) => ({
         ...provider,
@@ -5291,6 +5414,7 @@ export class AgentManager {
       slot.signIn = connected.length > 0 ? 'signed-in' : 'unknown'
       if (accountIdentityChanged(before, accountSnapshot(slot))) {
         await this.hooks.accountChanged(slot.id)
+        await this.stopIdleAfterAccountChange(slot)
       }
       if (wasRequired && connected.length > 0) this.hooks.signedIn(slot.id)
     } catch {
@@ -5537,6 +5661,7 @@ export class AgentManager {
     slot.accountRefused = false
     this.emit(slot)
     await this.hooks.accountChanged(agentId)
+    await this.stopIdleAfterAccountChange(slot)
     this.hooks.signedIn(agentId)
     void this.readSignInMethod(slot)
     if (slot.def.id === 'cursor') {
@@ -5562,10 +5687,11 @@ export class AgentManager {
     const slot = this.slot(agentId)
     slot.signIn = 'required'
     slot.account = null
-    slot.limits.clear()
     slot.answeredSignIn = null
+    this.clearAccountUsage(slot)
     this.emit(slot)
     await this.hooks.accountChanged(agentId)
+    await this.stopIdleAfterAccountChange(slot)
     void this.readSignInMethod(slot)
   }
 
@@ -5885,16 +6011,10 @@ export class AgentManager {
   /** The account and limits belong to the old credentials; idle sessions and process go with them. */
   private async credentialsChanged(slot: Slot): Promise<void> {
     slot.account = null
-    slot.limits.clear()
-    slot.limitsReadAt = 0
-    this.resetLimitsBackoff(slot)
-    slot.limitsError = null
-    slot.resets = null
-    slot.resetsError = null
-    slot.resetsReadAt = 0
+    this.clearAccountUsage(slot)
     slot.signIn = 'unknown'
     await this.hooks.accountChanged(slot.id)
-    if (slot.runtime && this.liveCount(slot.id) === 0) await this.stopProcess(slot)
+    await this.stopIdleAfterAccountChange(slot)
     this.emit(slot)
   }
 

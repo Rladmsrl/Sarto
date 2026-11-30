@@ -23,6 +23,8 @@ const MAX_LISTED_COMMITS = 3
 const NEW_COMMIT_LIMIT = 200
 const SCANNED_OUTPUT_LIMIT = 1024 * 1024
 const MAX_PARSE_DEPTH = 4
+const MAX_DOLLAR_PAREN_DEPTH = 32
+const MAX_COMMAND_LENGTH = 64 * 1024
 const PULL_REQUEST_IN_TEXT = /(?<![\w/])https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)/g
 const EXACT_PULL_REQUEST_URL = /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)$/
 
@@ -74,9 +76,18 @@ const GH_PR_CREATE_SHORT_VALUE_FLAGS: ReadonlySet<string> = new Set([
 ])
 
 const DIRECT_PR_TOOL_NAME = /^(?:create_pull_request|createPullRequest)$/i
-const NAMESPACED_PR_TOOL_NAME =
-  /^[A-Za-z0-9][A-Za-z0-9_-]*(?:(?:\s*[:：]\s*|\/|\.|__)[A-Za-z0-9][A-Za-z0-9_-]*)*?(?:\s*[:：]\s*|\/|\.|__)(?:create_pull_request|createPullRequest)$/i
+const NAMESPACE_SEPARATOR = /(?:\s*[:：]\s*|\/|\.|__)/
+const NAMESPACE_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9_-]*$/
 const UNDERSCORE_PR_TOOL_NAME = /^(?:mcp_)?[A-Za-z0-9][A-Za-z0-9_-]*_create_pull_request$/i
+
+function isNamespacedPrToolName(segment: string): boolean {
+  const parts = segment.split(NAMESPACE_SEPARATOR)
+  return (
+    parts.length >= 2 &&
+    DIRECT_PR_TOOL_NAME.test(parts.at(-1)!) &&
+    parts.slice(0, -1).every((part) => NAMESPACE_SEGMENT.test(part))
+  )
+}
 
 export interface NewCommit {
   oid: string
@@ -242,7 +253,8 @@ function readHeredocDelimiter(
  * Finds the matching `)` for a `$(...)` command substitution starting right after `$(`,
  * respecting quotes, escapes, nested parentheses, comments, and heredoc bodies.
  */
-function findDollarParenEnd(text: string, start: number): number {
+function findDollarParenEnd(text: string, start: number, recursionDepth = 0): number {
+  if (recursionDepth >= MAX_DOLLAR_PAREN_DEPTH) return -1
   let depth = 1
   let i = start
   let atWordStart = true
@@ -286,7 +298,7 @@ function findDollarParenEnd(text: string, start: number): number {
             if (endArith === -1) return -1
             i = endArith + 2
           } else {
-            const nested = findDollarParenEnd(text, i + 2)
+            const nested = findDollarParenEnd(text, i + 2, recursionDepth + 1)
             if (nested === -1) return -1
             i = nested + 1
           }
@@ -528,8 +540,9 @@ function parseShellClauses(command: string): { clauses: string[][]; substitution
     }
 
     // Redirections (including numeric fd prefixes like `2>&1` or `2>/dev/null`).
-    if ((word === null || /^\d+$/.test(word)) && (c === '>' || c === '<')) {
-      word = null
+    if (c === '>' || c === '<') {
+      if (word !== null && !/^\d+$/.test(word)) endWord()
+      else word = null
       if (c === '>' && next === '&') {
         if (/^\d$/.test(command[i + 2] ?? '')) {
           i += 3
@@ -596,7 +609,13 @@ function parseShellClauses(command: string): { clauses: string[][]; substitution
       continue
     }
 
-    if ((c === '(' || c === ')' || c === '{' || c === '}') && word === null) {
+    if (c === '(' || c === ')') {
+      endClause()
+      i++
+      continue
+    }
+
+    if ((c === '{' || c === '}') && word === null) {
       endClause()
       i++
       continue
@@ -717,7 +736,7 @@ function shellInlineScript(head: string, args: readonly string[]): string | null
         i++
         continue
       }
-      if (arg === '-c' || /^-[A-Za-z]*c$/.test(arg)) return args[i + 1] ?? null
+      if (/^-[A-Za-z]*c[A-Za-z]*$/.test(arg)) return args[i + 1] ?? null
       if (!arg.startsWith('-') && !arg.startsWith('+')) return null
     }
     return null
@@ -834,7 +853,9 @@ function clauseCreatesPullRequest(rawWords: readonly string[], depth: number): b
 
 /** Whether a shell command invokes `gh pr create` (or its alias `gh pr new`) to open a PR. */
 export function commandCreatesPullRequest(command: string, depth = 0): boolean {
-  if (depth > MAX_PARSE_DEPTH || command.trim() === '') return false
+  if (depth > MAX_PARSE_DEPTH || command.length > MAX_COMMAND_LENGTH || command.trim() === '') {
+    return false
+  }
   const { clauses, substitutions } = parseShellClauses(command)
   if (clauses.some((words) => clauseCreatesPullRequest(words, depth))) return true
   if (depth < MAX_PARSE_DEPTH) {
@@ -851,7 +872,7 @@ export function isPullRequestCreationToolTitle(title: string): boolean {
     const segment = rawSegment.replace(/^Run\s+/i, '').trim()
     if (
       DIRECT_PR_TOOL_NAME.test(segment) ||
-      NAMESPACED_PR_TOOL_NAME.test(segment) ||
+      isNamespacedPrToolName(segment) ||
       UNDERSCORE_PR_TOOL_NAME.test(segment)
     ) {
       return true

@@ -6,6 +6,7 @@ import { amountLimit, balance, number, object, type VendorUsage } from './common
 import { requestOverStdio } from './stdio-rpc'
 
 const DEFAULT_TIMEOUT_MS = 20_000
+const MAX_STDOUT_BUFFER_BYTES = 1024 * 1024
 const DAEMON_PROTOCOL_VERSION = 2
 const SDK_VERSION = '0.1.0'
 const INITIALIZE_CAPABILITIES = ['multi_session_v2', 'daemon_queries_v1']
@@ -80,6 +81,7 @@ async function requestQoderControlUsage(
   const failConnection = (error: Error): void => {
     if (failure) return
     failure = error
+    buffer = ''
     clearTimer()
     const current = pending
     pending = null
@@ -183,6 +185,10 @@ async function requestQoderControlUsage(
     }
     if (flush) {
       buffer += decoder.end()
+      if (buffer.length > MAX_STDOUT_BUFFER_BYTES) {
+        failConnection(new Error(t('usageRead.rpc.badFrame')))
+        return
+      }
       if (buffer) {
         const tail = buffer
         buffer = ''
@@ -216,8 +222,19 @@ async function requestQoderControlUsage(
   // Suppress EPIPE when the child exits before stdin finishes flushing; the close event reports it.
   child.stdin.on('error', () => {})
   child.stdout.on('data', (chunk: Buffer) => {
+    if (failure) return
+    if (buffer.length + chunk.length > MAX_STDOUT_BUFFER_BYTES) {
+      const nl = chunk.indexOf(0x0a)
+      if (nl < 0 || buffer.length + nl > MAX_STDOUT_BUFFER_BYTES) {
+        failConnection(new Error(t('usageRead.rpc.badFrame')))
+        return
+      }
+    }
     buffer += decoder.write(chunk)
     drainLines(false)
+    if (!failure && buffer.length > MAX_STDOUT_BUFFER_BYTES) {
+      failConnection(new Error(t('usageRead.rpc.badFrame')))
+    }
   })
   child.stdout.once('end', () => {
     drainLines(true)
@@ -258,6 +275,7 @@ async function requestQoderControlUsage(
   } finally {
     clearTimer()
     child.stdin.end()
+    child.stdout.destroy()
     if (child.exitCode === null && child.signalCode === null) child.kill()
   }
 }
@@ -306,10 +324,12 @@ export async function readQoderUsage(
         remainingMs,
       )
     } catch (legacyError) {
+      const badFrame = t('usageRead.rpc.badFrame')
       if (
-        error.reason === 'timeout' &&
         legacyError instanceof Error &&
-        legacyError.message === t('usageRead.rpc.badFrame')
+        legacyError.message === badFrame &&
+        (error.reason === 'timeout' ||
+          (error.reason === 'protocol' && error.causeError.message !== badFrame))
       ) {
         throw error.causeError
       }

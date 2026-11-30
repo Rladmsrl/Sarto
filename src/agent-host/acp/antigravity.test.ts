@@ -1604,4 +1604,69 @@ describe("agy's commands that outlive their turn", () => {
     expect(agy.methods()).toEqual(['resume'])
     connection.close()
   })
+
+  it('drains chained config changes before sending a prompt', async () => {
+    const order: string[] = []
+    let releaseFirst: (() => void) | null = null
+    let releaseSecond: (() => void) | null = null
+    const app = agent({ name: 'agy-config-drain' })
+      .onRequest(methods.agent.initialize, () => ({
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: true },
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.15' },
+        authMethods: [],
+      }))
+      .onRequest(methods.agent.session.new, () => ({
+        sessionId: 's-1',
+        configOptions: [agyModes('default')],
+      }))
+      .onRequest(methods.agent.session.setConfigOption, async (ctx) => {
+        const value = String(ctx.params.value)
+        order.push(`config:start:${value}`)
+        await new Promise<void>((resolve) => {
+          if (value === 'auto') releaseFirst = resolve
+          else releaseSecond = resolve
+        })
+        order.push(`config:end:${value}`)
+        return { configOptions: [agyModes(value)] }
+      })
+      .onRequest(methods.agent.session.prompt, () => {
+        order.push('prompt')
+        return { stopReason: 'end_turn' as const }
+      })
+
+    const connection = AcpConnection.connect(inProcessTransport(app), {
+      traffic: () => {},
+      account: () => {},
+      ignored: () => {},
+      log: () => {},
+      agentId: 'antigravity',
+      name: 'Google Antigravity',
+    })
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo')
+
+    const first = connection.setConfigOption(sessionId, 'mode', 'auto')
+    await vi.waitFor(() => expect(releaseFirst).not.toBeNull())
+
+    // Prompt starts waiting behind the first config change, then a second change chains behind it.
+    const prompting = connection.prompt(sessionId, text('run'))
+    const second = connection.setConfigOption(sessionId, 'mode', 'plan')
+
+    releaseFirst!()
+    await first
+    await vi.waitFor(() => expect(releaseSecond).not.toBeNull())
+    expect(order).toEqual(['config:start:auto', 'config:end:auto', 'config:start:plan'])
+
+    releaseSecond!()
+    await Promise.all([second, prompting])
+    expect(order).toEqual([
+      'config:start:auto',
+      'config:end:auto',
+      'config:start:plan',
+      'config:end:plan',
+      'prompt',
+    ])
+    connection.close()
+  })
 })

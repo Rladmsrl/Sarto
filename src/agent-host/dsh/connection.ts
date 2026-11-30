@@ -136,6 +136,20 @@ interface Proc {
   stopping: boolean
 }
 
+interface ModeWaiter {
+  gen: number
+  resolve(): void
+  reject(error: unknown): void
+}
+
+interface ModeSync {
+  gen: number
+  running: Promise<void> | null
+  /** True when a mode sync was deferred while an approval waited for the user. */
+  deferred: boolean
+  waiters: ModeWaiter[]
+}
+
 interface Session {
   id: string
   cwd: string
@@ -149,6 +163,10 @@ interface Session {
   effort: string | null
   preset: string
   plan: boolean
+  /** Mode the running process last confirmed; null before its handshake finishes. */
+  syncedMode: { preset: string; plan: boolean } | null
+  /** Serializes mode updates per session and coalesces rapid switches to the latest mode. */
+  modeSync: ModeSync
   turn: Turn | null
   /** The user stopped the turn; the process is ending. */
   cancelling: boolean
@@ -624,6 +642,8 @@ export class DshConnection implements AgentConnection {
       effort: null,
       preset: DEFAULT_PRESET,
       plan: false,
+      syncedMode: null,
+      modeSync: { gen: 0, running: null, deferred: false, waiters: [] },
       turn: null,
       cancelling: false,
       questions: new Map(),
@@ -846,27 +866,23 @@ export class DshConnection implements AgentConnection {
           session.preset = value
         }
         if (session.proc && !session.proc.stopping) {
-          const commands = modeCommands(from, session)
-          const sendCommands = async (): Promise<void> => {
-            for (const command of commands) await this.command(session, command)
-          }
-          // dsh answers no command while an approval waits: full access returns first, so the
-          // host can settle the waiting card, and the commands follow.
-          if (
-            session.openApprovals > 0 &&
-            !session.plan &&
-            session.preset === 'danger-full-access'
-          ) {
-            void sendCommands().catch((error: unknown) => {
-              if (!this.done) {
-                this.hooks.log(
-                  'warn',
-                  `Could not sync dsh mode update for ${session.id}: ${(error as Error).message}`,
-                )
-              }
-            })
+          const gen = ++session.modeSync.gen
+          // dsh answers no command while an approval waits: return first so the waiting card can
+          // settle, then flush the latest mode once open approvals clear.
+          if (session.openApprovals > 0) {
+            session.modeSync.deferred = true
           } else {
-            await sendCommands()
+            session.modeSync.deferred = false
+            try {
+              await this.syncMode(session, from, gen)
+            } catch (error) {
+              if (session.modeSync.gen === gen) {
+                const rollback = session.syncedMode ?? from
+                session.preset = rollback.preset
+                session.plan = rollback.plan
+              }
+              throw error
+            }
           }
         }
         break
@@ -877,13 +893,138 @@ export class DshConnection implements AgentConnection {
     return this.options(session)
   }
 
-  private async command(session: Session, text: string): Promise<void> {
-    const proc = await this.ready(session)
-    await proc.rpc.request('session/query', {
-      sessionId: session.id,
-      contentBlocks: [{ type: 'text', text }],
+  /** Sends queued mode changes one at a time, coalescing rapid switches to the latest mode. */
+  private syncMode(
+    session: Session,
+    fallbackFrom: { preset: string; plan: boolean },
+    targetGen: number,
+  ): Promise<void> {
+    const sync = session.modeSync
+    const done = new Promise<void>((resolve, reject) => {
+      sync.waiters.push({ gen: targetGen, resolve, reject })
     })
-    session.persisted = true
+    if (!sync.running) {
+      let settled = false
+      const run = this.drainModeSync(session, fallbackFrom, () => {
+        settled = true
+        sync.running = null
+      })
+      if (!settled) sync.running = run
+    }
+    return done
+  }
+
+  private async drainModeSync(
+    session: Session,
+    fallbackFrom: { preset: string; plan: boolean },
+    onDone: () => void,
+  ): Promise<void> {
+    const sync = session.modeSync
+    let syncedGen = 0
+    try {
+      while (syncedGen < sync.gen) {
+        const proc = session.proc
+        if (this.done || !proc || proc.stopping) {
+          this.settleModeWaiters(sync, sync.gen)
+          return
+        }
+        if (session.syncedMode === null) {
+          try {
+            await proc.ready
+          } catch (error) {
+            this.settleModeWaiters(sync, sync.gen, error)
+            return
+          }
+          if (this.done || session.proc !== proc || proc.stopping) {
+            this.settleModeWaiters(sync, sync.gen)
+            return
+          }
+        }
+        if (session.openApprovals > 0) {
+          sync.deferred = true
+          this.settleModeWaiters(sync, sync.gen)
+          return
+        }
+        const gen = sync.gen
+        const target = { preset: session.preset, plan: session.plan }
+        let base = session.syncedMode ?? fallbackFrom
+        const commands = modeCommands(base, target)
+        let failed: unknown = null
+        for (const command of commands) {
+          if (sync.gen !== gen || this.done || session.proc !== proc || proc.stopping) break
+          if (session.openApprovals > 0) {
+            sync.deferred = true
+            break
+          }
+          try {
+            await proc.rpc.request('session/query', {
+              sessionId: session.id,
+              contentBlocks: [{ type: 'text', text: command }],
+            })
+            session.persisted = true
+          } catch (error) {
+            failed = error
+            break
+          }
+          // Track each command that succeeded so a partial failure rolls back accurately.
+          base = { ...(session.syncedMode ?? base) }
+          if (command === '/plan') base.plan = true
+          else if (command === '/plan off') base.plan = false
+          else if (command.startsWith('/permission ')) {
+            base.preset = command.slice('/permission '.length)
+          }
+          session.syncedMode = base
+        }
+        if (failed !== null) {
+          this.settleModeWaiters(sync, gen, failed)
+          syncedGen = gen
+          continue
+        }
+        if (sync.deferred) {
+          this.settleModeWaiters(sync, sync.gen)
+          return
+        }
+        if (sync.gen === gen) {
+          session.syncedMode = target
+          this.settleModeWaiters(sync, gen)
+        }
+        syncedGen = gen
+      }
+      this.settleModeWaiters(sync, sync.gen)
+    } finally {
+      onDone()
+    }
+  }
+
+  private settleModeWaiters(sync: ModeSync, upToGen: number, error?: unknown): void {
+    const remaining: ModeWaiter[] = []
+    for (const waiter of sync.waiters) {
+      if (waiter.gen <= upToGen) {
+        if (error !== undefined) waiter.reject(error)
+        else waiter.resolve()
+      } else {
+        remaining.push(waiter)
+      }
+    }
+    sync.waiters = remaining
+  }
+
+  private flushDeferredMode(session: Session): void {
+    if (this.done || session.openApprovals > 0 || !session.modeSync.deferred) return
+    if (!session.proc || session.proc.stopping) {
+      session.modeSync.deferred = false
+      return
+    }
+    session.modeSync.deferred = false
+    const from = session.syncedMode ?? { preset: session.preset, plan: session.plan }
+    void this.syncMode(session, from, session.modeSync.gen).catch((error: unknown) => {
+      if (!this.done) {
+        this.hooks.log(
+          'warn',
+          `Could not sync dsh mode update for ${session.id}: ${(error as Error).message}`,
+        )
+      }
+    })
   }
 
   // The process.
@@ -897,6 +1038,7 @@ export class DshConnection implements AgentConnection {
     }
     const proc = await this.spawn(session)
     session.proc = proc
+    session.syncedMode = null
     try {
       await proc.ready
     } catch (error) {
@@ -997,9 +1139,10 @@ export class DshConnection implements AgentConnection {
       }
     }
     // A resumed session keeps the mode dsh stored, which a change while it had no process missed.
+    const initial = { preset: session.preset, plan: session.plan }
     const commands = session.persisted
-      ? [`/permission ${session.preset}`, session.plan ? '/plan' : '/plan off']
-      : session.plan
+      ? [`/permission ${initial.preset}`, initial.plan ? '/plan' : '/plan off']
+      : initial.plan
         ? ['/plan']
         : []
     for (const text of commands) {
@@ -1008,12 +1151,17 @@ export class DshConnection implements AgentConnection {
         contentBlocks: [{ type: 'text', text }],
       })
     }
+    session.syncedMode = initial
   }
 
   /** Ends the session's process: `shutdown`, then the host's stop of its tree. */
   private async stop(session: Session, proc = session.proc): Promise<void> {
     if (!proc) return
-    if (session.proc === proc) session.proc = null
+    if (session.proc === proc) {
+      session.proc = null
+      session.syncedMode = null
+      session.modeSync.deferred = false
+    }
     if (proc.stopping) return
     proc.stopping = true
     for (const abort of session.questions.values()) abort.abort(new Error('The session stopped'))
@@ -1032,7 +1180,11 @@ export class DshConnection implements AgentConnection {
 
   private exited(session: Session, proc: Proc): void {
     if (proc.folder) void rm(proc.folder, { recursive: true, force: true })
-    if (session.proc === proc) session.proc = null
+    if (session.proc === proc) {
+      session.proc = null
+      session.syncedMode = null
+      session.modeSync.deferred = false
+    }
     const turn = session.turn
     if (!turn) return
     session.turn = null
@@ -1200,15 +1352,23 @@ export class DshConnection implements AgentConnection {
       }
       case 'permission/preset': {
         const { preset } = event.data as EventData['permission/preset']
-        if (preset !== session.preset && isMode(preset) && preset !== 'plan') {
-          session.preset = preset
-          this.config(session)
+        if (isMode(preset) && preset !== 'plan') {
+          if (session.syncedMode) session.syncedMode.preset = preset
+          if (
+            !session.modeSync.running &&
+            !session.modeSync.deferred &&
+            preset !== session.preset
+          ) {
+            session.preset = preset
+            this.config(session)
+          }
         }
         break
       }
       case 'plan/mode': {
         const { active } = event.data as EventData['plan/mode']
-        if (active !== session.plan) {
+        if (session.syncedMode) session.syncedMode.plan = active
+        if (!session.modeSync.running && !session.modeSync.deferred && active !== session.plan) {
           session.plan = active
           this.config(session)
         }
@@ -1314,6 +1474,9 @@ export class DshConnection implements AgentConnection {
       return 'cancelled'
     } finally {
       session.openApprovals = Math.max(0, session.openApprovals - 1)
+      if (session.openApprovals === 0 && session.modeSync.deferred) {
+        queueMicrotask(() => this.flushDeferredMode(session))
+      }
     }
     const picked = optionAnswer(answer)
     if (picked === 'cancelled') return 'cancelled'

@@ -458,6 +458,11 @@ export class CodexConnection implements AgentConnection {
   private readonly parents = new Map<string, string>()
   /** The approvals waiting for the user, by thread, which a mode update must not wait behind. */
   private readonly openApprovals = new Map<string, number>()
+  /** Serializes mode updates per root thread and coalesces rapid switches to the latest mode. */
+  private readonly modeSyncs = new Map<
+    string,
+    { gen: number; record: ThreadRecord; running: Promise<void> | null }
+  >()
   /** Who waits for `thread/closed`, by thread. */
   private readonly closedWaiters = new Map<string, Set<() => void>>()
   /** The models as last listed, which each turn's service tier is read from. */
@@ -880,24 +885,46 @@ export class CodexConnection implements AgentConnection {
         threadId,
         includeTurns: true,
       })
-      return thread.turns.flatMap((turn) => turn.items.map((item) => ({ turnId: turn.id, item })))
+      return (thread?.turns ?? []).flatMap((turn) =>
+        (turn.items ?? []).map((item) => ({ turnId: turn.id, item })),
+      )
     }
+    const record = this.threads.get(threadId)
     // Legacy rollouts keep their history in one file and serve it only as `thread/read` turns.
-    if (this.threads.get(threadId)?.historyMode === 'legacy') return readTurns()
+    if (record?.historyMode === 'legacy') return readTurns()
+    let pages = 0
     try {
       const entries: ThreadItemsListResponse['data'] = []
+      const seen = new Set<string>()
       let cursor: string | null = null
       do {
+        if (cursor !== null) {
+          if (seen.has(cursor)) break
+          seen.add(cursor)
+        }
         const page: ThreadItemsListResponse = await this.call<ThreadItemsListResponse>(
           'thread/items/list',
           { threadId, cursor, limit: 200, sortDirection: 'asc' },
         )
+        pages++
         entries.push(...page.data)
         cursor = page.nextCursor
       } while (cursor)
       return entries
     } catch (error) {
-      if (error instanceof AgentRequestError && error.code === METHOD_NOT_FOUND) return readTurns()
+      if (error instanceof AgentRequestError) {
+        if (error.code === METHOD_NOT_FOUND) return readTurns()
+        if (
+          record?.historyMode === undefined &&
+          pages === 0 &&
+          error.kind !== 'closed' &&
+          error.code !== RESOURCE_NOT_FOUND
+        ) {
+          const turns = await readTurns()
+          if (record) record.historyMode = 'legacy'
+          return turns
+        }
+      }
       throw error
     }
   }
@@ -1526,9 +1553,12 @@ export class CodexConnection implements AgentConnection {
   // Turns.
 
   /** The session's settings as Codex takes them, for a turn or for the thread's next turns. */
-  private settingsParams(record: ThreadRecord): Record<string, unknown> {
+  private settingsParams(
+    record: ThreadRecord,
+    modeOverride?: Settings['mode'],
+  ): Record<string, unknown> {
     const { settings } = record
-    const mode = modeOf(settings.mode) ?? modeOf(DEFAULT_MODE)!
+    const mode = modeOf(modeOverride ?? settings.mode) ?? modeOf(DEFAULT_MODE)!
     const collaborationMode: CollaborationMode | null = settings.model
       ? {
           mode: settings.collaboration,
@@ -1790,10 +1820,43 @@ export class CodexConnection implements AgentConnection {
     return this.descendantsOf(rootId).some((childId) => (this.openApprovals.get(childId) ?? 0) > 0)
   }
 
-  /** Sends the thread's mode to app-server, and to its subagents' threads. */
-  private async syncModeSettings(record: ThreadRecord): Promise<void> {
+  /** Sends the thread's mode to app-server, and to its subagents' threads, serialized per root. */
+  private syncModeSettings(record: ThreadRecord): Promise<void> {
+    if (this.isClosed) return Promise.resolve()
+    const rootId = this.rootThreadId(record.id)
+    let state = this.modeSyncs.get(rootId)
+    if (!state) {
+      state = { gen: 0, record, running: null }
+      this.modeSyncs.set(rootId, state)
+    } else {
+      state.record = record
+    }
+    state.gen += 1
+    if (state.running) return state.running
+    const run = (async (): Promise<void> => {
+      let syncedGen = 0
+      try {
+        while (syncedGen < state.gen && !this.isClosed) {
+          const gen = state.gen
+          const current = state.record
+          await this.applyModeSettings(current, () => state.gen !== gen || this.isClosed)
+          syncedGen = gen
+        }
+      } finally {
+        state.running = null
+        if (this.modeSyncs.get(rootId) === state) this.modeSyncs.delete(rootId)
+      }
+    })()
+    state.running = run
+    return run
+  }
+
+  private async applyModeSettings(record: ThreadRecord, stale: () => boolean): Promise<void> {
+    if (stale() || this.threads.get(record.id) !== record) return
+    const modeName = record.settings.mode
+    const mode = modeOf(modeName) ?? modeOf(DEFAULT_MODE)!
     try {
-      await this.call('thread/settings/update', this.settingsParams(record))
+      await this.call('thread/settings/update', this.settingsParams(record, modeName))
     } catch (error) {
       if (this.isClosed) throw error
       this.hooks.log(
@@ -1801,11 +1864,10 @@ export class CodexConnection implements AgentConnection {
         `Could not update Codex thread settings for ${record.id}: ${(error as Error).message}`,
       )
     }
-    const mode = modeOf(record.settings.mode) ?? modeOf(DEFAULT_MODE)!
     for (const childId of this.descendantsOf(record.id)) {
+      if (stale() || this.threads.get(record.id) !== record) return
       const child = this.threads.get(childId)
-      if (child) child.settings = { ...child.settings, mode: record.settings.mode }
-      if (this.isClosed) break
+      if (child) child.settings = { ...child.settings, mode: modeName }
       await this.call('thread/settings/update', {
         threadId: childId,
         approvalPolicy: mode.approvalPolicy,
@@ -2076,6 +2138,9 @@ export class CodexConnection implements AgentConnection {
     const isOn = active !== null && active.toLowerCase() === tier.toLowerCase()
     if (arg === 'status') {
       return t(isOn ? `codex.${kind}.statusOn` : `codex.${kind}.statusOff`)
+    }
+    if (arg === 'off' && !isOn) {
+      return t(`codex.${kind}.statusOff`)
     }
     const next = arg === 'toggle' ? !isOn : arg === 'on'
     record.settings = applyOption(

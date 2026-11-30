@@ -8,6 +8,7 @@ import { access, readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
 import type { AgentAccount, ContextBreakdown, PlanLimit } from '@shared/agent-host'
 import { canonicalClaudeModel } from '@shared/agents'
 import { carriedEffort } from '@shared/effort'
@@ -243,6 +244,8 @@ interface Session {
   turn: Turn | null
   /** Its query took up a history, whose spend the first result's running totals hold. */
   resumed: boolean
+  /** Whether this session has history from resume/load/fork or a prompt. */
+  hasHistory: boolean
   /** The latest running totals by model; undefined until the query's first result. */
   totals: Record<string, ModelUsage> | undefined
   /** The auto-compact windows its settings and environment set. */
@@ -1038,6 +1041,7 @@ export class ClaudeConnection implements AgentConnection {
       config: [],
       turn: null,
       resumed: how.resume,
+      hasHistory: how.resume,
       totals: undefined,
       compact: settings.known ? compactWindows(settings.values, this.env) : NO_COMPACT_WINDOWS,
       states: false,
@@ -1147,7 +1151,15 @@ export class ClaudeConnection implements AgentConnection {
     }
     let spawned = false
     let stderrTail = ''
+    const stderrDecoders: StringDecoder[] = []
     const stderrCleanup: (() => void)[] = []
+    const appendStderr = (text: string): void => {
+      if (!text) return
+      stderrTail += text
+      if (stderrTail.length > STDERR_TAIL_LIMIT) {
+        stderrTail = stderrTail.slice(-STDERR_TAIL_LIMIT)
+      }
+    }
     const queryOptions: QueryOptions = {
       cwd,
       env,
@@ -1165,11 +1177,10 @@ export class ClaudeConnection implements AgentConnection {
         // The SDK keeps no stderr of a process a custom spawn started, and a start that fails
         // says why only there.
         if (child.stderr) {
+          const decoder = new StringDecoder('utf8')
+          stderrDecoders.push(decoder)
           const onStderr = (chunk: Buffer | string): void => {
-            stderrTail += typeof chunk === 'string' ? chunk : chunk.toString('utf8')
-            if (stderrTail.length > STDERR_TAIL_LIMIT) {
-              stderrTail = stderrTail.slice(-STDERR_TAIL_LIMIT)
-            }
+            appendStderr(typeof chunk === 'string' ? chunk : decoder.write(chunk))
           }
           child.stderr.on('data', onStderr)
           stderrCleanup.push(() => child.stderr?.off('data', onStderr))
@@ -1275,6 +1286,7 @@ export class ClaudeConnection implements AgentConnection {
       query.close()
       if (!spawned) for (const file of launchFiles) this.removeFlags(file)
       void reading
+      for (const decoder of stderrDecoders.splice(0)) appendStderr(decoder.end())
       const detail = errorText(error)
       const stderr = stderrTail.trim()
       const message = stderr && !detail.includes(stderr) ? `${detail}\n${stderr}` : detail
@@ -1571,6 +1583,7 @@ export class ClaudeConnection implements AgentConnection {
       turn.reject(turn.error)
       return
     }
+    session.hasHistory = true
     turn.resolve(this.turnResult(turn, turn.cancelled ? 'cancelled' : turn.stopReason))
     if (!turn.texts && !session.options.hidden) void this.title(session)
   }
@@ -1752,13 +1765,20 @@ export class ClaudeConnection implements AgentConnection {
       reopened = await this.open(sessionId, session.cwd, session.options, { resume: true })
     } catch (error) {
       // Claude Code keeps no history for a session never prompted, so it starts again as new.
-      if (!(error instanceof AgentRequestError) || error.code !== RESOURCE_NOT_FOUND) throw error
+      if (
+        session.hasHistory ||
+        !(error instanceof AgentRequestError) ||
+        error.code !== RESOURCE_NOT_FOUND
+      ) {
+        throw error
+      }
       reopened = await this.open(sessionId, session.cwd, session.options, { resume: false })
     }
     // What the user chose before goes back to the reopened query.
     await this.restoreChoices(reopened, session.choices)
     reopened.buildMode = session.buildMode
     reopened.titleText = session.titleText
+    reopened.hasHistory = session.hasHistory
     return reopened
   }
 
@@ -1853,6 +1873,7 @@ export class ClaudeConnection implements AgentConnection {
   }
 
   private send(session: Session, blocks: readonly PromptBlock[], priority?: 'now'): string {
+    session.hasHistory = true
     const content = promptContent(blocks)
     this.context.hooks.traffic('out', {
       method: priority ? 'steer' : 'prompt',

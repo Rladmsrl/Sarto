@@ -863,4 +863,187 @@ describe('refreshing externally upgraded CLIs', () => {
     expect(m.status().version).toBe('2.0.0')
     expect(m.status().cli?.installed?.version).toBe('2.0.0')
   })
+
+  it('invalidates only the checked harness in CliVersions instead of clearing other harnesses', async () => {
+    const root = await realpath(await tempFolder('sarto-cli-scoped-'))
+    const binDir = path.join(root, 'bin')
+    await mkdir(binDir, { recursive: true })
+    const codexBin = path.join(binDir, 'codex')
+    const whaleBin = path.join(binDir, 'codewhale')
+    await writeFile(codexBin, '#!/bin/sh\n')
+    await writeFile(whaleBin, '#!/bin/sh\n')
+    await chmod(codexBin, 0o755)
+    await chmod(whaleBin, 0o755)
+
+    const platform = process.platform === 'win32' ? 'win32' : process.platform
+    const nodeRuntime = { command: process.execPath, env: {} }
+    let codexVersion = '0.171.0'
+    const probes: string[] = []
+    const cliVersions = new CliVersions({
+      platform,
+      stat: async () => ({ size: 128, mtimeMs: 1_000 }),
+      run: async ({ program }) => {
+        probes.push(program)
+        const version = program === codexBin ? codexVersion : '1.0.0'
+        return {
+          code: 0,
+          signal: null,
+          timedOut: false,
+          aborted: false,
+          output: new TextRing(1024),
+          stdout: `${path.basename(program)} ${version}\n`,
+        }
+      },
+    })
+    const settings: HostSettings = {
+      ...DEFAULT_SETTINGS,
+      locale: 'en',
+      initialSetupDone: true,
+      agents: { codex: { enabled: true }, codewhale: { enabled: true } },
+      addedAgents: [],
+      disabledAgents: [],
+      usage: { fromComputer: false },
+      sessionTitles: true,
+      promptSuggestions: true,
+      continueAfterLimit: true,
+      agentPasswords: false,
+      lightModel: { mode: 'small' },
+      defaultAgent: null,
+      downloadService: false,
+    }
+    const agents = new AgentManager({
+      catalog: [CODEX, CODEWHALE],
+      platform,
+      nodeRuntime,
+      appVersion: SARTO_VERSION,
+      env: new EnvironmentService({
+        platform,
+        nodeRuntime,
+        baseEnv: { PATH: binDir, HOME: root },
+        resolve: async ({ baseEnv }) => ({
+          env: baseEnv,
+          source: 'inherited',
+          shell: null,
+          durationMs: 0,
+          warning: null,
+        }),
+        probe: async () => ({ nodeVersion: '24.11.0', npmPath: null, nodePath: null }),
+      }),
+      diagnostics: new Diagnostics(),
+      launcher: inProcessLauncher(await loadFakeAgent()),
+      settings: () => settings,
+      reportsDir: path.join(root, 'reports'),
+      adaptersDir: path.join(root, 'harnesses'),
+      cliVersions,
+      fetchRegistry: async () => parseRegistry({ agents: [] })!,
+      status: () => {},
+      processes: () => {},
+      authCommands: () => {},
+    })
+
+    await agents.list()
+    await vi.waitFor(() => expect(agents.status('codewhale').version).toBe('1.0.0'))
+    expect(agents.status('codex').cli?.installed?.version).toBe('0.171.0')
+    expect(probes.filter((p) => p === codexBin)).toHaveLength(1)
+    expect(probes.filter((p) => p === whaleBin)).toHaveLength(1)
+
+    // Single-harness check invalidates only codex; codewhale remains cached in CliVersions.
+    codexVersion = '0.172.0'
+    await agents.check('codex')
+    expect(agents.status('codex').cli?.installed?.version).toBe('0.172.0')
+    expect(probes.filter((p) => p === codexBin)).toHaveLength(2)
+    await cliVersions.probe(whaleBin, { PATH: binDir, HOME: root })
+    expect(probes.filter((p) => p === whaleBin)).toHaveLength(1)
+  })
+
+  it('drops a slower overlapping askBinaryVersion probe so stale data cannot overwrite a newer version', async () => {
+    const root = await realpath(await tempFolder('sarto-cli-race-'))
+    const binDir = path.join(root, 'bin')
+    await mkdir(binDir, { recursive: true })
+    const whaleBin = path.join(binDir, 'codewhale')
+    await writeFile(whaleBin, '#!/bin/sh\n')
+    await chmod(whaleBin, 0o755)
+
+    const platform = process.platform === 'win32' ? 'win32' : process.platform
+    const nodeRuntime = { command: process.execPath, env: {} }
+    let releaseFirst!: () => void
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    let call = 0
+    const cliVersions = new CliVersions({
+      platform,
+      stat: async () => ({ size: 128, mtimeMs: 1_000 }),
+      run: async () => {
+        const current = ++call
+        if (current === 1) await firstGate
+        return {
+          code: 0,
+          signal: null,
+          timedOut: false,
+          aborted: false,
+          output: new TextRing(1024),
+          stdout: current === 1 ? 'codewhale 1.0.0\n' : 'codewhale 2.0.0\n',
+        }
+      },
+    })
+    const settings: HostSettings = {
+      ...DEFAULT_SETTINGS,
+      locale: 'en',
+      initialSetupDone: true,
+      agents: { codewhale: { enabled: true } },
+      addedAgents: [],
+      disabledAgents: [],
+      usage: { fromComputer: false },
+      sessionTitles: true,
+      promptSuggestions: true,
+      continueAfterLimit: true,
+      agentPasswords: false,
+      lightModel: { mode: 'small' },
+      defaultAgent: null,
+      downloadService: false,
+    }
+    const agents = new AgentManager({
+      catalog: [CODEWHALE],
+      platform,
+      nodeRuntime,
+      appVersion: SARTO_VERSION,
+      env: new EnvironmentService({
+        platform,
+        nodeRuntime,
+        baseEnv: { PATH: binDir, HOME: root },
+        resolve: async ({ baseEnv }) => ({
+          env: baseEnv,
+          source: 'inherited',
+          shell: null,
+          durationMs: 0,
+          warning: null,
+        }),
+        probe: async () => ({ nodeVersion: '24.11.0', npmPath: null, nodePath: null }),
+      }),
+      diagnostics: new Diagnostics(),
+      launcher: inProcessLauncher(await loadFakeAgent()),
+      settings: () => settings,
+      reportsDir: path.join(root, 'reports'),
+      adaptersDir: path.join(root, 'harnesses'),
+      cliVersions,
+      fetchRegistry: async () => parseRegistry({ agents: [] })!,
+      status: () => {},
+      processes: () => {},
+      authCommands: () => {},
+    })
+
+    // First detection starts probe #1 in the background (held on firstGate).
+    await agents.list()
+    await vi.waitFor(() => expect(call).toBe(1))
+
+    // Second check clears the cache and completes probe #2 with 2.0.0 before probe #1 finishes.
+    await agents.check('codewhale')
+    expect(agents.status('codewhale').version).toBe('2.0.0')
+
+    // Now let the slower stale probe #1 finish with 1.0.0; it must be ignored.
+    releaseFirst()
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(agents.status('codewhale').version).toBe('2.0.0')
+  })
 })

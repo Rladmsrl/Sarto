@@ -175,7 +175,12 @@ describe('dsh turns', () => {
 })
 
 describe('dsh full-access permission upgrades', () => {
-  function fakeDsh() {
+  function fakeDsh(options?: {
+    onQuery?: (
+      text: string,
+      reply: (res: { result?: unknown; error?: { code: number; message: string } }) => void,
+    ) => void
+  }) {
     const stdin = new PassThrough()
     const stdout = new PassThrough()
     const rawChild = Object.assign(new EventEmitter(), {
@@ -194,6 +199,7 @@ describe('dsh full-access permission upgrades', () => {
     const child = rawChild as unknown as ChildProcess
 
     const answers = new Map<number, (result: unknown) => void>()
+    const queries: string[] = []
     let reqId = 100
     let buf = ''
     stdin.on('data', (chunk: Buffer) => {
@@ -203,13 +209,29 @@ describe('dsh full-access permission upgrades', () => {
         const line = buf.slice(0, nl).trim()
         buf = buf.slice(nl + 1)
         if (!line) continue
-        const msg = JSON.parse(line) as { id?: number; method?: string; result?: unknown }
+        const msg = JSON.parse(line) as {
+          id?: number
+          method?: string
+          params?: { contentBlocks?: Array<{ text?: string }> }
+          result?: unknown
+        }
         if (msg.method === undefined && msg.id !== undefined) {
           answers.get(msg.id)?.(msg.result)
           answers.delete(msg.id)
           continue
         }
         if (msg.id !== undefined) {
+          if (msg.method === 'session/query') {
+            const text = msg.params?.contentBlocks?.[0]?.text ?? ''
+            queries.push(text)
+            if (options?.onQuery) {
+              const id = msg.id
+              options.onQuery(text, (res) => {
+                stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id, ...res })}\n`)
+              })
+              continue
+            }
+          }
           stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} })}\n`)
         }
       }
@@ -227,7 +249,7 @@ describe('dsh full-access permission upgrades', () => {
       stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`)
     }
 
-    return { child, request, notify }
+    return { child, request, notify, queries }
   }
 
   it('allows the approvals of a running turn and its subagents once full access is chosen', async () => {
@@ -294,6 +316,192 @@ describe('dsh full-access permission upgrades', () => {
       outcome: 'allowed-once',
     })
     expect(asked).toHaveLength(0)
+
+    proc.notify('session.event', {
+      sessionId: opened.sessionId,
+      event: { type: 'turn/end', data: { reason: { kind: 'completed' } } },
+    })
+    await running
+    connection.close()
+  })
+
+  it('serializes and coalesces rapid mode updates to the latest target', async () => {
+    let inFlight = 0
+    let maxConcurrent = 0
+    let releaseFirst: (() => void) | null = null
+    const proc = fakeDsh({
+      onQuery: (text, reply) => {
+        inFlight++
+        maxConcurrent = Math.max(maxConcurrent, inFlight)
+        if (text === '/permission read-only') {
+          releaseFirst = () => {
+            inFlight--
+            reply({ result: {} })
+          }
+          return
+        }
+        inFlight--
+        reply({ result: {} })
+      },
+    })
+    const connection = new DshConnection({
+      def: DEEPSEEK,
+      spec: {
+        command: 'dsh',
+        args: ['acp'],
+        env: {},
+        shell: false,
+        display: { command: 'dsh', args: ['acp'], env: {} },
+      },
+      env: { DSH_HOME: '/nonexistent-dsh-home' },
+      spawn: () => proc.child,
+      hooks: { log: () => {}, traffic: () => {}, ignored: () => {}, account: () => {} },
+    })
+    const opened = await connection.newSession('/repo')
+    const running = connection.prompt(opened.sessionId, [{ type: 'text', text: 'start' }])
+    await new Promise((resolve) => setTimeout(resolve, 20))
+
+    const p1 = connection.setConfigOption(opened.sessionId, 'mode', 'read-only')
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    const p2 = connection.setConfigOption(opened.sessionId, 'mode', 'plan')
+    const p3 = connection.setConfigOption(opened.sessionId, 'mode', 'danger-full-access')
+    releaseFirst!()
+    const [, , finalConfig] = await Promise.all([p1, p2, p3])
+
+    expect(maxConcurrent).toBe(1)
+    expect(proc.queries).toEqual(['/permission read-only', '/permission danger-full-access'])
+    expect(finalConfig.find((o) => o.id === 'mode')?.value).toBe('danger-full-access')
+
+    proc.notify('session.event', {
+      sessionId: opened.sessionId,
+      event: { type: 'turn/end', data: { reason: { kind: 'completed' } } },
+    })
+    await running
+    connection.close()
+  })
+
+  it('defers all mode switches while an approval is open and flushes the latest mode once cleared', async () => {
+    const proc = fakeDsh()
+    const connection = new DshConnection({
+      def: DEEPSEEK,
+      spec: {
+        command: 'dsh',
+        args: ['acp'],
+        env: {},
+        shell: false,
+        display: { command: 'dsh', args: ['acp'], env: {} },
+      },
+      env: { DSH_HOME: '/nonexistent-dsh-home' },
+      spawn: () => proc.child,
+      hooks: { log: () => {}, traffic: () => {}, ignored: () => {}, account: () => {} },
+    })
+    const opened = await connection.newSession('/repo')
+    await connection.setConfigOption(opened.sessionId, 'mode', 'read-only')
+
+    let resolveApproval: ((answer: { optionId: string }) => void) | null = null
+    connection.register(opened.sessionId, {
+      context: () =>
+        ({
+          thread: { session: { config: [] }, byId: {}, order: [] },
+          replaying: false,
+          cancelling: false,
+          scope: 1,
+          now: 0,
+          nextId: () => 'e-1',
+          sessionIdFor: () => null,
+        }) as unknown as ReturnType<SessionTarget['context']>,
+      apply: () => {},
+      requestPermission: () =>
+        new Promise((resolve) => {
+          resolveApproval = resolve
+        }),
+      send: () => {},
+      startMode: () => null,
+    })
+
+    const running = connection.prompt(opened.sessionId, [{ type: 'text', text: 'start' }])
+    await new Promise((resolve) => setTimeout(resolve, 20))
+
+    const approval = proc.request('approval/request', {
+      sessionId: opened.sessionId,
+      callId: 'c-wait',
+    })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(resolveApproval).not.toBeNull()
+
+    // Non-full-access mode switches must not block while an approval card is open.
+    const toPlan = await connection.setConfigOption(opened.sessionId, 'mode', 'plan')
+    expect(toPlan.find((o) => o.id === 'mode')?.value).toBe('plan')
+    const toWrite = await connection.setConfigOption(opened.sessionId, 'mode', 'workspace-write')
+    expect(toWrite.find((o) => o.id === 'mode')?.value).toBe('workspace-write')
+    expect(proc.queries).toEqual([])
+
+    resolveApproval!({ optionId: 'allow-once' })
+    expect(await approval).toEqual({ outcome: 'allowed-once' })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(proc.queries).toEqual(['/permission workspace-write'])
+
+    proc.notify('session.event', {
+      sessionId: opened.sessionId,
+      event: { type: 'turn/end', data: { reason: { kind: 'completed' } } },
+    })
+    await running
+    connection.close()
+  })
+
+  it('rolls back mode state when synchronous command sending fails', async () => {
+    let failCommand: string | null = '/permission read-only'
+    const proc = fakeDsh({
+      onQuery: (text, reply) => {
+        if (text === failCommand) {
+          reply({ error: { code: -32000, message: 'mode command rejected' } })
+          return
+        }
+        reply({ result: {} })
+      },
+    })
+    const connection = new DshConnection({
+      def: DEEPSEEK,
+      spec: {
+        command: 'dsh',
+        args: ['acp'],
+        env: {},
+        shell: false,
+        display: { command: 'dsh', args: ['acp'], env: {} },
+      },
+      env: { DSH_HOME: '/nonexistent-dsh-home' },
+      spawn: () => proc.child,
+      hooks: { log: () => {}, traffic: () => {}, ignored: () => {}, account: () => {} },
+    })
+    const opened = await connection.newSession('/repo')
+    const running = connection.prompt(opened.sessionId, [{ type: 'text', text: 'start' }])
+    await new Promise((resolve) => setTimeout(resolve, 20))
+
+    // Initial mode is workspace-write; failing switch to read-only must roll back.
+    await expect(connection.setConfigOption(opened.sessionId, 'mode', 'read-only')).rejects.toThrow(
+      'mode command rejected',
+    )
+
+    // Because state rolled back to workspace-write, switching to read-only again retries the command.
+    failCommand = null
+    const retried = await connection.setConfigOption(opened.sessionId, 'mode', 'read-only')
+    expect(retried.find((o) => o.id === 'mode')?.value).toBe('read-only')
+    expect(proc.queries).toEqual(['/permission read-only', '/permission read-only'])
+
+    // Partial failure when exiting plan mode: /permission succeeds, /plan off fails -> stays in plan.
+    await connection.setConfigOption(opened.sessionId, 'mode', 'plan')
+    failCommand = '/plan off'
+    await expect(
+      connection.setConfigOption(opened.sessionId, 'mode', 'workspace-write'),
+    ).rejects.toThrow('mode command rejected')
+    failCommand = null
+    const exited = await connection.setConfigOption(opened.sessionId, 'mode', 'workspace-write')
+    expect(exited.find((o) => o.id === 'mode')?.value).toBe('workspace-write')
+    expect(proc.queries.slice(-3)).toEqual([
+      '/permission workspace-write',
+      '/plan off',
+      '/plan off',
+    ])
 
     proc.notify('session.event', {
       sessionId: opened.sessionId,

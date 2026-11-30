@@ -1404,6 +1404,48 @@ describe('approvals', () => {
     await until(() => typeof releaseUpdate === 'function')
     releaseUpdate()
   })
+
+  it('serializes and coalesces rapid mode switches per root thread without stale subagent sends', async () => {
+    const { server, connection } = await connect()
+    await connection.newSession('/project')
+    server.notify('thread/started', {
+      thread: { ...threadResponse('sub-1').thread, parentThreadId: 'thread-1' },
+    })
+
+    const sentUpdates: Array<{ threadId: string; policy: unknown }> = []
+    let releaseFirst: (() => void) | null = null
+    let inFlight = 0
+    let maxConcurrent = 0
+    server.on('thread/settings/update', async (params) => {
+      const p = params as { threadId: string; sandboxPolicy?: { type?: string } }
+      inFlight++
+      maxConcurrent = Math.max(maxConcurrent, inFlight)
+      sentUpdates.push({ threadId: p.threadId, policy: p.sandboxPolicy?.type })
+      if (sentUpdates.length === 1) {
+        await new Promise<void>((resolve) => {
+          releaseFirst = resolve
+        })
+      }
+      inFlight--
+      return {}
+    })
+
+    const first = connection.setConfigOption('thread-1', 'mode', 'read-only')
+    await until(() => releaseFirst !== null)
+    const second = connection.setConfigOption('thread-1', 'mode', 'workspace-write')
+    const third = connection.setConfigOption('thread-1', 'mode', 'agent-full-access')
+    releaseFirst!()
+    await Promise.all([first, second, third])
+
+    expect(maxConcurrent).toBe(1)
+    // First root call sent read-only, skipped stale sub-1 read-only, coalesced workspace-write,
+    // then synced both root and sub-1 to agent-full-access.
+    expect(sentUpdates).toEqual([
+      { threadId: 'thread-1', policy: 'readOnly' },
+      { threadId: 'thread-1', policy: 'dangerFullAccess' },
+      { threadId: 'sub-1', policy: 'dangerFullAccess' },
+    ])
+  })
 })
 
 describe('a question Codex asks without waiting', () => {
@@ -1941,6 +1983,73 @@ describe('a replay', () => {
     expect(user).toMatchObject({ kind: 'user', id: 'm:u1' })
     expect(agent).toMatchObject({ kind: 'agent', markdown: 'History preserved.', streaming: false })
   })
+
+  it('falls back to thread/read on first-page error when historyMode is unknown, guards null turns/items, and remembers legacy', async () => {
+    const { server, connection } = await connect()
+    let itemsCalls = 0
+    server.on('thread/resume', (params) => {
+      const { threadId } = params as { threadId: string }
+      const base = threadResponse(threadId)
+      const thread = { ...base.thread }
+      delete thread.historyMode
+      return { ...base, thread }
+    })
+    server.on('thread/items/list', () => {
+      itemsCalls++
+      throw new FakeRpcError(-32602, 'paginated items unavailable for legacy rollout')
+    })
+    server.on('thread/read', () => ({
+      thread: {
+        ...threadResponse('thread-fallback').thread,
+        turns: [{ id: 't0', items: null as unknown as [] }, ...legacyTurns.turns],
+      },
+    }))
+    const t = threadTarget()
+    t.state.replaying = true
+    connection.register('thread-fallback', t.target)
+    await connection.loadSession('thread-fallback', '/project')
+    expect(itemsCalls).toBe(1)
+    expect(t.entries()).toHaveLength(2)
+
+    // Subsequent reads remember historyMode = 'legacy' and skip thread/items/list.
+    server.on('thread/read', () => ({
+      thread: { ...threadResponse('thread-fallback').thread, turns: null as unknown as [] },
+    }))
+    await connection
+      .forkSession(
+        'thread-fallback',
+        '/project',
+        {},
+        { messageId: 'a1', text: 'History preserved.', occurrence: 1 },
+      )
+      .catch(() => {})
+    expect(itemsCalls).toBe(1)
+  })
+
+  it('stops paginating thread/items/list if app-server repeats a cursor', async () => {
+    const { server, connection } = await connect()
+    let pages = 0
+    server.on('thread/items/list', (params) => {
+      pages++
+      const { cursor } = params as { cursor: string | null }
+      if (cursor === null) {
+        return {
+          data: [{ turnId: 'turn-1', item: legacyTurns.turns[0]!.items[0]! }],
+          nextCursor: 'loop-cursor',
+        }
+      }
+      return {
+        data: [{ turnId: 'turn-1', item: legacyTurns.turns[0]!.items[1]! }],
+        nextCursor: 'loop-cursor',
+      }
+    })
+    const t = threadTarget()
+    t.state.replaying = true
+    connection.register('thread-loop', t.target)
+    await connection.loadSession('thread-loop', '/project')
+    expect(pages).toBe(2)
+    expect(t.entries()).toHaveLength(2)
+  })
 })
 
 describe('hidden sessions', () => {
@@ -2468,6 +2577,19 @@ describe('speed tiers (Fast and Ultrafast)', () => {
     expect(t.thread().session.config.find((o) => o.id === 'service-tier')?.value).toBe('default')
 
     // /ultrafast on & /ultrafast off explicitly
+    await connection.prompt(opened.sessionId, [{ type: 'text', text: '/ultrafast on' }])
+    expect(t.thread().session.config.find((o) => o.id === 'service-tier')?.value).toBe('ultrafast')
+
+    // /fast off while ultrafast is active must not clobber ultrafast
+    await connection.prompt(opened.sessionId, [{ type: 'text', text: '/fast off' }])
+    expect(t.thread().session.config.find((o) => o.id === 'service-tier')?.value).toBe('ultrafast')
+
+    // /ultrafast off while fast is active must not clobber fast
+    await connection.prompt(opened.sessionId, [{ type: 'text', text: '/fast on' }])
+    expect(t.thread().session.config.find((o) => o.id === 'service-tier')?.value).toBe('priority')
+    await connection.prompt(opened.sessionId, [{ type: 'text', text: '/ultrafast off' }])
+    expect(t.thread().session.config.find((o) => o.id === 'service-tier')?.value).toBe('priority')
+
     await connection.prompt(opened.sessionId, [{ type: 'text', text: '/ultrafast on' }])
     expect(t.thread().session.config.find((o) => o.id === 'service-tier')?.value).toBe('ultrafast')
     await connection.prompt(opened.sessionId, [{ type: 'text', text: '/ultrafast off' }])

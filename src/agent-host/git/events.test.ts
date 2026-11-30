@@ -77,7 +77,9 @@ describe('commandCreatesPullRequest', () => {
     'git push -u origin HEAD && gh pr create --fill | tee /tmp/pr.url',
     'cd /repo; gh pr create --fill',
     '(cd /repo && gh pr create --fill)',
+    '(gh pr create)',
     '{ cd /repo && gh pr create --fill; }',
+    'gh pr create>/tmp/pr.url',
     'url=$(gh pr create --fill) && echo "$url"',
     'url=`gh pr create --fill` && echo "$url"',
     'if git push; then gh pr create --fill; fi',
@@ -93,6 +95,8 @@ describe('commandCreatesPullRequest', () => {
     '& "C:\\Program Files\\GitHub CLI\\gh.exe" pr create --fill',
     '& gh pr create --fill',
     'bash -c \'cd /repo && gh pr create --title "fix"\'',
+    "sh -ce 'gh pr create'",
+    "bash -cx 'gh pr create'",
     'zsh -lc "gh pr create --fill"',
     'pwsh -Command "gh pr create --fill"',
     'gh pr create \\\n  --title "multiline" \\\n  --body "details"',
@@ -130,6 +134,9 @@ describe('commandCreatesPullRequest', () => {
     'gh pr create --dry-run',
     'gh pr create --dry-run=true --fill',
     'gh pr create --web',
+    '(gh pr create --web)',
+    'gh pr create --web>/tmp/pr.url',
+    "sh -ce 'gh pr create --web'",
     'gh pr create -w',
     'gh pr create -dw',
     'gh pr create -fh',
@@ -152,6 +159,16 @@ describe('commandCreatesPullRequest', () => {
     `gh pr comment 2730 --body "$(cat <<'EOF'\nRun \`gh pr create\` instead.\nEOF\n)"`,
   ])('rejects non-PR-creation shell command: %s', (command) => {
     expect(commandCreatesPullRequest(command)).toBe(false)
+  })
+
+  it('bounds deeply nested command substitutions and oversized commands', () => {
+    const deeplyNested = '"$("'.repeat(200) + 'gh pr create' + ')"'.repeat(200)
+    const start = performance.now()
+    expect(commandCreatesPullRequest(deeplyNested)).toBe(false)
+    expect(performance.now() - start).toBeLessThan(50)
+
+    const oversized = `gh pr create --body "${'a'.repeat(65 * 1024)}"`
+    expect(commandCreatesPullRequest(oversized)).toBe(false)
   })
 })
 
@@ -188,6 +205,13 @@ describe('isPullRequestCreationToolTitle', () => {
     'Should we call create_pull_request',
   ])('rejects non-PR-creation MCP tool title: %s', (title) => {
     expect(isPullRequestCreationToolTitle(title)).toBe(false)
+  })
+
+  it('rejects adversarial separator input in linear time without ReDoS', () => {
+    const adversarial = 'a' + '__a'.repeat(30) + '_x'
+    const start = performance.now()
+    expect(isPullRequestCreationToolTitle(adversarial)).toBe(false)
+    expect(performance.now() - start).toBeLessThan(5)
   })
 })
 

@@ -1288,7 +1288,11 @@ export class AcpConnection implements AgentConnection {
     if (this.unprompted.has(sessionId)) {
       throw new Error(`${this.hooks.name ?? 'The agent'}'s hidden sessions are never prompted`)
     }
-    await this.configQueues.get(sessionId)
+    for (let pending = this.configQueues.get(sessionId); pending;) {
+      await pending
+      const next = this.configQueues.get(sessionId)
+      pending = next && next !== pending ? next : undefined
+    }
     await this.agyAccess.get(sessionId)?.restarting
     const planning = this.agy && plansAgy(this.version) && this.targets.has(sessionId)
     if (planning) {
