@@ -684,6 +684,8 @@ interface Live {
   opening: Promise<void> | null
   /** `session/resume` for a session brought back from its stored thread, shared by its callers. */
   attaching: Promise<AgentConnection> | null
+  /** The teardown of an unresponsive connection, which the next attach waits for. */
+  detaching: Promise<void> | null
   /** Set while the session's tree closes, so no late update brings a child back. */
   closing: boolean
   /** Set as it is deleted, or its project removed, so a start it interrupts fails `not_found`. */
@@ -810,6 +812,15 @@ interface Live {
 }
 
 const TITLE_LENGTH = 60
+
+/**
+ * The `PendingCarry.entryId` of a session whose agent lost its history and that was opened again
+ * as a new one: the next prompt carries the whole thread, with no takeover line to update.
+ */
+const RECOVERED_CARRY_ID = '__recovered__'
+
+const isTakeoverCarry = (carry: PendingCarry | undefined): carry is PendingCarry =>
+  carry !== undefined && carry.entryId !== RECOVERED_CARRY_ID
 // Titles from `session/list`, kept for an import that follows; bounded like every cache here.
 const LISTED_SESSIONS = 1_000
 // The sessions a search of the conversations returns, the most recently changed first.
@@ -3555,6 +3566,7 @@ export class SessionManager {
       target,
       opening: null,
       attaching: null,
+      detaching: null,
       closing: false,
       removing: false,
       positions: new Map(),
@@ -6091,6 +6103,7 @@ export class SessionManager {
     if (status !== 'ready' && status !== 'closed') return status
     if (live.turn) return 'turn'
     if (live.opening || live.attaching) return 'attach'
+    if (live.detaching) return 'detach'
     if (live.background) return 'background'
     if (live.scheduled > 0) return 'scheduled'
     if (waitingCount(live) > 0) return 'waiting'
@@ -6607,7 +6620,10 @@ export class SessionManager {
    */
   private connect(live: Live, targetMode?: string): Promise<AgentConnection> {
     if (live.connection) return Promise.resolve(live.connection)
-    live.attaching ??= this.attachStored(live, targetMode).finally(() => {
+    live.attaching ??= (async () => {
+      if (live.detaching) await live.detaching.catch(() => {})
+      return this.attachStored(live, targetMode)
+    })().finally(() => {
       live.attaching = null
       // A turn that ended while it attached, cancelled or held back, armed no release.
       this.refreshRelease(live)
@@ -6629,14 +6645,18 @@ export class SessionManager {
     const { connection } = runtime
     // A takeover's agent opens its own session at the values chosen for it, not the session's.
     const carry = record.carry
+    const takeover = isTakeoverCarry(carry)
     // Pass fullAccess on resume when a closed session was or is about to be in Full access,
     // avoiding a normal start followed by a second restart.
     const resumeMode =
-      !carry && targetMode !== undefined
+      !takeover && targetMode !== undefined
         ? targetMode
         : own.find((option) => option.category === 'mode')?.value
     const resumeFullAccess =
-      !carry && !live.startedMode && typeof resumeMode === 'string' && isFullAccessMode(resumeMode)
+      !takeover &&
+      !live.startedMode &&
+      typeof resumeMode === 'string' &&
+      isFullAccessMode(resumeMode)
     // A released session is marked closed on the connection; what the agent sends before the
     // session attaches waits for it instead of being dropped.
     if (record.acpSessionId !== '') connection.reopen(record.acpSessionId)
@@ -6667,20 +6687,37 @@ export class SessionManager {
         )
         config = setup.config
         version = setup.harnessVersion
-        resumed = !carry
+        resumed = !takeover
       } catch (error) {
         if (carry) {
           // The session it had is gone, so it starts over with the whole conversation.
           carry.fromTurn = 1
           config = await this.renew(live, connection, attach)
-          this.deps.options?.started(
-            record.agentId,
-            config,
-            pathKey(record.projectPath, this.deps.platform),
-          )
-        } else {
-          if (!this.neverAnswered(live, error)) throw this.otherConfig(live, error)
+          if (takeover) {
+            this.deps.options?.started(
+              record.agentId,
+              config,
+              pathKey(record.projectPath, this.deps.platform),
+            )
+          }
+        } else if (error instanceof AgentRequestError && unknownSession(error)) {
+          const checked = this.otherConfig(live, error)
+          if (checked !== error) throw checked
+          const unanswered = this.neverAnswered(live, error)
           config = await this.renew(live, connection, attach)
+          if (!unanswered) {
+            // The agent no longer has the session's history in the same configuration folder, as
+            // when a turn hung and was stopped before Claude Code wrote it: the new session gets
+            // the thread with its first prompt instead of the session failing for good.
+            record.carry = { entryId: RECOVERED_CARRY_ID, fromTurn: 1 }
+            this.save(live)
+            this.deps.diagnostics.log(
+              'warn',
+              `Session ${live.id} (${record.agentId}): history missing on resume; renewed with carried context`,
+            )
+          }
+        } else {
+          throw error
         }
       }
     } else if (caps.loadSession) {
@@ -6698,19 +6735,19 @@ export class SessionManager {
     }
     const gone = (): boolean => live.closing || this.live.get(live.id) !== live
     const desiredOwn =
-      !carry && targetMode !== undefined
+      !takeover && targetMode !== undefined
         ? own.map((option) =>
             option.category === 'mode' && option.type === 'select' && isValueOf(option, targetMode)
               ? { ...option, value: targetMode }
               : option,
           )
         : own
-    const wanted = carry
+    const wanted = takeover
       ? this.takeoverValues(record.agentId, config, carry)
       : carryMode(desiredOwn, config)
     const values = agentValues(wanted)
     config = await this.applyStartOptions(live, connection, values, {
-      restore: !carry,
+      restore: !takeover,
       from: config,
       stop: () => gone() || connection.isClosed,
       resend: resumed ? resentOnResume(record.agentId, values) : undefined,
@@ -7315,7 +7352,10 @@ export class SessionManager {
     delete record.noRewind
     // A takeover whose turn never went keeps its line in the thread, now for this agent.
     const pending = record.carry
-    const entryId = pending?.entryId ?? this.nextId(live)
+    const entryId =
+      pending && live.thread.byId[pending.entryId]?.kind === 'takeover'
+        ? pending.entryId
+        : this.nextId(live)
     const earlier: EarlierAgent[] = [...(record.earlier ?? [])]
     // An agent taken back whose turn never went is listed still, with what it saw.
     const listed = earlier.some(
@@ -7427,9 +7467,16 @@ export class SessionManager {
   }
 
   /** What the session's new agent is given with its first turn, from the thread before it took over. */
-  private carriedFor(live: Live, carry: PendingCarry): CarriedContext | null {
+  private carriedFor(
+    live: Live,
+    carry: PendingCarry,
+    stopAtEntryId: string | null = null,
+  ): CarriedContext | null {
     const { order, byId } = live.thread
-    const end = order.indexOf(carry.entryId)
+    let end = order.indexOf(carry.entryId)
+    // A recovery has no takeover line: what goes stops before the prompt it goes with, which is
+    // sent as it is.
+    if (end < 0 && stopAtEntryId) end = order.indexOf(stopAtEntryId)
     const entries = (end < 0 ? order : order.slice(0, end)).flatMap((id) => {
       const entry = byId[id]
       return entry ? [entry] : []
@@ -7454,7 +7501,7 @@ export class SessionManager {
     entryId: string | null,
   ): Promise<PromptBlock[]> {
     const { record } = live
-    const carried = this.carriedFor(live, carry)
+    const carried = this.carriedFor(live, carry, entryId)
     let out = wire
     if (carried) {
       let injected = false
@@ -7470,13 +7517,15 @@ export class SessionManager {
           })
       }
       if (!injected) out = [{ type: 'text', text: `${carried.text}\n\n` }, ...wire]
-      this.emit(live, [
-        {
-          op: 'entry.update',
-          id: carry.entryId,
-          changes: { turns: carried.turns, omitted: carried.omitted, carried: carried.text },
-        },
-      ])
+      if (live.thread.byId[carry.entryId]?.kind === 'takeover') {
+        this.emit(live, [
+          {
+            op: 'entry.update',
+            id: carry.entryId,
+            changes: { turns: carried.turns, omitted: carried.omitted, carried: carried.text },
+          },
+        ])
+      }
     }
     delete record.carry
     // An edit from this message gives the conversation to the agent again with the next one.
@@ -9281,6 +9330,7 @@ export class SessionManager {
     this.clearPermissions(live, 'cancelled')
     await this.closeAll(this.descendants(live.id, 'subagent'), true)
     await this.letGo(live)
+    if (live.detaching) await live.detaching.catch(() => {})
     if (live.thread.session.status === 'ready') this.update(live, { status: 'closed' })
   }
 
@@ -9590,12 +9640,19 @@ export class SessionManager {
           record.customTitle ?? live.thread.session.title,
         )
       } catch (error) {
-        const mapped = agentError(error)
-        throw new HostError(
-          mapped.code,
-          t('rewind.failed', { reason: mapped.message }),
-          mapped.data,
-        )
+        // A cut before the first prompt leaves nothing of the agent's session, so one with no
+        // history to cut, such as a first turn stopped before the agent wrote it, starts anew.
+        const currentAt = live.turn?.entryId ? live.thread.order.indexOf(live.turn.entryId) : -1
+        const priorIds = currentAt >= 0 ? live.thread.order.slice(0, currentAt) : live.thread.order
+        if (priorIds.some((id) => live.thread.byId[id]?.kind === 'user')) {
+          const mapped = agentError(error)
+          throw new HostError(
+            mapped.code,
+            t('rewind.failed', { reason: mapped.message }),
+            mapped.data,
+          )
+        }
+        cut = { sessionId: '' }
       }
     }
     if (live.record !== record || record.rewound !== rewound) return
@@ -9687,16 +9744,9 @@ export class SessionManager {
       this.endTurn(live, turn, 'cancelled', null)
       return
     }
-    try {
-      await live.connection.cancel(live.record.acpSessionId)
-    } catch (error) {
-      throw agentError(error)
-    }
-    // The protocol requires pending requests of a cancelled turn to be answered `cancelled`.
-    this.clearPermissions(live, 'cancelled', true)
-    if (live.thread.session.status === 'awaiting_permission')
-      this.update(live, { status: 'running' })
-    this.touch(live.id)
+    // Armed before the cancel is awaited: an agent that never answers it, as a wedged Claude Code
+    // that ignores `interrupt`, would otherwise hold the turn, and every later Stop, for good.
+    const ended = new Promise<void>((resolve) => turn.ends.push(resolve))
     turn.fallback = setTimeout(() => {
       if (turn.ended) return
       this.emit(live, [
@@ -9716,10 +9766,67 @@ export class SessionManager {
           },
         },
       ])
-      // The agent may still report the stopped prompt's usage long after the turn is over.
-      live.unansweredCancel = turn
+      const runtime = this.deps.agents.runtime(live.record.agentId)
+      if (live.connection && runtime?.init.capabilities.closeSession && this.canReopen(live)) {
+        // The next turn opens the session again in a new process instead of the wedged one.
+        void this.detachStale(live)
+      } else {
+        // The agent may still report the stopped prompt's usage long after the turn is over.
+        live.unansweredCancel = turn
+      }
       this.endTurn(live, turn, 'cancelled', null)
     }, this.timings.cancelFallbackMs)
+    const cancelling = live.connection.cancel(live.record.acpSessionId)
+    // The teardown may close the query under a cancel still waiting for its answer.
+    void cancelling.catch(() => {})
+    try {
+      await Promise.race([cancelling, ended])
+    } catch (error) {
+      if (turn.ended) return
+      if (turn.fallback) clearTimeout(turn.fallback)
+      turn.fallback = null
+      // A later Stop tries again.
+      turn.cancelRequested = false
+      throw agentError(error)
+    }
+    if (turn.ended) return
+    // The protocol requires pending requests of a cancelled turn to be answered `cancelled`.
+    this.clearPermissions(live, 'cancelled', true)
+    if (live.thread.session.status === 'awaiting_permission')
+      this.update(live, { status: 'running' })
+    this.touch(live.id)
+  }
+
+  /** Whether a session let go of its agent gets it back with its history on its next turn. */
+  private canReopen(live: Live): boolean {
+    if (live.record.acpSessionId === '') return true
+    const runtime = this.deps.agents.runtime(live.record.agentId)
+    if (!runtime) return true
+    const { resumeSession, loadSession } = runtime.init.capabilities
+    return resumeSession || loadSession
+  }
+
+  /** Closes the connection of a session that stays live, as one whose agent stopped answering. */
+  private async detachStale(live: Live): Promise<void> {
+    if (!live.connection) {
+      if (live.detaching) await live.detaching.catch(() => {})
+      return
+    }
+    const prev = live.detaching
+    const parent = this.letGo(live)
+    const tracked = (async () => {
+      if (prev) await prev.catch(() => {})
+      const children = this.descendants(live.id, 'subagent')
+      if (children.length > 0) await this.closeAll(children, true).catch(() => {})
+      await parent
+      this.deps.agents.sessionsChanged(live.record.agentId)
+    })()
+    live.detaching = tracked
+    try {
+      await tracked
+    } finally {
+      if (live.detaching === tracked) live.detaching = null
+    }
   }
 
   /** The agent's background work ended with its process: its tasks are gone from the list. */

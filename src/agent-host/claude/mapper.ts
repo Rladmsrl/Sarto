@@ -1483,11 +1483,11 @@ export class ClaudeMapper {
     return this.subagentState(parent, taskId, { kind: waits ? 'requires_action' : 'running' })
   }
 
-  /** Whether a background subagent or workflow runs, which Claude Code stays busy for. */
+  /** Whether a running subagent or background task other than a shell keeps Claude Code busy. */
   holdsIdleBack(): boolean {
     if (this.running.size > 0) return true
     for (const task of this.background.values()) {
-      if (task.kind === 'workflow' && task.status === 'running') return true
+      if (task.kind !== 'shell' && task.status === 'running') return true
     }
     return false
   }

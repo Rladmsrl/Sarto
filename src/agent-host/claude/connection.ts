@@ -138,6 +138,8 @@ const CLOSED_SESSIONS = 256
 const OPEN_PAGES = 64
 const TITLE_CONTEXT = 1000
 const TITLE_MINIMUM = 10
+/** The end of a starting Claude Code's stderr kept to say why its start failed. */
+const STDERR_TAIL_LIMIT = 4 * 1024
 /** How long a stop waits for Claude Code to exit before it goes on. */
 const EXIT_WAIT_MS = 5_000
 /** The most of a task's output the board reads, which is the tail Claude Code itself answers. */
@@ -1132,6 +1134,8 @@ export class ClaudeConnection implements AgentConnection {
       throw error
     }
     let spawned = false
+    let stderrTail = ''
+    const stderrCleanup: (() => void)[] = []
     const queryOptions: QueryOptions = {
       cwd,
       env,
@@ -1146,6 +1150,18 @@ export class ClaudeConnection implements AgentConnection {
         })
         spawned = true
         session.process = child
+        // The SDK keeps no stderr of a process a custom spawn started, and a start that fails
+        // says why only there.
+        if (child.stderr) {
+          const onStderr = (chunk: Buffer | string): void => {
+            stderrTail += typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+            if (stderrTail.length > STDERR_TAIL_LIMIT) {
+              stderrTail = stderrTail.slice(-STDERR_TAIL_LIMIT)
+            }
+          }
+          child.stderr.on('data', onStderr)
+          stderrCleanup.push(() => child.stderr?.off('data', onStderr))
+        }
         // Kept while the process runs, which hands the paths on to the processes it starts.
         if (launchFiles.length > 0) {
           let removed = false
@@ -1247,10 +1263,15 @@ export class ClaudeConnection implements AgentConnection {
       query.close()
       if (!spawned) for (const file of launchFiles) this.removeFlags(file)
       void reading
-      if (how.resume && missingSession(error)) {
-        throw new AgentRequestError('agent_error', errorText(error), RESOURCE_NOT_FOUND)
+      const detail = errorText(error)
+      const stderr = stderrTail.trim()
+      const message = stderr && !detail.includes(stderr) ? `${detail}\n${stderr}` : detail
+      if (how.resume && (missingSession(error) || missingSession(stderr))) {
+        throw new AgentRequestError('agent_error', message, RESOURCE_NOT_FOUND)
       }
-      throw new AgentRequestError('agent_error', errorText(error))
+      throw new AgentRequestError('agent_error', message)
+    } finally {
+      for (const off of stderrCleanup.splice(0)) off()
     }
     if (this.done) {
       query.close()
@@ -1498,13 +1519,26 @@ export class ClaudeConnection implements AgentConnection {
         turn.notice ||
         result.subtype
       const signIn = turn.failure === 'authentication_failed' || SIGN_IN_TEXT.test(text)
-      turn.error = new AgentRequestError(signIn ? 'auth_required' : 'agent_error', text)
+      // A result that says Claude Code lost the session's history: the next turn opens it again.
+      const missing = !signIn && missingSession(text)
+      turn.error = new AgentRequestError(
+        signIn ? 'auth_required' : 'agent_error',
+        text,
+        missing ? RESOURCE_NOT_FOUND : undefined,
+      )
+      if (missing) session.stale = true
     } else {
       turn.stopReason = 'end_turn'
     }
-    // A Claude Code that does not send its states ends the turn with its result. So do a stopped
-    // turn and one that leaves background agents running, which keep Claude Code from going idle.
-    if (!session.states || turn.cancelled || (!aborted && session.mapper.holdsIdleBack())) {
+    // A Claude Code that does not send its states ends the turn with its result. So do a result
+    // that comes while the session is already idle, when no change to idle follows, a stopped turn,
+    // and one that leaves background work other than a shell running, which holds idle back.
+    if (
+      !session.states ||
+      !session.busy ||
+      turn.cancelled ||
+      (!aborted && session.mapper.holdsIdleBack())
+    ) {
       this.settle(session)
     }
   }
@@ -1836,9 +1870,8 @@ export class ClaudeConnection implements AgentConnection {
         current.reject = reject
       })
     }
-    if (current) {
-      return Promise.reject(new AgentRequestError('agent_error', t('agentRun.turnRunning')))
-    }
+    // Thrown, not returned: a caller that went on would send its prompt into the running turn.
+    if (current) throw new AgentRequestError('agent_error', t('agentRun.turnRunning'))
     return new Promise((resolve, reject) => {
       session.turn = newTurn(resolve, reject, texts)
     })
