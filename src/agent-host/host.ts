@@ -141,6 +141,15 @@ import { PreparedRecords, preparedFile, settingsTargets } from './prepared'
 import { processControl, type ProcessControl } from './process-tree'
 import { ProjectHooksAnswers } from './project-hooks'
 import { ProjectMcpAnswers } from './project-mcp'
+import {
+  codexUntrusted,
+  folderNotice,
+  folderServers,
+  folderSettings,
+  geminiTrusted,
+  NOTHING_DECLARED,
+  type FolderDeclared,
+} from './project-settings'
 import { Projects } from './projects'
 import { RemoteClaudeManager } from './remote-claude/client'
 import { RemoteClaudeHost } from './remote-claude/host'
@@ -954,6 +963,7 @@ export class AgentHost {
       returned: returnedFile(options.userDataPath, log),
       projectMcp: new ProjectMcpAnswers(projectMcpFile(options.userDataPath, log)),
       projectHooks: new ProjectHooksAnswers(projectHooksFile(options.userDataPath, log)),
+      folderDeclared: (cwd, agentId) => this.folderDeclared(cwd, agentId),
       portOpen: (portId) => this.hub.has(portId),
       portDevice: (portId) => this.hub.deviceOf(portId),
       threads: this.threads,
@@ -1792,6 +1802,52 @@ export class AgentHost {
     })
     const server = this.settings.marketplace.mcp.find((item) => item.id === serverId)
     if (server) this.sessions.libraryChanged((agentId) => serverFor(server, agentId))
+  }
+
+  /**
+   * What a folder's own files declare for an agent's harness, which waits for the user's trust:
+   * the servers and settings of the harnesses Sarto holds them for, Gemini CLI's own trust, and
+   * what a harness with no switch for them runs anyway. Claude Code's servers and hooks go through
+   * its connection's own gates.
+   */
+  private async folderDeclared(cwd: string, agentId: AgentId): Promise<FolderDeclared> {
+    const { platform } = this.options
+    const home = this.options.homeDir ?? os.homedir()
+    const variable = (name: string) => this.env.agentEnv(agentId)[name]?.trim() || undefined
+    const harness = harnessOf(agentId)
+    switch (harness) {
+      case 'gemini': {
+        // Its own folder trust holds the folder; Sarto only keeps its `.env` from where it is not
+        // trusted, by a process of its own.
+        const gemini = path.join(home, '.gemini')
+        const ownTrust = await geminiTrusted(
+          {
+            trustList:
+              variable('GEMINI_CLI_TRUSTED_FOLDERS_PATH') ??
+              path.join(gemini, 'trustedFolders.json'),
+            settings: path.join(gemini, 'settings.json'),
+          },
+          cwd,
+          variable,
+        )
+        return { ...NOTHING_DECLARED, ownTrust }
+      }
+      case 'codex':
+      case 'opencode':
+      case 'kilo':
+      case 'qwen': {
+        const config = path.join(variable('CODEX_HOME') ?? path.join(home, '.codex'), 'config.toml')
+        const [servers, settings, untrusted] = await Promise.all([
+          folderServers(harness, cwd, platform),
+          folderSettings(harness, cwd, platform),
+          harness === 'codex' ? codexUntrusted(config, cwd, platform) : false,
+        ])
+        // Codex turns a folder's servers off one by one; the others load all of the folder or none.
+        return { servers, settings, turnsOff: harness === 'codex', untrusted }
+      }
+      default:
+        return { ...NOTHING_DECLARED, notice: await folderNotice(harness, cwd, platform) }
+    }
   }
 
   /**
@@ -3110,8 +3166,8 @@ export class AgentHost {
       'sessions.answerProjectMcp': ({ sessionId, entryId, decision }, { device }) => {
         sessions.answerProjectMcp(sessionId, entryId, decision, fromDevice(device))
       },
-      'sessions.answerProjectHooks': ({ sessionId, entryId, decision }, { device }) => {
-        sessions.answerProjectHooks(sessionId, entryId, decision, fromDevice(device))
+      'sessions.answerProjectHooks': ({ sessionId, entryId }) => {
+        sessions.answerProjectHooks(sessionId, entryId)
       },
       'sessions.answerReport': ({ sessionId, entryId, outcome }, { device }) =>
         sessions.answerReport(sessionId, entryId, outcome, fromDevice(device)),

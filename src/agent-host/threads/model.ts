@@ -246,6 +246,10 @@ export function settled(entry: ThreadEntry): ThreadEntry {
       // A request still waiting went unanswered: the call that asked ended with the session.
       return entry.decision === null ? { ...entry, decision: 'timeout' } : entry
     case 'project_mcp':
+      // A notice asks nothing, so it never goes unanswered.
+      if (entry.notice) return entry
+      // A card still waiting went unanswered: the session's next start asks again.
+      return entry.decision === null ? { ...entry, decision: 'timeout' } : entry
     case 'project_hooks':
       // A card still waiting went unanswered: the session's next start asks again.
       return entry.decision === null ? { ...entry, decision: 'timeout' } : entry

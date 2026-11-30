@@ -19,8 +19,9 @@ describe('the preferred interface', () => {
     expect(preferredProtocol(OPENCODE, '2.0.32', null, null)).toBeNull()
     expect(preferredProtocol(OPENCODE, '2.4.0', null, null)).toBeNull()
     expect(preferredProtocol(OPENCODE, null, null, null)).toBeNull()
-    expect(protocolFor(OPENCODE, {}, null)).toBe('acp')
-    expect(driverOf(OPENCODE).kind).toBe('process')
+    expect(protocolFor(OPENCODE, {}, null)).toBe('acp-folders')
+    // Over ACP its process holds a folder's own config, so the host runs it.
+    expect(driverOf(OPENCODE).kind).toBe('hosted')
   })
 
   it('gives way for a version the manifest holds back', () => {

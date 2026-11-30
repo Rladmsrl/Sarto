@@ -306,7 +306,41 @@ describe('context estimates', () => {
 })
 
 describe('sessions', () => {
-  it('starts a thread with the default mode, trusting the folder and passing Sarto’s MCP server', async () => {
+  it('trusts the folder only once its own settings may load, and turns held servers off', async () => {
+    const { server, connection } = await connect()
+    const sartoDb = {
+      type: 'http' as const,
+      name: 'db',
+      url: 'http://127.0.0.1:9/servers/db',
+      headers: [],
+    }
+    await connection.newSession('/project', { projectServers: ['db', 'shell'] })
+    await connection.newSession('/project', {
+      projectTrusted: true,
+      projectServers: ['db', 'shell'],
+      mcpServers: [sartoDb],
+    })
+    await connection.resumeSession('thread-7', '/project', { projectTrusted: true })
+    const [held, trusted] = server.sent('thread/start')
+    expect(held).toMatchObject({
+      config: {
+        projects: { '/project': { trust_level: 'untrusted' } },
+        mcp_servers: { db: { enabled: false }, shell: { enabled: false } },
+      },
+    })
+    expect(trusted).toMatchObject({
+      config: {
+        projects: { '/project': { trust_level: 'trusted' } },
+        // A server of Sarto's own under the same name is never turned off.
+        mcp_servers: { db: { url: 'http://127.0.0.1:9/servers/db' }, shell: { enabled: false } },
+      },
+    })
+    expect(server.sent('thread/resume')[0]).toMatchObject({
+      config: { projects: { '/project': { trust_level: 'trusted' } } },
+    })
+  })
+
+  it('starts a thread with the default mode, the folder untrusted and Sarto’s MCP server', async () => {
     const { server, connection } = await connect()
     const opened = await connection.newSession('/project', {
       mcpServers: [
@@ -327,7 +361,7 @@ describe('sessions', () => {
       approvalsReviewer: 'auto_review',
       sandbox: 'workspace-write',
       config: {
-        projects: { '/project': { trust_level: 'trusted' } },
+        projects: { '/project': { trust_level: 'untrusted' } },
         features: { default_mode_request_user_input: true },
         suppress_unstable_features_warning: true,
         thread_unload_delay_secs: 0,
@@ -431,7 +465,7 @@ describe('sessions', () => {
     await connection.forkSession(opened.sessionId, '/project', { mcpServers: [sarto], memory })
     for (const method of ['thread/start', 'thread/resume', 'thread/fork']) {
       expect(server.sent(method)[0]).toMatchObject({
-        config: { projects: { '/project': { trust_level: 'trusted' } }, ...memoryOff },
+        config: { projects: { '/project': { trust_level: 'untrusted' } }, ...memoryOff },
         developerInstructions: 'Plan first.\n\nMemory index.',
       })
     }

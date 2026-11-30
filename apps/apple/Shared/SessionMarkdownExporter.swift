@@ -255,6 +255,13 @@ public enum SessionMarkdownExporter {
                     items.append(.step("Started session"))
                 }
 
+            case .projectMcp(let payload):
+                items.append(.step(folderSettingsStep(payload)))
+
+            case .projectHooks(let payload):
+                let hooks = payload.hooks.map { "\(oneLine($0.event)) \(inlineCode(oneLine($0.target)))" }
+                items.append(.step("Project hooks: \(listed(hooks)) (\(folderDecisionText(payload.decision)))"))
+
             case .thought,
                  .plan,
                  .notice,
@@ -272,8 +279,6 @@ public enum SessionMarkdownExporter {
                  .surfaceAccess,
                  .computerApp,
                  .computerSetup,
-                 .projectMcp,
-                 .projectHooks,
                  .problemReport,
                  .marketPublish,
                  .unknown:
@@ -281,6 +286,58 @@ public enum SessionMarkdownExporter {
             }
         }
         return items
+    }
+
+    private static let maxListedParts = 10
+
+    private static func folderSettingsStep(_ payload: ProjectMcpEntryPayload) -> String {
+        var parts = payload.servers.map { server in
+            server.target.isEmpty
+                ? "MCP server \(inlineCode(oneLine(server.name)))"
+                : "MCP server \(inlineCode(oneLine(server.name))) (\(inlineCode(oneLine(server.target))))"
+        }
+        parts += payload.items.map { "\(folderItemKindText($0.kind)) \(inlineCode(oneLine($0.target)))" }
+        let files = (payload.files.flatMap { $0.isEmpty ? nil : $0 } ?? [".mcp.json"]).map { inlineCode(oneLine($0)) }
+        let source = "Project settings from \(files.joined(separator: ", "))"
+        let what = parts.isEmpty ? "" : ": \(listed(parts))"
+        if payload.notice {
+            return "\(source)\(what) (run by the agent with its first message, without asking)"
+        }
+        var step = "\(source)\(what)"
+        if !payload.selfRun.isEmpty {
+            let names = payload.selfRun.map { inlineCode(oneLine($0)) }.joined(separator: ", ")
+            step += "; run by the agent itself once used: \(names)"
+        }
+        return "\(step) (\(folderDecisionText(payload.decision)))"
+    }
+
+    private static func listed(_ parts: [String]) -> String {
+        guard parts.count > maxListedParts else { return parts.joined(separator: "; ") }
+        return parts.prefix(maxListedParts).joined(separator: "; ") + "; and \(parts.count - maxListedParts) more"
+    }
+
+    private static func folderItemKindText(_ kind: String) -> String {
+        switch kind {
+        case "hook": return "Hook"
+        case "plugin": return "Plugin"
+        case "command": return "Command"
+        case "env": return "Environment variable"
+        case "provider": return "Address"
+        case "setting": return "Setting"
+        case "server": return "MCP server"
+        default: return oneLine(kind)
+        }
+    }
+
+    private static func folderDecisionText(_ decision: String?) -> String {
+        guard let decision else { return "not answered" }
+        switch decision {
+        case "use": return "used"
+        case "all": return "all of this project's used"
+        case "skip": return "not used"
+        case "timeout": return "not answered"
+        default: return oneLine(decision)
+        }
     }
 
     private static func userBody(_ content: [UserContent]) -> String {

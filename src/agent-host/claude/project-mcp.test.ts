@@ -31,10 +31,22 @@ describe("the servers a folder's .mcp.json files declare", () => {
     })
     await mcpJson(repo, { mcpServers: { db: { command: 'npx', args: ['-y', 'db-mcp', 7] } } })
     await mkdir(sub, { recursive: true })
-    expect(await declaredServers(sub)).toEqual([
+    expect(await declaredServers(sub)).toMatchObject([
       { name: 'db', target: 'npx -y db-mcp' },
       { name: 'shared', target: 'https://example.com/mcp' },
     ])
+  })
+
+  it('keeps each by a digest of its content, values included, which the target never shows', async () => {
+    const digest = async (token: string) => {
+      await mcpJson(root, { mcpServers: { db: { command: 'db', env: { TOKEN: token } } } })
+      return (await declaredServers(root))[0]!
+    }
+    const before = await digest('secret-a')
+    const after = await digest('secret-b')
+    expect(before.target).toBe('db')
+    expect(after.digest).not.toBe(before.digest)
+    expect(JSON.stringify(after)).not.toContain('secret-b')
   })
 
   it('takes a file with a byte order mark, and none from a file it cannot parse', async () => {
@@ -45,7 +57,7 @@ describe("the servers a folder's .mcp.json files declare", () => {
       '﻿' + JSON.stringify({ mcpServers: { x: { command: 'x' } } }),
     )
     await writeFile(path.join(root, '.mcp.json'), '{ not json')
-    expect(await declaredServers(path.join(root, 'a'), (m) => logged.push(m))).toEqual([
+    expect(await declaredServers(path.join(root, 'a'), (m) => logged.push(m))).toMatchObject([
       { name: 'x', target: 'x' },
     ])
     expect(logged).toHaveLength(1)
@@ -54,7 +66,7 @@ describe("the servers a folder's .mcp.json files declare", () => {
   it('names a server whose config it cannot read, and cuts a long command', async () => {
     await mcpJson(root, { mcpServers: { odd: 'yes', long: { command: 'a'.repeat(500) } } })
     const servers = await declaredServers(root)
-    expect(servers[0]).toEqual({ name: 'odd', target: '' })
+    expect(servers[0]).toMatchObject({ name: 'odd', target: '' })
     expect(servers[1]?.target.length).toBeLessThanOrEqual(300)
   })
 

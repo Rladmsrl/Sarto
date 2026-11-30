@@ -18,6 +18,7 @@ import {
   type AgentConnection,
   type AgentInit,
   type FolderHooks,
+  type FolderMcpServer,
   type ForkPoint,
   type ListedSession,
   type McpServer,
@@ -258,7 +259,7 @@ interface Session {
   /** Reopen before the next prompt: the last one failed to sign in, or the query ended. */
   stale: boolean
   /** The servers the folder declares itself that the query was started without. */
-  held: string[]
+  held: FolderMcpServer[]
   /** The hooks the folder declares itself, which the query runs only when `hooksHeld` is false. */
   hooks: FolderHooks | null
   /** The query was started with every hook off, the folder's not being allowed. */
@@ -1076,7 +1077,9 @@ export class ClaudeConnection implements AgentConnection {
     }
     // Through the SDK, Claude Code starts the servers of a folder's .mcp.json without asking.
     session.held = await this.heldServers(cwd, options)
-    if (session.held.length > 0) flags.disabledMcpjsonServers = session.held
+    if (session.held.length > 0) {
+      flags.disabledMcpjsonServers = session.held.map((server) => server.name)
+    }
     const servers = options.mcpServers ?? []
     // The SDK writes this option onto Claude Code's command line, which other users can read, so a
     // server that holds a key comes only through the control channel once the query has started.
@@ -1712,19 +1715,21 @@ export class ClaudeConnection implements AgentConnection {
    * The servers `cwd`'s .mcp.json files declare that may not start: all of them without a gate, and
    * a hidden session asks nobody about the rest.
    */
-  private async heldServers(cwd: string, options: SessionOptions): Promise<string[]> {
+  private async heldServers(cwd: string, options: SessionOptions): Promise<FolderMcpServer[]> {
     const declared = await declaredServers(cwd, (message) =>
       this.context.hooks.log('warn', message),
     )
     if (declared.length === 0) return []
-    const names = declared.map((server) => server.name)
     const gate = options.projectMcp
-    if (!gate) return names
+    if (!gate) return declared
     try {
-      return await (options.hidden ? gate.held(cwd, names) : gate.hold(cwd, declared))
+      const held = new Set(
+        await (options.hidden ? gate.held(cwd, declared) : gate.hold(cwd, declared)),
+      )
+      return declared.filter((server) => held.has(server.name))
     } catch (error) {
       this.context.hooks.log('warn', `Could not read the answers for ${cwd}: ${errorText(error)}`)
-      return names
+      return declared
     }
   }
 

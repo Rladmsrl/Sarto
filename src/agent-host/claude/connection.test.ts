@@ -8,7 +8,6 @@ import {
   applyPatches,
   threadFromSnapshot,
   type ConfigOption,
-  type DeclaredMcpServer,
   type SessionView,
   type ThreadEntry,
   type ThreadState,
@@ -22,6 +21,7 @@ import {
   type PermissionRequest,
   type SessionTarget,
   type FolderHooks,
+  type FolderMcpServer,
   type ProjectHooksGate,
   type ProjectMcpGate,
 } from '../connection'
@@ -593,19 +593,19 @@ describe('the Claude Agent SDK driver', () => {
     // Without the user's answers, none of them starts.
     await connection.newSession(repo, {})
     expect(sdk.last.flagSettings).toEqual({ disabledMcpjsonServers: ['db', 'web'] })
-    const asked: DeclaredMcpServer[][] = []
+    const asked: FolderMcpServer[][] = []
     const gate: ProjectMcpGate = {
       hold: async (_cwd, servers) => {
         asked.push([...servers])
         return ['web']
       },
-      held: async (_cwd, names) => [...names],
+      held: async (_cwd, servers) => servers.map((server) => server.name),
     }
     await connection.newSession(repo, { projectMcp: gate })
-    expect(asked).toEqual([
+    expect(asked).toMatchObject([
       [
-        { name: 'db', target: 'db-mcp' },
-        { name: 'web', target: 'https://example.com/mcp' },
+        { name: 'db', target: 'db-mcp', digest: expect.any(String) },
+        { name: 'web', target: 'https://example.com/mcp', digest: expect.any(String) },
       ],
     ])
     expect(sdk.last.flagSettings).toEqual({ disabledMcpjsonServers: ['web'] })
@@ -623,7 +623,7 @@ describe('the Claude Agent SDK driver', () => {
     let allowed = false
     const gate: ProjectMcpGate = {
       hold: async (_cwd, servers) => (allowed ? [] : servers.map((server) => server.name)),
-      held: async (_cwd, names) => (allowed ? [] : [...names]),
+      held: async (_cwd, servers) => (allowed ? [] : servers.map((server) => server.name)),
     }
     const { sessionId } = await connection.newSession(repo, { projectMcp: gate })
     await connection.prompt(sessionId, [{ type: 'text', text: 'Hi' }])

@@ -229,7 +229,7 @@ import {
   type CliVersion,
 } from './installed-cli'
 import { OpenCodeClient } from './opencode/client'
-import { OpenCodeConnection } from './opencode/connection'
+import { OpenCodeFolders } from './opencode/folders'
 import type { OpenCodeSessions } from './model-requests/opencode'
 import { readProviderUsage, type ProviderUsage } from './opencode/provider-usage'
 import { proxyFetch, type Fetch } from './proxy-fetch'
@@ -1414,7 +1414,8 @@ export class AgentManager {
     slot.launchConfig = this.configIn(slot, env)
     this.emit(slot)
     diagnostics.event(agentId, 'start', formatCommand(spec.display, this.deps.platform))
-    const { launched, connection } = this.connect(slot, spec, env)
+    const folderConfigOff = await this.folderConfigOff(slot, env)
+    const { launched, connection } = this.connect(slot, spec, env, folderConfigOff)
     void launched.exited.then((info) => this.onExit(slot, launched, connection, info))
 
     const abort = new AbortController()
@@ -1551,6 +1552,15 @@ export class AgentManager {
     )
   }
 
+  /** What turns the folder's own config off for an `acp-folders` agent, its files written first. */
+  private async folderConfigOff(slot: Slot, env: Env): Promise<Record<string, string> | null> {
+    const off = slot.def.folderConfigOff
+    if (!off) return null
+    if (typeof off !== 'function') return { ...off }
+    const dir = path.join(this.deps.adaptersDir, EXTENSIONS_FOLDER, slot.def.id)
+    return off(dir, env, this.deps.platform)
+  }
+
   /**
    * Starts the agent through its protocol's driver: over the stdio of the process the launcher
    * spawns, or as a run in the host whose processes are recorded and stopped as the agent's own.
@@ -1559,6 +1569,7 @@ export class AgentManager {
     slot: Slot,
     spec: LaunchSpec,
     env: Env,
+    folderConfigOff: Record<string, string> | null = null,
   ): { launched: AgentRun; connection: AgentConnection } {
     const driver = this.driver(slot)
     const home = this.ownHome(slot)
@@ -1600,6 +1611,7 @@ export class AgentManager {
         nodeRuntime: this.deps.nodeRuntime,
         clineHostPath: this.deps.clineHostPath ?? null,
         ...(this.deps.claudeSettingsDir ? { claudeSettingsDir: this.deps.claudeSettingsDir } : {}),
+        ...(folderConfigOff ? { folderConfigOff } : {}),
       })
     } catch (error) {
       slot.launched = null
@@ -3851,7 +3863,8 @@ export class AgentManager {
   private connectionHooks(slot: Slot): ConnectionHooks {
     const { diagnostics, acpMessages } = this.deps
     const agentId = slot.id
-    const acp = protocolFor(slot.def, this.deps, slot.protocol) === 'acp'
+    const protocol = protocolFor(slot.def, this.deps, slot.protocol)
+    const acp = protocol === 'acp' || protocol === 'acp-folders'
     return {
       traffic: (direction, message) => {
         diagnostics.traffic(agentId, direction, message)
@@ -4893,7 +4906,7 @@ export class AgentManager {
     const slot = this.slots.get(agentId)
     if (!slot || harnessOf(agentId) !== 'opencode') return null
     const connection = slot.stopping ? null : slot.runtime?.connection
-    return connection instanceof OpenCodeConnection && !connection.isClosed
+    return connection instanceof OpenCodeFolders && !connection.isClosed
       ? connection.stored
       : this.openCodeClient(slot)
   }

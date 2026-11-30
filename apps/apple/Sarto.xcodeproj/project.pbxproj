@@ -100,6 +100,7 @@
 		F1E141D552D4F206DF18F7A9 /* GameWeaponChoreography.swift in Sources */ = {isa = PBXBuildFile; fileRef = 917EA6C61B3EA176C5FE81F4 /* GameWeaponChoreography.swift */; };
 		F327C78D0B5C9A5416338017 /* GameSettingsSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 864B0ABCDEF80FA4C194331B /* GameSettingsSection.swift */; };
 		F32E69A32A44071ED8DE5BF3 /* SartoState+MultiHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = F36D967EF11E87BC3FCFBF6D /* SartoState+MultiHost.swift */; };
+		F655DF30D7F5767DC2CC45C8 /* FolderSettingsEntryCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 529CC156A8D0B2B380210FA5 /* FolderSettingsEntryCardView.swift */; };
 		F871842566FCE1C90B156648 /* ExpeditionWindowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 140828A34DFDB6F64D849406 /* ExpeditionWindowView.swift */; };
 		F9856275D611EC9FD300670B /* FileDownload.swift in Sources */ = {isa = PBXBuildFile; fileRef = 06C51E3E7A2FC4562753206C /* FileDownload.swift */; };
 		FC18771931395248F643AD34 /* BalatroCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6DF8057CDD3F104C861F4669 /* BalatroCardView.swift */; };
@@ -133,6 +134,7 @@
 		4787016FCA61C9367790DD97 /* IslandController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IslandController.swift; sourceTree = "<group>"; };
 		4ABC19CF9AAEFCEF9877C2C7 /* IslandUsageViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IslandUsageViews.swift; sourceTree = "<group>"; };
 		4FC00846A8CF74C358324F2B /* RailGameStrip.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RailGameStrip.swift; sourceTree = "<group>"; };
+		529CC156A8D0B2B380210FA5 /* FolderSettingsEntryCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FolderSettingsEntryCardView.swift; sourceTree = "<group>"; };
 		57911F287D767C7028EA8A51 /* SartoState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SartoState.swift; sourceTree = "<group>"; };
 		592032CA7B05DB2AF7078ADE /* UpdateInstallFlow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateInstallFlow.swift; sourceTree = "<group>"; };
 		5A06334DD56851E93AF99149 /* DesktopPresenceMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopPresenceMonitor.swift; sourceTree = "<group>"; };
@@ -395,6 +397,7 @@
 			children = (
 				8EBCBDA9DCE3B77AA00EC56A /* AgentAvailability.swift */,
 				A25E840CE058002EEEDF82DA /* ComposerAttachments.swift */,
+				529CC156A8D0B2B380210FA5 /* FolderSettingsEntryCardView.swift */,
 				34CDC75E31D5D926F3249B53 /* GitFlowViews.swift */,
 				1EAD0A984A098F76C6D042C8 /* MarkdownHTMLPreview.swift */,
 				6712122435D26B2E54B63ED2 /* NewSessionSheet.swift */,
@@ -557,6 +560,7 @@
 				FFFB13C21D64180B11F7471A /* ExpeditionTopHeroBar.swift in Sources */,
 				F871842566FCE1C90B156648 /* ExpeditionWindowView.swift in Sources */,
 				F9856275D611EC9FD300670B /* FileDownload.swift in Sources */,
+				F655DF30D7F5767DC2CC45C8 /* FolderSettingsEntryCardView.swift in Sources */,
 				9C613A40336C730B4C2D0027 /* GameArenaCanvasView.swift in Sources */,
 				462F6C60FC676ECAB0C89123 /* GameArenaRenderer.swift in Sources */,
 				C5C21B008146F603917FDE92 /* GameArenaScene.swift in Sources */,

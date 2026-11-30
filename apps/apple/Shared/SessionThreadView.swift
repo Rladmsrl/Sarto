@@ -1155,33 +1155,21 @@ public struct SessionThreadView: View {
             )
 
         case .projectMcp(let payload):
-            ProtocolApprovalEntryCardView(
-                icon: "server.rack",
-                title: l10n.tr("thread.mcp.title"),
-                subtitle: nil,
-                details: payload.servers.map { "\($0.name): \($0.target)" },
-                isPending: payload.decision == nil,
-                settledBadge: payload.decision,
-                buttons: [
-                    (l10n.tr("thread.entry.allow"), true, { cardActions.onAnswerProjectMcp?(payload.id, "use") }),
-                    (l10n.tr("thread.entry.allowAll"), false, { cardActions.onAnswerProjectMcp?(payload.id, "all") }),
-                    (l10n.tr("thread.entry.skip"), false, { cardActions.onAnswerProjectMcp?(payload.id, "skip") }),
-                ]
+            FolderSettingsEntryCardView(
+                payload: payload,
+                onAnswer: cardActions.onAnswerProjectMcp
             )
 
         case .projectHooks(let payload):
+            // The folder-settings ask replaced this one; old threads keep it as history only.
             ProtocolApprovalEntryCardView(
                 icon: "bolt.shield",
                 title: l10n.tr("thread.hooks.title"),
                 subtitle: nil,
                 details: payload.hooks.map { "[\($0.event)] \($0.target)" },
-                isPending: payload.decision == nil,
-                settledBadge: payload.decision,
-                buttons: [
-                    (l10n.tr("thread.entry.allow"), true, { cardActions.onAnswerProjectHooks?(payload.id, "use") }),
-                    (l10n.tr("thread.entry.allowAll"), false, { cardActions.onAnswerProjectHooks?(payload.id, "all") }),
-                    (l10n.tr("thread.entry.skip"), false, { cardActions.onAnswerProjectHooks?(payload.id, "skip") }),
-                ]
+                isPending: false,
+                settledBadge: FolderSettingsEntryCardView.settledLabel(payload.decision ?? "timeout", l10n: l10n),
+                buttons: []
             )
 
         case .problemReport(let payload):

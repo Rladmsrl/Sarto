@@ -40,6 +40,7 @@ import type { AgentTransport } from '../driver'
 import type { Env } from '../find-command'
 import { t } from '../i18n'
 import { planMarkdown } from '../plan-revision'
+import { projectRoots } from '../project-settings'
 import { mergeConfig, type MapperEffect, type MapperOutput } from '../session-updates'
 import { mapAccount, mapRateLimits } from './account'
 import { isAsyncQuestion, type AsyncQuestionItem } from './async-questions'
@@ -267,14 +268,23 @@ function sandboxMode(policy: SandboxPolicy): SandboxMode {
 }
 
 /**
- * Per-session config Codex takes at start: the folder trusted, as codex-acp did, Sarto's MCP, the
- * question tool in Default mode, where Codex otherwise asks in plain text, and with Sarto's memory
- * Codex's own off, so it neither reads its memories nor makes them from it.
+ * Per-session config Codex takes at start: the folder trusted only once the user let its own
+ * `.codex` settings apply, and otherwise untrusted, which loads none of them and keeps app-server
+ * from writing the folder as trusted into the user's own `config.toml`; Sarto's MCP, with the
+ * folder's own servers the user has not let start off; the question tool in Default mode, where
+ * Codex otherwise asks in plain text; and with Sarto's memory Codex's own off, so it neither reads
+ * its memories nor makes them from it.
  */
-function sessionConfig(cwd: string, options: SessionOptions): Record<string, JsonValue> {
+function sessionConfig(
+  cwd: string,
+  options: SessionOptions,
+  folders: readonly string[] = [cwd],
+): Record<string, JsonValue> {
   const features: Record<string, JsonValue> = { default_mode_request_user_input: true }
+  const trust_level = options.projectTrusted ? 'trusted' : 'untrusted'
   const config: Record<string, JsonValue> = {
-    projects: { [cwd]: { trust_level: 'trusted' } },
+    // Codex keeps a folder's trust by its repository's root, which the user may have trusted.
+    projects: Object.fromEntries([cwd, ...folders].map((folder) => [folder, { trust_level }])),
     features,
     // Codex warns in the thread that an under-development feature is on.
     suppress_unstable_features_warning: true,
@@ -282,10 +292,14 @@ function sessionConfig(cwd: string, options: SessionOptions): Record<string, Jso
     // lets go of it, so the user's own Codex cannot open it for that minute.
     thread_unload_delay_secs: 0,
   }
-  const entries = (options.mcpServers ?? []).flatMap((server) => {
+  const entries: (readonly [string, JsonValue])[] = (options.mcpServers ?? []).flatMap((server) => {
     const entry = codexServer(server)
     return entry ? [[server.name.replace(/\s+/g, '_'), entry] as const] : []
   })
+  const given = new Set(entries.map(([name]) => name))
+  for (const name of new Set(options.projectServers ?? [])) {
+    if (!given.has(name)) entries.push([name, { enabled: false }])
+  }
   if (entries.length > 0) config.mcp_servers = Object.fromEntries(entries)
   if (options.memory) {
     features.memories = false
@@ -727,7 +741,7 @@ export class CodexConnection implements AgentConnection {
       approvalPolicy: mode.approvalPolicy,
       approvalsReviewer: mode.approvalsReviewer,
       sandbox: sandboxMode(mode.sandbox),
-      config: sessionConfig(cwd, options),
+      config: sessionConfig(cwd, options, await projectRoots(cwd)),
       ...developerInstructions(options),
       ephemeral: hidden,
       experimentalRawEvents: false,
@@ -757,7 +771,7 @@ export class CodexConnection implements AgentConnection {
             sandbox: sandboxMode(mode.sandbox),
           }
         : {}),
-      config: sessionConfig(cwd, options),
+      config: sessionConfig(cwd, options, await projectRoots(cwd)),
       ...developerInstructions(options),
       excludeTurns: true,
     })
@@ -880,7 +894,7 @@ export class CodexConnection implements AgentConnection {
       sandbox: sandboxMode(mode.sandbox),
       // A fork takes the model and effort of the configuration, not of its source.
       ...(source ? { model: source.model } : {}),
-      config: sessionConfig(cwd, options),
+      config: sessionConfig(cwd, options, await projectRoots(cwd)),
       ...developerInstructions(options),
       ephemeral: hidden,
       excludeTurns: true,
