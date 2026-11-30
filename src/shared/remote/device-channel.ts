@@ -97,7 +97,7 @@ export async function startDeviceChannel(
       if (!closedDone) listener = next
     },
     onBytes: (next) => {
-      bytesListener = next
+      if (!closedDone) bytesListener = next
     },
     closed,
     send: async (value) => {

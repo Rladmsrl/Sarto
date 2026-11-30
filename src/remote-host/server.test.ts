@@ -16,7 +16,7 @@ import {
   type DiscoveryRequestEvent,
 } from '@shared/remote/discovery'
 import { isHostAdminEvent, type HostAdminEvent } from '@shared/remote/host-admin'
-import { generateKeyPair, type KeyPair } from '@shared/remote/noise'
+import { Handshake, generateKeyPair, type KeyPair } from '@shared/remote/noise'
 import { BACKGROUND_PACE_MS, PROTOCOL_VERSION } from '@shared/remote/protocol'
 import { encodeRelayBytes, importRelayKey, newRelaySeed, relayHostId } from '@shared/remote/relay'
 import { startTestHost, type TestHost } from '../agent-host/testing/harness'
@@ -29,6 +29,21 @@ import { RemoteServer, type RemoteServerOptions } from './server'
 import type { Transport } from '@shared/remote/transport'
 import { connectDevice, type TestDevice, type TestDeviceOptions } from './testing/device'
 import { memoryPorts, memoryTransports } from './testing/memory'
+
+const deliveryCalls = vi.hoisted(() => [] as { method: string; delivery: unknown }[])
+vi.mock('@shared/log/requests', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@shared/log/requests')>()
+  return {
+    ...actual,
+    logDeviceDelivery: (
+      method: string,
+      delivery: Parameters<typeof actual.logDeviceDelivery>[1],
+    ) => {
+      deliveryCalls.push({ method, delivery })
+      return actual.logDeviceDelivery(method, delivery)
+    },
+  }
+})
 
 const base64 = (bytes: Uint8Array): string => Buffer.from(bytes).toString('base64')
 
@@ -764,7 +779,18 @@ describe('pairing with a device of the account', () => {
 
   it('takes it only through the relay and while it is on', async () => {
     const t = await setup()
-    for (let i = 0; i < 5; i++) {
+    const createSpy = vi.spyOn(Handshake, 'create')
+    try {
+      await expect(t.discover(await generateKeyPair(), 'direct')).rejects.toThrow()
+      const responderPrologues = createSpy.mock.calls
+        .map(([opts]) => opts)
+        .filter((opts) => opts.role === 'responder')
+        .map((opts) => opts.prologue)
+      expect(responderPrologues).toEqual([undefined])
+    } finally {
+      createSpy.mockRestore()
+    }
+    for (let i = 0; i < 4; i++) {
       await expect(t.discover(await generateKeyPair(), 'direct')).rejects.toThrow()
     }
     t.discovery.setEnabled(false)
@@ -1246,5 +1272,29 @@ describe("a desktop app's browser", () => {
         answer: { result: { text: 'no', value: {} } },
       }),
     ).rejects.toMatchObject({ code: 'forbidden' })
+  })
+})
+
+describe('request delivery tracing limits', () => {
+  it('caps traced method names at 128 chars and skips tracing terminal keystrokes', async () => {
+    const t = await setup()
+    const device = await t.connect(undefined, { protocol: { min: 1, max: PROTOCOL_VERSION } })
+    await device.first
+    deliveryCalls.length = 0
+
+    // Terminal input and ack must never be recorded or logged through delivery tracing.
+    await expect(call(device)('terminals.input', { id: 't1', data: 'secret' })).rejects.toThrow()
+    await expect(call(device)('terminals.ack', { id: 't1', bytes: 6 })).rejects.toThrow()
+    // An oversized untrusted method name is truncated before entering pendingRequests/logs.
+    const hugeMethod = 'x'.repeat(500)
+    await expect(call(device)(hugeMethod, { sessionId: 's'.repeat(500) })).rejects.toMatchObject({
+      code: 'unknown_method',
+    })
+    await expect
+      .poll(() => deliveryCalls.some((entry) => entry.method === 'x'.repeat(128)))
+      .toBe(true)
+    expect(deliveryCalls.some((entry) => entry.method === hugeMethod)).toBe(false)
+    expect(deliveryCalls.some((entry) => entry.method === 'terminals.input')).toBe(false)
+    expect(deliveryCalls.some((entry) => entry.method === 'terminals.ack')).toBe(false)
   })
 })

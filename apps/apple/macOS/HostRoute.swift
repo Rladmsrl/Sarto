@@ -128,12 +128,10 @@ enum HostAddressKind {
             return a == 10 || (a == 172 && (16...31).contains(b)) || (a == 192 && b == 168)
                 || (a == 169 && b == 254)
         }
-        let lower = host.lowercased()
-        if lower.contains(":") {
-            return lower.hasPrefix("fc") || lower.hasPrefix("fd") || lower.hasPrefix("fe8")
-                || lower.hasPrefix("fe9") || lower.hasPrefix("fea") || lower.hasPrefix("feb")
+        if let bytes = ipv6(host) {
+            return (bytes[0] & 0xfe) == 0xfc || (bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80)
         }
-        return lower.hasSuffix(".local")
+        return host.lowercased().hasSuffix(".local")
     }
 
     static func isLoopback(_ host: String) -> Bool {
@@ -194,6 +192,31 @@ final class LocalNetworks {
         snapshot = Self.read()
     }
 
+    private static let virtualInterfacePrefixes = [
+        "utun", "bridge", "vmnet", "docker", "veth", "virbr", "awdl", "llw", "anpi", "lo", "gif", "stf", "feth",
+    ]
+
+    private static func isVirtualInterface(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return virtualInterfacePrefixes.contains { lower.hasPrefix($0) }
+    }
+
+    /// Reads an IPv4 netmask from a BSD `ifa_netmask` whose `sa_len` may be trimmed below `sockaddr_in`.
+    private static func ipv4Mask(from mask: UnsafePointer<sockaddr>) -> UInt32 {
+        let len = Int(mask.pointee.sa_len)
+        guard len > 4 else { return 0 }
+        let raw = UnsafeRawPointer(mask)
+        let available = min(4, len - 4)
+        var bytes: [UInt8] = [0, 0, 0, 0]
+        for i in 0..<available {
+            bytes[i] = raw.load(fromByteOffset: 4 + i, as: UInt8.self)
+        }
+        return (UInt32(bytes[0]) << 24)
+            | (UInt32(bytes[1]) << 16)
+            | (UInt32(bytes[2]) << 8)
+            | UInt32(bytes[3])
+    }
+
     /// getifaddrs reads the kernel's interface table without I/O, so it is cheap on the main actor.
     private static func read() -> Snapshot {
         var result = Snapshot()
@@ -204,17 +227,28 @@ final class LocalNetworks {
         while let entry = cursor?.pointee {
             defer { cursor = entry.ifa_next }
             let flags = Int32(entry.ifa_flags)
-            guard flags & IFF_UP != 0, flags & IFF_LOOPBACK == 0,
-                  let addr = entry.ifa_addr, let mask = entry.ifa_netmask else { continue }
+            guard flags & IFF_UP != 0,
+                  flags & IFF_LOOPBACK == 0,
+                  flags & IFF_POINTOPOINT == 0,
+                  let addr = entry.ifa_addr,
+                  let mask = entry.ifa_netmask else { continue }
+            if let namePtr = entry.ifa_name, isVirtualInterface(String(cString: namePtr)) {
+                continue
+            }
             switch Int32(addr.pointee.sa_family) {
             case AF_INET:
+                guard Int(addr.pointee.sa_len) >= MemoryLayout<sockaddr_in>.size else { continue }
+                let m = ipv4Mask(from: mask)
+                guard m != 0 else { continue }
                 let a = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
-                let m = mask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
-                result.v4.append((UInt32(bigEndian: a), UInt32(bigEndian: m)))
+                result.v4.append((UInt32(bigEndian: a), m))
             case AF_INET6:
+                guard Int(addr.pointee.sa_len) >= MemoryLayout<sockaddr_in6>.size else { continue }
                 let bytes = addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) {
                     withUnsafeBytes(of: $0.pointee.sin6_addr) { Array($0) }
                 }
+                // Exclude link-local fe80::/10 which shares a single /64 prefix across unrelated networks.
+                if bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80 { continue }
                 result.v6.insert(Array(bytes.prefix(8)))
             default:
                 continue

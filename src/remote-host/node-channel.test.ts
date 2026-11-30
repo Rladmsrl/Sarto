@@ -4,9 +4,37 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { Channel, MAX_MESSAGE, setCompression, type ChannelMessage } from '@shared/remote/channel'
 import { noblePrimitives } from '@shared/remote/noble-primitives'
-import { Handshake, generateKeyPair, type TransportCiphers } from '@shared/remote/noise'
+import {
+  Handshake,
+  generateKeyPair,
+  importKeyPair,
+  type NoisePattern,
+  type TransportCiphers,
+} from '@shared/remote/noise'
+import vectorFile from '@shared/remote/noise-vectors.json'
 import { setPrimitives, webCryptoPrimitives } from '@shared/remote/primitives'
 import { nodeCompression, nodePrimitives } from './node-channel'
+
+interface NoiseVector {
+  protocol_name: string
+  init_prologue: string
+  init_psks?: string[]
+  init_static: string
+  init_ephemeral: string
+  init_remote_static: string
+  resp_prologue: string
+  resp_psks?: string[]
+  resp_static: string
+  resp_ephemeral: string
+  handshake_hash: string
+  messages: { payload: string; ciphertext: string }[]
+}
+
+const VECTORS: NoiseVector[] = vectorFile.vectors
+const fromHex = (hex: string): Uint8Array =>
+  Uint8Array.from(hex.match(/../g) ?? [], (byte) => parseInt(byte, 16))
+const toHex = (bytes: Uint8Array): string =>
+  Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
 
 const text = (value: string): Uint8Array => new TextEncoder().encode(value)
 
@@ -151,6 +179,59 @@ describe('nodePrimitives <-> WebCrypto interop', () => {
       text('after-rekey'),
     )
   })
+
+  describe.each(VECTORS)('Noise vector $protocol_name on nodePrimitives', (vector) => {
+    const pattern: NoisePattern = vector.protocol_name.includes('psk1') ? 'IKpsk1' : 'IK'
+
+    async function handshakeAs(role: 'initiator' | 'responder'): Promise<Handshake> {
+      setPrimitives(nodePrimitives)
+      const initiatorStatic = await importKeyPair(fromHex(vector.init_static))
+      if (role === 'initiator') {
+        return Handshake.create({
+          role,
+          pattern,
+          staticKey: initiatorStatic,
+          remoteStaticKey: fromHex(vector.init_remote_static),
+          psk: vector.init_psks && fromHex(vector.init_psks[0]),
+          prologue: fromHex(vector.init_prologue),
+          ephemeral: await importKeyPair(fromHex(vector.init_ephemeral)),
+        })
+      }
+      return Handshake.create({
+        role,
+        pattern,
+        staticKey: await importKeyPair(fromHex(vector.resp_static)),
+        accept: (key) => toHex(key) === toHex(initiatorStatic.publicKey),
+        psk: vector.resp_psks && fromHex(vector.resp_psks[0]),
+        prologue: fromHex(vector.resp_prologue),
+        ephemeral: await importKeyPair(fromHex(vector.resp_ephemeral)),
+      })
+    }
+
+    it.each(['initiator', 'responder'] as const)(
+      'reproduces every message and the handshake hash as the %s',
+      async (role) => {
+        const handshake = await handshakeAs(role)
+        let ciphers: TransportCiphers | null = null
+        for (const [index, { payload, ciphertext }] of vector.messages.entries()) {
+          const sending = (index % 2 === 0) === (role === 'initiator')
+          if (!handshake.finished) {
+            if (sending) {
+              expect(toHex(await handshake.writeMessage(fromHex(payload)))).toBe(ciphertext)
+            } else {
+              expect(toHex(await handshake.readMessage(fromHex(ciphertext)))).toBe(payload)
+            }
+            continue
+          }
+          ciphers ??= await handshake.split()
+          if (sending) expect(toHex(await ciphers.send.encrypt(fromHex(payload)))).toBe(ciphertext)
+          else expect(toHex(await ciphers.receive.decrypt(fromHex(ciphertext)))).toBe(payload)
+        }
+        expect(ciphers).not.toBeNull()
+        expect(toHex(handshake.handshakeHash)).toBe(vector.handshake_hash)
+      },
+    )
+  })
 })
 
 describe('nodeCompression <-> Web CompressionStream interop', () => {
@@ -189,6 +270,14 @@ describe('nodeCompression <-> Web CompressionStream interop', () => {
     const bomb = await webDeflate(new Uint8Array(1024 * 1024))
     expect(bomb.length).toBeLessThan(2048)
     expect(await nodeCompression.inflate(bomb, 4096)).toBeNull()
+    // When limit exceeds SYNC_ZLIB_BYTES, inflate runs asynchronously on the thread pool.
+    expect(await nodeCompression.inflate(bomb, 256 * 1024)).toBeNull()
+    // When compressed body exceeds 2048 bytes, inflate runs asynchronously even for small limits.
+    const medium = noiseBytes(4096)
+    const mediumDeflated = await webDeflate(medium)
+    expect(mediumDeflated.length).toBeGreaterThan(2048)
+    expect(same(await nodeCompression.inflate(mediumDeflated, 64 * 1024), medium)).toBe(true)
+    expect(await nodeCompression.inflate(mediumDeflated, medium.length - 1)).toBeNull()
     // Past the size inflated in the thread pool, the limit holds the same.
     const large = noiseBytes(80 * 1024)
     const big = await webDeflate(large)

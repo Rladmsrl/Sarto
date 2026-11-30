@@ -73,7 +73,7 @@ const MERGE_MS = 1000
  * there.
  */
 export const AWAY_CATCHUP_MAX_AGE_MS = 5 * 60_000
-/** How old a turn's or a routine's end may be and still be told at all, rather than late. */
+/** How old a turn's end, error or routine's end may be and still be told at all, rather than late. */
 export const STALE_TURN_ALERT_MS = 15 * 60_000
 
 /** What a device's notification of a subject is about now. */
@@ -255,8 +255,23 @@ export class Notifier {
       // A start or an update applies while the device's activity still shows what waits.
       return job.action === 'end' || this.activities.get(job.deviceId)?.running === true
     }
-    if (this.held(device.push.choices)) return false
+    const { choices } = device.push
+    if (this.held(choices)) return false
     const { event } = job
+    if (
+      event.kind === 'permission' ||
+      event.kind === 'turn-ended' ||
+      event.kind === 'error' ||
+      event.kind === 'routine-ended' ||
+      event.kind === 'routine-paused'
+    ) {
+      if (!wants(choices, event.kind)) return false
+    }
+    const sessionId = 'sessionId' in event ? event.sessionId : undefined
+    if (sessionId !== undefined) {
+      if (choices.muted.includes(sessionId)) return false
+      if (this.options.showing(job.deviceId, sessionId)) return false
+    }
     switch (event.kind) {
       case 'permission': {
         const ids = this.waiting.get(event.sessionId)
@@ -265,12 +280,11 @@ export class Notifier {
       }
       case 'turn-ended':
       case 'routine-ended':
+      case 'error':
         if (job.occurredAt !== undefined && this.now() - job.occurredAt > STALE_TURN_ALERT_MS) {
           return false
         }
-        return this.open.has(job.subject)
-      case 'error':
-        return this.open.has(job.subject)
+        return this.open.get(job.subject)?.attention.kind === event.kind
       default:
         return true
     }
@@ -349,9 +363,12 @@ export class Notifier {
     occurredAt: number,
   ): void {
     const device = this.options.devices().find((entry) => entry.id === deviceId)
-    if (!device?.push.target || this.held(device.push.choices)) return
-    if (attention.sessionId !== undefined && this.options.showing(deviceId, attention.sessionId)) {
-      return
+    if (!device?.push.target) return
+    const { choices } = device.push
+    if (!wants(choices, attention.kind) || this.held(choices)) return
+    if (attention.sessionId !== undefined) {
+      if (choices.muted.includes(attention.sessionId)) return
+      if (this.options.showing(deviceId, attention.sessionId)) return
     }
     if (!this.applies(subject, attention)) return
     let told = this.told.get(deviceId)

@@ -7,7 +7,7 @@
 // device's next connection may take it over.
 
 import { addLogSecret } from '@shared/log/process-log'
-import { logDeviceDelivery, logDeviceLiveUpdate } from '@shared/log/requests'
+import { isUnloggedMethod, logDeviceDelivery, logDeviceLiveUpdate } from '@shared/log/requests'
 import { randomBytes } from 'node:crypto'
 import { open, realpath, type FileHandle } from 'node:fs/promises'
 import type { HostMethod, HostResult } from '@shared/agent-host'
@@ -616,6 +616,7 @@ class DeviceConnection {
    * is none. One that decrypts as discovery is never an attempt at the pairing code.
    */
   private async discover(message: Uint8Array): Promise<Handshake | 'refused' | null> {
+    if (!this.viaRelay) return null
     const { options } = this.server
     let publicKey: Uint8Array | null = null
     let responder: Handshake
@@ -636,7 +637,7 @@ class DeviceConnection {
       return publicKey ? 'refused' : null
     }
     const requests = options.discovery
-    if (!publicKey || !this.viaRelay || !requests?.on || this.state !== 'handshake') {
+    if (!publicKey || !requests?.on || this.state !== 'handshake') {
       return 'refused'
     }
     const claim = requests.claim()
@@ -1233,17 +1234,20 @@ class DeviceSession {
     const { type, id, method, name, stream, size, received, ms } = value as Record<string, unknown>
     if (type === 'request' && typeof id === 'number' && Number.isSafeInteger(id)) {
       this.lastRequest = Math.max(this.lastRequest, id)
-      if (id >= 0) {
+      const methodName = typeof method === 'string' ? method : 'unknown'
+      if (id >= 0 && !isUnloggedMethod(methodName)) {
         // A device that sends and never reads keeps no more than this many.
-        if (this.pendingRequests.size >= MAX_PENDING_REQUESTS) {
+        if (!this.pendingRequests.has(id) && this.pendingRequests.size >= MAX_PENDING_REQUESTS) {
           const oldest = this.pendingRequests.keys().next().value
           if (oldest !== undefined) this.pendingRequests.delete(oldest)
         }
         const { params } = value as { params?: unknown }
         const sessionId = (params as { sessionId?: unknown } | null | undefined)?.sessionId
         this.pendingRequests.set(id, {
-          method: typeof method === 'string' ? method : 'unknown',
-          ...(typeof sessionId === 'string' ? { sessionId } : {}),
+          method: capTraceField(methodName),
+          ...(typeof sessionId === 'string' && sessionId.length > 0
+            ? { sessionId: capTraceField(sessionId) }
+            : {}),
           readAt: this.now(),
         })
       }
@@ -1662,6 +1666,13 @@ class DeviceSession {
 
 /** The requests of one device whose answers' timings are kept at most. */
 const MAX_PENDING_REQUESTS = 4096
+
+/** Longest untrusted method or session id stored in `pendingRequests`. */
+const MAX_TRACE_FIELD = 128
+
+function capTraceField(value: string): string {
+  return value.length <= MAX_TRACE_FIELD ? value : value.slice(0, MAX_TRACE_FIELD)
+}
 
 /** The session a live event is about, when it names one. */
 function liveEventSessionId(event: Record<string, unknown>): string | undefined {

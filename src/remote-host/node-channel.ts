@@ -17,10 +17,16 @@ const AES_256_KEY_LEN = 32
 const AES_GCM_TAG_LEN = 16
 
 /**
- * Bodies up to this size are deflated or inflated at once, which costs less than a trip to the
- * thread pool; larger ones go there, so a message of megabytes never holds up the event loop.
+ * Bodies up to this size are deflated at once, which costs less than a trip to the thread pool;
+ * larger ones go there, so a message of megabytes never holds up the event loop.
  */
 const SYNC_ZLIB_BYTES = 64 * 1024
+
+/**
+ * Compressed payloads can expand many times over, so inflate runs synchronously only when both
+ * the compressed input is small and the output limit fits within `SYNC_ZLIB_BYTES`.
+ */
+const SYNC_INFLATE_INPUT_BYTES = 2048
 
 const deflateRawAsync = promisify(deflateRaw) as (body: Uint8Array) => Promise<Buffer>
 const inflateRawAsync = promisify(inflateRaw) as (
@@ -47,7 +53,7 @@ export const nodeCompression: Compression = {
       // Node's `maxOutputLength` must be >= 1; for `limit === 0`, cap at 1 byte and check length.
       const options = { maxOutputLength: Math.max(1, limit) }
       const inflated =
-        body.length <= SYNC_ZLIB_BYTES
+        body.length <= SYNC_INFLATE_INPUT_BYTES && limit <= SYNC_ZLIB_BYTES
           ? inflateRawSync(body, options)
           : await inflateRawAsync(body, options)
       if (inflated.length > limit) return null

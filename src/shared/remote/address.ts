@@ -53,10 +53,8 @@ export function addressKey(address: DirectAddress): string {
  * IPv4 address, a unique or link-local IPv6 one, or a `.local` name.
  */
 export function isLocalHost(host: string): boolean {
-  const v4 = /^(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(host)
-  if (v4) {
-    const a = Number(v4[1])
-    const b = Number(v4[2])
+  if (IPV4.test(host)) {
+    const [a, b] = host.split('.').map(Number) as [number, number]
     return (
       a === 10 ||
       (a === 172 && b >= 16 && b <= 31) ||
@@ -65,7 +63,9 @@ export function isLocalHost(host: string): boolean {
     )
   }
   const lower = host.toLowerCase()
-  if (lower.includes(':')) return /^f[cd]/.test(lower) || /^fe[89ab]/.test(lower)
+  if (lower.includes(':')) {
+    return /^f[cd][0-9a-f]{2}:/i.test(lower) || /^fe[89ab][0-9a-f]:/i.test(lower)
+  }
   return lower.endsWith('.local')
 }
 

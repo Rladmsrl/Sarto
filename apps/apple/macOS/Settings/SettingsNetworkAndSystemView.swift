@@ -20,6 +20,7 @@ struct RemoteCloudSettingsSectionView: View {
     @State private var pendingCheckBaseline: [String: Double] = [:]
     @State private var checkedRemoteHostIDs: Set<String> = []
     @State private var pendingCheckTimeoutTasks: [String: Task<Void, Never>] = [:]
+    @State private var lanDirectRefreshTask: Task<Void, Never>? = nil
 
     @Environment(\.prismTokens) private var tokens
     @Environment(\.prismL10n) private var l10n
@@ -130,7 +131,8 @@ struct RemoteCloudSettingsSectionView: View {
                             set: { next in
                                 let previous = store.localHostSettings
                                 store.localHostSettings.remoteDirectEnabled = next
-                                Task {
+                                lanDirectRefreshTask?.cancel()
+                                lanDirectRefreshTask = Task {
                                     await store.patchLocalRemote(
                                         ["direct": .object(["enabled": .bool(next)])],
                                         previous: previous,
@@ -139,6 +141,7 @@ struct RemoteCloudSettingsSectionView: View {
                                     )
                                     // The remote host opens or closes the port a moment later.
                                     try? await Task.sleep(for: .seconds(1))
+                                    guard !Task.isCancelled else { return }
                                     await store.loadSidebarStatus(daemon: daemon)
                                 }
                             }

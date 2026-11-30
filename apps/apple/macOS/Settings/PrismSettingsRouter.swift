@@ -474,6 +474,10 @@ final class PrismSettingsStore {
     @ObservationIgnored private var hostPatchesInFlight = 0
     /// Whether a patch was refused since the settings were last read again.
     @ObservationIgnored private var hostPatchRefused = false
+    /// Local daemon `remote` patches in order so rapid toggles do not roll back over newer ones.
+    @ObservationIgnored private var localRemotePatchRevision: UInt64 = 0
+    @ObservationIgnored private var localRemotePatchesInFlight = 0
+    @ObservationIgnored private var localRemotePatchRefused = false
 
     func showNotice(_ text: String) {
         bannerError = nil
@@ -1181,28 +1185,47 @@ final class PrismSettingsStore {
         state: SartoState,
         daemon: LocalDaemonManager
     ) async {
+        localRemotePatchRevision &+= 1
+        let revision = localRemotePatchRevision
+        localRemotePatchesInFlight += 1
         do {
             let updated = try await daemon.updateHostSettings(["remote": .object(remote)])
-            var merged = updated
-            if merged.verboseUntil == nil {
-                merged.verboseUntil = previous.verboseUntil ?? localHostSettings.verboseUntil
-            }
-            localHostSettings = merged
-            if !state.connectionMode.isRemote {
-                var mergedHost = merged
-                if mergedHost.verboseUntil == nil {
-                    mergedHost.verboseUntil = hostSettings.verboseUntil
+            if revision == localRemotePatchRevision {
+                var merged = updated
+                if merged.verboseUntil == nil {
+                    merged.verboseUntil = previous.verboseUntil ?? localHostSettings.verboseUntil
                 }
-                hostSettings = mergedHost
-                hostSettingsLiveRPC = true
+                localHostSettings = merged
+                if !state.connectionMode.isRemote {
+                    var mergedHost = merged
+                    if mergedHost.verboseUntil == nil {
+                        mergedHost.verboseUntil = hostSettings.verboseUntil
+                    }
+                    hostSettings = mergedHost
+                    hostSettingsLiveRPC = true
+                }
             }
+            await finishLocalRemotePatch(failed: false, state: state, daemon: daemon)
         } catch {
-            localHostSettings = previous
-            if !state.connectionMode.isRemote {
-                hostSettings = previous
+            if revision == localRemotePatchRevision {
+                localHostSettings = previous
+                if !state.connectionMode.isRemote {
+                    hostSettings = previous
+                }
             }
             showError(error.localizedDescription)
+            await finishLocalRemotePatch(failed: true, state: state, daemon: daemon)
         }
+    }
+
+    private func finishLocalRemotePatch(failed: Bool, state: SartoState, daemon: LocalDaemonManager) async {
+        localRemotePatchesInFlight -= 1
+        if failed {
+            localRemotePatchRefused = true
+        }
+        guard localRemotePatchesInFlight == 0, localRemotePatchRefused else { return }
+        localRemotePatchRefused = false
+        await loadHostSettings(state: state, daemon: daemon)
     }
 
     func setAgentBinary(

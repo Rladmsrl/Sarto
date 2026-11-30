@@ -49,6 +49,9 @@ const BULK_MESSAGE_BYTES = 64 * 1024
 /** How far into the queue an urgent message is looked for, so a long queue costs little. */
 const OVERTAKE_SCAN = 64
 
+/** How many urgent entries may pass the head of the queue before it gets its turn. */
+const MAX_OVERTAKES = 8
+
 /** Stream bytes a device of version 2 may have on their way before downloads wait. */
 export const IN_FLIGHT_BYTES = 1024 * 1024
 
@@ -129,6 +132,8 @@ interface Entry {
   batch: Batch | null
   /** For a message that says the whole of some state: only the latest of its key is kept. */
   key: string | null
+  /** A request answer (`response` or `error`), which without a session must not pass state events. */
+  response: boolean
   resync: boolean
   /** Waits for the pace with the patches, as a summary or work facts queued under a pace do. */
   paced: boolean
@@ -169,6 +174,8 @@ export class Outbox {
   private paceTimer: ReturnType<typeof setTimeout> | null = null
   private overflowAt: number
   private overflowBytesAt: number
+  /** How many urgent entries have passed the current `queued[0]` since it became the head. */
+  private overtakes = 0
   private readonly drains = new Set<() => void>()
   private closed = false
 
@@ -320,6 +327,7 @@ export class Outbox {
     this.unackedBytes = 0
     this.unackedHighBytes = 0
     this.streamBytes = 0
+    this.overtakes = 0
     this.wake()
   }
 
@@ -331,7 +339,10 @@ export class Outbox {
       // newer goes last, after the patches that came before it.
       if (entry.key) {
         const older = this.queued.findIndex((e) => e.paced && e.key === entry.key)
-        if (older >= 0) this.queuedBytes -= this.queued.splice(older, 1)[0]!.size
+        if (older >= 0) {
+          this.queuedBytes -= this.queued.splice(older, 1)[0]!.size
+          if (older === 0) this.overtakes = 0
+        }
       }
     }
     this.queued.push(entry)
@@ -384,6 +395,7 @@ export class Outbox {
    * fetch its sessions again.
    */
   private overflow(): void {
+    const head = this.queued[0]
     const latest = new Map<string, Entry>()
     for (const entry of this.queued) if (entry.key) latest.set(entry.key, entry)
     let patches = 0
@@ -396,6 +408,7 @@ export class Outbox {
     })
     const dropped = this.queued.length - kept.length
     this.queued = kept
+    if (this.queued[0] !== head) this.overtakes = 0
     if (patches > 0 && !kept.some((entry) => entry.resync)) {
       const resync: Resync = { type: 'resync' }
       const size = JSON.stringify(resync).length
@@ -440,6 +453,8 @@ export class Outbox {
       const index = this.pick(due ? this.queued.length : flushable)
       // The byte window is full: the device's acknowledgements make room.
       if (index < 0) break
+      if (index > 0) this.overtakes++
+      else this.overtakes = 0
       if (!due) flushable--
       const entry = this.queued.splice(index, 1)[0]!
       this.queuedBytes = Math.max(0, this.queuedBytes - entry.size)
@@ -462,11 +477,13 @@ export class Outbox {
    * does.
    */
   private pick(limit: number): number {
-    const scan = Math.min(limit, OVERTAKE_SCAN)
-    for (let i = 0; i < scan; i++) {
-      const entry = this.queued[i]!
-      if (entry.priority !== 'high' || !this.fits(entry)) continue
-      if (i === 0 || this.canOvertake(i, entry)) return i
+    if (this.overtakes < MAX_OVERTAKES) {
+      const scan = Math.min(limit, OVERTAKE_SCAN)
+      for (let i = 0; i < scan; i++) {
+        const entry = this.queued[i]!
+        if (entry.priority !== 'high' || !this.fits(entry)) continue
+        if (i === 0 || this.canOvertake(i, entry)) return i
+      }
     }
     return this.fits(this.queued[0]!) ? 0 : -1
   }
@@ -483,7 +500,8 @@ export class Outbox {
 
   /**
    * Whether the entry at `index` may go before all those waiting ahead of it: never past a message
-   * of its own session or of its own state, past a resync, nor a resync past an urgent message.
+   * of its own session or of its own state, past a resync, a resync past any urgent, state or
+   * session message, nor a global answer past a state event.
    */
   private canOvertake(index: number, entry: Entry): boolean {
     for (let i = 0; i < index; i++) {
@@ -491,7 +509,13 @@ export class Outbox {
       if (earlier.resync) return false
       if (entry.sessionId !== null && earlier.sessionId === entry.sessionId) return false
       if (entry.key !== null && earlier.key === entry.key) return false
-      if (entry.resync && earlier.priority === 'high') return false
+      if (
+        entry.resync &&
+        (earlier.priority === 'high' || earlier.key !== null || earlier.sessionId !== null)
+      ) {
+        return false
+      }
+      if (entry.response && entry.sessionId === null && earlier.key !== null) return false
     }
     return true
   }
@@ -553,6 +577,8 @@ function entryOf(
   const value = message.kind === 'json' ? message.value : null
   const batch = batchOf(value)
   const answerSession = trace?.kind === 'answer' ? (trace.sessionId ?? null) : null
+  const type =
+    typeof value === 'object' && value !== null ? (value as { type?: unknown }).type : undefined
   return {
     message,
     size,
@@ -562,7 +588,8 @@ function entryOf(
     seq: 0,
     batch,
     key: stateKey(value),
-    resync: false,
+    response: type === 'response' || type === 'error',
+    resync: type === 'resync',
     paced: false,
     trace,
     enqueuedAt,

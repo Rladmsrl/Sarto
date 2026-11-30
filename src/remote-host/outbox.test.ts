@@ -111,8 +111,8 @@ describe('a paced device session', () => {
     void outbox.push(patches('a', 1))
     void outbox.push(summary('a', 2))
     void outbox.push({ kind: 'json', value: { type: 'response', id: 1, result: null } })
-    // The small answer goes first, the summary with it rather than at the next pace.
-    expect(sent).toEqual(['summary:a:1', 'patches:a:1-1', 'response', 'summary:a:2'])
+    // What waits goes at once rather than at the next pace, keeping the summary ahead of a global answer.
+    expect(sent).toEqual(['summary:a:1', 'patches:a:1-1', 'summary:a:2', 'response'])
   })
 
   it('keeps every summary of a device that asks for no pace', () => {
@@ -206,5 +206,118 @@ describe('a device behind on its acknowledgements', () => {
     expect(sent).toEqual([1, 4, 2])
     t.outbox.ack(3)
     expect(sent).toEqual([1, 4, 2, 'patches:a:1-1', 3])
+  })
+
+  it('does not starve an entry larger than inFlightBytes under continuous urgent traffic', () => {
+    const sent: unknown[] = []
+    const t = setup({
+      limits: {
+        inFlightBytes: 1024 * 1024,
+        highPriorityReserveBytes: 64 * 1024,
+        smallMessageBytes: 16 * 1024,
+      },
+    })
+    t.outbox.attach({
+      channel: {
+        send: (message) => {
+          const value = message.kind === 'json' ? (message.value as { id?: number }) : null
+          sent.push(value?.id ?? label(message))
+          return Promise.resolve()
+        },
+      },
+      transport: { buffered: () => 0, drained: () => Promise.resolve() },
+    })
+
+    // First message occupies unacked so the >1 MiB entry queues at head.
+    void t.outbox.push(answer(1, 100))
+    const oversized = answer(2, 1024 * 1024 + 512)
+    void t.outbox.push(oversized)
+    expect(sent).toEqual([1])
+
+    // Push more than 8 urgent answers while acknowledging one by one so unacked never hits 0 on its own.
+    let acked = 0
+    for (let id = 10; id < 25; id++) {
+      void t.outbox.push(answer(id, 10))
+      if (sent.length > acked + 1) t.outbox.ack(++acked)
+    }
+    // Overtaking stops after 8 urgent entries so unacked can drain to 0 and oversized sends next.
+    expect(sent).not.toContain(2)
+    expect(sent.length).toBeLessThanOrEqual(1 + 8)
+
+    // Draining remaining unacked entries sends the >1 MiB entry before any further urgent answers.
+    while (acked < sent.length) t.outbox.ack(++acked)
+    expect(sent).toContain(2)
+    const oversizedPos = sent.indexOf(2)
+    expect(oversizedPos).toBeLessThanOrEqual(9)
+    expect(sent.slice(oversizedPos + 1)).toEqual(
+      Array.from({ length: 25 - (10 + oversizedPos - 1) }, (_, i) => 10 + oversizedPos - 1 + i),
+    )
+  })
+
+  it('keeps resync and global responses behind queued state and session events', () => {
+    const sent: string[] = []
+    const t = setup({
+      limits: {
+        inFlightBytes: 1000,
+        highPriorityReserveBytes: 400,
+        smallMessageBytes: 200,
+      },
+    })
+    t.outbox.attach({
+      channel: {
+        send: (message) => {
+          if (message.kind === 'json') {
+            const value = message.value as { type: string; id?: number }
+            if (value.type === 'response') {
+              sent.push(`response:${value.id}`)
+              return Promise.resolve()
+            }
+          }
+          sent.push(label(message))
+          return Promise.resolve()
+        },
+      },
+      transport: { buffered: () => 0, drained: () => Promise.resolve() },
+    })
+
+    // Fill the byte window with a large answer.
+    void t.outbox.push(answer(1, 900))
+    // Queue a session.summary, then a global sessions.list response, then a resync.
+    void t.outbox.push(summary('a', 2))
+    void t.outbox.push(answer(2), { kind: 'answer', method: 'sessions.list', startedAt: 0 })
+    void t.outbox.push({ kind: 'json', value: { type: 'resync' } })
+    // Neither sessions.list nor resync may overtake summary('a', 2) in the reserve.
+    expect(sent).toEqual(['response:1'])
+
+    t.outbox.ack(1)
+    expect(sent).toEqual(['response:1', 'summary:a:2', 'response:2', 'resync'])
+  })
+
+  it('does not let resync overtake queued session events or state events', () => {
+    const sent: string[] = []
+    const t = setup({
+      limits: {
+        inFlightBytes: 1000,
+        highPriorityReserveBytes: 400,
+        smallMessageBytes: 200,
+      },
+    })
+    t.outbox.attach({
+      channel: {
+        send: (message) => {
+          sent.push(label(message))
+          return Promise.resolve()
+        },
+      },
+      transport: { buffered: () => 0, drained: () => Promise.resolve() },
+    })
+
+    void t.outbox.push(answer(1, 900))
+    void t.outbox.push(event({ type: 'projects.changed', projects: [] }))
+    void t.outbox.push({ kind: 'json', value: { type: 'resync' } })
+    expect(sent).toEqual(['response'])
+
+    t.outbox.ack(1)
+    expect(sent).toEqual(['response', 'projects.changed', 'resync'])
   })
 })

@@ -17,7 +17,7 @@ import type { DirectAddress } from '@shared/remote/protocol'
 import type { Transport } from '@shared/remote/transport'
 import type { DirectSettings } from '@shared/settings'
 import type { LogFn } from '../agent-host/storage'
-import { HandshakeLimits } from './limits'
+import { CLOSE_GRACE_MS, HandshakeLimits } from './limits'
 import { streamTransport } from './stream-transport'
 
 /** How often the interfaces are read for a change of network, which devices are told of. */
@@ -47,6 +47,8 @@ export interface DirectListenerOptions {
   limits?: HandshakeLimits
   /** Where it listens; tests pass 127.0.0.1. */
   host?: string
+  /** How long close waits for a peer to end its side before destroying the socket. */
+  closeGraceMs?: number
 }
 
 /** Direct settings as main sends them, or null when they are not valid. */
@@ -98,7 +100,7 @@ export function directAddresses(
     for (const entry of entries ?? []) {
       if (entry.internal) continue
       const host = plainAddress(entry.address)
-      if (!isLocalHost(host) || /^fe[89ab]/i.test(host)) continue
+      if (!isLocalHost(host) || /^fe[89ab][0-9a-f]:/i.test(host)) continue
       found.push({ host, port })
     }
   }
@@ -132,16 +134,39 @@ function listen(server: Server, port: number, host: string): Promise<void> {
 }
 
 /**
- * A transport whose handshake is settled, for the limits, once the host answers its first
- * message or the connection ends, whichever comes first.
+ * A socket's transport whose handshake settles once the host answers its first message or ends
+ * the connection, and whose close destroys the socket if the peer holds its side open.
  */
-function settling(transport: Transport, settle: () => void): Transport {
+function settling(
+  socket: Socket,
+  transport: Transport,
+  settle: () => void,
+  closeGraceMs: number,
+): Transport {
+  let closeTimer: ReturnType<typeof setTimeout> | null = null
+  const clearCloseTimer = (): void => {
+    if (!closeTimer) return
+    clearTimeout(closeTimer)
+    closeTimer = null
+  }
+  socket.once('close', clearCloseTimer)
   transport.onClose(settle)
   return {
     ...transport,
     send(message) {
       settle()
       transport.send(message)
+    },
+    close() {
+      settle()
+      transport.close()
+      if (!socket.destroyed && !closeTimer) {
+        closeTimer = setTimeout(() => {
+          closeTimer = null
+          socket.destroy()
+        }, closeGraceMs)
+        closeTimer.unref()
+      }
     },
   }
 }
@@ -277,6 +302,13 @@ export class DirectListener {
     socket.once('close', () => this.sockets.delete(socket))
     socket.setNoDelay(true)
     socket.setKeepAlive(true, 30_000)
-    this.options.accept(settling(streamTransport(socket), settle))
+    this.options.accept(
+      settling(
+        socket,
+        streamTransport(socket),
+        settle,
+        this.options.closeGraceMs ?? CLOSE_GRACE_MS,
+      ),
+    )
   }
 }

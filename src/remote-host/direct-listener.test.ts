@@ -1,6 +1,7 @@
 import { createServer, connect, type Server, type Socket } from 'node:net'
 import type { NetworkInterfaceInfo } from 'node:os'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { isLocalHost } from '@shared/remote/address'
 import type { Transport } from '@shared/remote/transport'
 import {
   DirectListener,
@@ -66,10 +67,29 @@ describe('isAllowedSource', () => {
   })
 
   it('refuses the internet and a missing address', () => {
-    for (const address of ['8.8.8.8', '::ffff:1.2.3.4', '2001:db8::1', '172.32.0.1', '']) {
+    for (const address of [
+      '8.8.8.8',
+      '::ffff:1.2.3.4',
+      '2001:db8::1',
+      '172.32.0.1',
+      'fc::1',
+      'fd0::1',
+      'fe8::1',
+      '10.999.0.1',
+      '',
+    ]) {
       expect(isAllowedSource(address), address).toBe(false)
     }
     expect(isAllowedSource(undefined)).toBe(false)
+  })
+
+  it('requires full 4-hex-digit IPv6 prefixes and valid IPv4 octets in isLocalHost', () => {
+    for (const host of ['fc00::1', 'fd12::1', 'fe80::1', '10.0.0.1', '192.168.1.2']) {
+      expect(isLocalHost(host), host).toBe(true)
+    }
+    for (const host of ['fc::1', 'fd0::1', 'fe8::1', '10.999.0.1', '10.0.0.256', '192.168.300.1']) {
+      expect(isLocalHost(host), host).toBe(false)
+    }
   })
 
   it('reads an IPv4-mapped address and drops an IPv6 zone', () => {
@@ -162,7 +182,7 @@ describe('DirectListener', () => {
     )
   })
 
-  function start(limits?: HandshakeLimits) {
+  function start(limits?: HandshakeLimits, closeGraceMs?: number) {
     const accepted: Transport[] = []
     const options = {
       accept: vi.fn((transport: Transport) => accepted.push(transport)),
@@ -172,6 +192,7 @@ describe('DirectListener', () => {
       interfaces: () => ({ en0: [entry('192.168.1.20')] }),
       host: '127.0.0.1',
       ...(limits ? { limits } : {}),
+      ...(closeGraceMs !== undefined ? { closeGraceMs } : {}),
     }
     const listener = new DirectListener(options)
     listeners.push(listener)
@@ -292,5 +313,31 @@ describe('DirectListener', () => {
     await vi.waitFor(() => expect(accepted).toHaveLength(1))
     socket.destroy()
     await vi.waitFor(() => expect(limits.inFlight).toBe(0))
+  })
+
+  it('frees handshake limits and destroys the socket when a half-open peer holds its write side open', async () => {
+    const port = await freePort()
+    const limits = new HandshakeLimits()
+    const { listener, accepted } = start(limits, 50)
+    await listener.apply({ enabled: true, port, addresses: [] })
+    const peer = await new Promise<Socket>((resolve, reject) => {
+      const socket = connect({ port, host: '127.0.0.1', allowHalfOpen: true })
+      socket.on('error', () => {})
+      socket.once('connect', () => resolve(socket))
+      socket.once('error', reject)
+    })
+    sockets.push(peer)
+    await vi.waitFor(() => expect(accepted).toHaveLength(1))
+    expect(limits.inFlight).toBe(1)
+
+    let transportClosed = false
+    accepted[0]!.onClose(() => {
+      transportClosed = true
+    })
+    accepted[0]!.close()
+    // The handshake limit slot is freed immediately on close(), not held by the half-open peer.
+    expect(limits.inFlight).toBe(0)
+    // The close grace timer forces socket.destroy() even while the peer keeps its write side open.
+    await vi.waitFor(() => expect(transportClosed).toBe(true), { timeout: 1_000 })
   })
 })

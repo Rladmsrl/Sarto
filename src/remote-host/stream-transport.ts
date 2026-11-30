@@ -32,6 +32,12 @@ export function streamTransport(socket: Duplex): Transport {
     }
   }
 
+  const clear = (): void => {
+    pending = Buffer.alloc(0)
+    waiting.length = 0
+    listener = null
+  }
+
   socket.on('data', (chunk: Buffer) => {
     if (!open) return
     pending = pending.length === 0 ? chunk : Buffer.concat([pending, chunk])
@@ -42,6 +48,7 @@ export function streamTransport(socket: Duplex): Transport {
   socket.on('close', () => {
     open = false
     closed = true
+    clear()
     for (const notify of closeListeners.splice(0)) notify()
   })
 
@@ -54,6 +61,7 @@ export function streamTransport(socket: Duplex): Transport {
       socket.write(Buffer.concat([header, message]))
     },
     onMessage: (next) => {
+      if (!open) return
       listener = next
       for (const message of waiting.splice(0)) next(message)
     },
@@ -63,6 +71,7 @@ export function streamTransport(socket: Duplex): Transport {
     },
     close: () => {
       open = false
+      clear()
       socket.end()
     },
     pause: () => {

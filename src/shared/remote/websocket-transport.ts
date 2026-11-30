@@ -18,7 +18,7 @@ export function webSocketTransport(socket: WebSocket, relayed = false): Promise<
   let closed = false
   let paused = false
   let listener: ((message: Uint8Array) => void) | null = null
-  const waiting: Uint8Array[] = []
+  const waiting: (Uint8Array | undefined)[] = []
   // The next message of `waiting` to deliver, so a long backlog is not shifted one at a time.
   let waitingHead = 0
   const closeListeners: (() => void)[] = []
@@ -29,7 +29,8 @@ export function webSocketTransport(socket: WebSocket, relayed = false): Promise<
   }
   const deliver = (): void => {
     while (open && !paused && listener && waitingHead < waiting.length) {
-      const next = waiting[waitingHead++]!
+      const next = waiting[waitingHead]!
+      waiting[waitingHead++] = undefined
       if (waitingHead === waiting.length) clearWaiting()
       else if (waitingHead >= 64 && waitingHead * 2 >= waiting.length) {
         waiting.splice(0, waitingHead)

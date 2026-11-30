@@ -57,7 +57,7 @@ function directLine(status: DirectStatus): string {
     case 'off':
       return 'off'
     case 'failed':
-      return `not listening on port ${status.port}: ${DIRECT_FAILURES[status.reason]}`
+      return `not listening on port ${status.port}: ${DIRECT_FAILURES[status.reason] ?? DIRECT_FAILURES.other}`
     case 'listening':
       return status.addresses.length > 0
         ? `port ${status.port}, at ${status.addresses.map(addressText).join(', ')}`
@@ -208,17 +208,19 @@ export function terminalReport(allowed: boolean): string {
 export function directReport(report: DirectReport, changed: boolean): string {
   const lines: string[] = []
   if (!report.enabled && report.relay === 'on') {
+    const portNote = report.port !== null ? ` Saved port: ${report.port}.` : ''
     lines.push(
-      'Devices connect through the relay alone. sarto direct on lets them connect directly.',
+      `Devices connect through the relay alone.${portNote} sarto direct on lets them connect directly.`,
     )
   } else if (!report.enabled) {
+    const portNote = report.port !== null ? ` (saved port ${report.port})` : ''
     const why =
       report.relay === 'signed_out'
         ? 'This computer is not signed in, so devices reach it only over SSH now;\n' +
           'sarto login or sarto direct on lets them in again.'
         : 'The relay is off, so devices reach this computer only over SSH now;\n' +
           'sarto direct on lets them in again.'
-    lines.push(`Direct connections are off. ${why}`)
+    lines.push(`Direct connections are off${portNote}. ${why}`)
   } else {
     lines.push(
       `Devices on the same local network or a VPN connect directly to port ${report.port},\n` +
