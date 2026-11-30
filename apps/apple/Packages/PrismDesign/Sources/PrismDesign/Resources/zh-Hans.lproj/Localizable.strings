@@ -2712,8 +2712,25 @@
 "game.salvage.btnShort" = "+%@";
 "game.salvage.help" = "拆解这张备选芯片，立即返还 %@ 游戏币";
 "game.salvage.bulkBtn" = "清理 %@ 张 (+%@ 币)";
-"game.salvage.bulkHelp" = "一键拆解低阶无镀层负提升备选卡（自动保护高阶、镀层、稀有机制与 2/3 可合成对子）";
+"game.salvage.allBtn" = "一键回收 %@";
+"game.salvage.allHelp" = "回收所有装上也不会提升战力的备选芯片";
+"game.salvage.allTitle" = "回收备选芯片？";
+"game.salvage.allMessage" = "将回收所有装上也不会提升战力的备选芯片，包括带镀层的和差几张就能合成的。回收后无法恢复。";
+"game.salvage.allConfirm" = "回收 %@ 张（+%@ 游戏币）";
+"game.salvage.cancel" = "取消";
+"game.salvage.modalBadge" = "%@ 张芯片";
+"game.salvage.returnLabel" = "预计返还";
+"game.salvage.safeReturnLabel" = "安全清理返还";
+"game.salvage.coatedWarn" = "含 %@ 张镀层";
+"game.salvage.mergeWarn" = "含 %@ 张待合成";
+"game.salvage.safeTag" = "保留镀层与合成对";
+"game.salvage.moreChips" = "其余 %@ 张";
 "game.merge.progressBadge" = "%@/3 合成";
+"game.merge.equippedTag" = "已装";
+"game.merge.forgedTag" = "融合产物";
+"game.merge.powerImpact" = "战力变化";
+"game.vfx.salvageToast" = "已回收 %@ 张芯片 · +%@ 游戏币";
+"game.vfx.mergeToast" = "融合成功 · %@ T%@ → T%@";
 
 "game.bounty.title" = "今日悬赏";
 "game.bounty.collab-10m" = "与 Agent 协作 10 分钟";

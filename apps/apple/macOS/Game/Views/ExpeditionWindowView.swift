@@ -35,6 +35,9 @@ struct ExpeditionWindowView: View {
     @State private var onScreen = false
     @State private var animator = BalatroScoringAnimator()
     @State private var activeSheet: ActiveSheet? = nil
+    @State private var confirmModal: GameConfirmModal? = nil
+    @State private var actionVfx: GameActionVfxEvent? = nil
+    @State private var actionVfxCounter: Int = 0
 
     private var tokens: PrismTokens { appState.tokens }
     private var l10n: PrismL10n { appState.l10n }
@@ -65,6 +68,8 @@ struct ExpeditionWindowView: View {
         .onChange(of: store.state, initial: true) { _, next in
             if next == nil {
                 activeSheet = nil
+                confirmModal = nil
+                actionVfx = nil
             }
             animator.sync(
                 state: next,
@@ -72,6 +77,9 @@ struct ExpeditionWindowView: View {
                 motionTier: appState.motionTier,
                 reduceMotion: reduceMotion
             )
+        }
+        .onChange(of: tab) { _, _ in
+            confirmModal = nil
         }
         .onChange(of: store.lastClaimedReport, initial: true) { _, report in
             if let report, store.state != nil {
@@ -171,45 +179,96 @@ struct ExpeditionWindowView: View {
     }
 
     private func content(_ state: GameStateInfo) -> some View {
-        VStack(spacing: 0) {
-            ExpeditionTopHeroBar(
-                store: store,
-                state: state,
-                animator: animator,
-                tab: $tab,
-                onHarvestVault: { harvestVault() }
-            )
-            .zIndex(5)
-            if let err = store.lastCommandError {
-                errorBanner(err)
-            }
-            if let notice = resolvedNoticeText {
-                noticeBanner(notice)
-            }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 11) {
-                    if tab == .loadout {
-                        ExpeditionArenaSection(
-                            store: store,
-                            state: state,
-                            onOpenCrate: { openTodoSupply() }
-                        )
-                    }
+        let snappy = PrismSpringSpec.snappy.animation(tier: appState.motionTier, reduceMotion: reduceMotion)
 
-                    if let offer = state.offers.first {
-                        offerCard(offer, pendingCount: state.offers.count)
-                    }
+        return ZStack {
+            VStack(spacing: 0) {
+                ExpeditionTopHeroBar(
+                    store: store,
+                    state: state,
+                    animator: animator,
+                    tab: $tab,
+                    onHarvestVault: { harvestVault() }
+                )
+                .zIndex(5)
+                if let err = store.lastCommandError {
+                    errorBanner(err)
+                }
+                if let notice = resolvedNoticeText {
+                    noticeBanner(notice)
+                }
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 11) {
+                        if tab == .loadout {
+                            ExpeditionArenaSection(
+                                store: store,
+                                state: state,
+                                onOpenCrate: { openTodoSupply() }
+                            )
+                        }
 
-                    switch tab {
-                    case .loadout:
-                        BalatroLoadoutSection(store: store, state: state, animator: animator)
-                    case .armory:
-                        WeaponsReportSectionView(store: store, state: state, onHarvestVault: { harvestVault() })
+                        if let offer = state.offers.first {
+                            offerCard(offer, pendingCount: state.offers.count)
+                        }
+
+                        switch tab {
+                        case .loadout:
+                            BalatroLoadoutSection(
+                                store: store,
+                                state: state,
+                                animator: animator,
+                                onRequestConfirm: { modal in
+                                    withAnimation(snappy) {
+                                        confirmModal = modal
+                                    }
+                                },
+                                onActionVfx: { kind in
+                                    triggerActionVfx(kind)
+                                }
+                            )
+                        case .armory:
+                            WeaponsReportSectionView(store: store, state: state, onHarvestVault: { harvestVault() })
+                        }
+                    }
+                    .padding(14)
+                }
+            }
+            .disabled(confirmModal != nil)
+            .accessibilityHidden(confirmModal != nil)
+
+            if let event = actionVfx {
+                GameActionVfxOverlay(event: event) {
+                    if actionVfx?.id == event.id {
+                        actionVfx = nil
                     }
                 }
-                .padding(14)
+                .zIndex(40)
+            }
+
+            if let modal = confirmModal {
+                GameConfirmModalOverlay(
+                    modal: modal,
+                    store: store,
+                    state: state,
+                    onDismiss: {
+                        withAnimation(snappy) {
+                            confirmModal = nil
+                        }
+                    },
+                    onActionVfx: { kind in
+                        triggerActionVfx(kind)
+                    }
+                )
+                .zIndex(60)
+                .transition(.opacity)
             }
         }
+        .animation(snappy, value: confirmModal)
+    }
+
+    private func triggerActionVfx(_ kind: GameActionVfxEvent.Kind) {
+        actionVfxCounter &+= 1
+        actionVfx = GameActionVfxEvent(id: actionVfxCounter, kind: kind)
     }
 
     private func harvestVault() {

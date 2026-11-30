@@ -151,6 +151,9 @@ final class GameStore {
         let benchEntries: [BenchEntry]
         let bulkSalvageable: [GameCardInfo]
         let bulkRefund: Int
+        /// Every bench chip that would not raise power if equipped, for the one-click salvage.
+        let nonUpgrades: [GameCardInfo]
+        let nonUpgradeRefund: Int
         let mergeGroup: GameFormatting.MergeCandidate?
         let optimalOrder: GameFormatting.OptimalOrderResult?
         var bestBench: BenchEntry? { benchEntries.first }
@@ -181,6 +184,8 @@ final class GameStore {
         let deltaMap = Dictionary(uniqueKeysWithValues: benchEntries.map { ($0.card.id, $0.sim.delta) })
         let bulkSalvageable = GameFormatting.bulkSalvageableCards(in: state, precomputedDeltas: deltaMap)
         let bulkRefund = bulkSalvageable.reduce(0) { $0 + $1.salvageValue }
+        let nonUpgrades = benchEntries.filter { $0.sim.delta <= 0 }.map(\.card)
+        let nonUpgradeRefund = nonUpgrades.reduce(0) { $0 + $1.salvageValue }
         let mergeGroup = GameFormatting.findMergeCandidate(in: state)
         let optimalOrder = GameFormatting.bestOptimalMainOrder(in: state)
         let result = LoadoutAnalysisCache(
@@ -188,6 +193,8 @@ final class GameStore {
             benchEntries: benchEntries,
             bulkSalvageable: bulkSalvageable,
             bulkRefund: bulkRefund,
+            nonUpgrades: nonUpgrades,
+            nonUpgradeRefund: nonUpgradeRefund,
             mergeGroup: mergeGroup,
             optimalOrder: optimalOrder
         )
@@ -360,6 +367,43 @@ final class GameStore {
             self?.upgradedSlotPulse = nil
             self?.upgradedSlotDelta = nil
         }
+    }
+
+    /// Sends `salvageBulk` in 64-card wire batches while keeping `busy` locked across all batches
+    /// so no concurrent user click can interleave or race revisions between batches.
+    @discardableResult
+    func salvageCards(_ cardIds: [String]) async -> Bool {
+        guard !busy, !cardIds.isEmpty, let onSendCommand else { return false }
+        let generation = sessionGeneration
+        busy = true
+        defer { busy = false }
+        lastCommandError = nil
+        for start in stride(from: 0, to: cardIds.count, by: 64) {
+            let batch = cardIds[start..<min(cardIds.count, start + 64)]
+            let expectedRevision = state?.revision
+            let outcome = await onSendCommand(
+                "salvageBulk",
+                ["cardIds": .array(batch.map(JSONValue.string))],
+                expectedRevision
+            )
+            guard isOn, generation == sessionGeneration else { return false }
+            if let next = outcome.state {
+                let allowUpdate = state == nil
+                    || next.revision >= (state?.revision ?? 0)
+                    || next.heroDisplayTag != state?.heroDisplayTag
+                if allowUpdate {
+                    applyState(next)
+                }
+            }
+            if let rep = outcome.report {
+                lastClaimedReport = rep
+            }
+            if !outcome.ok {
+                lastCommandError = outcome.error ?? ""
+                return false
+            }
+        }
+        return true
     }
 
     @discardableResult

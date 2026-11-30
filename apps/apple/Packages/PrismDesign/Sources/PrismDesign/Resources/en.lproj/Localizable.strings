@@ -2712,8 +2712,25 @@
 "game.salvage.btnShort" = "+%@";
 "game.salvage.help" = "Salvage this bench chip for +%@ Coins";
 "game.salvage.bulkBtn" = "Clean %@ (+%@)";
-"game.salvage.bulkHelp" = "Salvage low-tier uncoated downgrade chips (protects current tier+, coated, rare mechanics & 2/3 merge pairs)";
+"game.salvage.allBtn" = "Salvage %@";
+"game.salvage.allHelp" = "Salvage every bench chip that would not raise your power if equipped";
+"game.salvage.allTitle" = "Salvage bench chips?";
+"game.salvage.allMessage" = "This salvages every bench chip that would not raise your power if equipped, coated chips and merge pairs included. Salvaged chips cannot be recovered.";
+"game.salvage.allConfirm" = "Salvage %@ chips (+%@ Coins)";
+"game.salvage.cancel" = "Cancel";
+"game.salvage.modalBadge" = "%@ chips";
+"game.salvage.returnLabel" = "Estimated Return";
+"game.salvage.safeReturnLabel" = "Safe Clean Return";
+"game.salvage.coatedWarn" = "%@ coated";
+"game.salvage.mergeWarn" = "%@ in merge pair";
+"game.salvage.safeTag" = "Keeps coated & pairs";
+"game.salvage.moreChips" = "+%@ more";
 "game.merge.progressBadge" = "%@/3 Merge";
+"game.merge.equippedTag" = "Equipped";
+"game.merge.forgedTag" = "Forged";
+"game.merge.powerImpact" = "Power Impact";
+"game.vfx.salvageToast" = "Salvaged %@ chips · +%@ Coins";
+"game.vfx.mergeToast" = "Forged %@ T%@ → T%@";
 
 "game.bounty.title" = "Daily Bounties";
 "game.bounty.collab-10m" = "Code with Agent 10m";

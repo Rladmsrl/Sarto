@@ -32,7 +32,7 @@ enum GameFormatting {
     static let allSchools = ["review", "search", "rewrite", "orchestrate"]
     static let allMaterials = ["log", "index", "patch", "pipeline"]
 
-    struct MergeCandidate {
+    struct MergeCandidate: Equatable {
         let school: String
         let tier: Int
         let cardIds: [String]
@@ -1044,6 +1044,11 @@ enum GameFormatting {
         }
     }
 
+    static func forgedMergeEdition(for cards: [GameCardInfo]) -> String {
+        let best = cards.max { editionRank($0.edition) < editionRank($1.edition) }?.edition ?? "none"
+        return nextEdition(best) ?? best
+    }
+
     static func findMergeCandidate(in state: GameStateInfo) -> MergeCandidate? {
         let equippedIds = Set(state.slots.compactMap { $0?.id })
         var buckets: [String: [GameCardInfo]] = [:]
@@ -1092,14 +1097,16 @@ enum GameFormatting {
         return best
     }
 
-    /// Mirrors the game service's merge: the forged card takes the first slot the three held and
-    /// each other freed slot gets the bench card that raises power most, if any does.
+    /// Mirrors the game service's merge: deducts compute cost, places the forged card in the first
+    /// slot the three held, and fills each other freed slot with the bench card that raises power most.
     static func simulateMergeDelta(in state: GameStateInfo, cardIds: [String]) -> Int {
         let merged = cardIds.compactMap { id in state.cards.first { $0.id == id } }
         guard merged.count == 3, let first = merged.first else { return 0 }
         let count = max(1, min(8, state.slotCount))
         let currentSlots: [GameCardInfo?] = (0..<count).map { $0 < state.slots.count ? state.slots[$0] : nil }
         let before = simulateMainEffectivePower(in: state, slotsOverride: currentSlots)
+        let needCompute = state.mergeComputePerTier * first.tier
+        let afterCompute = max(0, state.compute - needCompute)
 
         let preferred = merged.first { resolveSpec(for: $0).kind == "copyRight" }
             ?? merged.first { resolveSpec(for: $0).kind == "retrigger" }
@@ -1116,17 +1123,19 @@ enum GameFormatting {
             guard let card = slots[idx] else { return false }
             return cardIds.contains(card.id)
         }
-        guard let firstFreed = freed.first else { return 0 }
+        guard let firstFreed = freed.first else {
+            return simulateMainEffectivePower(in: state, slotsOverride: currentSlots, computeOverride: afterCompute) - before
+        }
         for idx in freed { slots[idx] = nil }
         slots[firstFreed] = forged
         for idx in freed.dropFirst() {
             let equipped = Set(slots.compactMap { $0?.id })
             var bestCard: GameCardInfo?
-            var bestPower = simulateMainEffectivePower(in: state, slotsOverride: slots)
+            var bestPower = simulateMainEffectivePower(in: state, slotsOverride: slots, computeOverride: afterCompute)
             for card in state.cards where !equipped.contains(card.id) && !cardIds.contains(card.id) {
                 var next = slots
                 next[idx] = card
-                let power = simulateMainEffectivePower(in: state, slotsOverride: next)
+                let power = simulateMainEffectivePower(in: state, slotsOverride: next, computeOverride: afterCompute)
                 if power > bestPower {
                     bestPower = power
                     bestCard = card
@@ -1134,7 +1143,7 @@ enum GameFormatting {
             }
             slots[idx] = bestCard
         }
-        return simulateMainEffectivePower(in: state, slotsOverride: slots) - before
+        return simulateMainEffectivePower(in: state, slotsOverride: slots, computeOverride: afterCompute) - before
     }
 
     /// Returns how many chips of the same (school, tier) the player currently owns,
@@ -1144,7 +1153,7 @@ enum GameFormatting {
         return state.cards.filter { $0.school == card.school && $0.tier == card.tier }.count
     }
 
-    /// Selects safe low-tier uncoated bench chips for one-click bulk salvage (max 64 per wire batch):
+    /// Selects safe low-tier uncoated bench chips for one-click bulk salvage (sent in 64-card batches):
     /// cleans chips strictly below the player's minimum active tier (T1 in Ch.1, T1..T(min-1) in later chapters)
     /// while protecting coated chips, positive power upgrades, rare mechanics, and 2/3+ merge pairs.
     static func bulkSalvageableCards(
@@ -1154,7 +1163,7 @@ enum GameFormatting {
         let equipped = state.slots.prefix(state.slotCount).compactMap { $0 }
         let equippedIds = Set(equipped.map(\.id))
         let minActiveTier = max(2, equipped.map(\.tier).min() ?? 1)
-        let eligible = state.cards.filter { card in
+        return state.cards.filter { card in
             guard !equippedIds.contains(card.id) else { return false }
             guard card.tier < minActiveTier, card.edition == "none" else { return false }
             guard !resolveSpec(for: card).isProtectedMechanic else { return false }
@@ -1162,7 +1171,6 @@ enum GameFormatting {
             let delta = precomputedDeltas?[card.id] ?? simulateEquipDelta(in: state, card: card).delta
             return delta <= 0
         }
-        return Array(eligible.prefix(64))
     }
 
     /// Compact duration label for the Idle Vault (e.g. `3h20m` or `45m`).

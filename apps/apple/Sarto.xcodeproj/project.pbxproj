@@ -28,6 +28,7 @@
 		38E975FA1D7E0C8D9B92E7A9 /* MacWorkbenchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A3A160385FD001F9CC82986D /* MacWorkbenchView.swift */; };
 		3E78179362D653E9D48FDC05 /* ThreadEntryCardsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E35E125D4E2D292D9452893D /* ThreadEntryCardsView.swift */; };
 		4168C13DCCFC517577E7BBA9 /* GameDesignHelpers.swift in Sources */ = {isa = PBXBuildFile; fileRef = A3A66FB604D9B354626A752F /* GameDesignHelpers.swift */; };
+		422B9106BCBAC2907B8C1784 /* GameConfirmModalView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6062AAAD8F2BE7FA1F5AAAB3 /* GameConfirmModalView.swift */; };
 		43A48D6EB849B755BF6940E6 /* IslandSignals.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3BC497E33D5236CDDE9FFDE8 /* IslandSignals.swift */; };
 		458C4FC1EC190812E08E72DE /* GameArenaTypes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 81F831BD832F94935EF8197A /* GameArenaTypes.swift */; };
 		462F6C60FC676ECAB0C89123 /* GameArenaRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB4D901F69E7E0C473DC1F71 /* GameArenaRenderer.swift */; };
@@ -141,6 +142,7 @@
 		592032CA7B05DB2AF7078ADE /* UpdateInstallFlow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateInstallFlow.swift; sourceTree = "<group>"; };
 		5A06334DD56851E93AF99149 /* DesktopPresenceMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopPresenceMonitor.swift; sourceTree = "<group>"; };
 		5A13A053ABC104FF18DA711D /* SessionMarkdownExporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionMarkdownExporter.swift; sourceTree = "<group>"; };
+		6062AAAD8F2BE7FA1F5AAAB3 /* GameConfirmModalView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GameConfirmModalView.swift; sourceTree = "<group>"; };
 		60CB420A93F43011A3FA6C09 /* PrismDeviceController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrismDeviceController.swift; sourceTree = "<group>"; };
 		6712122435D26B2E54B63ED2 /* NewSessionSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NewSessionSheet.swift; sourceTree = "<group>"; };
 		6B748B129F3FA2A2C7B95F84 /* SyncApprovalPanelController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncApprovalPanelController.swift; sourceTree = "<group>"; };
@@ -292,6 +294,7 @@
 				DE1AC804F8F35D2415FFD0A5 /* ExpeditionTopHeroBar.swift */,
 				140828A34DFDB6F64D849406 /* ExpeditionWindowView.swift */,
 				81194B59C502792B63D0BC0D /* GameArenaCanvasView.swift */,
+				6062AAAD8F2BE7FA1F5AAAB3 /* GameConfirmModalView.swift */,
 				864B0ABCDEF80FA4C194331B /* GameSettingsSection.swift */,
 				DD188517EFB5527622C90B42 /* HackathonSectionView.swift */,
 				3AA27F13F2FB69F1DEEEC2C3 /* IdleVaultHarvestSheet.swift */,
@@ -568,6 +571,7 @@
 				462F6C60FC676ECAB0C89123 /* GameArenaRenderer.swift in Sources */,
 				C5C21B008146F603917FDE92 /* GameArenaScene.swift in Sources */,
 				458C4FC1EC190812E08E72DE /* GameArenaTypes.swift in Sources */,
+				422B9106BCBAC2907B8C1784 /* GameConfirmModalView.swift in Sources */,
 				4168C13DCCFC517577E7BBA9 /* GameDesignHelpers.swift in Sources */,
 				F327C78D0B5C9A5416338017 /* GameSettingsSection.swift in Sources */,
 				35533477B724A11F450811B8 /* GameSpriteAtlas.swift in Sources */,

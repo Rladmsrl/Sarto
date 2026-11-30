@@ -14,17 +14,17 @@ struct BalatroLoadoutSection: View {
     var store: GameStore
     let state: GameStateInfo
     var animator: BalatroScoringAnimator
+    let onRequestConfirm: (GameConfirmModal) -> Void
+    let onActionVfx: (GameActionVfxEvent.Kind) -> Void
 
     @State private var inspectedSlot: Int? = nil
-    @State private var pendingLossyMerge: GameFormatting.MergeCandidate? = nil
 
     private typealias BenchEntry = GameStore.LoadoutAnalysisCache.BenchEntry
 
     var body: some View {
         let analysis = store.loadoutAnalysis(for: state)
         let benchEntries = analysis.benchEntries
-        let bulkSalvageable = analysis.bulkSalvageable
-        let bulkRefund = analysis.bulkRefund
+        let nonUpgrades = analysis.nonUpgrades
         let mergeGroup = analysis.mergeGroup
         let optimalOrder = analysis.optimalOrder
         let visibleSlots = max(3, state.slotCount)
@@ -112,24 +112,15 @@ struct BalatroLoadoutSection: View {
                         .foregroundStyle(tokens.foreground)
                         .lineLimit(1)
                     Spacer(minLength: 4)
-                    if !bulkSalvageable.isEmpty {
+                    if !nonUpgrades.isEmpty {
                         Button {
-                            let ids = bulkSalvageable.map(\.id)
-                            Task {
-                                await store.send("salvageBulk", args: [
-                                    "cardIds": .array(ids.map(JSONValue.string)),
-                                ])
-                            }
+                            onRequestConfirm(.salvage)
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: "arrow.3.trianglepath")
                                     .font(.system(size: 9.5, weight: .bold))
-                                Text(l10n.tr(
-                                    "game.salvage.bulkBtn",
-                                    "\(bulkSalvageable.count)",
-                                    GameFormatting.formatCompact(bulkRefund)
-                                ))
-                                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                Text(l10n.tr("game.salvage.allBtn", "\(nonUpgrades.count)"))
+                                    .font(.system(size: 10.5, weight: .bold))
                                     .monospacedDigit()
                             }
                             .foregroundStyle(tokens.prismAmber)
@@ -140,10 +131,11 @@ struct BalatroLoadoutSection: View {
                                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                                     .strokeBorder(tokens.prismAmber.opacity(0.45), lineWidth: 0.85)
                             )
+                            .fixedSize()
                         }
                         .buttonStyle(GamePressableButtonStyle())
                         .disabled(store.busy)
-                        .help(l10n.tr("game.salvage.bulkHelp"))
+                        .help(l10n.tr("game.salvage.allHelp"))
                     }
                 }
 
@@ -283,9 +275,16 @@ struct BalatroLoadoutSection: View {
 
     private func sendMerge(_ candidate: GameFormatting.MergeCandidate) {
         Task {
-            await store.send("merge", args: [
+            let ok = await store.send("merge", args: [
                 "cardIds": .array(candidate.cardIds.map(JSONValue.string)),
             ])
+            if ok {
+                onActionVfx(.merge(
+                    school: candidate.school,
+                    fromTier: candidate.tier,
+                    toTier: candidate.tier + 1
+                ))
+            }
         }
     }
 
@@ -332,30 +331,11 @@ struct BalatroLoadoutSection: View {
                 disabled: store.busy || !candidate.canAfford
             ) {
                 if candidate.powerDelta < 0 {
-                    pendingLossyMerge = candidate
+                    onRequestConfirm(.lossyMerge(candidate))
                 } else {
                     sendMerge(candidate)
                 }
             }
-        }
-        .alert(
-            l10n.tr("game.balatro.mergeLossTitle"),
-            isPresented: Binding(
-                get: { pendingLossyMerge != nil },
-                set: { if !$0 { pendingLossyMerge = nil } }
-            ),
-            presenting: pendingLossyMerge
-        ) { pending in
-            Button(l10n.tr("game.balatro.mergeLossConfirm"), role: .destructive) {
-                // The state may have moved on while the alert was open.
-                guard !store.busy, let latest = store.state,
-                      store.loadoutAnalysis(for: latest).mergeGroup?.cardIds == pending.cardIds
-                else { return }
-                sendMerge(pending)
-            }
-            Button(l10n.tr("game.balatro.mergeLossCancel"), role: .cancel) {}
-        } message: { pending in
-            Text(l10n.tr("game.balatro.mergeLossMessage", GameFormatting.formatCompact(abs(pending.powerDelta))))
         }
         .padding(10)
         .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(tokens.prismAmber.opacity(0.13)))
