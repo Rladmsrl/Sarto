@@ -264,22 +264,49 @@ Types, limits and helpers live in [`src/reports.ts`](./src/reports.ts).
 
 The idle game runs on its own service and origin. `game.ts` holds every type and validator.
 
+- **Tokens.** The account service issues them on the official cloud only:
+  `POST /api/v1/game/token` with an access token and `{ kind }` (`daemon`, `app`, `ios` or `web`;
+  `daemon` by default, `web` for the website's sessions) answers `{ token, expiresAt, expiresIn, url }`. The token is
+  `g1.<payload>.<HMAC-SHA256>`, lives 15 minutes and carries the account id, the OAuth family id,
+  the kind and the display name, never the email. `url` is the game service's base URL. A server
+  without the game answers `503 game_not_configured`. Development game services also accept
+  `dev.<account>.<kind>`.
 - **Who talks to it.** A daemon connects over `WS /v1/stream` with a game token for its account
-  and device. The account service issues the token; development servers also accept
-  `dev.<account>.<kind>`. Apps and iOS connect the same way as viewers. `POST /v1/facts`,
-  `POST /v1/actions`, `GET /v1/state`, `GET /v1/export` and `DELETE /v1/me` mirror the socket.
+  and device. Apps and iOS connect the same way as viewers. `POST /v1/facts`, `POST /v1/actions`,
+  `GET /v1/state`, `GET /v1/export` and `DELETE /v1/me` mirror the socket.
+- **Naming the hero.** `POST /v1/registration/ticket` with a game token answers
+  `{ ticket, expiresAt, path }`; the client opens `<url><path>#ticket=<ticket>` in a browser, so the
+  ticket stays out of request lines and logs. That page, served by the game service, reads `GET /v1/registration/session?ticket=` (or `POST` with
+  `{ ticket }`) for `{ registered, hero }`, and sends `POST /v1/registration/complete` with
+  `{ ticket, name, avatar }`. Names are 2 to 20 characters (`parseHeroNickname`), unique without
+  regard to case together with a tag the service assigns; `avatar` is a `HeroAvatar` or omitted. A
+  ticket lasts 15 minutes and is used up by a completed registration.
 - **Facts.** Only a daemon sends them. There are two kinds:
   - `turn`: work and waiting intervals, seconds per work kind, success, and token counts per model.
     The model name is `custom` unless it is in the public price snapshot.
   - `todo`: an opaque plan reference, its version and a step index.
 
   Facts never carry text, paths or ids that mean anything outside the account. Each has a unique
-  `id` and a per-device `seq`.
+  `id` and a per-device `seq`. Past a daily quota of stored facts per account, further facts come back in
+  `rejected` with the reason `fact quota`; drop them rather than send them again.
 
 - **Frames from the service.** `hello`, `state`, `battle` (events in game time, computed live by
   the service), `notice`, `factsResult`, `commandResult` and `error`.
-- **Commands** carry `actionId`, which makes them idempotent, and `actor`. Commands include loadout
-  and workshop actions (`equipMain`, `equipCard`, `unequipCard`, `merge`, `craftCard`), battle and
-  choice actions (`challengeBoss`, `castUlt`, `setUltMode`, `pick`, `setPolicy`, `claim`), and
-  Hackathon run actions (`runStart`, `runChoose`, `runPick`, `runBuy`, `runCoffee`, `runSkipFight`,
-  `runMemory`, `runAbandon`). A command from the `agent` actor never mints or spends anything.
+- **Close codes.** `4001`: the account's game data was deleted; do not reconnect. `4002`: the
+  socket was idle too long. A token of kind `daemon`, which may send facts, is never issued to the
+  website's sessions.
+- **Commands** carry `actionId`, which makes them idempotent, `actor`, and optionally
+  `expectedRevision`, which refuses a command made against a stale state. `Command` in `game.ts`
+  is the full list:
+  - loadout: `equipMain`, `equipAttackVfx`, `equipCard`, `unequipCard`, `swapSlots`,
+    `reorderSlots`;
+  - cards and the workshop: `merge`, `craftCard`, `applyPatch`, `salvageCard`, `salvageBulk`,
+    `openTodoCrate`, `pickTodoCrate`, `buyShopChip`, `rerollShop`, `claimBounty`;
+  - battle and choices: `challengeBoss`, `castUlt`, `setUltMode`, `pick`, `setPolicy`, `claim`;
+  - runs (Hackathon and the Arcade Challenge): `runStart`, `runChoose`, `runPick`, `runBuy`,
+    `runCoffee`, `runSkipFight`, `runSwapSlots`, `runSellSlot`, `runReroll`, `runAdvance`,
+    `runShopAction`, `runMemory`, `runAbandon`;
+  - `devAdvance`, on development services only.
+
+  A command from the `agent` actor never mints or spends anything. A repeated `actionId` answers with the first
+  result and the current state for a day after a command succeeded; failures are not kept.

@@ -4,8 +4,8 @@
 // an app watches, a second socket follows the account as a viewer and its frames go on to the app.
 //
 // The game service is reached only when one is configured: SARTO_GAME_URL, or `server` in
-// <data>/game.json. Until the account service issues game tokens, only a development service on
-// this computer can be used, with development tokens.
+// <data>/game.json. Tokens come from the account service (`gameToken`); without it, only a
+// development service on this computer can be used, with development tokens.
 //
 // Nothing of this runs until the owner turns the game on for this computer, a choice kept in
 // <data>/state/game-consent.json: until then the link reads none of its files, follows no work
