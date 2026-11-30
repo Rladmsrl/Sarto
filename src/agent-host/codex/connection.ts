@@ -128,6 +128,11 @@ import type {
   TurnError,
   UserInput,
 } from './protocol'
+import {
+  releaseOrphanDaemonThread,
+  type DaemonHandoffOptions,
+  type DaemonHandoffResult,
+} from './daemon-handoff'
 import { messageStream, methodNotFound, RpcClosed, RpcError, RpcPeer } from './rpc'
 import { unwrapSubagentNotification, wrapSubagentNotification } from './subagent-notification'
 
@@ -138,6 +143,8 @@ export interface CodexLaunch {
   platform: Platform
   /** Runs `codex logout`; tests pass their own. */
   run?(options: ProgramOptions): Promise<ProgramRun>
+  /** Releases an orphaned thread held by Codex's shared background daemon; tests pass their own. */
+  releaseDaemonThread?(options: DaemonHandoffOptions): Promise<DaemonHandoffResult>
 }
 
 const RESOURCE_NOT_FOUND = -32002
@@ -200,6 +207,9 @@ const CLOSING = /is closing; retry/i
 const CLOSING_WAIT_MS = 10_000
 // `thread/closed` can come before the refusal, so it is not waited for alone.
 const CLOSING_RETRY_MS = 200
+// Brief grace window after the shared daemon unloads an orphan thread so its writer flock drops.
+const RELEASE_WAIT_MS = 2_000
+const RELEASE_RETRY_MS = 100
 
 function totals(usage: TokenUsageBreakdown): TokenTotals {
   return {
@@ -470,6 +480,7 @@ export class CodexConnection implements AgentConnection {
   private modelsReadAt: number | null = null
   private modelsRead: Promise<Model[]> | null = null
   private initialized = false
+  private appVersion = ''
   /** The skill folders last set on app-server, as JSON. */
   private skillRoots: string | null = null
   private account: AgentAccount | null = null
@@ -555,6 +566,7 @@ export class CodexConnection implements AgentConnection {
   }
 
   async initialize(appVersion: string, signal?: AbortSignal): Promise<AgentInit> {
+    this.appVersion = appVersion
     const answer = this.call<InitializeResponse>('initialize', {
       clientInfo: { name: 'Sarto', title: 'Sarto', version: appVersion },
       capabilities: {
@@ -816,19 +828,74 @@ export class CodexConnection implements AgentConnection {
     return record
   }
 
-  /** `thread/resume`, again once a thread app-server still unloads has closed, for up to 10 s. */
+  /**
+   * `thread/resume`, retrying while app-server still unloads a thread it just let go of (up to
+   * 10 s), and releasing an orphaned writer lock held only by Codex's shared background daemon.
+   */
   private async resumeThread(
     params: { threadId: string } & Record<string, unknown>,
   ): Promise<ThreadResponse> {
-    const until = Date.now() + CLOSING_WAIT_MS
+    let closingUntil: number | null = null
+    let handoffTried = false
+    let releaseUntil: number | null = null
     for (;;) {
       try {
-        return await this.call<ThreadResponse>('thread/resume', params)
+        return await this.rpc.request<ThreadResponse>('thread/resume', params)
       } catch (error) {
-        const closing = error instanceof AgentRequestError && CLOSING.test(error.message)
-        if (!closing || this.isClosed || Date.now() >= until) throw error
-        await this.closedOrAfter(params.threadId, CLOSING_RETRY_MS)
+        if (this.isClosed || !(error instanceof RpcError)) throw this.toError(error)
+        if (CLOSING.test(error.message)) {
+          closingUntil ??= Date.now() + CLOSING_WAIT_MS
+          if (Date.now() >= closingUntil) throw this.toError(error)
+          await this.closedOrAfter(params.threadId, CLOSING_RETRY_MS)
+          continue
+        }
+        if (HELD_ELSEWHERE.test(error.message)) {
+          if (releaseUntil !== null) {
+            if (Date.now() >= releaseUntil) throw this.toError(error)
+            await new Promise((resolve) => setTimeout(resolve, RELEASE_RETRY_MS))
+            continue
+          }
+          if (!handoffTried && this.launch) {
+            handoffTried = true
+            const outcome = await this.releaseDaemonLock(params.threadId)
+            if (this.isClosed) throw this.toError(new RpcClosed())
+            if (outcome === 'released') {
+              releaseUntil = Date.now() + RELEASE_WAIT_MS
+              continue
+            }
+            if (outcome === 'held_by_daemon') {
+              throw new AgentRequestError(
+                'agent_error',
+                t('codex.heldByDaemon'),
+                error.code,
+                error.data,
+              )
+            }
+          }
+        }
+        throw this.toError(error)
       }
+    }
+  }
+
+  private async releaseDaemonLock(threadId: string): Promise<DaemonHandoffResult> {
+    const launch = this.launch
+    if (!launch) return 'not_held_by_daemon'
+    const release = launch.releaseDaemonThread ?? releaseOrphanDaemonThread
+    try {
+      return await release({
+        threadId,
+        env: { ...launch.env, ...launch.spec.env },
+        platform: launch.platform,
+        appVersion: this.appVersion,
+        log: (level, message) => this.hooks.log(level, message),
+      })
+    } catch (error) {
+      this.hooks.log(
+        'warn',
+        `Could not release Codex daemon lock for ${threadId}: ${(error as Error).message}`,
+      )
+      return 'not_held_by_daemon'
     }
   }
 

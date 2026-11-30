@@ -31,6 +31,7 @@ import {
   turn,
 } from '../testing/fake-app-server'
 import { CodexConnection, userInputs } from './connection'
+import type { DaemonHandoffOptions, DaemonHandoffResult } from './daemon-handoff'
 import {
   isSubagentNotification,
   unwrapSubagentNotification,
@@ -68,14 +69,22 @@ function hooks() {
   return { value, accounts, ignored, logs }
 }
 
-async function connect(options: { run?: (o: ProgramOptions) => Promise<ProgramRun> } = {}) {
+async function connect(
+  options: {
+    run?: (o: ProgramOptions) => Promise<ProgramRun>
+    releaseDaemonThread?: (o: DaemonHandoffOptions) => Promise<DaemonHandoffResult>
+    env?: Record<string, string | undefined>
+    specEnv?: Record<string, string>
+  } = {},
+) {
   const server = new FakeAppServer()
   const h = hooks()
   const connection = new CodexConnection(server.transport, h.value, {
-    spec: SPEC,
-    env: { HOME: '/home' },
+    spec: options.specEnv ? { ...SPEC, env: { ...SPEC.env, ...options.specEnv } } : SPEC,
+    env: options.env ?? { HOME: '/home' },
     platform: 'darwin',
     ...(options.run ? { run: options.run } : {}),
+    ...(options.releaseDaemonThread ? { releaseDaemonThread: options.releaseDaemonThread } : {}),
   })
   const init = await connection.initialize('1.2.3')
   return { server, connection, init, ...h }
@@ -621,6 +630,54 @@ describe('sessions', () => {
     expect(failure).toMatchObject({ kind: 'agent_error', code: -32600 })
     expect(failure.message).toContain('open in another Codex program')
     expect(failure.message).not.toContain('active writer')
+  })
+
+  it('releases an orphaned Codex background server lock and retries thread/resume', async () => {
+    const handoffs: DaemonHandoffOptions[] = []
+    const { server, connection } = await connect({
+      env: { HOME: '/home', CODEX_HOME: '/from-env' },
+      specEnv: { CODEX_HOME: '/from-spec' },
+      releaseDaemonThread: async (opts) => {
+        handoffs.push(opts)
+        return 'released'
+      },
+    })
+    let attempts = 0
+    server.on('thread/resume', (params) => {
+      attempts++
+      // First attempt hits the orphan daemon lock; second hits a brief flock drop; third succeeds.
+      if (attempts <= 2) {
+        throw new FakeRpcError(
+          -32600,
+          `thread ${String(params.threadId)} already has an active writer`,
+        )
+      }
+      return threadResponse(params.threadId as string)
+    })
+    const setup = await connection.resumeSession('thread-orphan', '/project')
+    expect(setup.config.find((o) => o.id === 'model')).toBeDefined()
+    expect(handoffs).toHaveLength(1)
+    expect(handoffs[0]).toMatchObject({
+      threadId: 'thread-orphan',
+      appVersion: '1.2.3',
+      platform: 'darwin',
+    })
+    expect(handoffs[0]!.env.CODEX_HOME).toBe('/from-spec')
+    expect(attempts).toBe(3)
+  })
+
+  it('reports when another active client holds the thread through Codex’s background server', async () => {
+    const { server, connection } = await connect({
+      releaseDaemonThread: async () => 'held_by_daemon',
+    })
+    server.on('thread/resume', () => {
+      throw new FakeRpcError(-32600, 'thread thread-9 already has an active writer')
+    })
+    const failure = await connection.resumeSession('thread-9', '/project').catch((e) => e)
+    expect(failure).toBeInstanceOf(AgentRequestError)
+    expect(failure).toMatchObject({ kind: 'agent_error', code: -32600 })
+    expect(failure.message).toContain('Codex background server')
+    expect(server.sent('thread/resume')).toHaveLength(1)
   })
 
   it('sends the session’s settings with every turn, after a resume as well', async () => {

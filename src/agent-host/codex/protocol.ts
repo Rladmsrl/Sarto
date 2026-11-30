@@ -163,6 +163,11 @@ export interface ThreadListResponse {
   nextCursor: string | null
 }
 
+export interface ThreadLoadedListResponse {
+  data: string[]
+  nextCursor: string | null
+}
+
 export interface ThreadItemsListParams {
   threadId: string
   turnId?: string | null
