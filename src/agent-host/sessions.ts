@@ -573,6 +573,8 @@ interface Turn {
   requested: boolean
   /** The agent started it between the host's turns, with no message, and says when it ends. */
   byAgent: boolean
+  /** Whether the turn added output, work or steered input to the thread. */
+  hadOutput: boolean
   /** Told once it has ended, as an edit from a message waits for the turn it stops. */
   ends: (() => void)[]
   /** The next message the agent's tool suggested in the turn, shown once it ends normally. */
@@ -1019,6 +1021,43 @@ function attachmentIds(content: readonly UserContent[]): string[] {
   return content.flatMap((item) =>
     item.type === 'ref' && item.ref.kind === 'attachment' ? [item.ref.attachment.id] : [],
   )
+}
+
+/** Entry kinds that record something beside a turn rather than its output. */
+const NON_TURN_OUTPUT_KINDS: ReadonlySet<ThreadEntry['kind']> = new Set([
+  'turn_end',
+  'git',
+  'takeover',
+  'session_message',
+])
+
+/** Whether a patch applied during a turn adds output, work or steered input to it. */
+function isTurnOutputPatch(thread: ThreadState, patch: Patch): boolean {
+  if (patch.op === 'entry.add') {
+    if (NON_TURN_OUTPUT_KINDS.has(patch.entry.kind)) return false
+    if (patch.entry.kind === 'agent') {
+      return patch.entry.markdown !== '' || patch.entry.attachments.length > 0
+    }
+    if (patch.entry.kind === 'thought') return patch.entry.markdown !== ''
+    return true
+  }
+  if (patch.op === 'entry.appendText' && patch.text !== '') {
+    const kind = thread.byId[patch.id]?.kind
+    return kind === 'agent' || kind === 'thought'
+  }
+  if (patch.op === 'entry.update') {
+    const entry = thread.byId[patch.id]
+    if (!entry) return false
+    if (entry.kind === 'plan') return true
+    if (entry.kind === 'agent') {
+      const changes = patch.changes as Partial<Extract<ThreadEntry, { kind: 'agent' }>>
+      return (
+        (typeof changes.markdown === 'string' && changes.markdown !== '') ||
+        (Array.isArray(changes.attachments) && changes.attachments.length > 0)
+      )
+    }
+  }
+  return false
 }
 
 /** Whether the agent added no message, thought, tool call or plan after the user entry `entryId`. */
@@ -1710,6 +1749,14 @@ export class SessionManager {
       // A bug in the mapper, not in the agent: recorded, and the patch is not sent.
       this.deps.diagnostics.log('error', `Session ${live.id}: ${error.message}`)
       return false
+    }
+    if (
+      live.turn &&
+      !live.replaying &&
+      !live.turn.hadOutput &&
+      isTurnOutputPatch(live.thread, patch)
+    ) {
+      live.turn.hadOutput = true
     }
     this.track(live, patch)
     live.queue.push(patch)
@@ -8148,6 +8195,7 @@ export class SessionManager {
       fallback: null,
       requested: false,
       byAgent,
+      hadOutput: false,
       ends: [],
       suggestion: null,
     }
@@ -8691,7 +8739,7 @@ export class SessionManager {
     if (patches.length > 0) this.emit(live, patches)
   }
 
-  /** Settles the turn; returns its `turn_end` entry's id when there is a stop reason. */
+  /** Settles the turn; returns its `turn_end` entry's id when one is added. */
   private finishTurn(live: Live, turn: Turn, stopReason: StopReason | null): string | null {
     turn.ended = true
     for (const ended of turn.ends.splice(0)) ended()
@@ -8732,6 +8780,9 @@ export class SessionManager {
       }
     }
     if (!stopReason) return null
+    // A background notice can wake the agent for a turn that adds nothing and ends normally; its
+    // `turn_end` would only stack empty durations between replies.
+    if (turn.byAgent && stopReason === 'end_turn' && !turn.hadOutput) return null
     const id = this.nextId(live)
     const used = live.thread.session.usage?.used
     this.emit(live, [
@@ -8982,14 +9033,14 @@ export class SessionManager {
         ...(cache ? { cache } : {}),
       }
     }
-    if (turnEntryId && this.deps.usage) {
+    if (this.deps.usage && (turnEntryId || (turnTokens && turnTokens.total > 0))) {
       this.deps.usage.record(
         recordRows({
           sessionId: live.id,
           acpSessionId: live.record.acpSessionId,
           agentId: live.record.agentId,
           project: live.record.projectPath,
-          turnEntryId,
+          turnEntryId: turnEntryId ?? `agent-${randomUUID()}`,
           at: now,
           tokens,
           models,
