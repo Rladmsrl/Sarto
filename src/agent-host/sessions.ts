@@ -33,7 +33,7 @@ import {
   type StartNotice,
   type StillRunning,
 } from '@shared/agent-host'
-import { isFullAccessMode } from '@shared/agents'
+import { isFullAccessMode, type HarnessId } from '@shared/agents'
 import { LOCALES } from '@shared/locale'
 import { PROMPT_BYTES, promptShare } from '@shared/attachments'
 import { CONTEXT_REFRESH_MS, type ContextEstimates } from '@shared/context'
@@ -121,9 +121,8 @@ import {
   type ComputerAppEntry,
   type ComputerSetupEntry,
   type ComputerUseView,
-  type DeclaredMcpServer,
-  type ProjectHooksDecision,
-  type ProjectHooksEntry,
+  type DeclaredHook,
+  type DeclaredItem,
   type ProjectMcpDecision,
   type ProjectMcpEntry,
   type QueuedPrompt,
@@ -182,7 +181,6 @@ import {
   type ModelTokens,
   type PermissionAnswer,
   type PermissionRequest,
-  type FolderHooks,
   type ProjectHooksGate,
   type ProjectMcpGate,
   type PromptBlock,
@@ -208,7 +206,15 @@ import {
 import type { GitEventDraft, GitServiceApi } from './git/api'
 import { canonicalizePath, isInside, pathKey, samePath } from './paths'
 import type { ProjectHooksAnswers } from './project-hooks'
-import type { ProjectMcpAnswers } from './project-mcp'
+import type { AnsweredServer, ProjectMcpAnswers } from './project-mcp'
+import {
+  folderHandOff,
+  type FolderDeclared,
+  type FolderNotice,
+  type FolderServer,
+  type FolderSettings,
+} from './project-settings'
+import { HELPER_SETTINGS } from './claude/project-hooks'
 import { REPORTS_PER_DAY, type ReportDraft } from './report-tool'
 import { isOutOfCredit } from './out-of-credit'
 import { planRevision } from './plan-revision'
@@ -466,8 +472,13 @@ export interface SessionManagerDeps {
   returned: JsonFile<ReturnedFile>
   /** The user's answers about each folder's own MCP servers; without them none start. */
   projectMcp?: ProjectMcpAnswers
-  /** The user's answers about each folder's own Claude Code hooks; without them none run. */
+  /**
+   * The user's answers about each folder's own settings, Claude Code's hooks among them; without
+   * them none apply.
+   */
   projectHooks?: ProjectHooksAnswers
+  /** Reads what a folder declares for an agent's harness; without it nothing is read or asked. */
+  folderDeclared?(cwd: string, agentId: AgentId): Promise<FolderDeclared>
   /** Whether a port is still open, so a failed start knows whether its window can take its message. */
   portOpen(portId: string): boolean
   /** The paired device an open port serves, null for a window's; without it every port is one. */
@@ -809,6 +820,42 @@ interface Live {
 }
 
 const TITLE_LENGTH = 60
+const PROJECT_ALLOWED_REASON = "the folder's own settings allowed"
+
+/** What an attach hands on of what the session's folder declares. */
+interface ProjectState {
+  trusted: boolean
+  held: string[]
+}
+
+/** What a card for a folder asks about: servers by digest, and one harness's settings. */
+interface ProjectAsk {
+  servers: (AnsweredServer & { target: string })[]
+  settings: Pick<FolderSettings, 'harness' | 'digest' | 'items'> | null
+  files: string[]
+  /** The servers the harness runs itself once the folder's settings may apply. */
+  selfRun?: string[]
+}
+
+/** A session's open card for its folder, with what its answer is kept for. */
+interface ProjectCard {
+  entryId: string
+  folder: string
+  servers: AnsweredServer[]
+  settings: { harness: HarnessId; digest: string } | null
+}
+
+const CLAUDE_HELPERS: ReadonlySet<string> = new Set(HELPER_SETTINGS)
+
+/** A Claude Code hook, helper command or variable as the folder's card lists it. */
+function hookItem(hook: DeclaredHook): DeclaredItem {
+  if (hook.event === 'env') return { kind: 'env', target: hook.target }
+  if (CLAUDE_HELPERS.has(hook.event)) {
+    return { kind: 'command', target: `${hook.event}: ${hook.target}` }
+  }
+  return { kind: 'hook', target: hook.target ? `${hook.event}: ${hook.target}` : hook.event }
+}
+
 // Titles from `session/list`, kept for an import that follows; bounded like every cache here.
 const LISTED_SESSIONS = 1_000
 // The sessions a search of the conversations returns, the most recently changed first.
@@ -1174,13 +1221,12 @@ export class SessionManager {
   >()
   /** Each first use of an app that waits, by the computer use service's request id. */
   private readonly appRequests = new Map<number, AppRequest>()
-  /** Each session's card holding its folder's own MCP servers while it waits, with the folder. */
-  private readonly projectMcpCards = new Map<string, { entryId: string; folder: string }>()
-  /** Each session's card holding its folder's own hooks while it waits, with what it holds. */
-  private readonly projectHooksCards = new Map<
-    string,
-    { entryId: string; folder: string; digest: string }
-  >()
+  /** Each session's card holding its folder's own servers and settings while it waits. */
+  private readonly projectCards = new Map<string, ProjectCard>()
+  /** The digest of what each session's notice last named. */
+  private readonly projectNotices = new Map<string, string>()
+  /** Sessions to let go of their agent as soon as they are idle, with why. */
+  private readonly releaseSoon = new Map<string, string>()
   /** Memory proposals and writes being answered or taken back, by session and entry, with who. */
   private readonly memoryAnswers = new Map<string, FromDevice | null>()
   /** The forks asked for a session's next-message suggestion, one at a time. */
@@ -3649,6 +3695,7 @@ export class SessionManager {
   ): Promise<SessionOptions> {
     const projectMcp = this.projectMcpGate(sessionId)
     const projectHooks = this.projectHooksGate(sessionId)
+    const project = await this.projectState(sessionId, record)
     const own = this.sartoServers(sessionId, record, runtime)
     const reached = own.length > 0
     const skills = (await this.deps.skills?.(record, reached)) ?? {}
@@ -3666,6 +3713,8 @@ export class SessionManager {
       ...skills,
       ...(projectMcp ? { projectMcp } : {}),
       ...(projectHooks ? { projectHooks } : {}),
+      ...(project.trusted ? { projectTrusted: true as const } : {}),
+      ...(project.held.length > 0 ? { projectServers: project.held } : {}),
       ...(memory ? { memory } : {}),
       ...(record.instructionsAhead ? { promptAhead: true } : {}),
       ...(append ? { systemPromptAppend: append } : {}),
@@ -3705,14 +3754,18 @@ export class SessionManager {
     return {
       hold: async (cwd, servers) => {
         const folder = await this.folderKey(cwd)
-        const unanswered = servers.filter((server) => answers.allowed(folder, server.name) === null)
-        if (unanswered.length > 0) this.askProjectMcp(sessionId, folder, unanswered)
-        return answers.held(
-          folder,
-          servers.map((server) => server.name),
-        )
+        const unanswered = servers.filter((server) => answers.allowed(folder, server) === null)
+        if (unanswered.length > 0) {
+          this.askProject(sessionId, folder, {
+            servers: unanswered,
+            settings: null,
+            files: ['.mcp.json'],
+          })
+        }
+        return answers.held(folder, servers).map((server) => server.name)
       },
-      held: async (cwd, names) => answers.held(await this.folderKey(cwd), names),
+      held: async (cwd, servers) =>
+        answers.held(await this.folderKey(cwd), servers).map((server) => server.name),
     }
   }
 
@@ -3724,11 +3777,97 @@ export class SessionManager {
       hold: async (cwd, hooks) => {
         const folder = await this.folderKey(cwd)
         const allowed = answers.allowed(folder, hooks.digest)
-        if (allowed === null) this.askProjectHooks(sessionId, folder, hooks)
+        if (allowed === null) {
+          this.askProject(sessionId, folder, {
+            servers: [],
+            settings: {
+              harness: 'claude-code',
+              digest: hooks.digest,
+              items: hooks.hooks.map(hookItem),
+            },
+            files: ['.claude/settings.json'],
+          })
+        }
         return allowed !== true
       },
       held: async (cwd, hooks) => answers.allowed(await this.folderKey(cwd), hooks.digest) !== true,
     }
+  }
+
+  /**
+   * What the session's folder declares for itself as this attach hands it on: whether the harness
+   * may load the folder's own settings, and the names of its servers the harness must not start.
+   * Whatever nobody answered for waits for the user in the session's thread and stays held
+   * meanwhile. Claude Code's servers and hooks go through its own gates instead.
+   */
+  private async projectState(sessionId: string, record: SessionRecord): Promise<ProjectState> {
+    const none: ProjectState = { trusted: false, held: [] }
+    const read = this.deps.folderDeclared
+    const answers = this.deps.projectMcp
+    if (!read || !answers) return none
+    const cwd = workDir(record)
+    let declared: FolderDeclared
+    try {
+      declared = await read(cwd, record.agentId)
+    } catch (error) {
+      this.deps.diagnostics.log(
+        'warn',
+        `Could not read what ${cwd} declares: ${(error as Error).message}`,
+      )
+      return none
+    }
+    const folder = await this.folderKey(cwd)
+    const { settings } = declared
+    const hooks = this.deps.projectHooks
+    const settingsAllowed =
+      settings && hooks ? hooks.allowed(folder, settings.digest, settings.harness) : null
+    const plan = folderHandOff(
+      declared,
+      (server) => answers.allowed(folder, server),
+      settingsAllowed,
+    )
+    if (plan.unanswered.length > 0 || plan.askSettings) {
+      this.askProject(sessionId, folder, {
+        servers: plan.unanswered,
+        settings: plan.askSettings,
+        files: [
+          ...plan.unanswered.flatMap((server: FolderServer) => server.files),
+          ...(plan.askSettings?.files ?? []),
+        ],
+        selfRun: plan.selfRun,
+      })
+    }
+    if (declared.notice) this.noticeProject(sessionId, declared.notice)
+    return { trusted: plan.trusted, held: plan.held }
+  }
+
+  /**
+   * Names, once in the session, what its folder makes a harness with no switch for it run on the
+   * first message, which goes out as usual; again only once that changes.
+   */
+  private noticeProject(sessionId: string, notice: FolderNotice): void {
+    const live = this.live.get(sessionId)
+    if (!live) return
+    const shown = this.projectNotices.get(sessionId)
+    if (shown === notice.digest) return
+    const earlier = live.thread.order.some((id) => {
+      const entry = live.thread.byId[id]
+      return entry?.kind === 'project_mcp' && entry.notice === true
+    })
+    this.projectNotices.set(sessionId, notice.digest)
+    // After a restart only a change shows it again.
+    if (shown === undefined && earlier) return
+    const entry: ProjectMcpEntry = {
+      kind: 'project_mcp',
+      id: this.nextId(live),
+      servers: notice.servers,
+      items: notice.items,
+      files: notice.files,
+      notice: true,
+      decision: null,
+      after: agentEntryBefore(live.thread),
+    }
+    this.emit(live, [{ op: 'entry.add', entry }])
   }
 
   /**
@@ -3747,37 +3886,63 @@ export class SessionManager {
   }
 
   /**
-   * The session's folder declares MCP servers nobody answered for: one card asks the user, taking
-   * up the servers a later start of the session finds too.
+   * The session's folder declares servers or settings nobody answered for: one card asks the user
+   * for the folder, taking up what a later start of the session finds too.
    */
-  private askProjectMcp(sessionId: string, folder: string, servers: DeclaredMcpServer[]): void {
+  private askProject(sessionId: string, folder: string, ask: ProjectAsk): void {
     const live = this.live.get(sessionId)
     if (!live) return
-    const card = this.projectMcpCards.get(sessionId)
+    const card = this.projectCards.get(sessionId)
     const open = card ? live.thread.byId[card.entryId] : undefined
-    if (card?.folder === folder && open?.kind === 'project_mcp' && open.decision === null) {
-      const known = new Set(open.servers.map((server) => server.name))
-      const added = servers.filter((server) => !known.has(server.name))
-      if (added.length > 0) {
-        const changes = { servers: [...open.servers, ...added] }
-        this.emit(live, [{ op: 'entry.update', id: card.entryId, changes }])
+    if (
+      card?.folder === folder &&
+      open?.kind === 'project_mcp' &&
+      open.notice !== true &&
+      open.decision === null
+    ) {
+      const known = new Set(card.servers.map((server) => server.digest))
+      const added = ask.servers.filter((server) => !known.has(server.digest))
+      const settings =
+        ask.settings && ask.settings.digest !== card.settings?.digest ? ask.settings : null
+      if (added.length === 0 && !settings) return
+      card.servers.push(...added.map(({ name, digest }) => ({ name, digest })))
+      if (settings) card.settings = { harness: settings.harness, digest: settings.digest }
+      const selfRun = [...new Set([...(open.selfRun ?? []), ...(ask.selfRun ?? [])])]
+      const changes = {
+        servers: [...open.servers, ...added.map(({ name, target }) => ({ name, target }))],
+        items: settings ? settings.items : (open.items ?? []),
+        files: [...new Set([...(open.files ?? []), ...ask.files])],
+        ...(selfRun.length > 0 ? { selfRun } : {}),
       }
+      this.emit(live, [{ op: 'entry.update', id: card.entryId, changes }])
       return
     }
     const entry: ProjectMcpEntry = {
       kind: 'project_mcp',
       id: this.nextId(live),
-      servers,
+      servers: ask.servers.map(({ name, target }) => ({ name, target })),
+      items: ask.settings?.items ?? [],
+      files: [...new Set(ask.files)],
+      ...(ask.selfRun && ask.selfRun.length > 0 ? { selfRun: ask.selfRun } : {}),
       decision: null,
       after: agentEntryBefore(live.thread),
     }
-    this.projectMcpCards.set(sessionId, { entryId: entry.id, folder })
+    this.projectCards.set(sessionId, {
+      entryId: entry.id,
+      folder,
+      servers: ask.servers.map(({ name, digest }) => ({ name, digest })),
+      settings: ask.settings
+        ? { harness: ask.settings.harness, digest: ask.settings.digest }
+        : null,
+    })
     this.emit(live, [{ op: 'entry.add', entry }])
   }
 
   /**
-   * A window's or a device's answer to a card holding its folder's own MCP servers. The first one
-   * counts: it is kept for the folder and settles every card of the folder it answers in full.
+   * A window's or a device's answer to a card holding its folder's own servers and settings. The
+   * first one counts: it is kept for the folder, settles every card of the folder it answers in
+   * full, and every session of the folder lets go of its agent once idle, so its next attach
+   * takes up what the user allowed.
    */
   answerProjectMcp(
     sessionId: string,
@@ -3788,101 +3953,73 @@ export class SessionManager {
     this.recordOf(sessionId)
     const live = this.live.get(sessionId)
     const entry = live?.thread.byId[entryId]
-    if (!live || entry?.kind !== 'project_mcp') throw notFound(t('session.waiting.mcp.gone'))
+    if (!live || entry?.kind !== 'project_mcp' || entry.notice) {
+      throw notFound(t('session.waiting.mcp.gone'))
+    }
     if (entry.decision !== null) {
       throw new HostError('not_found', t('session.waiting.mcp.answered'), {
         reason: ALREADY_ANSWERED,
         device: entry.device ?? null,
       })
     }
-    const card = this.projectMcpCards.get(sessionId)
+    const card = this.projectCards.get(sessionId)
     const answers = this.deps.projectMcp
     if (card?.entryId !== entryId || !answers) throw notFound(t('session.waiting.mcp.gone'))
-    answers.answer(
-      card.folder,
-      entry.servers.map((server) => server.name),
-      decision,
-    )
-    for (const [id, other] of [...this.projectMcpCards]) {
+    answers.answer(card.folder, card.servers, decision)
+    const hooks = this.deps.projectHooks
+    if (card.settings) {
+      hooks?.answer(card.folder, card.settings.digest, decision, card.settings.harness)
+    }
+    const settled = (other: ProjectCard): boolean =>
+      other.servers.every((server) => answers.allowed(other.folder, server) !== null) &&
+      (!other.settings ||
+        hooks?.allowed(other.folder, other.settings.digest, other.settings.harness) !== null)
+    for (const [id, other] of [...this.projectCards]) {
       if (other.folder !== card.folder) continue
       const otherLive = this.live.get(id)
       const waiting = otherLive?.thread.byId[other.entryId]
       if (!otherLive || waiting?.kind !== 'project_mcp' || waiting.decision !== null) {
-        this.projectMcpCards.delete(id)
+        this.projectCards.delete(id)
         continue
       }
-      if (waiting.servers.some((server) => answers.allowed(card.folder, server.name) === null)) {
-        continue
-      }
-      this.projectMcpCards.delete(id)
+      if (!settled(other)) continue
+      this.projectCards.delete(id)
       const changes = { decision, ...(device ? { device } : {}) }
       this.emit(otherLive, [{ op: 'entry.update', id: other.entryId, changes }])
     }
+    if (decision !== 'skip') void this.reattachFolder(card.folder)
+  }
+
+  /** Every attached session of the folder lets go of its agent once idle, to attach again. */
+  private async reattachFolder(folder: string): Promise<void> {
+    for (const live of [...this.live.values()]) {
+      if (live.prepared || !live.connection) continue
+      let key: string
+      try {
+        key = await this.folderKey(workDir(live.record))
+      } catch {
+        continue
+      }
+      if (key !== folder || this.live.get(live.id) !== live) continue
+      this.releaseSoon.set(live.id, PROJECT_ALLOWED_REASON)
+      this.refreshRelease(live)
+    }
   }
 
   /**
-   * The session's folder declares hooks nobody answered for: one card asks the user, taking up the
-   * hooks a later start of the session finds instead.
+   * An answer to a card of an older version that held a folder's hooks alone; none is open any
+   * more, since such a card is no longer made and an open one ended with its session.
    */
-  private askProjectHooks(sessionId: string, folder: string, hooks: FolderHooks): void {
-    const live = this.live.get(sessionId)
-    if (!live) return
-    const card = this.projectHooksCards.get(sessionId)
-    const open = card ? live.thread.byId[card.entryId] : undefined
-    if (card?.folder === folder && open?.kind === 'project_hooks' && open.decision === null) {
-      if (card.digest === hooks.digest) return
-      card.digest = hooks.digest
-      this.emit(live, [{ op: 'entry.update', id: card.entryId, changes: { hooks: hooks.hooks } }])
-      return
-    }
-    const entry: ProjectHooksEntry = {
-      kind: 'project_hooks',
-      id: this.nextId(live),
-      hooks: hooks.hooks,
-      decision: null,
-      after: agentEntryBefore(live.thread),
-    }
-    this.projectHooksCards.set(sessionId, { entryId: entry.id, folder, digest: hooks.digest })
-    this.emit(live, [{ op: 'entry.add', entry }])
-  }
-
-  /**
-   * A window's or a device's answer to a card holding its folder's own hooks. The first one counts:
-   * it is kept for the folder and settles every card of the folder it answers.
-   */
-  answerProjectHooks(
-    sessionId: string,
-    entryId: string,
-    decision: ProjectHooksDecision,
-    device?: FromDevice,
-  ): void {
+  answerProjectHooks(sessionId: string, entryId: string): void {
     this.recordOf(sessionId)
-    const live = this.live.get(sessionId)
-    const entry = live?.thread.byId[entryId]
-    if (!live || entry?.kind !== 'project_hooks') throw notFound(t('session.waiting.hooks.gone'))
-    if (entry.decision !== null) {
+    const entry = this.live.get(sessionId)?.thread.byId[entryId]
+    if (entry?.kind === 'project_hooks' && entry.decision !== null) {
       throw new HostError('not_found', t('session.waiting.hooks.answered'), {
         reason: ALREADY_ANSWERED,
         device: entry.device ?? null,
       })
     }
-    const card = this.projectHooksCards.get(sessionId)
-    const answers = this.deps.projectHooks
-    if (card?.entryId !== entryId || !answers) throw notFound(t('session.waiting.hooks.gone'))
-    answers.answer(card.folder, card.digest, decision)
-    for (const [id, other] of [...this.projectHooksCards]) {
-      if (other.folder !== card.folder) continue
-      const otherLive = this.live.get(id)
-      const waiting = otherLive?.thread.byId[other.entryId]
-      if (!otherLive || waiting?.kind !== 'project_hooks' || waiting.decision !== null) {
-        this.projectHooksCards.delete(id)
-        continue
-      }
-      if (answers.allowed(card.folder, other.digest) === null) continue
-      this.projectHooksCards.delete(id)
-      const changes = { decision, ...(device ? { device } : {}) }
-      this.emit(otherLive, [{ op: 'entry.update', id: other.entryId, changes }])
-    }
+    throw notFound(t('session.waiting.hooks.gone'))
   }
 
   /** The artifacts service, for an agent that takes MCP over HTTP while Sarto's server is on for it. */
@@ -3970,19 +4107,14 @@ export class SessionManager {
   private dropLive(live: Live): void {
     this.stopSuggesting(live.id)
     // A card still waiting goes unanswered; the session's next start asks again.
-    const card = this.projectMcpCards.get(live.id)
+    const card = this.projectCards.get(live.id)
     const waiting = card ? live.thread.byId[card.entryId] : undefined
     if (card && waiting?.kind === 'project_mcp' && waiting.decision === null) {
       this.emit(live, [{ op: 'entry.update', id: card.entryId, changes: { decision: 'timeout' } }])
     }
-    this.projectMcpCards.delete(live.id)
-    const hooksCard = this.projectHooksCards.get(live.id)
-    const hooksWaiting = hooksCard ? live.thread.byId[hooksCard.entryId] : undefined
-    if (hooksCard && hooksWaiting?.kind === 'project_hooks' && hooksWaiting.decision === null) {
-      const changes = { decision: 'timeout' as const }
-      this.emit(live, [{ op: 'entry.update', id: hooksCard.entryId, changes }])
-    }
-    this.projectHooksCards.delete(live.id)
+    this.projectCards.delete(live.id)
+    this.projectNotices.delete(live.id)
+    this.releaseSoon.delete(live.id)
     this.clearSessionWaits(live.id)
     this.flushPatches(live)
     if (live.checkpointTimer) clearTimeout(live.checkpointTimer)
@@ -6272,6 +6404,8 @@ export class SessionManager {
    * Claude Code's follow the idle rule, the others `timings`.
    */
   private releaseAt(live: Live, now: number): { due: number; why: string } | null {
+    const soon = this.releaseSoon.get(live.id)
+    if (soon !== undefined) return { due: now, why: soon }
     const idleSince = live.idleSince ?? now
     const { releaseHiddenMs, releaseShownMs, releaseUnusedMs } = this.timings
     if (!live.used) return { due: idleSince + releaseUnusedMs, why: 'unused' }

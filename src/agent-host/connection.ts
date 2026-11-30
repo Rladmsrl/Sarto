@@ -343,6 +343,16 @@ export interface SessionOptions {
   /** The user's answers about the hooks the folder declares itself; without it none run. */
   projectHooks?: ProjectHooksGate
   /**
+   * The user let the folder's own settings for this agent's harness apply, which the harness then
+   * loads; without it, a harness Sarto can hold them for starts the session without them.
+   */
+  projectTrusted?: true
+  /**
+   * The names of the MCP servers the folder's own files declare for this harness that it must not
+   * start: those the user has not let start.
+   */
+  projectServers?: readonly string[]
+  /**
    * Sarto's memory, set while it is on: an agent with `ownInstructions` puts `text` in the
    * session's own instructions, and every agent turns its harness's own memory off.
    */
@@ -394,15 +404,20 @@ export interface SessionMemory {
   text: string
 }
 
+/** A server a folder's own MCP config declares, with a digest of all its content. */
+export interface FolderMcpServer extends DeclaredMcpServer {
+  digest: string
+}
+
 /** Decides which of the MCP servers a session's folder declares itself may start. */
 export interface ProjectMcpGate {
   /**
    * Of `servers`, the names that may not start in `cwd`; those nobody answered for yet wait for
-   * the user in the session's thread.
+   * the user in the session's thread, on the card for the folder's own settings.
    */
-  hold(cwd: string, servers: readonly DeclaredMcpServer[]): Promise<string[]>
-  /** Of `names`, those that still may not start in `cwd`, without asking. */
-  held(cwd: string, names: readonly string[]): Promise<string[]>
+  hold(cwd: string, servers: readonly FolderMcpServer[]): Promise<string[]>
+  /** Of `servers`, the names that still may not start in `cwd`, without asking. */
+  held(cwd: string, servers: readonly FolderMcpServer[]): Promise<string[]>
 }
 
 /** The hooks a folder's own settings declare, and a digest of them that any change changes. */
