@@ -38,6 +38,36 @@ export interface OutboxConnection {
   transport: Pick<Transport, 'buffered' | 'drained'>
 }
 
+/** What a message is, for the time its delivery took: a request's answer or a live update. */
+export type OutboxTrace =
+  | {
+      kind: 'answer'
+      method: string
+      /** When the request was read, in milliseconds. */
+      startedAt: number
+      error?: string
+    }
+  | {
+      kind: 'live'
+      eventType: string
+      sessionId?: string
+      /** When the update was handed to the outbox, in milliseconds. */
+      startedAt: number
+    }
+
+/** How a traced message went, once its last frame was first written. */
+export interface OutboxWriteTiming {
+  trace: OutboxTrace
+  enqueuedAt: number
+  sendStartedAt: number
+  writtenAt: number
+  /** Bytes waiting or being written ahead of it when it was queued. */
+  queuedBytes: number
+  bytes: number
+  /** Batches of patches merged into it; 1 for any other message. */
+  merged: number
+}
+
 export interface OutboxOptions {
   /** Whether the device acknowledges what it applies, as it does from version 2. */
   acks: boolean
@@ -45,6 +75,8 @@ export interface OutboxOptions {
   overflowed(): void
   /** Messages dropped for a device that fell behind, for the log. */
   dropped(count: number): void
+  /** A traced message's last frame was written, the first time only. */
+  onWritten?: (timing: OutboxWriteTiming) => void
   limits?: Partial<OutboxLimits>
   now?: () => number
 }
@@ -70,6 +102,14 @@ interface Entry {
   resync: boolean
   /** Waits for the pace with the patches, as a summary or work facts queued under a pace do. */
   paced: boolean
+  trace: OutboxTrace | null
+  enqueuedAt: number
+  /** Bytes waiting or being written ahead of it when it was queued. */
+  queuedBytes: number
+  /** Batches merged into it. */
+  merged: number
+  /** Its write was reported, so a resend on the next connection is not reported again. */
+  recorded: boolean
 }
 
 export class Outbox {
@@ -82,6 +122,10 @@ export class Outbox {
   private queued: Entry[] = []
   /** Entries waiting that do not wait for the pace, whose turn ends a wait for it. */
   private queuedOther = 0
+  /** Bytes of the entries waiting to be written. */
+  private queuedBytes = 0
+  /** Bytes given to the channel whose last frame is not written yet. */
+  private writingBytes = 0
   private written = 0
   private acked = 0
   /** Stream bytes waiting or not acknowledged. */
@@ -124,14 +168,17 @@ export class Outbox {
     this.stopPace()
   }
 
-  /** Sends a message after every one before it; rejects when it cannot go, as when too long. */
-  push(message: ChannelMessage): Promise<void> {
+  /** Bytes waiting, being written or in the transport's buffer. */
+  private pendingBytes(): number {
+    return this.queuedBytes + this.writingBytes + (this.connection?.transport.buffered() ?? 0)
+  }
+
+  /**
+   * Sends a message after every one before it; rejects when it cannot go, as when too long. A
+   * `trace` has its delivery's time reported once its last frame is written.
+   */
+  push(message: ChannelMessage, trace?: OutboxTrace): Promise<void> {
     if (this.closed) return Promise.reject(new Error('The device session ended'))
-    if (!this.options.acks) {
-      const connection = this.connection
-      if (!connection) return Promise.reject(new Error('The device is not connected'))
-      return connection.channel.send(message)
-    }
     let size: number
     if (message.kind === 'bytes') {
       size = message.data.length
@@ -144,7 +191,34 @@ export class Outbox {
         return Promise.reject(new RangeError('Channel message is longer than 32 MiB'))
       }
     }
-    this.enqueue(entryOf(message, size))
+    const enqueuedAt = this.now()
+    const aheadBytes = this.pendingBytes()
+    if (!this.options.acks) {
+      const connection = this.connection
+      if (!connection) return Promise.reject(new Error('The device is not connected'))
+      this.writingBytes += size
+      const sent = connection.channel.send(message)
+      sent.then(
+        () => {
+          this.writingBytes = Math.max(0, this.writingBytes - size)
+          if (!trace) return
+          this.options.onWritten?.({
+            trace,
+            enqueuedAt,
+            sendStartedAt: enqueuedAt,
+            writtenAt: this.now(),
+            queuedBytes: aheadBytes,
+            bytes: size,
+            merged: 1,
+          })
+        },
+        () => {
+          this.writingBytes = Math.max(0, this.writingBytes - size)
+        },
+      )
+      return sent
+    }
+    this.enqueue(entryOf(message, size, trace ?? null, enqueuedAt, aheadBytes))
     return Promise.resolve()
   }
 
@@ -202,22 +276,25 @@ export class Outbox {
     this.queued = []
     this.unacked = []
     this.queuedOther = 0
+    this.queuedBytes = 0
+    this.writingBytes = 0
     this.streamBytes = 0
     this.wake()
   }
 
   private enqueue(entry: Entry): void {
-    if (entry.batch && this.merge(entry.batch, entry.size)) return this.pump()
+    if (entry.batch && this.merge(entry.batch, entry.size, entry.trace)) return this.pump()
     if (!entry.batch && this.paceMs > 0 && pacedEvent(entry.message)) {
       entry.paced = true
       // A session's newer summary or its removal makes the summary waiting for it worthless; the
       // newer goes last, after the patches that came before it.
       if (entry.key) {
         const older = this.queued.findIndex((e) => e.paced && e.key === entry.key)
-        if (older >= 0) this.queued.splice(older, 1)
+        if (older >= 0) this.queuedBytes -= this.queued.splice(older, 1)[0]!.size
       }
     }
     this.queued.push(entry)
+    this.queuedBytes += entry.size
     if (!entry.batch && !entry.paced) this.queuedOther++
     if (entry.stream) this.streamBytes += entry.size
     if (this.queued.length > this.overflowAt) this.overflow()
@@ -231,7 +308,7 @@ export class Outbox {
    * Adds a batch to the waiting one of its session it follows, when only patches wait after that
    * one, so nothing else changes places with it.
    */
-  private merge(batch: Batch, size: number): boolean {
+  private merge(batch: Batch, size: number, trace: OutboxTrace | null): boolean {
     for (let i = this.queued.length - 1; i >= 0; i--) {
       const waiting = this.queued[i]!
       if (!waiting.batch) {
@@ -245,6 +322,9 @@ export class Outbox {
       waiting.batch.seq = batch.seq
       for (const patch of batch.patches) waiting.batch.patches.push(patch)
       waiting.size += size
+      waiting.merged++
+      waiting.trace ??= trace
+      this.queuedBytes += size
       return true
     }
     return false
@@ -270,9 +350,13 @@ export class Outbox {
     if (patches > 0 && !kept.some((entry) => entry.resync)) {
       const resync: Resync = { type: 'resync' }
       const size = JSON.stringify(resync).length
-      kept.push({ ...entryOf({ kind: 'json', value: resync }, size), resync: true })
+      kept.push({
+        ...entryOf({ kind: 'json', value: resync }, size, null, this.now(), 0),
+        resync: true,
+      })
     }
     this.queuedOther = kept.filter((entry) => !entry.paced).length
+    this.queuedBytes = kept.reduce((sum, entry) => sum + entry.size, 0)
     if (dropped > 0) this.options.dropped(dropped)
     // What is left stays until the device reads it, so the next look waits for twice as much.
     this.overflowAt = Math.max(this.limits.queued, this.queued.length * 2)
@@ -290,6 +374,7 @@ export class Outbox {
         due = true
       }
       const entry = this.queued.shift()!
+      this.queuedBytes = Math.max(0, this.queuedBytes - entry.size)
       if (entry.batch || entry.paced) this.lastPaced = this.now()
       else this.queuedOther--
       entry.message = finished(entry)
@@ -301,8 +386,29 @@ export class Outbox {
   }
 
   private transmit(connection: OutboxConnection, entry: Entry): void {
+    const sendStartedAt = this.now()
+    const bytes = entry.size
+    this.writingBytes += bytes
     // A channel fails only as its connection ends, and the entry waits for the next one.
-    connection.channel.send(entry.message).catch(() => {})
+    connection.channel.send(entry.message).then(
+      () => {
+        this.writingBytes = Math.max(0, this.writingBytes - bytes)
+        if (entry.recorded || !entry.trace) return
+        entry.recorded = true
+        this.options.onWritten?.({
+          trace: entry.trace,
+          enqueuedAt: entry.enqueuedAt,
+          sendStartedAt,
+          writtenAt: this.now(),
+          queuedBytes: entry.queuedBytes,
+          bytes,
+          merged: entry.merged,
+        })
+      },
+      () => {
+        this.writingBytes = Math.max(0, this.writingBytes - bytes)
+      },
+    )
   }
 
   private schedulePace(due: number): void {
@@ -325,7 +431,13 @@ export class Outbox {
   }
 }
 
-function entryOf(message: ChannelMessage, size: number): Entry {
+function entryOf(
+  message: ChannelMessage,
+  size: number,
+  trace: OutboxTrace | null,
+  enqueuedAt: number,
+  queuedBytes: number,
+): Entry {
   const value = message.kind === 'json' ? message.value : null
   return {
     message,
@@ -336,6 +448,11 @@ function entryOf(message: ChannelMessage, size: number): Entry {
     key: stateKey(value),
     resync: false,
     paced: false,
+    trace,
+    enqueuedAt,
+    queuedBytes,
+    merged: 1,
+    recorded: false,
   }
 }
 

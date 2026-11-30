@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ChannelMessage } from '@shared/remote/channel'
-import { Outbox } from './outbox'
+import { Outbox, type OutboxOptions, type OutboxWriteTiming } from './outbox'
 
 function event(value: Record<string, unknown>): ChannelMessage {
   return { kind: 'json', value: { type: 'event', event: value } }
@@ -31,7 +31,7 @@ function label(message: ChannelMessage): string {
   return e.type as string
 }
 
-function setup() {
+function setup(options: Partial<OutboxOptions> = {}) {
   vi.useFakeTimers()
   let now = 10_000
   const sent: string[] = []
@@ -40,6 +40,7 @@ function setup() {
     overflowed: () => {},
     dropped: () => {},
     now: () => now,
+    ...options,
   })
   outbox.attach({
     channel: {
@@ -118,5 +119,34 @@ describe('a paced device session', () => {
     void outbox.push(summary('a', 1))
     void outbox.push(summary('a', 2))
     expect(sent).toEqual(['summary:a:1', 'summary:a:2'])
+  })
+})
+
+describe('the time a message took', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('is reported once its last frame is written, merged batches as one, never twice', async () => {
+    const timings: OutboxWriteTiming[] = []
+    const t = setup({ onWritten: (timing) => timings.push(timing) })
+    t.outbox.pace(100)
+    t.outbox.push(patches('a', 1))
+    t.advance(50)
+    t.outbox.push(patches('a', 2), { kind: 'live', eventType: 'session.patches', startedAt: 0 })
+    t.outbox.push(patches('a', 3))
+    t.advance(50)
+    await vi.waitFor(() => expect(timings).toHaveLength(1))
+    expect(t.sent).toEqual(['patches:a:1-1', 'patches:a:2-3'])
+    expect(timings[0]).toMatchObject({ merged: 2, enqueuedAt: 10_050 })
+    expect(timings[0]!.sendStartedAt).toBe(10_100)
+
+    // A new connection gets it again, which is not reported again.
+    t.outbox.attach({
+      channel: { send: () => Promise.resolve() },
+      transport: { buffered: () => 0, drained: () => Promise.resolve() },
+    })
+    await Promise.resolve()
+    expect(timings).toHaveLength(1)
   })
 })

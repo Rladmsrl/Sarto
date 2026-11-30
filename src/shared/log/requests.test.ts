@@ -1,6 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { writeLog } from './process-log'
-import { isReadMethod, logRequest, REQUEST_REPEAT_MS, summarizeParams } from './requests'
+import {
+  isReadMethod,
+  LARGE_ANSWER_BYTES,
+  logDeviceDelivery,
+  logDeviceLiveUpdate,
+  logRequest,
+  REQUEST_REPEAT_MS,
+  SLOW_ANSWER_MS,
+  summarizeParams,
+} from './requests'
 
 vi.mock('./process-log', () => ({ writeLog: vi.fn() }))
 
@@ -111,5 +120,98 @@ describe('logRequest', () => {
     logRequest('usage.summary', SUMMARY, 'd-4')
     logRequest('usage.summary', SUMMARY, null)
     expect(written()).toHaveLength(3)
+  })
+})
+
+describe('how the remote host delivered to a device', () => {
+  const written = () => vi.mocked(writeLog).mock.calls
+
+  beforeEach(() => {
+    vi.mocked(writeLog).mockClear()
+  })
+
+  it('logs an answer at info when slow, behind much or failed, and at debug otherwise', () => {
+    const timing = { hostMs: 5, queueMs: 5, writeMs: 5, bytes: 128 }
+    logDeviceDelivery('sessions.list', { device: 'd', ms: 15, queuedBytes: 0, ...timing })
+    logDeviceDelivery('sessions.open', {
+      device: 'd',
+      ms: SLOW_ANSWER_MS,
+      queuedBytes: 0,
+      ...timing,
+    })
+    logDeviceDelivery('agents.list', {
+      device: 'd',
+      ms: 15,
+      queuedBytes: LARGE_ANSWER_BYTES,
+      ...timing,
+    })
+    logDeviceDelivery('sessions.prompt', {
+      device: 'd',
+      ms: 15,
+      queuedBytes: 0,
+      ...timing,
+      error: 'busy',
+    })
+    expect(written().map(([level, , message]) => [level, message])).toEqual([
+      ['debug', 'sessions.list delivered'],
+      ['info', 'sessions.open delivered'],
+      ['info', 'agents.list delivered'],
+      ['info', 'sessions.prompt delivered'],
+    ])
+    expect(written()[3]![3]).toEqual({
+      device: 'd',
+      ms: 15,
+      hostMs: 5,
+      queueMs: 5,
+      writeMs: 5,
+      queuedBytes: 0,
+      bytes: 128,
+      error: 'busy',
+    })
+  })
+
+  it('logs a live update with its merged batches and session, and nothing of its content', () => {
+    logDeviceLiveUpdate('session.patches', {
+      device: 'd',
+      ms: 10,
+      queueMs: 4,
+      writeMs: 6,
+      queuedBytes: 0,
+      bytes: LARGE_ANSWER_BYTES,
+      merged: 3,
+      sessionId: 's-1',
+    })
+    logDeviceLiveUpdate('session.summary', {
+      device: 'd',
+      ms: 10,
+      queueMs: 4,
+      writeMs: 6,
+      queuedBytes: 0,
+      bytes: 64,
+      merged: 1,
+    })
+    expect(written()).toEqual([
+      [
+        'info',
+        'request',
+        'session.patches written',
+        {
+          device: 'd',
+          ms: 10,
+          queueMs: 4,
+          writeMs: 6,
+          queuedBytes: 0,
+          bytes: LARGE_ANSWER_BYTES,
+          merged: 3,
+          sessionId: 's-1',
+        },
+      ],
+      [
+        'debug',
+        'request',
+        'session.summary written',
+        { device: 'd', ms: 10, queueMs: 4, writeMs: 6, queuedBytes: 0, bytes: 64 },
+      ],
+    ])
   })
 })
