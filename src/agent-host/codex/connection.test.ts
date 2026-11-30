@@ -1818,4 +1818,22 @@ describe('limits and subagents', () => {
     await until(() => ignored.length > 0)
     expect(ignored).toEqual(['notification item/someNewThing'])
   })
+
+  it('falls back to rateLimits when rateLimitsByLimitId is an empty object', async () => {
+    const { server, connection } = await connect()
+    server.on('account/rateLimits/read', () => ({
+      rateLimits: {
+        limitId: 'codex',
+        limitName: null,
+        primary: { usedPercent: 35, windowDurationMins: 300, resetsAt: 1_764_007_200 },
+        secondary: { usedPercent: 12, windowDurationMins: 10_080, resetsAt: 1_764_500_000 },
+      },
+      rateLimitsByLimitId: {},
+    }))
+    const limits = await connection.readLimits()
+    expect(limits).toEqual([
+      expect.objectContaining({ window: 'five_hour', usedPercent: 35 }),
+      expect.objectContaining({ window: 'seven_day', usedPercent: 12 }),
+    ])
+  })
 })
