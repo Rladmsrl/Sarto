@@ -237,6 +237,8 @@ public struct TurnFooterSummary: Identifiable, Sendable, Equatable {
     public let totalDeletions: Int
     public let stopReason: String?
     public let durationMs: Double?
+    /// The turn's tokens and cost, formatted; nil when its `turn_end` carries none.
+    public let usage: TurnUsageDisplay?
 }
 
 public struct LiveTurnStatus: Identifiable, Sendable, Equatable {
@@ -813,7 +815,7 @@ public enum ThreadTimelineBuilder {
         var turnTools: [ToolEntryData] = []
         var turnStartID = ctx.turnStartID
 
-        func flushTurnFooter(stopReason: String?, durationMs: Double?, keyID: String) {
+        func flushTurnFooter(stopReason: String?, durationMs: Double?, usage: TurnUsage? = nil, keyID: String) {
             let changes = aggregateChanges(from: turnTools, projectPath: ctx.projectPath)
             let replyText = turnAgentTexts.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
             if !changes.isEmpty || !replyText.isEmpty || (stopReason != nil && stopReason != "end_turn") {
@@ -836,7 +838,8 @@ public enum ThreadTimelineBuilder {
                     totalInsertions: totalIns,
                     totalDeletions: totalDel,
                     stopReason: stopReason,
-                    durationMs: durationMs
+                    durationMs: durationMs,
+                    usage: usage.flatMap(TurnUsageDisplay.init)
                 )))
             }
             turnAgentTexts = []
@@ -987,8 +990,8 @@ public enum ThreadTimelineBuilder {
             case .marketPublish(let payload):
                 items.append(.marketPublish(payload))
 
-            case .turnEnd(let id, let stopReason, let durationMs):
-                flushTurnFooter(stopReason: stopReason, durationMs: durationMs, keyID: id)
+            case .turnEnd(let id, let stopReason, let durationMs, let usage):
+                flushTurnFooter(stopReason: stopReason, durationMs: durationMs, usage: usage, keyID: id)
 
             case .thought, .plan, .unknown:
                 break

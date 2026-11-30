@@ -2865,6 +2865,10 @@ public struct SessionThreadView: View {
                             .foregroundStyle(tokens.placeholder)
                     }
                 }
+
+                if let usage = footer.usage {
+                    TurnUsageButton(usage: usage)
+                }
             }
             .padding(.horizontal, 2)
         }
