@@ -25,7 +25,7 @@ import {
   setVerboseRecords,
   verboseRecords,
 } from '@shared/log/process-log'
-import { matchLocale, resolveLocale } from '@shared/locale'
+import { resolveLocale } from '@shared/locale'
 import type { HostPairingState } from '@shared/remote/hosts'
 import { PUSH_URL_ENV, pushUrlFrom } from '@shared/remote/push'
 import { RELAY_TOKENS_FEATURE, RELAY_URL_ENV, relayUrlFrom } from '@shared/remote/relay'
@@ -42,6 +42,7 @@ import { createLogger } from '../core/log'
 import { MarketKeys, marketKeysFile } from '../core/market-keys'
 import { RelayFeatures, RelayToken, readRelayFeatures } from '../core/relay-token'
 import { computerName, nodeSystemReleaseForRun } from '../core/system-name'
+import { resolveSystemLocale } from '../core/system-locale'
 import type { RemoteIdentity } from '../core/remote-identity'
 import { SettingsStore } from '../core/settings'
 import { answerSettingsCall } from '../core/settings-call'
@@ -721,7 +722,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     throw error
   }
   // The text main's modules write follows the daemon's language, as its hosts' does.
-  const systemLocale = matchLocale([Intl.DateTimeFormat().resolvedOptions().locale])
+  const systemLocale = await resolveSystemLocale()
   setLocale(resolveLocale(settings.get().general.language, systemLocale))
   settings.onChange((next, changed) => {
     if (changed.has('general')) setLocale(resolveLocale(next.general.language, systemLocale))
