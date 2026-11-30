@@ -42,6 +42,7 @@ const QUIET = new Set([
   'git',
   'artifact',
   'subagent',
+  'session_started',
   'memory',
   'control_ask',
   'control_note',
@@ -74,6 +75,8 @@ export function turnPhase(state: ThreadState | null | undefined): TurnPhase {
     }
     // A subagent's card after the message: the agent waits on it rather than writes.
     if (entry.kind === 'subagent' && !tools) return WORKING
+    // A control request not yet answered waits for the user, rather than the agent writing on.
+    if (entry.kind === 'control_ask' && entry.outcome === null && !tools) return WORKING
     if (QUIET.has(entry.kind)) continue
     if (tools) break
     if (entry.kind === 'thought') return entry.streaming ? { phase: 'thinking', count: 1 } : WORKING
