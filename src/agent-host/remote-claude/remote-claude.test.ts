@@ -322,6 +322,23 @@ describe('Shadow workspace and WorkspaceMapper path boundaries', () => {
       expect(added.entry.locations[0]?.path).toBe(path.join(localRoot, 'app.ts'))
     }
   })
+
+  it('refuses absolute paths of the other platform instead of nesting them in the project', async () => {
+    const localRoot = await makeTempDir('sarto-local-')
+    const fromWindows = createWorkspaceMapper({
+      localRoot,
+      remoteRoot: 'C:\\Users\\me\\AppData\\Sarto\\shadow\\fs',
+      localPlatform: 'darwin',
+      remotePlatform: 'win32',
+    })
+    expect(fromWindows.toLocalPath('C:\\Users\\me\\AppData\\Sarto\\shadow\\fs\\src\\a.ts')).toBe(
+      path.join(localRoot, 'src', 'a.ts'),
+    )
+    expect(() => fromWindows.toLocalPath('C:\\Windows\\system.ini')).toThrow()
+    expect(() => fromWindows.toLocalPath('D:/data/x.txt')).toThrow()
+    expect(() => fromWindows.toLocalPath('\\\\server\\share\\x.txt')).toThrow()
+    expect(fromWindows.toLocalPath('src\\b.ts')).toBe(path.join(localRoot, 'src', 'b.ts'))
+  })
 })
 
 describe('LocalExecMcp permissions and output bounds', () => {
@@ -414,6 +431,66 @@ describe('LocalExecMcp permissions and output bounds', () => {
 
     exec.close()
   })
+
+  it('wakes the session once for background shells that end unread, and not for read or killed ones', async () => {
+    const localRoot = await makeTempDir('sarto-bg-')
+    const mapper = createWorkspaceMapper({
+      localRoot,
+      remoteRoot: '/shadow/fs',
+      localPlatform: 'darwin',
+      remotePlatform: 'darwin',
+    })
+    const wakes: { ids: string[]; due: () => boolean }[] = []
+    const exec = new LocalExecMcp({
+      mapper,
+      hostName: 'Mac Studio',
+      permissionMode: () => 'bypassPermissions',
+      requestPermission: async () => ({ optionId: 'allow_once' }),
+      backgroundExited: (exits, due) => wakes.push({ ids: exits.map((exit) => exit.id), due }),
+    })
+    let callId = 0
+    const callTool = async (name: string, args: Record<string, unknown>) => {
+      const res = await exec.handle({
+        runId: 'r1',
+        callId: ++callId,
+        server: 'sarto_exec',
+        headers: [],
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: callId,
+          method: 'tools/call',
+          params: { name, arguments: args },
+        }),
+      })
+      return JSON.parse(res.body).result as { content: { text: string }[]; isError?: boolean }
+    }
+    const waitFor = async (check: () => boolean) => {
+      for (let i = 0; i < 100 && !check(); i++) await new Promise((r) => setTimeout(r, 50))
+    }
+
+    await callTool('Bash', { command: 'echo one', run_in_background: true })
+    await callTool('Bash', { command: 'exit 3', run_in_background: true })
+    const killed = await callTool('Bash', { command: 'sleep 30', run_in_background: true })
+    const killedId = /sh-\d+/.exec(killed.content[0]!.text)![0]
+    await callTool('KillShell', { shell_id: killedId })
+    await waitFor(() => wakes.length > 0)
+    expect(wakes).toHaveLength(1)
+    expect(wakes[0]!.ids.sort()).toEqual(['sh-1', 'sh-2'])
+    expect(wakes[0]!.due()).toBe(true)
+
+    await callTool('BashOutput', { bash_id: 'sh-1' })
+    expect(wakes[0]!.due()).toBe(true)
+    await callTool('BashOutput', { bash_id: 'sh-2' })
+    expect(wakes[0]!.due()).toBe(false)
+
+    // A shell read after it ended, before the wake went, wakes nothing.
+    await callTool('Bash', { command: 'true', run_in_background: true })
+    await new Promise((r) => setTimeout(r, 200))
+    await callTool('BashOutput', { bash_id: 'sh-4' })
+    await new Promise((r) => setTimeout(r, 2_000))
+    expect(wakes).toHaveLength(1)
+    exec.close()
+  }, 15_000)
 
   it('never reads or writes through links that leave the project', async () => {
     const localRoot = await makeTempDir('sarto-exec-link-')
@@ -1221,6 +1298,77 @@ describe('RemoteClaudeHost <-> RemoteClaudeConnection end-to-end hosted flow', (
 
     conn.close()
     await host.shutdown()
+  })
+
+  it('honors Stop while a reclaimed run opens again, and sends no prompt', async () => {
+    const localProject = await makeTempDir('sarto-proj-stop-')
+    const [clientPort, hostPort] = portPair()
+    const methods: string[] = []
+    let opens = 0
+    let releaseReopen!: () => void
+    const reopenHeld = new Promise<void>((resolve) => {
+      releaseReopen = resolve
+    })
+    hostPort.onMessage((raw) => {
+      const msg = raw as { type?: string; id?: number; method?: string; params?: unknown }
+      if (msg.type !== 'request' || typeof msg.id !== 'number') return
+      const id = msg.id
+      methods.push(msg.method ?? '')
+      void (async () => {
+        let result: unknown = {}
+        if (msg.method === 'remoteClaude.open') {
+          const params = msg.params as { runId: string }
+          if (++opens > 1) await reopenHeld
+          result = {
+            runId: params.runId,
+            acpSessionId: 'cc-stop',
+            virtualRoot: '/remote/shadow/fs',
+            remotePlatform: 'darwin',
+            config: [],
+          }
+        } else if (msg.method === 'remoteClaude.prompt') {
+          result = { stopReason: 'end_turn', tokens: null, models: [] }
+        }
+        hostPort.send({ type: 'response', id, result })
+      })()
+    })
+
+    const peer = new RemoteHostPeer('e'.repeat(32), clientPort, () => {}, true)
+    const conn = new RemoteClaudeConnection(
+      peer,
+      'MacBook Pro Work',
+      'claude-code',
+      'darwin',
+      () => {},
+    )
+    const opened = await conn.newSession(localProject)
+    const firstRun = methods.length
+    // The host reclaims the run that is open.
+    const runId = (
+      conn as unknown as { runsBySession: Map<string, { runId: string }> }
+    ).runsBySession.get(opened.sessionId)!.runId
+    hostPort.send({
+      type: 'event',
+      event: { type: 'remoteClaude.closed', event: { runId, reason: 'idle_reclaimed' } },
+    })
+    await new Promise((r) => setTimeout(r, 10))
+
+    const turn = conn.prompt(opened.sessionId, [{ type: 'text', text: 'Go' }])
+    await new Promise((r) => setTimeout(r, 10))
+    expect(opens).toBe(2)
+    await conn.cancel(opened.sessionId)
+    const result = await turn
+    expect(result.stopReason).toBe('cancelled')
+
+    releaseReopen()
+    await new Promise((r) => setTimeout(r, 10))
+    expect(methods.slice(firstRun)).not.toContain('remoteClaude.prompt')
+
+    // The run opened meanwhile serves the next prompt.
+    const next = await conn.prompt(opened.sessionId, [{ type: 'text', text: 'Again' }])
+    expect(next.stopReason).toBe('end_turn')
+    expect(opens).toBe(2)
+    conn.close()
   })
 
   it('skips ~/Library, .Trash and macOS bundle directories in Remote Claude Glob and Grep', async () => {

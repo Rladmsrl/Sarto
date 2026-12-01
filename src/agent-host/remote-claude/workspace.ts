@@ -32,6 +32,11 @@ function stripTrailingSep(value: string): string {
   return value.replace(/[\\/]+$/, '')
 }
 
+function isForeignAbsolute(value: string, local: Platform, remote: Platform): boolean {
+  if (local !== 'win32') return /^[A-Za-z]:[\\/]/.test(value) || /^\\\\[^\\]/.test(value)
+  return remote !== 'win32' && /^[\\/](?![\\/])/.test(value)
+}
+
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
@@ -101,6 +106,11 @@ export function createWorkspaceMapper(options: {
         if (fromRemote === '') return localRoot
         const segments = fromRemote.split(/[\\/]+/).filter(Boolean)
         return path.resolve(localRoot, ...segments)
+      }
+      // An absolute path of the other platform names a place on the model host, which this
+      // computer would otherwise read as a relative path inside the project, or as its own root.
+      if (isForeignAbsolute(trimmed, options.localPlatform, options.remotePlatform)) {
+        throw new Error(`Path is outside the project: ${trimmed}`)
       }
       if (path.isAbsolute(trimmed)) {
         return path.resolve(trimmed)

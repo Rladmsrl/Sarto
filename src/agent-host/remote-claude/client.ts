@@ -47,7 +47,8 @@ import { HostError } from '../errors'
 import { t } from '../i18n'
 import type { MapperEffect } from '../session-updates'
 import type { LogFn } from '../storage'
-import { LocalExecMcp, runNotOpenAnswer } from './executor'
+import { LocalExecMcp, runNotOpenAnswer, type BackgroundExit } from './executor'
+import { snapshotBytes, startupTiming } from './timing'
 import { createWorkspaceMapper, normalizeHostedPatches, type WorkspaceMapper } from './workspace'
 
 const STATUS_TIMEOUT_MS = 5_000
@@ -291,6 +292,8 @@ interface ActiveLocalRun {
   /** The host ended the run, idle or otherwise; the next prompt opens it again. */
   reclaimed: boolean
   reopening: Promise<ActiveLocalRun> | null
+  /** Prompts waiting on `reopening`, which Stop ends before the reopened run gets them. */
+  readonly stopWaits: Set<() => void>
   collector: ((patches: readonly Patch[]) => void) | null
 }
 
@@ -498,7 +501,18 @@ export class RemoteClaudeConnection implements AgentConnection {
       run.reopening ??= this.reopenReclaimed(run).finally(() => {
         run.reopening = null
       })
-      await run.reopening
+      // Stop ends the turn at once; the run still opens and takes the next prompt.
+      let stop!: () => void
+      const stopped = new Promise<'stopped'>((resolve) => {
+        stop = () => resolve('stopped')
+      })
+      run.stopWaits.add(stop)
+      try {
+        const outcome = await Promise.race([run.reopening.then(() => 'opened' as const), stopped])
+        if (outcome === 'stopped') return { stopReason: 'cancelled', tokens: null, models: [] }
+      } finally {
+        run.stopWaits.delete(stop)
+      }
     }
     const projected = blocks.map((block): PromptBlock => {
       if (block.type === 'text') return { ...block, text: run.mapper.toRemoteText(block.text) }
@@ -549,7 +563,12 @@ export class RemoteClaudeConnection implements AgentConnection {
 
   async cancel(sessionId: string): Promise<void> {
     const run = this.runsBySession.get(sessionId)
-    if (!run || run.reclaimed) return
+    if (!run) return
+    run.exec.dropBackgroundWakes()
+    if (run.reclaimed || run.reopening) {
+      for (const stop of [...run.stopWaits]) stop()
+      return
+    }
     await this.peer.request('remoteClaude.cancel', { runId: run.runId }).catch(() => {})
   }
 
@@ -606,9 +625,14 @@ export class RemoteClaudeConnection implements AgentConnection {
     resumeSessionId?: string,
   ): Promise<ActiveLocalRun> {
     const runId = `rc-${randomUUID()}`
+    const timing = startupTiming(this.log, 'controller', runId, resumeSessionId !== undefined)
     const hidden = options.hidden !== undefined
     const sartoMcp = hidden ? null : findSartoMcp(options.mcpServers)
-    const snapshotFiles = hidden ? [] : await collectProjectSnapshot(cwd)
+    const snapshotFiles = hidden
+      ? []
+      : await timing.measure('snapshot', () => collectProjectSnapshot(cwd))
+    timing.note('snapshotFiles', snapshotFiles.length)
+    timing.note('snapshotBytes', snapshotBytes(snapshotFiles))
     const openTemplate: Omit<RemoteClaudeOpenParams, 'runId' | 'resumeSessionId'> = {
       sessionId: options.modelHostKey ?? resumeSessionId ?? runId,
       agentId: this.agentId,
@@ -627,7 +651,7 @@ export class RemoteClaudeConnection implements AgentConnection {
       ...(hidden ? { hidden: true } : {}),
     }
 
-    const localEnv = (await this.env?.()) ?? process.env
+    const localEnv = (await timing.measure('env', () => this.env?.())) ?? process.env
     let currentRun: ActiveLocalRun | null = null
     // Made before the run opens: until then it answers the MCP handshake, which needs no mapping,
     // and refuses tools, which need the run's workspace.
@@ -649,18 +673,32 @@ export class RemoteClaudeConnection implements AgentConnection {
         this.targets.get(currentRun.acpSessionId)?.apply({ patches, effects: [] })
       },
       sartoMcp: () => (sartoMcp ? { url: sartoMcp.url, token: sartoMcp.token } : null),
+      ...(hidden
+        ? {}
+        : {
+            backgroundExited: (exits: BackgroundExit[], due: () => boolean) => {
+              if (!currentRun) return
+              this.targets
+                .get(currentRun.acpSessionId)
+                ?.sendFromSarto?.(backgroundExitText(exits), due)
+            },
+          }),
     })
 
     let opened: RemoteClaudeOpenResult
     try {
-      opened = await this.openRun(
-        { ...openTemplate, runId, ...(resumeSessionId ? { resumeSessionId } : {}) },
-        exec,
+      opened = await timing.measure('open', () =>
+        this.openRun(
+          { ...openTemplate, runId, ...(resumeSessionId ? { resumeSessionId } : {}) },
+          exec,
+        ),
       )
     } catch (error) {
+      timing.finish(false)
       exec.close()
       throw error
     }
+    timing.finish(true)
 
     const mapper = createWorkspaceMapper({
       localRoot: cwd,
@@ -689,6 +727,7 @@ export class RemoteClaudeConnection implements AgentConnection {
       openTemplate,
       reclaimed: false,
       reopening: null,
+      stopWaits: existing?.stopWaits ?? new Set(),
       collector: null,
     }
     currentRun = run
@@ -724,24 +763,38 @@ export class RemoteClaudeConnection implements AgentConnection {
   /** Transparently re-opens a hosted run that the remote host reclaimed or ended. */
   private async reopenReclaimed(run: ActiveLocalRun): Promise<ActiveLocalRun> {
     const newRunId = `rc-${randomUUID()}`
-    const snapshotFiles = await collectProjectSnapshot(run.localCwd)
+    const timing = startupTiming(this.log, 'controller', newRunId, true)
+    const snapshotFiles = await timing.measure('snapshot', () =>
+      collectProjectSnapshot(run.localCwd),
+    )
+    timing.note('snapshotFiles', snapshotFiles.length)
+    timing.note('snapshotBytes', snapshotBytes(snapshotFiles))
     // The model and effort chosen meanwhile go with it; the mode stays on this computer.
     const options = Object.fromEntries(
       run.config
         .filter((option) => option.id !== 'mode' && option.category !== 'mode')
         .map((option) => [option.id, option.value]),
     )
-    const env = (await this.env?.()) ?? run.env
-    const opened = await this.openRun(
-      {
-        ...run.openTemplate,
-        snapshotFiles,
-        runId: newRunId,
-        resumeSessionId: run.acpSessionId,
-        ...(Object.keys(options).length > 0 ? { options } : {}),
-      },
-      run.exec,
-    )
+    const env = (await timing.measure('env', () => this.env?.())) ?? run.env
+    let opened: RemoteClaudeOpenResult
+    try {
+      opened = await timing.measure('open', () =>
+        this.openRun(
+          {
+            ...run.openTemplate,
+            snapshotFiles,
+            runId: newRunId,
+            resumeSessionId: run.acpSessionId,
+            ...(Object.keys(options).length > 0 ? { options } : {}),
+          },
+          run.exec,
+        ),
+      )
+    } catch (error) {
+      timing.finish(false)
+      throw error
+    }
+    timing.finish(true)
     this.runsByRunId.delete(run.runId)
     run.runId = newRunId
     run.reclaimed = false
@@ -858,6 +911,19 @@ export class RemoteClaudeConnection implements AgentConnection {
     this.runsBySession.clear()
     this.resolveClosed()
   }
+}
+
+/** Sarto's message that wakes the session when background shells on this computer end. */
+export function backgroundExitText(exits: readonly BackgroundExit[]): string {
+  const ended = exits
+    .map(
+      ({ id, exitCode }) =>
+        `${id} (${exitCode === null ? 'stopped by a signal' : `exit code ${exitCode}`})`,
+    )
+    .join(', ')
+  return exits.length === 1
+    ? `Background shell ${ended} has ended. Read its output with BashOutput if you need it.`
+    : `Background shells ${ended} have ended. Read their output with BashOutput if you need it.`
 }
 
 function toAgentError(error: unknown): AgentRequestError {

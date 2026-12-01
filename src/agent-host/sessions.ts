@@ -3922,6 +3922,14 @@ export class SessionManager {
       apply: (output) => this.applyOutput(live, output),
       requestPermission: (request, signal) => this.requestPermission(live, request, signal),
       send: (text, options) => this.sendForUser(live, text, options),
+      sendFromSarto: (text, due) => {
+        this.sendFromSarto(record.id, text, due).catch((error: unknown) => {
+          this.deps.diagnostics.log(
+            'warn',
+            `Session ${record.id} could not take Sarto's message: ${String(error)}`,
+          )
+        })
+      },
       startMode: () => startModeIn(this.deps.settings(), record.agentId) ?? null,
       readAgentFile: (file) => this.deps.agentFile?.(record.id, file) ?? Promise.resolve(null),
       readProjectFile: (file) => this.deps.projectFile?.(record.id, file) ?? Promise.resolve(null),

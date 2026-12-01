@@ -51,6 +51,7 @@ import { newTurnScope } from '../session-updates'
 import type { LogFn } from '../storage'
 import { prepareShadowWorkspace, sanitizeSnapshotFiles, type ShadowWorkspace } from './shadow'
 import { createRunTunnel, type RunTunnel, type TunnelRequest, type TunnelResponse } from './tunnel'
+import { startupTiming, type StartupTiming } from './timing'
 
 const SWEEP_INTERVAL_MS = 30_000
 /** Maximum time a remote MCP tool call (e.g. long Bash command) may wait for the controller. */
@@ -343,9 +344,14 @@ export class RemoteClaudeHost {
     this.opening.set(params.runId, { portId, agentId: params.agentId, hidden })
     this.openingKeys.add(key)
     this.deps.agents.sessionsChanged?.(params.agentId)
+    const timing = startupTiming(this.deps.log, 'host', params.runId, !!params.resumeSessionId)
+    let ok = false
     try {
-      return await this.openReserved(portId, device, params, key, previous, hidden)
+      const result = await this.openReserved(portId, device, params, key, previous, hidden, timing)
+      ok = true
+      return result
     } finally {
+      timing.finish(ok)
       this.opening.delete(params.runId)
       this.openingKeys.delete(key)
       this.abandoned.delete(params.runId)
@@ -360,26 +366,34 @@ export class RemoteClaudeHost {
     key: string,
     previous: readonly HostedRun[],
     hidden: boolean,
+    timing: StartupTiming,
   ): Promise<RemoteClaudeOpenResult> {
-    await Promise.all(
-      previous.map((run) => this.finishRun(run, 'closed', t('remoteClaude.superseded'))),
-    )
-    await this.settling.get(key)
+    await timing.measure('settle', async () => {
+      await Promise.all(
+        previous.map((run) => this.finishRun(run, 'closed', t('remoteClaude.superseded'))),
+      )
+      await this.settling.get(key)
+    })
 
     const safeSnapshot = hidden ? [] : sanitizeSnapshotFiles(params.snapshotFiles)
-    const shadow = await prepareShadowWorkspace(this.deps.userDataPath, device.id, params.sessionId)
+    const shadow = await timing.measure('shadow', () =>
+      prepareShadowWorkspace(this.deps.userDataPath, device.id, params.sessionId),
+    )
     let tunnel: RunTunnel | null = null
     let runtime: AgentRuntime
     try {
       if (!hidden) {
-        tunnel = await createRunTunnel((request, signal) =>
-          this.forwardMcp(params.runId, request, signal),
+        tunnel = await timing.measure('tunnel', () =>
+          createRunTunnel((request, signal) => this.forwardMcp(params.runId, request, signal)),
         )
       }
-      runtime = await this.deps.agents.ensureReady(params.agentId)
+      runtime = await timing.measure('agent', () => this.deps.agents.ensureReady(params.agentId))
       this.watchConnection(runtime.connection)
       if (params.resumeSessionId) {
-        await this.assertResumable(runtime.connection, params.resumeSessionId, shadow.virtualRoot)
+        const resumeId = params.resumeSessionId
+        await timing.measure('resumeCheck', () =>
+          this.assertResumable(runtime.connection, resumeId, shadow.virtualRoot),
+        )
       }
       if (
         this.abandoned.has(params.runId) ||
@@ -532,17 +546,18 @@ export class RemoteClaudeHost {
       let config: ConfigOption[]
       let harnessVersion: string | undefined
       if (params.resumeSessionId) {
-        runtime.connection.register(params.resumeSessionId, target)
-        const setup = await runtime.connection.resumeSession(
-          params.resumeSessionId,
-          shadow.virtualRoot,
-          options,
+        const resumeId = params.resumeSessionId
+        runtime.connection.register(resumeId, target)
+        const setup = await timing.measure('session', () =>
+          runtime.connection.resumeSession(resumeId, shadow.virtualRoot, options),
         )
         acpSessionId = params.resumeSessionId
         config = setup.config
         harnessVersion = setup.harnessVersion
       } else {
-        const opened = await runtime.connection.newSession(shadow.virtualRoot, options)
+        const opened = await timing.measure('session', () =>
+          runtime.connection.newSession(shadow.virtualRoot, options),
+        )
         acpSessionId = opened.sessionId
         config = opened.config
         harnessVersion = opened.harnessVersion

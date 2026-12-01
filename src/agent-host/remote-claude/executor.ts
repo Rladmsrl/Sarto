@@ -38,6 +38,8 @@ const MAX_GREP_TOTAL_BYTES = 64 * 1024 * 1024
 const GREP_FILE_MS = 1_000
 const MAX_BG_SHELLS = 8
 const MAX_BG_BUFFER_CHARS = 256 * 1024
+/** Background shells that end this close together wake the session once. */
+const BG_EXIT_SETTLE_MS = 1_500
 /** How long a stopped command's processes get to end before they are killed. */
 const KILL_GRACE_MS = 3_000
 const SKIP_DIRS = new Set(['.git', 'node_modules', '.next', 'dist', 'out', '.Trash'])
@@ -57,6 +59,13 @@ interface BackgroundShell {
   child: ChildProcess
   output: string
   done: boolean
+  exitCode: number | null
+  /** Its exit still wakes the session: not read since it ended, killed, or let go by Stop. */
+  wake: boolean
+}
+
+export interface BackgroundExit {
+  id: string
   exitCode: number | null
 }
 
@@ -79,6 +88,11 @@ export interface LocalExecMcpDeps {
   sartoMcp?(): { url: string; token: string } | null
   /** Optional hook notified before writing a local file (for diff capture). */
   beforeWrite?(localPath: string): Promise<void>
+  /**
+   * Background shells ended on their own while the agent was not reading them; `due` says whether
+   * one of them is still unread, so a wake queued behind other messages can be dropped.
+   */
+  backgroundExited?(exits: BackgroundExit[], due: () => boolean): void
 }
 
 interface McpToolDef {
@@ -300,8 +314,41 @@ export class LocalExecMcp {
   private readonly running = new Set<ChildProcess>()
   private nextShellId = 1
   private closed = false
+  private readonly exited = new Set<string>()
+  private exitTimer: ReturnType<typeof setTimeout> | null = null
 
   constructor(private readonly deps: LocalExecMcpDeps) {}
+
+  /** Stop: shells that ended, or end later, no longer wake the session for this turn's work. */
+  dropBackgroundWakes(): void {
+    for (const shell of this.shells.values()) shell.wake = false
+    this.exited.clear()
+    if (this.exitTimer) clearTimeout(this.exitTimer)
+    this.exitTimer = null
+  }
+
+  private backgroundEnded(entry: BackgroundShell): void {
+    if (this.closed || !entry.wake || !this.deps.backgroundExited) return
+    if (this.shells.get(entry.id) !== entry) return
+    this.exited.add(entry.id)
+    if (this.exitTimer) clearTimeout(this.exitTimer)
+    this.exitTimer = setTimeout(() => this.flushExited(), BG_EXIT_SETTLE_MS)
+    this.exitTimer.unref()
+  }
+
+  private flushExited(): void {
+    this.exitTimer = null
+    const ended = [...this.exited]
+      .map((id) => this.shells.get(id))
+      .filter((shell): shell is BackgroundShell => shell !== undefined && shell.done && shell.wake)
+    this.exited.clear()
+    if (this.closed || ended.length === 0) return
+    const unread = () => ended.some((shell) => this.shells.get(shell.id) === shell && shell.wake)
+    this.deps.backgroundExited?.(
+      ended.map((shell) => ({ id: shell.id, exitCode: shell.exitCode })),
+      () => !this.closed && unread(),
+    )
+  }
 
   private get shellKind(): Shell {
     return this.mapper.localPlatform === 'win32' ? 'powershell' : 'posix'
@@ -369,6 +416,7 @@ export class LocalExecMcp {
   /** Stops every command still running when the local session closes. */
   close(): void {
     this.closed = true
+    this.dropBackgroundWakes()
     for (const shell of this.shells.values()) stopTree(shell.child)
     this.shells.clear()
     for (const child of this.running) stopTree(child)
@@ -813,6 +861,7 @@ export class LocalExecMcp {
         output: '',
         done: false,
         exitCode: null,
+        wake: true,
       }
       const append = (chunk: Buffer): void => {
         entry.output += chunk.toString('utf8')
@@ -825,14 +874,21 @@ export class LocalExecMcp {
       // Without a listener, a shell that cannot start would take the agent host down with it.
       child.on('error', (error) => {
         entry.output += `\nFailed to start shell: ${error.message}`
+        if (entry.done) return
         entry.done = true
+        this.backgroundEnded(entry)
       })
       child.on('close', (code) => {
-        entry.done = true
         entry.exitCode = code
+        if (entry.done) return
+        entry.done = true
+        this.backgroundEnded(entry)
       })
       this.shells.set(id, entry)
-      return toolText(`Started background shell ${id}`)
+      const notice = this.deps.backgroundExited
+        ? ' You get a message when it exits; no need to poll BashOutput for that.'
+        : ''
+      return toolText(`Started background shell ${id}.${notice}`)
     }
 
     return await new Promise<{ content: { type: 'text'; text: string }[]; isError?: boolean }>(
@@ -899,6 +955,7 @@ export class LocalExecMcp {
     if (!shell) return toolText(`No background shell with id ${id}`, true)
     const out = this.mapper.toRemoteText(shell.output)
     shell.output = ''
+    if (shell.done) shell.wake = false
     const status = shell.done ? `completed (exit ${shell.exitCode ?? 'signal'})` : 'running'
     // Its last output is read, so a finished shell no longer takes a place.
     if (shell.done) this.shells.delete(id)
@@ -909,6 +966,7 @@ export class LocalExecMcp {
     const id = typeof args.shell_id === 'string' ? args.shell_id : ''
     const shell = this.shells.get(id)
     if (!shell) return toolText(`No background shell with id ${id}`, true)
+    shell.wake = false
     stopTree(shell.child)
     this.shells.delete(id)
     return toolText(`Killed shell ${id}`)

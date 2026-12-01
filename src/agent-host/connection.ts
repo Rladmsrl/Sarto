@@ -73,6 +73,11 @@ export interface SessionTarget {
    * `now`, a running turn takes it as it takes a steered message instead of after it ends.
    */
   send(text: string, options?: { approval?: true; now?: true }): void
+  /**
+   * Sends `text` as Sarto's own message, never drawn as the user's: at once when the session can
+   * start a turn, else behind its queue, and dropped unsent once `due` says it is no longer due.
+   */
+  sendFromSarto?(text: string, due?: () => boolean): void
   /** The permission mode the settings start the agent's new sessions in, or null for none. */
   startMode(): string | null
   /**
