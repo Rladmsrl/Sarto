@@ -21,6 +21,15 @@
 
 [下载](https://sarto.1o.ink/releases/latest) · [iOS TestFlight](https://testflight.apple.com/join/U477bmyH) · [双循环理念](#双循环左边硬核交付右边轻松挂机) · [46 个 Agent](#主舞台严肃硬核的多-agent-ade) · [像素街机](#像素街机边-coding-边挂机) · [安全](./SECURITY.zh-CN.md) · [隐私](./PRIVACY.zh-CN.md) · [English](./README.md)
 
+<br/>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/mac-workbench-dark.webp">
+  <img src="./docs/screenshots/mac-workbench-light.webp" alt="macOS 上的 Sarto：按项目与 Worktree 组织的会话、带计划、Diff 与测试结果的 Claude Code 对话，以及展示额度、计划进度与像素街机的运行栏" width="100%">
+</picture>
+
+<sub>Sarto 真实界面 + 演示数据；Obsidian Dark / Daylight Crystal 随 GitHub 深浅色主题自动切换。</sub>
+
 </div>
 
 > [!NOTE]
@@ -54,6 +63,10 @@ flowchart LR
 - **远程 Claude Code**：让 Claude Code 的模型回合跑在你账号下另一台已登录的 Mac 上，而项目文件、Shell 命令与权限全部留在眼前这台 Mac。
 - **跨 Agent 记忆与 MCP Hub**：所有 Agent 共享全局与项目记忆（支持内联确认 Agent 提议的全局记忆）；MCP 密钥存入 macOS 钥匙串；集中管理 Claude Code、Codex 与 Antigravity 插件。
 
+<p align="center">
+  <img src="./docs/screenshots/mac-palettes.webp" alt="同一个 Sarto 工作台在四套 Prism 主题下：Obsidian Dark、Warm Charcoal、Daylight Crystal 与 Warm Alabaster" width="100%">
+</p>
+
 ## 像素街机：边 Coding 边挂机
 
 **现已正式上线**（可在 **设置 → 挂机游戏** 主动开启）：Sarto 将右侧运行栏、刘海灵动岛与独立的「远征」窗口打通，用真实交付驱动一套原生的像素挂机玩法：
@@ -63,7 +76,41 @@ flowchart LR
 - **Todo 联动演出与零数值外观解锁**：每完成一个 Todo 节点都会向上方战场发射能量光束打击并累计三选一**Todo 空投**；全部完成整套计划还能解锁不影响战力平衡的专属攻击特效皮肤与称号。
 - **主动开启，绝不泄密**：每台 Mac 默认关闭，开启前先弹出完整告知页；仅上传脱敏工作事实（耗时、步骤计数、Token 桶与 Agent 类型，源代码、Prompt、文件名与仓库路径永不离开本机），本机保留可审计上传日志，关闭即清空未发队列。
 
+<table>
+<tr>
+<td width="42%" valign="top" align="center">
+
+<img src="./docs/screenshots/mac-arcade.gif" alt="右侧运行栏里的像素街机：指挥官清剿 Bug、Todo 能量打击落下，随后迎战 Boss Arcade Dragon 并释放 SHIP IT! 大招" width="100%"><br/>
+<sub>运行栏实时战斗：击杀、Todo 能量打击与 Boss 大招</sub>
+
+</td>
+<td width="58%" valign="top" align="center">
+
+<img src="./docs/screenshots/mac-arcade-build.webp" alt="Sarto 街机窗口：章节 Boss 进度、每日赏金、从左到右联动的芯片槽、带合成提示的备用芯片与芯片商店" width="100%"><br/>
+<sub>街机窗口：芯片构筑、三合一合成、赏金与商店</sub>
+
+</td>
+</tr>
+</table>
+
 ## 纯血 Mac 质感：Prism、灵动岛与液态额度
+
+<table>
+<tr>
+<td width="68%" valign="top" align="center">
+
+<img src="./docs/screenshots/mac-island.gif" alt="灵动岛从刘海展开为权限请求：拒绝、允许一次或始终允许，处理后自动收回" width="100%"><br/>
+<sub>在刘海下直接批准命令，不打断手头的事</sub>
+
+</td>
+<td width="32%" valign="top" align="center">
+
+<img src="./docs/screenshots/mac-menubar.webp" alt="菜单栏用量面板：今日花费、Claude Code、Codex 与 Antigravity 的液态额度柱、今日模型与近 30 天趋势" width="100%"><br/>
+<sub>菜单栏液态额度</sub>
+
+</td>
+</tr>
+</table>
 
 <table>
 <tr>
@@ -89,6 +136,23 @@ flowchart LR
 </table>
 
 - **零 Electron，零第三方 Swift 依赖**：纯 Swift 6、SwiftUI、AppKit 与 Metal 打造；支持 Ed25519 + Apple 代码签名增量热更新（仅更应用时不断 daemon 与会话）及设置页远程一键升级已配对 Mac 与独立 daemon，并提供无界面 `sarto` CLI。
+
+## Sarto for iOS：把 Agent 装进口袋
+
+用账号配对 iPhone 或 iPad，随时跟进每台 Mac 与 Linux 主机：实时查看带 Diff 与工具调用的对话、在会话列表里一键审批、按 Agent 查看额度圆环，还有桌面额度小组件与正在运行回合的实时活动（Live Activity），全程端到端加密。
+
+<table>
+<tr>
+<td width="33%" align="center"><img src="./docs/screenshots/ios-chats.webp" alt="Sarto iOS 版：会话列表，待处理会话可直接允许、拒绝或查看，下方为置顶会话与项目" width="100%"><br/><sub>在列表里直接审批</sub></td>
+<td width="33%" align="center"><img src="./docs/screenshots/ios-thread.webp" alt="Sarto iOS 版：Claude Code 对话，含 Agent 回复、改动文件、正在运行的构建与输入框" width="100%"><br/><sub>跟进并指挥对话</sub></td>
+<td width="33%" align="center"><img src="./docs/screenshots/ios-quota.webp" alt="Sarto iOS 版：Claude Code、Codex、Antigravity 与 OpenCode 的额度圆环，今日花费、24 小时脉搏与已同步的 Mac" width="100%"><br/><sub>跨 Agent、跨 Mac 的额度</sub></td>
+</tr>
+</table>
+
+<p align="center">
+  <img src="./docs/screenshots/ios-widgets.webp" alt="Sarto iOS 版：灵动岛里正在运行的回合实时活动，下方为桌面额度小组件" width="62%"><br/>
+  <sub>灵动岛实时活动与桌面额度小组件</sub>
+</p>
 
 ## 隐私为本，跨 Mac、Linux 主机与 iOS 端到端加密
 
