@@ -38,6 +38,10 @@ Each adapted file says so at its top:
   `Tube.swift`)
 - `apps/apple/macOS/MenuBar/MenuBarPanelViews.swift`
 
+The Dynamic Island's detection of the macOS system Dynamic Island (`SystemIsland` in
+`apps/apple/macOS/DynamicIsland/IslandController.swift`) adapts Cindy's
+`apps/desktop/native/agent-island/macos-agent-island-helper.swift`.
+
 The conversation timeline rail (`apps/apple/Shared/SessionThreadView.swift`,
 `apps/apple/Shared/ThreadTimelineModel.swift`) follows the design of Cindy's `MessageNavRail`.
 

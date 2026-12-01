@@ -55,6 +55,48 @@ enum HardwareNotchCache {
     }
 }
 
+/// The macOS Dynamic Island of the MacBook Pros with a hole-punch camera, adapted from Cindy
+/// (https://github.com/makecindy/cindy, Apache-2.0, Copyright 2026 XD Inc.). The system island
+/// draws above every panel and passes clicks through, so over it a click would reach both islands:
+/// on such a display ours sits right of the system island's largest footprint instead of the
+/// center, and lays out as on a display without a notch.
+@MainActor
+enum SystemIsland {
+    /// Half the width of the system island at its largest, an opened Live Activity (macOS 27.3).
+    static let expandedHalfWidth: CGFloat = 131
+    static let gap: CGFloat = 12
+
+    /// Both signals are read through the runtime, so older SDKs build: `touchCapabilities` is
+    /// public from macOS 27, and `_centerHUDDefaultFrame` is AppKit's private geometry of the
+    /// island (macOS 27.3). `SARTO_ISLAND_SIMULATE_SYSTEM_ISLAND=1` treats the first screen as one.
+    static func isPresent(on screen: NSScreen) -> Bool {
+        if ProcessInfo.processInfo.environment["SARTO_ISLAND_SIMULATE_SYSTEM_ISLAND"] == "1" {
+            return screen == NSScreen.screens.first
+        }
+        let hudKey = "_centerHUDDefaultFrame"
+        if screen.responds(to: NSSelectorFromString(hudKey)),
+           let value = screen.value(forKey: hudKey) as? NSValue,
+           !value.rectValue.isEmpty
+        {
+            return true
+        }
+        let number = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?
+            .uint32Value ?? 0
+        guard number != 0, CGDisplayIsBuiltin(number) != 0 else { return false }
+        let touchKey = "touchCapabilities"
+        guard screen.responds(to: NSSelectorFromString(touchKey)),
+              let capabilities = screen.value(forKey: touchKey) as? NSNumber
+        else { return false }
+        return capabilities.uintValue & 1 != 0
+    }
+
+    /// The center of our island on such a display: clear of the system island, the panel on screen.
+    static func islandCenterX(in frame: CGRect, panelWidth: CGFloat) -> CGFloat {
+        let clear = frame.midX + expandedHalfWidth + gap + IslandMetrics.collapsedWidth / 2
+        return max(frame.midX, min(clear, frame.maxX - panelWidth / 2))
+    }
+}
+
 /// Borderless non-activating overlay panel sitting at `mainMenu + 3` above every Space & full-screen app.
 /// Never steals app activation; accepts keyboard focus only when explicitly clicked open.
 final class PrismIslandPanel: NSPanel {
@@ -157,7 +199,10 @@ final class PrismIslandPanelController {
         self.screenFrame = frame
 
         var g = IslandGeometry()
-        if screen.safeAreaInsets.top > 0,
+        // A hole-punch camera may report the areas beside it, but there is no notch to hide behind.
+        let systemIsland = SystemIsland.isPresent(on: screen)
+        if !systemIsland,
+           screen.safeAreaInsets.top > 0,
            let left = screen.auxiliaryTopLeftArea,
            let right = screen.auxiliaryTopRightArea
         {
@@ -175,7 +220,9 @@ final class PrismIslandPanelController {
                 centerXOffset: centerOffset,
                 frameSize: frame.size
             )
-        } else if let cached = HardwareNotchCache.metrics(for: screenID, currentFrameSize: frame.size) {
+        } else if !systemIsland,
+                  let cached = HardwareNotchCache.metrics(for: screenID, currentFrameSize: frame.size)
+        {
             // Preserve physical hardware notch geometry inside fullscreen macOS Spaces where
             // `safeAreaInsets.top` transiently reports 0.
             g.notchWidth = cached.notchWidth
@@ -207,6 +254,9 @@ final class PrismIslandPanelController {
             IslandMetrics.grownWidth
         ) + 2 * IslandMetrics.margin
         let height = g.maxHeight + IslandMetrics.margin
+        if systemIsland {
+            topAnchor.x = SystemIsland.islandCenterX(in: frame, panelWidth: width)
+        }
         panel.setFrame(
             NSRect(
                 x: (topAnchor.x - width / 2).rounded(),
