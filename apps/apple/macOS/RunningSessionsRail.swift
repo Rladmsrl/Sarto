@@ -221,25 +221,71 @@ private struct RailQuotaMeter: View {
 
     var body: some View {
         let tint: Color = window.remaining <= 0.1 ? tokens.danger : (window.remaining <= 0.3 ? tokens.warning : tokens.prismCobalt)
-        HStack(spacing: 5) {
-            Text(window.label)
-                .font(.system(size: 10.5))
-                .foregroundStyle(tokens.mutedForeground)
-                .lineLimit(1)
-                .frame(maxWidth: 64, alignment: .leading)
-                .fixedSize(horizontal: true, vertical: false)
-            ZStack(alignment: .leading) {
-                Capsule().fill(tokens.hoverWash)
-                Capsule().fill(tint).frame(width: max(2, 34 * window.remaining))
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 5) {
+                Text(window.label)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(tokens.mutedForeground)
+                    .lineLimit(1)
+                    .frame(maxWidth: 64, alignment: .leading)
+                    .fixedSize(horizontal: true, vertical: false)
+                ZStack(alignment: .leading) {
+                    Capsule().fill(tokens.hoverWash)
+                    Capsule().fill(tint).frame(width: max(2, 34 * window.remaining))
+                }
+                .frame(width: 34, height: 4)
+                .animation(PrismSpringSpec.gentle.animation(tier: motionTier, reduceMotion: reduceMotion), value: window.remaining)
+                Text("\(Int((window.remaining * 100).rounded()))%")
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(window.remaining <= 0.3 ? tint : tokens.foreground)
+                    .monospacedDigit()
             }
-            .frame(width: 34, height: 4)
-            .animation(PrismSpringSpec.gentle.animation(tier: motionTier, reduceMotion: reduceMotion), value: window.remaining)
-            Text("\(Int((window.remaining * 100).rounded()))%")
-                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                .foregroundStyle(window.remaining <= 0.3 ? tint : tokens.foreground)
-                .monospacedDigit()
+            if let resetsAt = window.resetsAt {
+                RailQuotaResetLabel(
+                    label: window.label,
+                    resetsAtMs: resetsAt,
+                    color: window.remaining <= 0.1 ? tint : tokens.mutedForeground.opacity(0.8)
+                )
+            }
         }
         .fixedSize()
+    }
+}
+
+/// When a quota window resets, under its meter: a countdown within a day, else the weekday and
+/// time. Its own leaf view, so the minute tick re-renders only this text.
+private struct RailQuotaResetLabel: View {
+    @Environment(\.prismL10n) private var l10n
+    let label: String
+    let resetsAtMs: Double
+    let color: Color
+
+    var body: some View {
+        let date = Date(timeIntervalSince1970: resetsAtMs / 1000)
+        let locale = l10n.language.resolvedLocale
+        TimelineView(.everyMinute) { context in
+            Text(Self.text(resetsAt: date, now: context.date, l10n: l10n, locale: locale))
+                .font(.system(size: 9.5))
+                .foregroundStyle(color)
+                .monospacedDigit()
+                .lineLimit(1)
+        }
+        .help(l10n.tr(
+            "rail.quota.resetsTooltip",
+            label,
+            date.formatted(Date.FormatStyle().month(.abbreviated).day().weekday(.abbreviated).hour().minute().locale(locale))
+        ))
+    }
+
+    static func text(resetsAt: Date, now: Date, l10n: PrismL10n, locale: Locale) -> String {
+        let seconds = resetsAt.timeIntervalSince(now)
+        if seconds <= 0 { return l10n.tr("rail.quota.reset") }
+        if seconds < 60 { return l10n.tr("rail.quota.resetsSoon") }
+        if seconds < 24 * 3600 {
+            return l10n.tr("rail.quota.resetsIn", UsageCountdown.countdown(to: resetsAt, now: now, l10n: l10n))
+        }
+        let when = resetsAt.formatted(Date.FormatStyle().weekday(.abbreviated).hour().minute().locale(locale))
+        return l10n.tr("rail.quota.resetsAt", when)
     }
 }
 

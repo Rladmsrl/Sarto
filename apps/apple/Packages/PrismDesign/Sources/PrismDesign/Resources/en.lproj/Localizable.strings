@@ -1709,6 +1709,11 @@
 "rail.phase.executing" = "Run";
 "rail.phase.working" = "Work";
 "rail.phase.waiting" = "Wait";
+"rail.quota.resetsIn" = "Resets in %@";
+"rail.quota.resetsAt" = "Resets %@";
+"rail.quota.resetsSoon" = "Resets soon";
+"rail.quota.reset" = "Reset";
+"rail.quota.resetsTooltip" = "%@ resets %@";
 "settings.island.rail" = "Running panel on the right";
 "settings.island.railSub" = "While sessions run or wait on you, list them by agent with what is left of each plan on the window's right";
 "composer.placeholder.starting" = "Starting %@…";

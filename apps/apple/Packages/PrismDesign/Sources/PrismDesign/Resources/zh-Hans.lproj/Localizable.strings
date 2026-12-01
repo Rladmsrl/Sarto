@@ -1709,6 +1709,11 @@
 "rail.phase.executing" = "执行";
 "rail.phase.working" = "处理";
 "rail.phase.waiting" = "待确认";
+"rail.quota.resetsIn" = "%@后重置";
+"rail.quota.resetsAt" = "%@ 重置";
+"rail.quota.resetsSoon" = "即将重置";
+"rail.quota.reset" = "已重置";
+"rail.quota.resetsTooltip" = "%@额度将于 %@ 重置";
 "settings.island.rail" = "窗口右侧显示运行中面板";
 "settings.island.railSub" = "有会话在跑或等你处理时，在窗口右侧按 agent 列出它们和剩余额度";
 "composer.placeholder.starting" = "正在启动 %@…";
