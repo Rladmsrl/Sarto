@@ -1,9 +1,7 @@
 import Foundation
 import Observation
 import SartoProtocol
-#if os(macOS)
 import SystemConfiguration
-#endif
 
 // MARK: - Unified Multi-Host Models
 
@@ -147,7 +145,6 @@ final class HostPoolSlot {
 @MainActor
 public extension SartoState {
     static func resolveLocalHostDisplayName() -> String {
-        #if os(macOS)
         if let name = SCDynamicStoreCopyComputerName(nil, nil) as String?, !name.isEmpty {
             return name
         }
@@ -156,9 +153,6 @@ public extension SartoState {
             return cleanHostDisplayName(hostName)
         }
         return "Mac"
-        #else
-        return "This Device"
-        #endif
     }
 
     static func cleanHostDisplayName(_ raw: String) -> String {
@@ -411,25 +405,8 @@ public extension SartoState {
         return connectionMode.isRemote || isViewingRemoteHost
     }
 
-    /// Display metadata for `hostId`, honoring direct-paired single-host remote connections.
+    /// Display metadata for `hostId`.
     func hostDisplayInfo(for hostId: String) -> (name: String, platform: String, symbolName: String) {
-        if hostId == activeHostID && hostId == Self.localHostID && connectionMode.isRemote {
-            let name: String = {
-                if case .remoteHost(let remoteName, _) = connectionMode {
-                    return Self.cleanHostDisplayName(remoteName)
-                }
-                if let paired = lastConnectedHost {
-                    return Self.cleanHostDisplayName(paired.name)
-                }
-                return hostId
-            }()
-            let platform = lastConnectedHost?.platform ?? "linux"
-            let symbol = UnifiedHostSnapshot.deviceSymbol(
-                forPlatform: platform,
-                fullName: lastConnectedHost?.name ?? name
-            )
-            return (name, platform, symbol)
-        }
         if let snap = sidebarHostSnapshot(hostId) {
             return (snap.name, snap.platform, snap.deviceSymbolName)
         }

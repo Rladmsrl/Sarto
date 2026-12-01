@@ -18,6 +18,19 @@ public enum PushEnvelope {
     private static let contentPrefix = Data("sarto-push-content/1\n".utf8)
     private static let tagPrefix = Data("sarto-push-tag/1\n".utf8)
 
+    /// Extracts a sealed push envelope payload string from an APNs `userInfo` dictionary,
+    /// checking top-level `"sarto"`, `"envelope"`, and nested `data["envelope"]`.
+    public static func extractSealedBase64(from userInfo: [AnyHashable: Any]) -> String? {
+        if let s = userInfo["sarto"] as? String, !s.isEmpty { return s }
+        if let s = userInfo["envelope"] as? String, !s.isEmpty { return s }
+        if let data = userInfo["data"] as? [AnyHashable: Any],
+           let s = data["envelope"] as? String,
+           !s.isEmpty {
+            return s
+        }
+        return nil
+    }
+
     /// Derives the collapse tag for a notification subject on a given host.
     public static func tag(devicePublicKey: Data, hostID: String, subject: String) -> String {
         var input = Data()

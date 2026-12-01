@@ -97,8 +97,19 @@ public enum CloudAccountClientError: Error, LocalizedError, Sendable, Equatable 
     case slowDown(interval: Int?)
     case expiredToken
     case accessDenied
-    case serviceError(code: String, message: String, status: Int)
+    case serviceError(code: String, message: String, status: Int, reason: String? = nil)
     case unexpectedResponse
+
+    public var isSessionRevoked: Bool {
+        guard case .serviceError(let code, _, _, _) = self else { return false }
+        return code == "invalid_grant" || code == "account_disabled"
+    }
+
+    public var revokedReason: String? {
+        guard case .serviceError(let code, _, _, let reason) = self else { return nil }
+        if code == "account_disabled" { return reason ?? "account_disabled" }
+        return code == "invalid_grant" ? reason : nil
+    }
 
     public var errorDescription: String? {
         switch self {
@@ -112,7 +123,7 @@ public enum CloudAccountClientError: Error, LocalizedError, Sendable, Equatable 
             return "Sign-in code expired; please try again"
         case .accessDenied:
             return "Sign-in was declined"
-        case .serviceError(_, let message, _):
+        case .serviceError(_, let message, _, _):
             return message
         case .unexpectedResponse:
             return "Sarto Cloud returned an unexpected response"
@@ -149,6 +160,7 @@ public final class CloudAccountClient: Sendable {
             let cfg = URLSessionConfiguration.ephemeral
             cfg.timeoutIntervalForRequest = 15
             cfg.timeoutIntervalForResource = 20
+            cfg.waitsForConnectivity = true
             let delegate = CloudNoRedirectDelegate()
             self.redirectDelegate = delegate
             self.session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
@@ -402,7 +414,7 @@ public final class CloudAccountClient: Sendable {
         case "access_denied":
             throw CloudAccountClientError.accessDenied
         default:
-            throw CloudAccountClientError.serviceError(code: errCode, message: errMsg, status: http.statusCode)
+            throw CloudAccountClientError.serviceError(code: errCode, message: errMsg, status: http.statusCode, reason: reason)
         }
     }
 
@@ -439,6 +451,7 @@ public final class CloudAccountClient: Sendable {
 /// Persists direct Sarto Cloud tokens & account profile in a `0600` file for clients without a daemon.
 public struct CloudAccountSessionStore: Sendable {
     public let fileURL: URL
+    let legacyURL: URL?
 
     public init(fileURL: URL? = nil, appGroupIdentifier: String? = DeviceIdentityStore.defaultAppGroupIdentifier) {
         #if os(macOS)
@@ -446,24 +459,64 @@ public struct CloudAccountSessionStore: Sendable {
         #else
         let groupID = appGroupIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
         #endif
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        let defaultLegacyURL = appSupport
+            .appendingPathComponent("Sarto", isDirectory: true)
+            .appendingPathComponent("cloud-account.json")
         if let fileURL {
             self.fileURL = fileURL
+            self.legacyURL = nil
         } else if let groupID,
                   !groupID.isEmpty,
                   let containerURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupID) {
-            self.fileURL = containerURL
+            let groupFileURL = containerURL
                 .appendingPathComponent("Sarto", isDirectory: true)
                 .appendingPathComponent("cloud-account.json")
+            self.fileURL = groupFileURL
+            self.legacyURL = defaultLegacyURL.standardizedFileURL != groupFileURL.standardizedFileURL
+                ? defaultLegacyURL
+                : nil
         } else {
-            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-                ?? URL(fileURLWithPath: NSTemporaryDirectory())
-            self.fileURL = appSupport
-                .appendingPathComponent("Sarto", isDirectory: true)
-                .appendingPathComponent("cloud-account.json")
+            self.fileURL = defaultLegacyURL
+            self.legacyURL = nil
+        }
+    }
+
+    init(fileURL: URL, legacyURL: URL?) {
+        self.fileURL = fileURL
+        if let legacyURL, legacyURL.standardizedFileURL != fileURL.standardizedFileURL {
+            self.legacyURL = legacyURL
+        } else {
+            self.legacyURL = nil
+        }
+    }
+
+    private func migrateLegacySessionIfNeeded() {
+        guard let legacyURL, legacyURL.standardizedFileURL != fileURL.standardizedFileURL else { return }
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: legacyURL.path) else { return }
+        if fm.fileExists(atPath: fileURL.path) {
+            // Only remove the legacy copy once the destination holds a readable session record.
+            if let existing = try? Data(contentsOf: fileURL),
+               (try? JSONDecoder().decode(CloudAccountSessionRecord.self, from: existing)) != nil {
+                try? fm.removeItem(at: legacyURL)
+            }
+            return
+        }
+        guard let data = try? Data(contentsOf: legacyURL),
+              let decoded = try? JSONDecoder().decode(CloudAccountSessionRecord.self, from: data)
+        else { return }
+        do {
+            try save(decoded)
+            try? fm.removeItem(at: legacyURL)
+        } catch {
+            // Preserve the legacy file if writing to the new container fails.
         }
     }
 
     public func load() -> CloudAccountSessionRecord? {
+        migrateLegacySessionIfNeeded()
         guard let data = try? Data(contentsOf: fileURL) else { return nil }
         return try? JSONDecoder().decode(CloudAccountSessionRecord.self, from: data)
     }
@@ -487,6 +540,9 @@ public struct CloudAccountSessionStore: Sendable {
         values.isExcludedFromBackup = true
         var mutableURL = resolved
         try? mutableURL.setResourceValues(values)
+        if let legacyURL, legacyURL.standardizedFileURL != fileURL.standardizedFileURL {
+            try? fm.removeItem(at: legacyURL)
+        }
     }
 
     private static func writeOwnerOnlyAtomically(data: Data, to url: URL) throws {
@@ -523,7 +579,39 @@ public struct CloudAccountSessionStore: Sendable {
     }
 
     public func clear() {
-        try? FileManager.default.removeItem(at: fileURL)
+        let fm = FileManager.default
+        try? fm.removeItem(at: fileURL)
+        if let legacyURL {
+            try? fm.removeItem(at: legacyURL)
+        }
+    }
+}
+
+/// Serializes off-main-thread reads, atomic writes, and clears of `CloudAccountSessionStore`
+/// so rotated refresh tokens are persisted in order before callers proceed.
+public actor CloudAccountSessionPersistence {
+    private let store: CloudAccountSessionStore
+
+    public init(store: CloudAccountSessionStore = CloudAccountSessionStore()) {
+        self.store = store
+    }
+
+    public func load() -> CloudAccountSessionRecord? {
+        store.load()
+    }
+
+    /// Writes `record` atomically, retrying once on transient I/O errors so a rotated
+    /// refresh token is not silently lost on disk.
+    public func save(_ record: CloudAccountSessionRecord) throws {
+        do {
+            try store.save(record)
+        } catch {
+            try store.save(record)
+        }
+    }
+
+    public func clear() {
+        store.clear()
     }
 }
 

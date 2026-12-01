@@ -3,10 +3,8 @@ import Foundation
 import SartoProtocol
 import Observation
 import PrismDesign
-#if os(macOS)
 import AppKit
 import Darwin
-#endif
 
 public enum WorkbenchTab: String, CaseIterable, Identifiable, Sendable {
     case git
@@ -338,7 +336,6 @@ public struct TerminalTabBuffer: Identifiable, Sendable {
     }
 }
 
-#if os(macOS)
 /// Real native macOS POSIX PTY interactive shell (`/bin/zsh`) used when no external Sarto
 /// `terminal-host` socket is attached yet. All PTY IO runs on a private queue with a non-blocking
 /// master fd, so a large paste into a busy shell never stalls the caller.
@@ -658,7 +655,6 @@ private final class PTYChannel: @unchecked Sendable {
         return (data, Data())
     }
 }
-#endif
 
 /// M2 Unified Workspace Controller powering Git Diff, File Browser/Editor, and Embedded PTY Terminals.
 /// Automatically routes through Sarto's live `agent-host` & `terminal-host` RPC ports when connected,
@@ -803,9 +799,7 @@ public final class WorkspaceController {
     @ObservationIgnored private var terminalGrid = TerminalGridSize(cols: 96, rows: 26)
     @ObservationIgnored private var appliedTerminalGrids: [String: TerminalGridSize] = [:]
 
-    #if os(macOS)
     private var localPTYs: [String: LocalPTYProcess] = [:]
-    #endif
 
     private struct FileDraft {
         var text: String
@@ -823,11 +817,7 @@ public final class WorkspaceController {
 
     /// Only a workspace on this Mac may fall back to reading git and files straight from disk.
     private var allowsLocalFallback: Bool {
-        #if os(macOS)
         !isRemoteWorkspace
-        #else
-        false
-        #endif
     }
 
     public init() {}
@@ -1030,9 +1020,7 @@ public final class WorkspaceController {
             return
         }
 
-        #if os(macOS)
         await refreshGitLocalMac(generation: gen, projectPath: projectPath)
-        #endif
     }
 
     private func showGitLoadFailure(_ message: String) {
@@ -1071,9 +1059,7 @@ public final class WorkspaceController {
             return
         }
 
-        #if os(macOS)
         await loadDiffLocalMac(path: path, generation: gen, projectPath: projectPath)
-        #endif
     }
 
     public func generateCommitMessage() async {
@@ -1122,7 +1108,6 @@ public final class WorkspaceController {
             return false
         }
 
-        #if os(macOS)
         let cwd = activeProjectPath
         let result = await Task.detached { () -> (Int32, String) in
             let addRes = Self.runProcess("/usr/bin/git", args: ["add", "--"] + targets, cwd: cwd)
@@ -1140,9 +1125,6 @@ public final class WorkspaceController {
         }
         gitNotice = result.1.trimmingCharacters(in: .whitespacesAndNewlines)
         return false
-        #else
-        return false
-        #endif
     }
 
     public func discardChanges(paths: [String]) async {
@@ -1163,7 +1145,6 @@ public final class WorkspaceController {
             return
         }
 
-        #if os(macOS)
         let cwd = activeProjectPath
         let res = await Task.detached { () -> (Int32, String) in
             let r = Self.runProcess("/usr/bin/git", args: ["checkout", "--"] + paths, cwd: cwd)
@@ -1171,7 +1152,6 @@ public final class WorkspaceController {
         }.value
         gitNotice = res.0 == 0 ? l10n.tr("workbench.notice.discarded", paths.count) : res.1
         await refreshGit()
-        #endif
     }
 
     private func applyLoadedDiff(_ diff: FileDiffInfo, generation: UInt64, expectedPath: String) async {
@@ -1294,7 +1274,6 @@ public final class WorkspaceController {
             return
         }
         guard allowsLocalFallback else { return }
-        #if os(macOS)
         let maxBytes = Self.maxDiffOrFileBytes
         let result = await Task.detached { () -> ProjectFileContent? in
             guard let fullURL = Self.safeProjectFileURL(rootPath: projectPath, relativePath: path) else { return nil }
@@ -1312,7 +1291,6 @@ public final class WorkspaceController {
         }.value
         guard projectGeneration == gen, selectedFilePath == path, !isFileDirty, let result else { return }
         applySilentlyRefreshedContent(result)
-        #endif
     }
 
     private func applySilentlyRefreshedContent(_ content: ProjectFileContent) {
@@ -1638,7 +1616,6 @@ public final class WorkspaceController {
             return
         }
 
-        #if os(macOS)
         let collected = await Task.detached { () -> [String] in
             Self.scanLocalProjectFiles(rootPath: projectPath, limit: 1500)
         }.value
@@ -1656,7 +1633,6 @@ public final class WorkspaceController {
         } else if refreshOpenFileIfClean, let openPath = selectedFilePath, !isFileDirty {
             await silentlyRefreshOpenFile(path: openPath, generation: gen)
         }
-        #endif
     }
 
     /// Lazily lists one gitignored folder's immediate children once, merging them into the tree
@@ -1694,7 +1670,6 @@ public final class WorkspaceController {
             }
         }
 
-        #if os(macOS)
         guard allowsLocalFallback else {
             openFileStatusNote = notConnectedNote
             return
@@ -1707,7 +1682,6 @@ public final class WorkspaceController {
         ignoredPaths.formUnion(localListing.paths)
         ignoredFolders.formUnion(localListing.folders)
         fileTreeRevision &+= 1
-        #endif
     }
 
     /// Uploads local files (picked via Open panel or dropped from Finder) into `folder`
@@ -1769,7 +1743,6 @@ public final class WorkspaceController {
                     openFileStatusNote = l10n.tr("files.uploadFailed", error.localizedDescription)
                 }
             } else if allowsLocalFallback {
-                #if os(macOS)
                 let outcome = await Task.detached(priority: .userInitiated) { () -> LocalUploadOutcome in
                     Self.writeLocalUploadedFile(
                         rootPath: projectPath,
@@ -1804,7 +1777,6 @@ public final class WorkspaceController {
                 case .failed(let message):
                     openFileStatusNote = l10n.tr("files.uploadFailed", message)
                 }
-                #endif
             } else {
                 openFileStatusNote = notConnectedNote
                 return
@@ -1816,7 +1788,6 @@ public final class WorkspaceController {
     }
 
     private func confirmReplaceUploadedFile(named name: String) -> Bool {
-        #if os(macOS)
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = l10n.tr("files.uploadConflictTitle")
@@ -1824,9 +1795,6 @@ public final class WorkspaceController {
         alert.addButton(withTitle: l10n.tr("files.uploadReplace"))
         alert.addButton(withTitle: l10n.tr("files.uploadSkip"))
         return alert.runModal() == .alertFirstButtonReturn
-        #else
-        return false
-        #endif
     }
 
     private static func isUploadConflict(_ error: PortRPCError) -> Bool {
@@ -1975,7 +1943,6 @@ public final class WorkspaceController {
             return
         }
 
-        #if os(macOS)
         let maxBytes = Self.maxDiffOrFileBytes
         let result = await Task.detached { () -> ProjectFileContent? in
             guard let fullURL = Self.safeProjectFileURL(rootPath: projectPath, relativePath: path) else { return nil }
@@ -2004,7 +1971,6 @@ public final class WorkspaceController {
             openFileLocalURL = nil
             openFileStatusNote = l10n.tr("workbench.notice.readFailed", path)
         }
-        #endif
     }
 
     private func attachLocalPreviewIfAllowed(path: String, rootPath: String?, generation gen: UInt64) async {
@@ -2094,7 +2060,6 @@ public final class WorkspaceController {
             return
         }
 
-        #if os(macOS)
         let outcome = await Task.detached { () -> LocalSaveOutcome in
             Self.writeLocalFile(
                 rootPath: projectPath,
@@ -2123,7 +2088,6 @@ public final class WorkspaceController {
             guard projectGeneration == gen, selectedFilePath == path else { return }
             openFileStatusNote = l10n.tr("workbench.notice.writeFailed")
         }
-        #endif
     }
 
     private func finishSave(
@@ -2365,12 +2329,10 @@ public final class WorkspaceController {
                 return
             }
         }
-        #if os(macOS)
         if let pty = localPTYs[terminalID] {
             pty.write(payload)
             return
         }
-        #endif
         throw HostRPCError.disconnected(l10n.tr("workbench.terminal.remoteUnavailable"))
     }
 
@@ -2380,9 +2342,7 @@ public final class WorkspaceController {
             try? await term.sendInput(id: terminalID, data: "\u{0003}")
             return
         }
-        #if os(macOS)
         localPTYs[terminalID]?.write("\u{0003}")
-        #endif
     }
 
     private func rebuildWaitingPasswordTerminals() {
@@ -2511,7 +2471,6 @@ public final class WorkspaceController {
             return
         }
 
-        #if os(macOS)
         let id = "pty-\(UUID().uuidString.prefix(6))"
         let info = TerminalInfo(
             id: id,
@@ -2555,7 +2514,6 @@ public final class WorkspaceController {
         } catch {
             appendTerminalOutput(id: id, chunk: "\u{001B}[31mFailed to launch local PTY: \(error.localizedDescription)\u{001B}[0m\n")
         }
-        #endif
     }
 
     /// Shows why no shell could be opened as a tab of its own, since there is no shell to print into.
@@ -2589,9 +2547,7 @@ public final class WorkspaceController {
             }
             return
         }
-        #if os(macOS)
         localPTYs[targetID]?.resize(cols: UInt16(grid.cols), rows: UInt16(grid.rows))
-        #endif
     }
 
     public func sendTerminalInput(_ text: String, id: String? = nil) async {
@@ -2604,9 +2560,7 @@ public final class WorkspaceController {
             return
         }
 
-        #if os(macOS)
         localPTYs[targetID]?.write(text)
-        #endif
     }
 
     public func clearTerminal(id: String? = nil) {
@@ -2620,10 +2574,8 @@ public final class WorkspaceController {
         if let tab = terminals.first(where: { $0.id == id }), tab.isRemote, let term = terminalSession {
             try? await term.kill(id: id)
         }
-        #if os(macOS)
         localPTYs[id]?.terminate()
         localPTYs.removeValue(forKey: id)
-        #endif
         terminals.removeAll { $0.id == id }
         attachedTerminalIDs.remove(id)
         hostTerminalsByID.removeValue(forKey: id)
@@ -2714,7 +2666,6 @@ public final class WorkspaceController {
 
     // MARK: - Local macOS Git & Filesystem Helpers
 
-    #if os(macOS)
     private func refreshGitLocalMac(generation: UInt64, projectPath: String) async {
         let snapshot = await Task.detached { () -> (GitStatusInfo?, [ChangedFileInfo]) in
             let branchRes = Self.runProcess("/usr/bin/git", args: ["--no-optional-locks", "rev-parse", "--abbrev-ref", "HEAD"], cwd: projectPath)
@@ -3107,5 +3058,4 @@ public final class WorkspaceController {
         }
         return results.sorted()
     }
-    #endif
 }

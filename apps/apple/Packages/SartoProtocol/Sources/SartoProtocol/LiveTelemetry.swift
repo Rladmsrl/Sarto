@@ -480,10 +480,10 @@ public struct LiveSessionTelemetryTracker: Sendable {
 
         // 2. Live Context Delta during active turn (from Sarto's `turnStartUsed` or local pre-turn baseline)
         let turnContextDelta: Double? = {
-            guard isRunning, let used = session.usage?.used else { return nil }
+            guard isRunning, let usage = session.usage, !usage.isPending else { return nil }
             let startUsed = session.turnStartUsed ?? st?.turnBaselineUsed
-            guard let startUsed, used > startUsed else { return nil }
-            return used - startUsed
+            guard let startUsed, usage.used > startUsed else { return nil }
+            return usage.used - startUsed
         }()
 
         // 3. Multi-source Cache Hit Rate
@@ -587,7 +587,8 @@ public struct LiveSessionTelemetryTracker: Sendable {
     ) {
         // Transitioned into a new running turn (e.g. triggered remotely, queued, or via another client).
         st.turnBaselineTokens = st.lastObservedTokens ?? session.usage?.tokens
-        st.turnBaselineUsed = session.turnStartUsed ?? session.usage?.used
+        let confirmedUsed = session.usage?.isPending == true ? nil : session.usage?.used
+        st.turnBaselineUsed = session.turnStartUsed ?? confirmedUsed
         st.burstSamples.removeAll(keepingCapacity: true)
         st.burstStartAt = nil
         st.lastChunkAt = nil

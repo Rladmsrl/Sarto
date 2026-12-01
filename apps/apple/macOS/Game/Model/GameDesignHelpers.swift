@@ -2089,29 +2089,6 @@ struct GameSectionCard<Content: View>: View {
     }
 }
 
-struct GameStatPill: View {
-    @Environment(\.prismTokens) private var tokens
-
-    let label: String
-    let value: String
-    let accent: Color
-
-    var body: some View {
-        HStack(spacing: 5) {
-            Text(label)
-                .font(.system(size: 10.5))
-                .foregroundStyle(tokens.mutedForeground)
-            Text(value)
-                .font(.system(size: 11.5, weight: .bold))
-                .foregroundStyle(accent)
-                .monospacedDigit()
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(Capsule().fill(tokens.surface2))
-    }
-}
-
 struct GameActionButton: View {
     @Environment(\.prismTokens) private var tokens
     @Environment(\.prismMotionTier) private var motionTier

@@ -50,10 +50,10 @@ public struct CountUpText: View {
 }
 
 private struct CountUpModifier: ViewModifier, Animatable {
-  var progress: Double
+  nonisolated var progress: Double
   let parts: CountUpParts
 
-  var animatableData: Double {
+  nonisolated var animatableData: Double {
     get { progress }
     set { progress = newValue }
   }

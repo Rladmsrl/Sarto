@@ -1,10 +1,8 @@
 import SartoProtocol
 import PrismDesign
 import SwiftUI
-#if os(macOS)
 import AppKit
 import AVFoundation
-#endif
 
 // MARK: - Unified 3-in-1 Preview / Test / Simulation Stage (Web + iOS Simulator + Android Emulator)
 
@@ -403,7 +401,6 @@ private struct MobileDevicePreviewBody: View {
                             .fill(Color.black)
                             .shadow(color: Color.black.opacity(0.45), radius: 22, y: 8)
 
-                        #if os(macOS)
                         PrismDeviceVideoHost(
                             sink: devices.videoSink(for: device.id),
                             videoRevision: devices.videoRevision,
@@ -419,7 +416,6 @@ private struct MobileDevicePreviewBody: View {
                         )
                         .frame(width: screenW, height: screenH)
                         .clipShape(RoundedRectangle(cornerRadius: screenRadius, style: .continuous))
-                        #endif
 
                         // Live ripple showing where the Agent tapped
                         if let tap = devices.lastAgentTapByDevice[device.id] {
@@ -436,7 +432,6 @@ private struct MobileDevicePreviewBody: View {
                         }
 
                         // Loading / Error overlay before first frame arrives
-                        #if os(macOS)
                         let sink = devices.videoSink(for: device.id)
                         if !sink.hasVideoFrame && sink.seedImage == nil {
                             VStack(spacing: 10) {
@@ -465,7 +460,6 @@ private struct MobileDevicePreviewBody: View {
                                 }
                             }
                         }
-                        #endif
                     }
                     .frame(width: bezelW, height: bezelH)
                     .overlay(
@@ -509,11 +503,11 @@ private struct MobileDevicePreviewBody: View {
             // Hardware navigation bar (Back / Home / Recents / Lock)
             HStack(spacing: 14) {
                 if platform == .android {
-                    hardwareButton("chevron.backward", label: "Back") {
+                    hardwareButton("chevron.backward", label: l10n.tr("preview.device.back")) {
                         devices.sendInput(deviceId: device.id, sessionId: sessionId, input: .button("back"))
                     }
                 }
-                hardwareButton("house", label: "Home") {
+                hardwareButton("house", label: l10n.tr("preview.device.home")) {
                     devices.sendInput(deviceId: device.id, sessionId: sessionId, input: .button("home"))
                 }
                 hardwareButton("square.on.square", label: l10n.tr("preview.device.recents")) {
@@ -739,7 +733,6 @@ private struct MobileDevicePreviewBody: View {
 
 // MARK: - Interactive macOS AVSampleBufferDisplayLayer Host View
 
-#if os(macOS)
 private struct PrismDeviceVideoHost: NSViewRepresentable {
     let sink: PrismDeviceVideoSink
     let videoRevision: Int
@@ -1009,4 +1002,3 @@ private final class PrismDeviceSurfaceNSView: NSView {
         }
     }
 }
-#endif

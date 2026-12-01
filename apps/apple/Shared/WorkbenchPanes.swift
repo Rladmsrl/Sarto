@@ -2,11 +2,7 @@ import SartoProtocol
 import PrismDesign
 import SwiftUI
 import UniformTypeIdentifiers
-#if os(macOS)
 import AppKit
-#elseif os(iOS)
-import UIKit
-#endif
 
 /// Container for Obsidian Prism's collapsible M2 Workbench Drawer (Git Diff / Files / Terminal / Preview).
 /// Shared across macOS split pane and iOS session detail tabs.
@@ -130,9 +126,7 @@ public struct WorkbenchDrawerView: View {
             .background {
                 ZStack {
                     tokens.sidebar.opacity(0.88)
-                    #if os(macOS)
                     WindowTitleBarDragArea()
-                    #endif
                 }
             }
 
@@ -1162,7 +1156,6 @@ public struct FilesWorkbenchView: View {
                 .buttonStyle(.plain)
                 .help(l10n.tr(workspace.showIgnoredFiles ? "files.hideIgnored" : "files.showIgnored"))
 
-                #if os(macOS)
                 Button {
                     presentUploadPanel(intoFolder: "")
                 } label: {
@@ -1183,7 +1176,6 @@ public struct FilesWorkbenchView: View {
                 .buttonStyle(.plain)
                 .disabled(workspace.isUploadingFiles)
                 .help(l10n.tr("files.uploadFiles"))
-                #endif
 
                 Button {
                     Task { await workspace.refreshFiles() }
@@ -1306,7 +1298,6 @@ public struct FilesWorkbenchView: View {
                         markdownModeToggle
                     }
 
-                    #if os(macOS)
                     if let localURL = workspace.openFileLocalURL, !workspace.isRemoteWorkspace {
                         Button {
                             NSWorkspace.shared.activateFileViewerSelecting([localURL])
@@ -1321,7 +1312,6 @@ public struct FilesWorkbenchView: View {
                         .buttonStyle(.plain)
                         .help(l10n.tr("contextMenu.revealInFinder"))
                     }
-                    #endif
 
                     if let onPreviewHTML,
                        WorkspaceController.isHTMLPath(path),
@@ -1545,7 +1535,6 @@ public struct FilesWorkbenchView: View {
                 if isExpanded && row.isIgnored { await workspace.loadIgnoredFolder(row.path) }
             }
             .contextMenu {
-                #if os(macOS)
                 Button {
                     presentUploadPanel(intoFolder: row.path)
                 } label: {
@@ -1559,7 +1548,6 @@ public struct FilesWorkbenchView: View {
                         Label(l10n.tr("contextMenu.revealInFinder"), systemImage: "folder")
                     }
                 }
-                #endif
             }
             .onDrop(of: [.fileURL], isTargeted: Binding(
                 get: { dropTargetedFolder == row.path },
@@ -1610,7 +1598,6 @@ public struct FilesWorkbenchView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            #if os(macOS)
             .contextMenu {
                 if !workspace.isRemoteWorkspace,
                    let fileURL = WorkspaceController.safeContainedFileURL(rootPath: workspace.activeProjectPath, path: row.path) {
@@ -1621,7 +1608,6 @@ public struct FilesWorkbenchView: View {
                     }
                 }
             }
-            #endif
 
         case .loading:
             HStack(spacing: 6) {
@@ -1693,7 +1679,6 @@ public struct FilesWorkbenchView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        #if os(macOS)
         .contextMenu {
             if !workspace.isRemoteWorkspace,
                let fileURL = WorkspaceController.safeContainedFileURL(rootPath: workspace.activeProjectPath, path: path) {
@@ -1704,7 +1689,6 @@ public struct FilesWorkbenchView: View {
                 }
             }
         }
-        #endif
     }
 
     private func clearSelectionState() {
@@ -1795,7 +1779,6 @@ public struct FilesWorkbenchView: View {
         }
     }
 
-    #if os(macOS)
     private func presentUploadPanel(intoFolder folder: String) {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
@@ -1808,7 +1791,6 @@ public struct FilesWorkbenchView: View {
             Task { await workspace.uploadFiles(urls: urls, intoFolder: folder, generation: generation) }
         }
     }
-    #endif
 
     private func handleFileDrop(_ providers: [NSItemProvider], intoFolder folder: String) -> Bool {
         let matching = providers.filter {
@@ -1923,7 +1905,6 @@ private struct ExternalFileNoticePane: View {
                 .foregroundStyle(tokens.secondaryForeground)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 24)
-            #if os(macOS)
             Button {
                 NSWorkspace.shared.activateFileViewerSelecting([fileURL])
             } label: {
@@ -1941,7 +1922,6 @@ private struct ExternalFileNoticePane: View {
             }
             .buttonStyle(.plain)
             .padding(.top, 2)
-            #endif
             Spacer(minLength: 12)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1961,15 +1941,10 @@ private struct ImageFilePreviewPane: View {
     let onPreviewImage: (PrismImagePreviewItem) -> Void
 
     private var decodedImage: (image: Image, pixelSize: CGSize?)? {
-        #if os(macOS)
         guard let nsImg = NSImage(data: data) else { return nil }
         let rep = nsImg.representations.first
         let size: CGSize? = rep.map { CGSize(width: $0.pixelsWide, height: $0.pixelsHigh) }
         return (Image(nsImage: nsImg), size)
-        #else
-        guard let uiImg = UIImage(data: data) else { return nil }
-        return (Image(uiImage: uiImg), CGSize(width: uiImg.size.width * uiImg.scale, height: uiImg.size.height * uiImg.scale))
-        #endif
     }
 
     var body: some View {
@@ -1991,7 +1966,6 @@ private struct ImageFilePreviewPane: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    #if os(macOS)
                     .contextMenu {
                         Button {
                             onPreviewImage(PrismImagePreviewItem(title: title, data: data))
@@ -2006,7 +1980,6 @@ private struct ImageFilePreviewPane: View {
                             }
                         }
                     }
-                    #endif
 
                     HStack(spacing: 8) {
                         if let size = decoded.pixelSize, size.width > 0, size.height > 0 {
@@ -2018,7 +1991,6 @@ private struct ImageFilePreviewPane: View {
                             .font(.system(size: 10.5, design: .monospaced))
                             .foregroundStyle(tokens.placeholder)
                         Spacer()
-                        #if os(macOS)
                         if let localURL {
                             Button {
                                 NSWorkspace.shared.activateFileViewerSelecting([localURL])
@@ -2037,7 +2009,6 @@ private struct ImageFilePreviewPane: View {
                             }
                             .buttonStyle(.plain)
                         }
-                        #endif
                     }
                 }
             }
@@ -2119,7 +2090,6 @@ private struct MarkdownFilePreviewPane: View {
                 Rectangle().fill(tokens.borderEtched).frame(height: 1)
             }
 
-            #if os(macOS)
             if let out = rendered {
                 MarkdownDocumentWebView(
                     html: out.html,
@@ -2137,7 +2107,6 @@ private struct MarkdownFilePreviewPane: View {
             } else {
                 Color.clear
             }
-            #endif
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(tokens.codeBackground)
@@ -2221,7 +2190,6 @@ private struct FilePreviewPane: View {
                 .background(tokens.surface1)
                 Rectangle().fill(tokens.borderEtched).frame(height: 1)
             }
-            #if os(macOS)
             SelectableCodePreviewView(
                 text: preview.joinedText,
                 lineCount: preview.lines.count,
@@ -2238,27 +2206,6 @@ private struct FilePreviewPane: View {
                 },
                 onQuoteSelection: onQuoteSelection
             )
-            #else
-            ScrollView([.vertical, .horizontal]) {
-                LazyVStack(alignment: .leading, spacing: 1.5) {
-                    ForEach(preview.lines.indices, id: \.self) { idx in
-                        HStack(spacing: 10) {
-                            Text("\(idx + 1)")
-                                .frame(width: 34, alignment: .trailing)
-                                .foregroundStyle(tokens.placeholder)
-                            Text(preview.lines[idx])
-                                .foregroundStyle(tokens.secondaryForeground)
-                                .textSelection(.enabled)
-                            Spacer(minLength: 12)
-                        }
-                        .font(.system(size: 11.5, design: .monospaced))
-                    }
-                }
-                .padding(.vertical, 8)
-                .padding(.horizontal, 8)
-            }
-            .background(tokens.codeBackground)
-            #endif
         }
         .task(id: workspace.openFileTextRevision) {
             let text = workspace.openFileText
@@ -2273,7 +2220,6 @@ private struct FilePreviewPane: View {
     }
 }
 
-#if os(macOS)
 /// Read-only monospaced code viewer with a virtualized line-number gutter and native multi-line
 /// text selection so users can quote exact passages into the composer.
 private struct SelectableCodePreviewView: NSViewRepresentable {
@@ -2658,7 +2604,6 @@ private final class CodeLineNumberRulerView: NSRulerView {
         textView.window?.makeFirstResponder(textView)
     }
 }
-#endif
 
 // MARK: - 3. Embedded Interactive ANSI PTY Terminal
 
@@ -2982,17 +2927,10 @@ private enum TerminalCellMetrics {
     static func cellSize(family: String, size: CGFloat) -> CGSize {
         let key = "\(family)|\(size)"
         if let hit = cache[key] { return hit }
-        #if os(macOS)
         let font = (family.isEmpty ? nil : NSFont(name: family, size: size))
             ?? NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
         let width = ("M" as NSString).size(withAttributes: [.font: font]).width
         let height = NSLayoutManager().defaultLineHeight(for: font)
-        #else
-        let font = (family.isEmpty ? nil : UIFont(name: family, size: size))
-            ?? UIFont.monospacedSystemFont(ofSize: size, weight: .regular)
-        let width = ("M" as NSString).size(withAttributes: [.font: font]).width
-        let height = font.lineHeight
-        #endif
         let cell = CGSize(width: max(width, 1), height: max(height, 1))
         cache[key] = cell
         return cell

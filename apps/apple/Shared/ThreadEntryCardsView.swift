@@ -2,9 +2,7 @@ import Foundation
 import SartoProtocol
 import PrismDesign
 import SwiftUI
-#if os(macOS)
 import AppKit
-#endif
 
 // MARK: - Unified Host Action Callbacks for Extended Sarto Protocol Cards
 

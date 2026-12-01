@@ -1,4 +1,3 @@
-#if os(macOS)
 import AppKit
 import SwiftUI
 
@@ -109,4 +108,3 @@ public final class WindowTitleBarInteractionView: NSView {
         }
     }
 }
-#endif

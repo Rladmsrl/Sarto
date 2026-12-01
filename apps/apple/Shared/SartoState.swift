@@ -1,18 +1,10 @@
-import CryptoKit
+import AppKit
 import Foundation
 import SartoProtocol
 import Observation
 import PrismDesign
 import Security
 import SwiftUI
-#if os(macOS)
-import AppKit
-#elseif os(iOS)
-import UIKit
-#endif
-#if os(macOS)
-import AppKit
-#endif
 
 public struct FocusedAttentionNotice: Equatable, Sendable, Identifiable {
     public enum Kind: String, Equatable, Sendable {
@@ -135,7 +127,6 @@ public final class SartoState {
         static let relayOrigin = "dev.sarto.pref.relayOrigin"
         static let relayBearerToken = "dev.sarto.pref.relayBearerToken"
         static let uiTimestamps = "dev.sarto.pref.uiTimestamps"
-        static let syncedHostIDs = "dev.sarto.pref.syncedHostIDs"
         static let threadWideWidth = "prism.threadWideWidth"
         static let rememberedModeByAgentModel = "dev.sarto.pref.rememberedModeByAgentModel"
         static let rememberedModeByAgent = "dev.sarto.pref.rememberedModeByAgent"
@@ -279,7 +270,6 @@ public final class SartoState {
     @ObservationIgnored private var isBatchUpdatingPalette: Bool = false
     @ObservationIgnored private var uiTimestamps: [String: Double] = [:]
     @ObservationIgnored private var lastExportedBrowserOrigins: [String: [String]] = [:]
-    @ObservationIgnored private var syncedHostIDs: Set<String> = []
     @ObservationIgnored public var onLocalUiPrefsMutated: (() -> Void)? = nil
     @ObservationIgnored public var onEffectivePaletteChanged: ((PrismPalette) -> Void)? = nil
     @ObservationIgnored public var onApplySyncedIslandPrefs: (([String: SartoSyncedUiPrefEntry], inout [String: Double]) -> Void)? = nil
@@ -347,17 +337,6 @@ public final class SartoState {
     public var pairedHosts: [PairedHostRecord] = []
     public var cloudAccountStatus: CloudAccountStatusInfo = CloudAccountStatusInfo()
     public var sartoSyncStatus: SartoSyncStatusInfo = SartoSyncStatusInfo()
-    /// Direct Sarto Cloud sign-in state for clients without a local daemon (iOS).
-    public var directCloudProfile: CloudAccountProfile? = nil
-    public var pendingDeviceAuth: CloudDeviceAuthStart? = nil
-    public var isSigningInDirectCloud: Bool = false
-    public var pendingDiscoveryHost: RelayListedHost? = nil
-    public var pendingDiscoveryCode: String? = nil
-    @ObservationIgnored private let cloudAccountClient = CloudAccountClient()
-    @ObservationIgnored private let cloudAccountStore = CloudAccountSessionStore()
-    @ObservationIgnored private var directCloudSession: CloudAccountSessionRecord? = nil
-    @ObservationIgnored private var directCloudPollTask: Task<Void, Never>? = nil
-    @ObservationIgnored private var discoveryConfirmationContinuation: CheckedContinuation<Bool, Never>? = nil
     public var includeRemoteDaemonUsage: Bool = true
     @ObservationIgnored public var relayTokenProvider: (() async -> String?)? = nil
     /// Set on macOS: other hosts go through the local daemon, and `pairedHosts` follows its list.
@@ -495,6 +474,10 @@ public final class SartoState {
     public var draftSessionReferencesByScope: [String: [DraftSessionReference]] = [:]
     public var attachmentBannerError: String? = nil
     @ObservationIgnored private let draftStore = ComposerDraftStore()
+    @ObservationIgnored private var draftLoadTask: Task<Void, Never>? = nil
+    @ObservationIgnored private var hasRestoredDrafts = false
+    @ObservationIgnored private var pendingDraftPersistScopes: Set<String> = []
+    @ObservationIgnored private var userClearedDraftScopes: Set<String> = []
     @ObservationIgnored private var sessionPreviewCache: [String: (fetchedAt: TimeInterval, preview: ComposerSessionPreview)] = [:]
     private static let maxSessionPreviewCacheEntries = 64
     @ObservationIgnored private var knownFilePathsCache: (generation: UInt64, revision: UInt64, set: Set<String>)? = nil
@@ -613,7 +596,6 @@ public final class SartoState {
     @ObservationIgnored var replicaAccessOrder: [String] = []
     @ObservationIgnored var isManualDisconnect: Bool = false
     @ObservationIgnored var reconnectTask: Task<Void, Never>? = nil
-    @ObservationIgnored internal var lastConnectedHost: PairedHostRecord? = nil
     /// The daemon's host in front, by its id, for reconnecting to it.
     @ObservationIgnored var lastOtherHostID: String? = nil
     /// The daemon lost its session with the host in front and is trying again.
@@ -622,8 +604,6 @@ public final class SartoState {
     @ObservationIgnored var connectionGeneration: UInt64 = 0
     /// The mode of the last connection that went live, to tell a reconnect from a switch of host.
     @ObservationIgnored var lastAttachedMode: ConnectionMode? = nil
-    /// Set when the relay refused this device or token, which retrying cannot fix.
-    @ObservationIgnored private var lastConnectRefusedByRelay = false
     @ObservationIgnored public var onReconnectLocalDaemon: (() async throws -> (agent: SartoHostSession, terminal: SartoTerminalSession?))? = nil
 
     @ObservationIgnored var toolVersionBySession: [String: Int] = [:]
@@ -632,19 +612,13 @@ public final class SartoState {
     @ObservationIgnored private var cachedToolTasksKey: String = ""
     @ObservationIgnored private var cachedToolTasks: [BackgroundTaskInfo] = []
 
-    private let identityStore = DeviceIdentityStore(appGroupIdentifier: DeviceIdentityStore.defaultAppGroupIdentifier)
-    private let localKeyPair: NoiseKeyPair
     private let relayClient = SartoRelayClient()
     var hostSession: SartoHostSession?
     var terminalSession: SartoTerminalSession?
     var eventLoopTask: Task<Void, Never>?
 
     public static var defaultWorkspacePath: String {
-        #if os(macOS)
         FileManager.default.homeDirectoryForCurrentUser.path
-        #else
-        NSHomeDirectory()
-        #endif
     }
 
     /// Resolves `out/daemon/main.cjs` via `SARTO_DAEMON_BUNDLE`, `Bundle.main.resourceURL`, or a walk-up dev fallback.
@@ -690,10 +664,6 @@ public final class SartoState {
     }
 
     public init() {
-        let loaded = identityStore.loadOrCreateIdentity()
-        self.localKeyPair = loaded.keyPair
-        self.pairedHosts = loaded.hosts
-
         let ud = UserDefaults.standard
         if let savedHidden = ud.stringArray(forKey: PrefKey.hiddenHostIDs) {
             self.hiddenHostIDs = Set(savedHidden).subtracting([Self.localHostID])
@@ -790,7 +760,6 @@ public final class SartoState {
                 }
             }
         }
-        self.syncedHostIDs = Set(ud.stringArray(forKey: PrefKey.syncedHostIDs) ?? [])
         self.lastExportedBrowserOrigins = browser.exportedProjectAllowedOrigins()
         self.isInitializingPrefs = false
         restorePersistedDrafts()
@@ -886,17 +855,14 @@ public final class SartoState {
 
     public func removePairedHost(id: String) {
         pairedHosts.removeAll { $0.id == id }
-        if let daemon = daemonOtherHosts {
-            Task { [weak self] in
-                do {
-                    try await daemon.remove(id)
-                } catch {
-                    self?.reportConnectionError(error)
-                }
+        guard let daemon = daemonOtherHosts else { return }
+        Task { [weak self] in
+            do {
+                try await daemon.remove(id)
+            } catch {
+                self?.reportConnectionError(error)
             }
-            return
         }
-        identityStore.save(keyPair: localKeyPair, hosts: pairedHosts)
     }
 
     /// The daemon's other hosts: `pairedHosts` lists them, and the host in front keeps its name.
@@ -1171,10 +1137,6 @@ public final class SartoState {
 
     public var l10n: PrismL10n {
         PrismL10n(language: language)
-    }
-
-    public var devicePublicKeyBase64URL: String {
-        BaseEncoding.base64URLEncode(localKeyPair.publicKeyData)
     }
 
     public var archivedSessionsCount: Int {
@@ -1901,27 +1863,95 @@ public final class SartoState {
     }
 
     public func flushDraftsNow() {
+        if !hasRestoredDrafts && (!pendingDraftPersistScopes.isEmpty || !userClearedDraftScopes.isEmpty) {
+            draftLoadTask?.cancel()
+            let restored = draftStore.loadSync()
+            applyRestoredDrafts(restored)
+        }
         draftStore.flushNow()
     }
 
     private func restorePersistedDrafts() {
-        for (scope, saved) in draftStore.allDrafts() {
-            if !saved.text.isEmpty {
+        draftLoadTask?.cancel()
+        draftLoadTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let restored = await self.draftStore.loadAsync()
+            guard !Task.isCancelled else { return }
+            self.applyRestoredDrafts(restored)
+        }
+    }
+
+    private func applyRestoredDrafts(_ restored: [String: PersistedComposerDraft]) {
+        guard !hasRestoredDrafts else { return }
+        for (scope, saved) in restored {
+            guard !userClearedDraftScopes.contains(scope) else { continue }
+
+            let hasUserText = !(draftTextByScope[scope] ?? "").isEmpty
+            if !hasUserText && !saved.text.isEmpty {
                 draftTextByScope[scope] = saved.text
             }
+
             if !saved.attachments.isEmpty {
-                draftAttachmentsByScope[scope] = saved.attachments.map { $0.toDraftItem() }
+                let existing = draftAttachmentsByScope[scope] ?? []
+                if existing.isEmpty {
+                    draftAttachmentsByScope[scope] = saved.attachments.map { $0.toDraftItem() }
+                } else {
+                    let existingHostIDs = Set(existing.compactMap { $0.readyAttachment?.id })
+                    let existingPaths = Set(existing.compactMap(\.projectRelativePath))
+                    let restoredItems = saved.attachments.compactMap { savedAtt -> DraftAttachmentItem? in
+                        if existingHostIDs.contains(savedAtt.attachment.id) { return nil }
+                        if let rel = savedAtt.projectRelativePath, existingPaths.contains(rel) { return nil }
+                        return savedAtt.toDraftItem()
+                    }
+                    if !restoredItems.isEmpty {
+                        let room = max(0, AttachmentLimits.maxAttachments - existing.count)
+                        draftAttachmentsByScope[scope] = Array(restoredItems.prefix(room)) + existing
+                    }
+                }
             }
+
             if !saved.comments.isEmpty {
-                draftCommentsByScope[scope] = saved.comments
+                let existing = draftCommentsByScope[scope] ?? []
+                if existing.isEmpty {
+                    draftCommentsByScope[scope] = saved.comments
+                } else {
+                    let existingIDs = Set(existing.map(\.id))
+                    let restoredComments = saved.comments.filter { !existingIDs.contains($0.id) }
+                    if !restoredComments.isEmpty {
+                        draftCommentsByScope[scope] = restoredComments + existing
+                    }
+                }
             }
+
             if !saved.sessionReferences.isEmpty {
-                draftSessionReferencesByScope[scope] = saved.sessionReferences
+                let existing = draftSessionReferencesByScope[scope] ?? []
+                let existingIDs = Set(existing.map(\.id))
+                let finalText = draftTextByScope[scope] ?? ""
+                let restoredRefs = saved.sessionReferences.filter {
+                    !existingIDs.contains($0.id) && (!hasUserText || finalText.contains($0.token))
+                }
+                if !restoredRefs.isEmpty {
+                    draftSessionReferencesByScope[scope] = restoredRefs + existing
+                }
             }
+        }
+
+        hasRestoredDrafts = true
+        let pendingScopes = pendingDraftPersistScopes
+        pendingDraftPersistScopes.removeAll()
+        userClearedDraftScopes.removeAll()
+        for scope in pendingScopes {
+            persistDraft(scope: scope)
         }
     }
 
     private func persistDraft(scope: String) {
+        guard hasRestoredDrafts else {
+            // Defer persisting until disk drafts load and merge field-by-field so early
+            // `addReplyComment` / `attach*` edits do not overwrite saved text with an empty string.
+            pendingDraftPersistScopes.insert(scope)
+            return
+        }
         let text = draftTextByScope[scope] ?? ""
         let savedAttachments: [PersistedDraftAttachment] = (draftAttachmentsByScope[scope] ?? []).compactMap { item in
             guard let att = item.readyAttachment, !item.goneOnHost else { return nil }
@@ -1946,6 +1976,7 @@ public final class SartoState {
     }
 
     private func verifyRestoredDraftAttachments(host: SartoHostSession) async {
+        await draftLoadTask?.value
         var ids: [String] = []
         for items in draftAttachmentsByScope.values {
             for item in items {
@@ -1983,7 +2014,8 @@ public final class SartoState {
     }
 
     public var activeContextUsed: Double {
-        activeReplica?.session.usage?.used ?? 0
+        guard let usage = activeReplica?.session.usage, !usage.isPending else { return 0 }
+        return usage.used
     }
 
     public var activeContextTotal: Double {
@@ -1992,6 +2024,10 @@ public final class SartoState {
 
     public var activeContextFill: Double {
         activeReplica?.session.usage?.fillRatio ?? 0
+    }
+
+    public var activeContextPending: Bool {
+        activeReplica?.session.usage?.isPending == true
     }
 
     public var activeIsStreaming: Bool {
@@ -3019,6 +3055,7 @@ public final class SartoState {
     /// Real per-session token breakdown: prefers Sarto's detailed `sessions.context` categories
     /// (System, Tools, MCP, Memory, Messages, Buffer) and falls back to `session.usage.tokens`.
     public var activeContextStrata: [ContextStratum] {
+        guard !activeContextPending else { return [] }
         if !showStudioHome,
            let sid = selectedSessionSummary?.id,
            let breakdown = contextBreakdownBySession[sid],
@@ -3643,7 +3680,6 @@ public final class SartoState {
                             return
                         }
                     } else {
-                        #if os(macOS)
                         let transport = try? await Task.detached(priority: .userInitiated) {
                             try UnixSocketPortTransport(socketPath: socketPath)
                         }.value
@@ -3654,23 +3690,11 @@ public final class SartoState {
                                 return
                             }
                         }
-                        #endif
                     }
 
                 case .remoteHost(let name, let viaRelay):
-                    if self.daemonOtherHosts != nil {
-                        guard let id = self.lastOtherHostID else { return }
-                        if await self.connectOtherHost(id: id, name: name, viaRelay: viaRelay, cancelsReconnect: false) {
-                            return
-                        }
-                        continue
-                    }
-                    guard let host = self.lastConnectedHost else { return }
-                    if await self.connectPairedHost(host, cancelsReconnect: false) {
-                        return
-                    }
-                    if self.lastConnectRefusedByRelay {
-                        self.statusMessage = self.connectionError
+                    guard self.daemonOtherHosts != nil, let id = self.lastOtherHostID else { return }
+                    if await self.connectOtherHost(id: id, name: name, viaRelay: viaRelay, cancelsReconnect: false) {
                         return
                     }
 
@@ -3887,11 +3911,7 @@ public final class SartoState {
             if let url = URL(string: rawURL),
                let scheme = url.scheme?.lowercased(),
                scheme == "http" || scheme == "https" {
-                #if os(macOS)
                 NSWorkspace.shared.open(url)
-                #elseif os(iOS)
-                UIApplication.shared.open(url, options: [:], completionHandler: nil)
-                #endif
             }
 
         case .projectsChanged(let nextProjects, let nextNoProject):
@@ -4780,7 +4800,7 @@ public final class SartoState {
             telemetryTracker.recordPromptSent(
                 sessionId: sid,
                 baselineTokens: replica?.session.usage?.tokens,
-                baselineUsed: replica?.session.usage?.used
+                baselineUsed: replica?.session.usage?.isPending == true ? nil : replica?.session.usage?.used
             )
             if let replica {
                 applyTelemetrySnapshot(telemetryTracker.snapshot(for: replica))
@@ -5003,6 +5023,9 @@ public final class SartoState {
             }
 
             attachmentBannerError = nil
+            if !hasRestoredDrafts {
+                userClearedDraftScopes.insert(scope)
+            }
             draftTextByScope[scope] = ""
             draftAttachmentsByScope[scope] = []
             draftCommentsByScope[scope] = []
@@ -5045,6 +5068,9 @@ public final class SartoState {
 
         attachmentBannerError = nil
         connectionError = nil
+        if !hasRestoredDrafts {
+            userClearedDraftScopes.insert(scope)
+        }
         draftTextByScope[scope] = ""
         draftAttachmentsByScope[scope] = []
         draftCommentsByScope[scope] = []
@@ -5119,6 +5145,7 @@ public final class SartoState {
         comments: [DraftReplyComment] = [],
         sessionReferences: [DraftSessionReference] = []
     ) {
+        userClearedDraftScopes.remove(scope)
         if !trimmed.isEmpty {
             let existing = draftTextByScope[scope] ?? ""
             draftTextByScope[scope] = existing.isEmpty ? rawText : "\(rawText)\n\(existing)"
@@ -5471,6 +5498,10 @@ public final class SartoState {
                 draftAttachmentsByScope.removeValue(forKey: id)
                 draftCommentsByScope.removeValue(forKey: id)
                 draftSessionReferencesByScope.removeValue(forKey: id)
+                if !hasRestoredDrafts {
+                    userClearedDraftScopes.insert(id)
+                    pendingDraftPersistScopes.remove(id)
+                }
                 draftStore.remove(scope: id)
                 pendingSwitchBySession.removeValue(forKey: id)
                 outlineBySession.removeValue(forKey: id)
@@ -5593,27 +5624,6 @@ public final class SartoState {
             }
         }
         return found
-    }
-
-    public func fetchActiveOutline() async -> [OutlineEntryInfo] {
-        guard let sessionId = selectedSessionSummary?.id else { return [] }
-        if let hostSession,
-           let remote = try? await hostSession.sessionOutline(sessionId: sessionId),
-           !remote.isEmpty {
-            return remote
-        }
-        guard let replica = replicas[sessionId] else { return [] }
-        var local: [OutlineEntryInfo] = []
-        for (idx, entry) in replica.entries.enumerated() {
-            if case .user(let id, let text, _, _, let approval, _) = entry, !approval {
-                let firstLine = text.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? text
-                let clean = firstLine.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !clean.isEmpty {
-                    local.append(OutlineEntryInfo(pos: idx, entryId: id, text: clean, title: nil))
-                }
-            }
-        }
-        return local
     }
 
     public func prepareAgentSwitch(to agentId: String, initialValues: [String: JSONValue]? = nil) {
@@ -6256,374 +6266,6 @@ public final class SartoState {
         if relayLatencyFailed { relayLatencyFailed = false }
     }
 
-    // MARK: - Direct Cloud Account Sign-In & Auto-Discovery (iOS)
-
-    /// Restores a previously signed-in direct cloud account (iOS), refreshes its relay token,
-    /// and automatically discovers online computers belonging to the same account.
-    public func restoreDirectCloudAccount() async {
-        guard daemonOtherHosts == nil else { return }
-        guard let stored = cloudAccountStore.load() else { return }
-        directCloudSession = stored
-        directCloudProfile = stored.profile
-        relayOrigin = stored.origin
-        await refreshAccountComputers()
-    }
-
-    /// Starts Sarto Cloud OAuth 2.0 Device Flow sign-in for mobile clients without QR codes.
-    public func startDirectCloudSignIn(
-        deviceName: String,
-        os: String,
-        arch: String = "arm64",
-        version: String? = nil
-    ) async {
-        guard daemonOtherHosts == nil else { return }
-        directCloudPollTask?.cancel()
-        connectionError = nil
-        isSigningInDirectCloud = true
-        let origin = relayOrigin.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? SartoSyncStatusInfo.defaultCloudURL
-            : relayOrigin.trimmingCharacters(in: .whitespacesAndNewlines)
-        relayOrigin = origin
-
-        do {
-            let auth = try await cloudAccountClient.startDeviceSignIn(
-                origin: origin,
-                deviceName: deviceName,
-                os: os,
-                arch: arch,
-                version: version
-            )
-            pendingDeviceAuth = auth
-            directCloudPollTask = Task { @MainActor [weak self] in
-                await self?.pollDirectCloudDeviceAuth(origin: origin, auth: auth)
-            }
-        } catch {
-            isSigningInDirectCloud = false
-            pendingDeviceAuth = nil
-            connectionError = error.localizedDescription
-        }
-    }
-
-    public func cancelDirectCloudSignIn() {
-        directCloudPollTask?.cancel()
-        directCloudPollTask = nil
-        pendingDeviceAuth = nil
-        isSigningInDirectCloud = false
-    }
-
-    private func pollDirectCloudDeviceAuth(origin: String, auth: CloudDeviceAuthStart) async {
-        var waitSeconds = max(2, auth.interval)
-        let deadline = Date().addingTimeInterval(TimeInterval(max(60, auth.expiresIn)))
-        defer {
-            isSigningInDirectCloud = false
-            pendingDeviceAuth = nil
-        }
-
-        while !Task.isCancelled && Date() < deadline {
-            try? await Task.sleep(for: .seconds(waitSeconds))
-            guard !Task.isCancelled else { return }
-            do {
-                let tokens = try await cloudAccountClient.pollDeviceToken(origin: origin, deviceCode: auth.deviceCode)
-                let profile = try await cloudAccountClient.fetchMe(origin: origin, accessToken: tokens.accessToken)
-                let record = CloudAccountSessionRecord(origin: origin, tokens: tokens, profile: profile)
-                try? cloudAccountStore.save(record)
-                directCloudSession = record
-                directCloudProfile = profile
-                connectionError = nil
-                await refreshAccountComputers()
-                return
-            } catch let err as CloudAccountClientError {
-                switch err {
-                case .authorizationPending:
-                    continue
-                case .slowDown(let next):
-                    waitSeconds = max(waitSeconds + 2, next ?? (waitSeconds + 2))
-                    continue
-                default:
-                    connectionError = err.localizedDescription
-                    return
-                }
-            } catch {
-                connectionError = error.localizedDescription
-                return
-            }
-        }
-        if !Task.isCancelled {
-            connectionError = CloudAccountClientError.expiredToken.localizedDescription
-        }
-    }
-
-    public func signOutDirectCloud() async {
-        cancelDirectCloudSignIn()
-        if let current = directCloudSession {
-            try? await cloudAccountClient.revoke(origin: current.origin, refreshToken: current.tokens.refreshToken)
-        }
-        cloudAccountStore.clear()
-        directCloudSession = nil
-        directCloudProfile = nil
-        relayBearerToken = ""
-        remoteHosts = []
-        await disconnectLive()
-    }
-
-    /// Ensures a fresh Sarto Cloud access + relay token and loads all online computers under the account.
-    @discardableResult
-    public func refreshAccountComputers() async -> Bool {
-        guard daemonOtherHosts == nil else { return false }
-        guard var current = directCloudSession ?? cloudAccountStore.load() else { return false }
-        do {
-            if current.tokens.isExpiredOrNearExpiry {
-                let osVer = ProcessInfo.processInfo.operatingSystemVersion
-                #if os(macOS)
-                let osLabel = "macOS \(osVer.majorVersion).\(osVer.minorVersion)"
-                let deviceName = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
-                #else
-                let osLabel = "iOS \(osVer.majorVersion).\(osVer.minorVersion)"
-                let deviceName = ProcessInfo.processInfo.hostName
-                #endif
-                let appVersion = (Bundle.main.object(forInfoDictionaryKey: "SartoVersion") as? String)
-                    .flatMap { $0.isEmpty ? nil : $0 }
-                    ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
-                let info = CloudAccountClient.encodeClientInfo(
-                    deviceName: deviceName,
-                    os: osLabel,
-                    version: appVersion
-                )
-                let refreshed = try await cloudAccountClient.refreshTokens(
-                    origin: current.origin,
-                    refreshToken: current.tokens.refreshToken,
-                    clientInfo: info
-                )
-                current.tokens = refreshed
-                try? cloudAccountStore.save(current)
-            }
-            let relayTok = try await cloudAccountClient.fetchRelayToken(
-                origin: current.origin,
-                accessToken: current.tokens.accessToken
-            )
-            directCloudSession = current
-            directCloudProfile = current.profile
-            relayOrigin = current.origin
-            relayBearerToken = relayTok.token
-
-            let listed = try await relayClient.listHosts(origin: current.origin, bearerToken: relayTok.token)
-            remoteHosts = listed
-            relayStatus = .online(regionCount: 1, features: ["hosts", "relay-tokens", "sarto-sync"])
-            connectionError = nil
-            return true
-        } catch {
-            connectionError = error.localizedDescription
-            return false
-        }
-    }
-
-    /// Connects an authenticated mobile device to one of its account's online computers over the relay.
-    /// Uses 0-click Noise_IK when already trusted, falling back to same-account 6-digit verification on first connect.
-    public func connectToAccountHost(_ host: RelayListedHost, deviceName: String) async {
-        guard let hostKey = host.hostPublicKeyData else {
-            connectionError = "Invalid host key returned by relay"
-            return
-        }
-        guard await refreshAccountComputers() else { return }
-        let token = relayBearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        let origin = relayOrigin.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !token.isEmpty, !origin.isEmpty else {
-            connectionError = "Sign in to your Sarto account first"
-            return
-        }
-
-        isConnecting = true
-        connectionError = nil
-        defer {
-            isConnecting = false
-            pendingDiscoveryHost = nil
-            pendingDiscoveryCode = nil
-        }
-
-        let appVersion = (Bundle.main.object(forInfoDictionaryKey: "SartoVersion") as? String)
-            .flatMap { $0.isEmpty ? nil : $0 }
-            ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
-            ?? "0.2.0"
-        #if os(macOS)
-        let clientInfo = HelloClientInfo(kind: "desktop", version: appVersion, platform: "darwin")
-        let modelName = "Mac"
-        let helloFeatures = ["image-refs", "browser", "tool-digests"]
-        #else
-        let clientInfo = HelloClientInfo(kind: "ios", version: appVersion, platform: "ios")
-        let modelName = "iPhone"
-        let helloFeatures = ["image-refs", "tool-digests"]
-        #endif
-
-        do {
-            // Fast path: already trusted device connects immediately with Noise_IK.
-            let (task, channel) = try await relayClient.connectViaRelay(
-                origin: origin,
-                hostID: host.id,
-                relayToken: token,
-                localStaticKey: localKeyPair,
-                hostStaticPublicKey: hostKey,
-                psk: nil
-            )
-            let transport = try await EncryptedChannelTransport(
-                task: task,
-                channel: channel,
-                hello: HelloMessage(client: clientInfo, features: helloFeatures),
-                welcomeTimeout: EncryptedChannelTransport.knownHostWelcomeTimeout
-            )
-            await finishAccountHostAttach(host: host, hostKey: hostKey, origin: origin, transport: transport)
-            return
-        } catch let rpcErr as PortRPCError where rpcErr.message == "unknown_device" || rpcErr.message == "removed" {
-            // First connect from this signed-in device: run same-account discovery handshake.
-        } catch {
-            connectionError = error.localizedDescription
-            return
-        }
-
-        do {
-            let (task, channel) = try await relayClient.connectViaRelay(
-                origin: origin,
-                hostID: host.id,
-                relayToken: token,
-                localStaticKey: localKeyPair,
-                hostStaticPublicKey: hostKey,
-                psk: nil,
-                prologue: DiscoveryPairProtocol.prologue
-            )
-            let hello = HelloMessage(
-                client: clientInfo,
-                device: HelloDeviceInfo(name: deviceName, model: modelName),
-                features: helloFeatures
-            )
-            let transport = try await EncryptedChannelTransport(
-                task: task,
-                channel: channel,
-                hello: hello,
-                welcomeTimeout: nil,
-                confirmDiscoveryCode: { [weak self] code in
-                    await self?.awaitDiscoveryConfirmation(host: host, code: code) ?? false
-                }
-            )
-            await finishAccountHostAttach(host: host, hostKey: hostKey, origin: origin, transport: transport)
-        } catch {
-            reportConnectionError(error)
-        }
-    }
-
-    private func finishAccountHostAttach(
-        host: RelayListedHost,
-        hostKey: Data,
-        origin: String,
-        transport: EncryptedChannelTransport
-    ) async {
-        let welcome = transport.welcome
-        let record = PairedHostRecord(
-            id: host.id,
-            name: welcome.host.name,
-            platform: welcome.host.platform,
-            hostPublicKey: BaseEncoding.base64URLEncode(hostKey),
-            addresses: welcome.addresses,
-            relayID: host.id,
-            relayURLs: [origin],
-            lastConnectedAt: Date()
-        )
-        upsertPairedHost(record)
-        lastConnectedHost = record
-        let session = SartoHostSession(transport: transport)
-        if await attachLiveSession(session, mode: .remoteHost(name: record.name, viaRelay: true)) {
-            Task { [weak self] in
-                await self?.syncRemoteHostSigningKey(session: session, hostKey: hostKey)
-            }
-        }
-    }
-
-    private func awaitDiscoveryConfirmation(host: RelayListedHost, code: String) async -> Bool {
-        pendingDiscoveryHost = host
-        pendingDiscoveryCode = code
-        return await withCheckedContinuation { continuation in
-            discoveryConfirmationContinuation?.resume(returning: false)
-            discoveryConfirmationContinuation = continuation
-        }
-    }
-
-    public func answerDiscoveryConfirmation(matched: Bool) {
-        let cont = discoveryConfirmationContinuation
-        discoveryConfirmationContinuation = nil
-        if !matched {
-            pendingDiscoveryHost = nil
-            pendingDiscoveryCode = nil
-        }
-        cont?.resume(returning: matched)
-    }
-
-    /// Returns true once the host is the live connection.
-    @discardableResult
-    public func connectPairedHost(_ host: PairedHostRecord) async -> Bool {
-        await connectPairedHost(host, cancelsReconnect: true)
-    }
-
-    private func connectPairedHost(_ host: PairedHostRecord, cancelsReconnect: Bool) async -> Bool {
-        if daemonOtherHosts != nil {
-            return await switchActiveHost(to: host.id, cancelsReconnect: cancelsReconnect)
-        }
-        if cancelsReconnect {
-            reconnectTask?.cancel()
-            reconnectTask = nil
-        }
-        lastConnectRefusedByRelay = false
-        guard let hostKey = host.hostPublicKeyData else {
-            connectionError = "Stored host key is invalid"
-            return false
-        }
-        isConnecting = true
-        connectionError = nil
-        defer { isConnecting = false }
-
-        do {
-            let (task, channel, viaRelay) = try await dialHost(
-                hostPublicKey: hostKey,
-                addresses: host.addresses,
-                relayID: host.relayID,
-                relayURLs: host.relayURLs,
-                psk: nil,
-                hostName: host.name
-            )
-            #if os(macOS)
-            let clientInfo = HelloClientInfo(kind: "desktop", version: "0.1.0", platform: "darwin")
-            let helloFeatures = ["image-refs", "browser", "tool-digests"]
-            #else
-            let clientInfo = HelloClientInfo(kind: "ios", version: "0.1.0", platform: "ios")
-            let helloFeatures = ["image-refs", "tool-digests"]
-            #endif
-            let transport = try await EncryptedChannelTransport(
-                task: task,
-                channel: channel,
-                hello: HelloMessage(client: clientInfo, features: helloFeatures),
-                welcomeTimeout: EncryptedChannelTransport.knownHostWelcomeTimeout
-            )
-            lastConnectedHost = host
-            let session = SartoHostSession(transport: transport)
-            let attached = await attachLiveSession(
-                session,
-                terminal: nil,
-                mode: .remoteHost(name: host.name, viaRelay: viaRelay),
-                cancelsReconnect: cancelsReconnect
-            )
-            if attached {
-                Task { [weak self] in
-                    await self?.syncRemoteHostSigningKey(session: session, hostKey: hostKey)
-                }
-            }
-            return attached
-        } catch {
-            if let refusal = (error as? RelayClientError)?.relayRefusal,
-               refusal == .forbidden || refusal == .unauthorized {
-                lastConnectRefusedByRelay = true
-            }
-            connectionError = error.localizedDescription
-            return false
-        }
-    }
-
     /// Makes the daemon's host `id` the live connection, through the hosts socket; true once it is.
     private func connectOtherHost(id: String, name: String, viaRelay: Bool, cancelsReconnect: Bool) async -> Bool {
         guard let daemon = daemonOtherHosts else { return false }
@@ -6647,122 +6289,6 @@ public final class SartoState {
         } catch {
             connectionError = error.localizedDescription
             return false
-        }
-    }
-
-    private func dialHost(
-        hostPublicKey: Data,
-        addresses: [DirectAddress],
-        relayID: String?,
-        relayURLs: [String],
-        psk: Data?,
-        hostName: String?
-    ) async throws -> (URLSessionWebSocketTask, SartoChannel, Bool) {
-        for addr in addresses {
-            let formattedHost = addr.host.contains(":") ? "[\(addr.host)]" : addr.host
-            if let url = URL(string: "ws://\(formattedHost):\(addr.port)/channel") {
-                if let (task, channel) = try? await relayClient.connectDirect(
-                    channelURL: url,
-                    localStaticKey: localKeyPair,
-                    hostStaticPublicKey: hostPublicKey,
-                    psk: psk
-                ) {
-                    return (task, channel, false)
-                }
-            }
-        }
-
-        let token = await resolveRelayBearerToken()
-        guard let relayID, !token.isEmpty else {
-            throw PortRPCError(
-                code: "host_offline",
-                message: "No Sarto Cloud / Server relay token or host relay ID is configured"
-            )
-        }
-        let trimmedOrigin = relayOrigin.trimmingCharacters(in: .whitespacesAndNewlines)
-        // The token goes only to the configured relay and the hosts under it, whatever a pairing
-        // link or a stored host names; any other relay is skipped, never asked.
-        var origins: [String] = []
-        for origin in relayURLs + [trimmedOrigin] where !origin.isEmpty && !origins.contains(origin) {
-            if origin == trimmedOrigin || RelayProtocol.isTrustedRelay(origin, main: trimmedOrigin) {
-                origins.append(origin)
-            }
-        }
-        guard !origins.isEmpty else {
-            throw PortRPCError(
-                code: "host_offline",
-                message: "No Sarto Cloud / Server URL is configured"
-            )
-        }
-        var lastErr: Error = RelayClientError.invalidURL
-        var offlineRefusal: RelayClientError?
-        for origin in origins {
-            do {
-                let (task, channel) = try await relayClient.connectViaRelay(
-                    origin: origin,
-                    hostID: relayID,
-                    relayToken: token,
-                    localStaticKey: localKeyPair,
-                    hostStaticPublicKey: hostPublicKey,
-                    psk: psk
-                )
-                return (task, channel, true)
-            } catch let error as RelayClientError {
-                switch error.relayRefusal {
-                case .forbidden?, .unauthorized?:
-                    // The device or token is refused for this host; every other relay answers the same.
-                    throw error
-                case .offline?:
-                    // The host may be joined to another region, so keep trying the remaining relays.
-                    offlineRefusal = error
-                default:
-                    lastErr = error
-                }
-            } catch {
-                lastErr = error
-            }
-        }
-        if let offlineRefusal {
-            let reason = offlineRefusal.localizedDescription
-            let message = hostName.map { l10n.tr("connection.hostOfflineNamed", $0, reason) }
-                ?? l10n.tr("connection.hostOffline", reason)
-            throw PortRPCError(code: "host_offline", message: message)
-        }
-        throw lastErr
-    }
-
-    private func upsertPairedHost(_ record: PairedHostRecord) {
-        var merged = record
-        if let idx = pairedHosts.firstIndex(where: { $0.id == record.id }) {
-            if merged.hostEd25519PublicKey == nil {
-                merged.hostEd25519PublicKey = pairedHosts[idx].hostEd25519PublicKey
-            }
-            pairedHosts[idx] = merged
-        } else {
-            pairedHosts.insert(merged, at: 0)
-        }
-        identityStore.save(keyPair: localKeyPair, hosts: pairedHosts)
-    }
-
-    /// Keeps the push signing key the connected host names, on the record paired with `hostKey`,
-    /// the key its Noise handshake proved. An id the host claims selects nothing, or one host
-    /// could replace the signing key of another.
-    private func syncRemoteHostSigningKey(session: SartoHostSession, hostKey: Data) async {
-        guard let res = try? await session.request("notifications.get"),
-              let hostObj = res.objectValue?["host"]?.objectValue,
-              let signingKey = hostObj["key"]?.stringValue,
-              !signingKey.isEmpty
-        else { return }
-
-        var updated = false
-        for idx in pairedHosts.indices where pairedHosts[idx].hostPublicKeyData == hostKey {
-            if pairedHosts[idx].hostEd25519PublicKey != signingKey {
-                pairedHosts[idx].hostEd25519PublicKey = signingKey
-                updated = true
-            }
-        }
-        if updated {
-            identityStore.save(keyPair: localKeyPair, hosts: pairedHosts)
         }
     }
 
@@ -6805,33 +6331,6 @@ public final class SartoState {
         if let data = try? JSONEncoder().encode(uiTimestamps) {
             UserDefaults.standard.set(data, forKey: PrefKey.uiTimestamps)
         }
-    }
-
-    private func saveSyncedHostIDs() {
-        UserDefaults.standard.set(Array(syncedHostIDs).sorted(), forKey: PrefKey.syncedHostIDs)
-    }
-
-    public func localTrustedDeviceInput(deviceName: String) -> SartoTrustedDeviceInput {
-        let pubData = localKeyPair.publicKeyData
-        let digest = SHA256.hash(data: pubData)
-        let idHex = digest.prefix(16).map { String(format: "%02x", $0) }.joined()
-        #if os(macOS)
-        let kind = "desktop"
-        let platform = "darwin"
-        let model = "Mac"
-        #else
-        let kind = "ios"
-        let platform = "ios"
-        let model = "iPhone"
-        #endif
-        return SartoTrustedDeviceInput(
-            id: idHex,
-            publicKey: pubData.base64EncodedString(),
-            name: deviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? model : deviceName,
-            kind: kind,
-            platform: platform,
-            model: model
-        )
     }
 
     public func buildSyncedUiPrefsPayload(
@@ -7116,79 +6615,6 @@ public final class SartoState {
             }
             if palette != prevEffectivePalette {
                 onEffectivePaletteChanged?(palette)
-            }
-        }
-
-        // Auto-trust Workspace Computers (excluding this local Mac's own daemon identity) and
-        // prune previously cloud-synced hosts that were removed from the workspace.
-        if daemonOtherHosts != nil {
-            // The daemon keeps the account's hosts itself (src/remote-host/mesh-hosts.ts).
-        } else if status.isVaultReady {
-            var changedHosts = false
-            var activeSyncedIDs = Set<String>()
-            for host in status.trustedHosts {
-                if let ownPub = status.hostPublicKey, !ownPub.isEmpty, host.publicKey == ownPub {
-                    continue
-                }
-                if let ownRelay = status.relayId, !ownRelay.isEmpty, host.relayId == ownRelay {
-                    continue
-                }
-                guard let pkData = Data(base64Encoded: host.publicKey), pkData.count == 32 else {
-                    continue
-                }
-                let b64url = BaseEncoding.base64URLEncode(pkData)
-                let recordID = host.relayId ?? host.id
-                activeSyncedIDs.insert(recordID)
-                let urls = [host.relayUrl, status.serverUrl]
-                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    .filter { !$0.isEmpty }
-                var dedupURLs: [String] = []
-                for u in urls where !dedupURLs.contains(u) { dedupURLs.append(u) }
-
-                let record = PairedHostRecord(
-                    id: recordID,
-                    name: host.name,
-                    platform: host.platform,
-                    hostPublicKey: b64url,
-                    addresses: [],
-                    relayID: host.relayId,
-                    relayURLs: dedupURLs
-                )
-                if let idx = pairedHosts.firstIndex(where: { $0.id == recordID || $0.hostPublicKey == b64url }) {
-                    var merged = record
-                    merged.lastConnectedAt = pairedHosts[idx].lastConnectedAt
-                    merged.hostEd25519PublicKey = pairedHosts[idx].hostEd25519PublicKey
-                    if pairedHosts[idx] != merged {
-                        pairedHosts[idx] = merged
-                        changedHosts = true
-                    }
-                } else {
-                    pairedHosts.append(record)
-                    changedHosts = true
-                }
-            }
-            let staleSyncedIDs = syncedHostIDs.subtracting(activeSyncedIDs)
-            if !staleSyncedIDs.isEmpty {
-                let beforeCount = pairedHosts.count
-                pairedHosts.removeAll { staleSyncedIDs.contains($0.id) }
-                if pairedHosts.count != beforeCount {
-                    changedHosts = true
-                }
-            }
-            if syncedHostIDs != activeSyncedIDs {
-                syncedHostIDs = activeSyncedIDs
-                saveSyncedHostIDs()
-            }
-            if changedHosts {
-                identityStore.save(keyPair: localKeyPair, hosts: pairedHosts)
-            }
-        } else if status.mode == "off", !syncedHostIDs.isEmpty {
-            let beforeCount = pairedHosts.count
-            pairedHosts.removeAll { syncedHostIDs.contains($0.id) }
-            syncedHostIDs.removeAll()
-            saveSyncedHostIDs()
-            if pairedHosts.count != beforeCount {
-                identityStore.save(keyPair: localKeyPair, hosts: pairedHosts)
             }
         }
 
@@ -7511,9 +6937,7 @@ extension SartoState {
         next: SessionSummary,
         hostId: String
     ) {
-        #if os(macOS)
         guard NSApp.isActive else { return }
-        #endif
         let inAppMode = notificationPrefs.inAppNoticeMode
         guard inAppMode != .off else { return }
         guard shouldNotifyForHost(hostId) else { return }
@@ -7557,7 +6981,6 @@ extension SartoState {
         }
     }
 
-    #if os(macOS)
     /// Exports a session's thread as Markdown using a native save panel.
     public func exportSessionMarkdown(sessionId: String, onHost hostId: String? = nil) async {
         let targetHost = hostId ?? activeHostID
@@ -7579,7 +7002,6 @@ extension SartoState {
             statusMessage = String(format: l10n.tr("session.exportMarkdownFailed"), error.localizedDescription)
         }
     }
-    #endif
 }
 
 /// Keeps the relay bearer token in the Keychain. UserDefaults holds it only while the Keychain refuses
@@ -7649,9 +7071,6 @@ private enum RelayTokenVault {
         guard status == errSecItemNotFound else { return false }
         var add = query
         add[kSecValueData as String] = data
-        #if os(iOS)
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        #endif
         return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
     }
 }

@@ -167,6 +167,43 @@ private final class WelcomeWait: Sendable {
     }
 }
 
+/// Single-settlement race box used during discovery pairing so confirming the 6-digit code
+/// can proceed to send `pair-confirm` while `welcomeTask` keeps reading from the socket.
+private final class ConfirmRaceState<T: Sendable>: Sendable {
+    private struct Storage {
+        var settled: Result<T, Error>?
+        var continuation: CheckedContinuation<T, Error>?
+    }
+
+    private let state = Mutex(Storage())
+
+    func resolve(_ result: Result<T, Error>) {
+        let cont: CheckedContinuation<T, Error>? = state.withLock { s in
+            guard s.settled == nil else { return nil }
+            s.settled = result
+            let pending = s.continuation
+            s.continuation = nil
+            return pending
+        }
+        cont?.resume(with: result)
+    }
+
+    func wait() async throws -> T {
+        try await withCheckedThrowingContinuation { cont in
+            let existing: Result<T, Error>? = state.withLock { s in
+                if let settled = s.settled {
+                    return settled
+                }
+                s.continuation = cont
+                return nil
+            }
+            if let existing {
+                cont.resume(with: existing)
+            }
+        }
+    }
+}
+
 /// Encrypted WebSocket transport (direct /channel or self-hosted Relay) implementing Noise_IK /
 /// Noise_IKpsk1 + SartoChannel framing + Protocol v4 hello/welcome/ack/ping keepalive + byte streams.
 public actor EncryptedChannelTransport: SartoBinaryPortTransport {
@@ -255,9 +292,16 @@ public actor EncryptedChannelTransport: SartoBinaryPortTransport {
     private var awaitingPongSince: TimeInterval?
     private var keepaliveTask: Task<Void, Never>?
 
-    // Strict FIFO lock serializing seal() + WebSocket send() so transport nonces hit the wire in order.
+    // Dual-lane FIFO lock serializing seal() + socket send() so transport nonces hit the wire in
+    // order. Only transport control frames (ping, pong, ack) take the urgent lane: they carry no
+    // request the host orders against others. Every RPC request stays strictly FIFO, so a
+    // `sessions.cancel` can never overtake the `sessions.prompt` queued before it. Uploads release
+    // the lock between chunks, so a queued request waits for one chunk, not the whole transfer.
     private var isSending = false
-    private var sendWaiters: [CheckedContinuation<Void, Never>] = []
+    private var urgentSendWaiters: [CheckedContinuation<Void, Never>] = []
+    private var urgentSendHead = 0
+    private var normalSendWaiters: [CheckedContinuation<Void, Never>] = []
+    private var normalSendHead = 0
 
     private var closed = false
     public private(set) var closeReason: String?
@@ -267,6 +311,8 @@ public actor EncryptedChannelTransport: SartoBinaryPortTransport {
     private var activeDownloads: [UInt32: ActiveDownload] = [:]
     private let incomingStream: AsyncThrowingStream<PortInboundMessage, Error>
     private let incomingContinuation: AsyncThrowingStream<PortInboundMessage, Error>.Continuation
+    public nonisolated let addressesUpdates: AsyncStream<[DirectAddress]>
+    private let addressesContinuation: AsyncStream<[DirectAddress]>.Continuation
     private let legacyMessages = Mutex<AsyncThrowingStream<Data, Error>?>(nil)
     private var readerTask: Task<Void, Never>?
 
@@ -319,156 +365,165 @@ public actor EncryptedChannelTransport: SartoBinaryPortTransport {
         }
 
         do {
-            let decoder = JSONDecoder()
+            // A caller racing several routes or cancelling a discovery pairing ends any in-flight
+            // send or receive immediately by closing the socket rather than waiting on a timeout.
+            let receivedWelcome: WelcomeMessage = try await withTaskCancellationHandler {
+                let decoder = JSONDecoder()
 
-            // Account-authenticated discovery (`src/shared/remote/discovery.ts`):
-            // commit -> host pair-nonce -> reveal -> hello -> confirm code -> pair-confirm -> welcome.
-            var discoveryCode: String?
-            if confirmDiscoveryCode != nil {
-                let deviceNonce = DiscoveryPairProtocol.randomNonce()
-                let commitObj: [String: String] = [
-                    "type": "pair-commit",
-                    "commit": DiscoveryPairProtocol.commit(nonce: deviceNonce),
-                ]
-                let commitBytes = try JSONEncoder().encode(commitObj)
-                for frame in try channel.seal(.json(commitBytes)) {
-                    try await driver.send(.data(frame))
-                }
-
-                struct NonceProbe: Decodable { let type: String?; let nonce: String? }
-                var hostNonce: Data?
-                while hostNonce == nil {
-                    let wsMsg = try await driver.receive()
-                    self.lastInboundAt = ProcessInfo.processInfo.systemUptime
-                    switch wsMsg {
-                    case .string(let text):
-                        if text == RelayProtocol.ping {
-                            try await driver.send(.string(RelayProtocol.pong))
-                        } else if text == "drain" {
-                            driver.cancel(with: .goingAway, reason: nil)
-                            throw HostRPCError.disconnected("drain")
-                        }
-                    case .data(let frame):
-                        if case .json(let jsonData)? = try channel.open(frame: frame) {
-                            let type = PortEnvelopeSniffer.header(jsonData)?.type
-                                ?? (try? decoder.decode(TypeProbe.self, from: jsonData))?.type
-                            if type == "pair-nonce",
-                               let probe = try? decoder.decode(NonceProbe.self, from: jsonData),
-                               let rawNonce = probe.nonce,
-                               let decodedNonce = BaseEncoding.base64URLDecode(rawNonce),
-                               decodedNonce.count == DiscoveryPairProtocol.nonceBytes {
-                                hostNonce = decodedNonce
-                            } else if type == "closing" {
-                                let reason = (try? decoder.decode(ClosingProbe.self, from: jsonData))?.reason ?? "closed"
-                                driver.cancel(with: .normalClosure, reason: nil)
-                                throw HostRPCError.disconnected(reason)
-                            } else {
-                                driver.cancel(with: .protocolError, reason: nil)
-                                throw HostRPCError.disconnected("invalid")
-                            }
-                        }
-                    @unknown default:
-                        break
-                    }
-                }
-
-                let revealObj: [String: String] = [
-                    "type": "pair-reveal",
-                    "nonce": BaseEncoding.base64URLEncode(deviceNonce),
-                ]
-                let revealBytes = try JSONEncoder().encode(revealObj)
-                for frame in try channel.seal(.json(revealBytes)) {
-                    try await driver.send(.data(frame))
-                }
-                discoveryCode = DiscoveryPairProtocol.pairCode(
-                    handshakeHash: channel.handshakeHash,
-                    hostNonce: hostNonce!,
-                    deviceNonce: deviceNonce
-                )
-            }
-
-            let helloBytes = try JSONEncoder().encode(hello)
-            for frame in try channel.seal(.json(helloBytes)) {
-                try await driver.send(.data(frame))
-            }
-
-            let readUntilWelcome: @Sendable () async throws -> WelcomeMessage = {
-                let localDecoder = JSONDecoder()
-                while true {
-                    let wsMsg = try await driver.receive()
-                    switch wsMsg {
-                    case .string(let text):
-                        if text == RelayProtocol.ping {
-                            try await driver.send(.string(RelayProtocol.pong))
-                        } else if text == "drain" {
-                            driver.cancel(with: .goingAway, reason: nil)
-                            throw HostRPCError.disconnected("drain")
-                        }
-                    case .data(let frame):
-                        if case .json(let jsonData)? = try channel.open(frame: frame) {
-                            let type = PortEnvelopeSniffer.header(jsonData)?.type
-                                ?? (try? localDecoder.decode(TypeProbe.self, from: jsonData))?.type
-                            if type == "welcome" {
-                                return try Self.readWelcome(jsonData, decoder: localDecoder)
-                            } else if type == "closing" {
-                                let reason = (try? localDecoder.decode(ClosingProbe.self, from: jsonData))?.reason ?? "closed"
-                                driver.cancel(with: .normalClosure, reason: nil)
-                                throw HostRPCError.disconnected(reason)
-                            }
-                        }
-                    @unknown default:
-                        break
-                    }
-                }
-            }
-
-            let receivedWelcome: WelcomeMessage
-            if let confirmDiscoveryCode, let discoveryCode {
-                // Keep reading while the user compares the 6-digit code so relay pings are answered
-                // and an early host rejection surfaces immediately.
-                enum ConfirmRaceResult: Sendable {
-                    case confirmed(Bool)
-                    case earlyWelcome(WelcomeMessage)
-                }
-                let welcomeTask = Task { try await readUntilWelcome() }
-                let raceOutcome: ConfirmRaceResult = try await withThrowingTaskGroup(of: ConfirmRaceResult.self) { group in
-                    group.addTask {
-                        let matched = await confirmDiscoveryCode(discoveryCode)
-                        return .confirmed(matched)
-                    }
-                    group.addTask {
-                        let welcome = try await welcomeTask.value
-                        return .earlyWelcome(welcome)
-                    }
-                    do {
-                        guard let first = try await group.next() else {
-                            throw HostRPCError.disconnected("closed")
-                        }
-                        group.cancelAll()
-                        return first
-                    } catch {
-                        group.cancelAll()
-                        welcomeTask.cancel()
-                        throw error
-                    }
-                }
-                switch raceOutcome {
-                case .earlyWelcome(let welcome):
-                    receivedWelcome = welcome
-                case .confirmed(let matched):
-                    guard matched else {
-                        welcomeTask.cancel()
-                        driver.cancel(with: .normalClosure, reason: nil)
-                        throw PortRPCError(code: "cancelled", message: "Verification code did not match")
-                    }
-                    let confirmBytes = Data("{\"type\":\"pair-confirm\"}".utf8)
-                    for frame in try channel.seal(.json(confirmBytes)) {
+                // Account-authenticated discovery (`src/shared/remote/discovery.ts`):
+                // commit -> host pair-nonce -> reveal -> hello -> confirm code -> pair-confirm -> welcome.
+                var discoveryCode: String?
+                if confirmDiscoveryCode != nil {
+                    let deviceNonce = DiscoveryPairProtocol.randomNonce()
+                    let commitObj: [String: String] = [
+                        "type": "pair-commit",
+                        "commit": DiscoveryPairProtocol.commit(nonce: deviceNonce),
+                    ]
+                    let commitBytes = try JSONEncoder().encode(commitObj)
+                    for frame in try channel.seal(.json(commitBytes)) {
                         try await driver.send(.data(frame))
                     }
-                    receivedWelcome = try await welcomeTask.value
+
+                    struct NonceProbe: Decodable { let type: String?; let nonce: String? }
+                    var hostNonce: Data?
+                    while hostNonce == nil {
+                        let wsMsg = try await driver.receive()
+                        switch wsMsg {
+                        case .string(let text):
+                            if text == RelayProtocol.ping {
+                                try await driver.send(.string(RelayProtocol.pong))
+                            } else if text == "drain" {
+                                driver.cancel(with: .goingAway, reason: nil)
+                                throw HostRPCError.disconnected("drain")
+                            }
+                        case .data(let frame):
+                            if case .json(let jsonData)? = try channel.open(frame: frame) {
+                                let type = PortEnvelopeSniffer.header(jsonData)?.type
+                                    ?? (try? decoder.decode(TypeProbe.self, from: jsonData))?.type
+                                if type == "pair-nonce",
+                                   let probe = try? decoder.decode(NonceProbe.self, from: jsonData),
+                                   let rawNonce = probe.nonce,
+                                   let decodedNonce = BaseEncoding.base64URLDecode(rawNonce),
+                                   decodedNonce.count == DiscoveryPairProtocol.nonceBytes {
+                                    hostNonce = decodedNonce
+                                } else if type == "closing" {
+                                    let reason = (try? decoder.decode(ClosingProbe.self, from: jsonData))?.reason ?? "closed"
+                                    driver.cancel(with: .normalClosure, reason: nil)
+                                    throw HostRPCError.disconnected(reason)
+                                } else {
+                                    driver.cancel(with: .protocolError, reason: nil)
+                                    throw HostRPCError.disconnected("invalid")
+                                }
+                            }
+                        @unknown default:
+                            break
+                        }
+                    }
+
+                    let revealObj: [String: String] = [
+                        "type": "pair-reveal",
+                        "nonce": BaseEncoding.base64URLEncode(deviceNonce),
+                    ]
+                    let revealBytes = try JSONEncoder().encode(revealObj)
+                    for frame in try channel.seal(.json(revealBytes)) {
+                        try await driver.send(.data(frame))
+                    }
+                    discoveryCode = DiscoveryPairProtocol.pairCode(
+                        handshakeHash: channel.handshakeHash,
+                        hostNonce: hostNonce!,
+                        deviceNonce: deviceNonce
+                    )
                 }
-            } else {
-                receivedWelcome = try await readUntilWelcome()
+
+                let helloBytes = try JSONEncoder().encode(hello)
+                let sendHello: @Sendable () async throws -> Void = {
+                    for frame in try channel.seal(.json(helloBytes)) {
+                        try await driver.send(.data(frame))
+                    }
+                }
+
+                let readUntilWelcome: @Sendable () async throws -> WelcomeMessage = {
+                    let localDecoder = JSONDecoder()
+                    while true {
+                        let wsMsg = try await driver.receive()
+                        switch wsMsg {
+                        case .string(let text):
+                            if text == RelayProtocol.ping {
+                                try await driver.send(.string(RelayProtocol.pong))
+                            } else if text == "drain" {
+                                driver.cancel(with: .goingAway, reason: nil)
+                                throw HostRPCError.disconnected("drain")
+                            }
+                        case .data(let frame):
+                            if case .json(let jsonData)? = try channel.open(frame: frame) {
+                                let type = PortEnvelopeSniffer.header(jsonData)?.type
+                                    ?? (try? localDecoder.decode(TypeProbe.self, from: jsonData))?.type
+                                if type == "welcome" {
+                                    return try Self.readWelcome(jsonData, decoder: localDecoder)
+                                } else if type == "closing" {
+                                    let reason = (try? localDecoder.decode(ClosingProbe.self, from: jsonData))?.reason ?? "closed"
+                                    driver.cancel(with: .normalClosure, reason: nil)
+                                    throw HostRPCError.disconnected(reason)
+                                }
+                            }
+                        @unknown default:
+                            break
+                        }
+                    }
+                }
+
+                if let confirmDiscoveryCode, let discoveryCode {
+                    try await sendHello()
+
+                    // Keep reading while the user compares the 6-digit code so relay pings are answered
+                    // and an early host rejection surfaces immediately, without blocking `pair-confirm`
+                    // on `welcomeTask` finishing first.
+                    enum ConfirmRaceResult: Sendable {
+                        case confirmed(Bool)
+                        case earlyWelcome(WelcomeMessage)
+                    }
+                    let race = ConfirmRaceState<ConfirmRaceResult>()
+                    let welcomeTask = Task { () async throws -> WelcomeMessage in
+                        do {
+                            let welcome = try await readUntilWelcome()
+                            race.resolve(.success(.earlyWelcome(welcome)))
+                            return welcome
+                        } catch {
+                            race.resolve(.failure(error))
+                            throw error
+                        }
+                    }
+                    let confirmTask = Task {
+                        let matched = await confirmDiscoveryCode(discoveryCode)
+                        race.resolve(.success(.confirmed(matched)))
+                    }
+                    defer {
+                        welcomeTask.cancel()
+                        confirmTask.cancel()
+                    }
+                    let raceOutcome = try await race.wait()
+                    confirmTask.cancel()
+                    switch raceOutcome {
+                    case .earlyWelcome(let welcome):
+                        return welcome
+                    case .confirmed(let matched):
+                        guard matched else {
+                            driver.cancel(with: .normalClosure, reason: nil)
+                            throw PortRPCError(code: "cancelled", message: "Verification code did not match")
+                        }
+                        try Task.checkCancellation()
+                        let confirmBytes = Data("{\"type\":\"pair-confirm\"}".utf8)
+                        for frame in try channel.seal(.json(confirmBytes)) {
+                            try await driver.send(.data(frame))
+                        }
+                        return try await welcomeTask.value
+                    }
+                } else {
+                    try await sendHello()
+                    return try await readUntilWelcome()
+                }
+            } onCancel: { [driver] in
+                driver.cancel(with: .goingAway, reason: nil)
             }
             self.lastInboundAt = ProcessInfo.processInfo.systemUptime
             timer?.cancel()
@@ -484,6 +539,9 @@ public actor EncryptedChannelTransport: SartoBinaryPortTransport {
         var cont: AsyncThrowingStream<PortInboundMessage, Error>.Continuation!
         self.incomingStream = AsyncThrowingStream { cont = $0 }
         self.incomingContinuation = cont
+        var addrCont: AsyncStream<[DirectAddress]>.Continuation!
+        self.addressesUpdates = AsyncStream(bufferingPolicy: .bufferingNewest(1)) { addrCont = $0 }
+        self.addressesContinuation = addrCont
 
         // The loops hold the transport only while handling a message, so a transport nobody keeps
         // deinits and its deinit closes the socket.
@@ -521,6 +579,7 @@ public actor EncryptedChannelTransport: SartoBinaryPortTransport {
             driver.cancel(with: .goingAway, reason: nil)
             incomingContinuation.finish()
         }
+        addressesContinuation.finish()
     }
 
     private static let welcomeTimeoutError = PortRPCError(
@@ -620,31 +679,59 @@ public actor EncryptedChannelTransport: SartoBinaryPortTransport {
         awaitedDownloads.removeAll()
         activeDownloads.removeAll()
         incomingContinuation.finish()
+        addressesContinuation.finish()
     }
 
-    // MARK: - Strict FIFO Nonce Serialization
+    // MARK: - Dual-Lane O(1) FIFO Nonce Serialization
 
-    private func acquireSendLock() async {
+    private func acquireSendLock(priority: Bool = false) async {
         if !isSending {
             isSending = true
             return
         }
         await withCheckedContinuation { cont in
-            sendWaiters.append(cont)
+            if priority {
+                urgentSendWaiters.append(cont)
+            } else {
+                normalSendWaiters.append(cont)
+            }
         }
     }
 
     private func releaseSendLock() {
-        if !sendWaiters.isEmpty {
-            let next = sendWaiters.removeFirst()
+        if urgentSendHead < urgentSendWaiters.count {
+            let next = urgentSendWaiters[urgentSendHead]
+            urgentSendHead += 1
+            if urgentSendHead >= 32 && urgentSendHead * 2 >= urgentSendWaiters.count {
+                urgentSendWaiters.removeFirst(urgentSendHead)
+                urgentSendHead = 0
+            }
             next.resume()
-        } else {
-            isSending = false
+            return
         }
+        if !urgentSendWaiters.isEmpty {
+            urgentSendWaiters.removeAll(keepingCapacity: true)
+            urgentSendHead = 0
+        }
+        if normalSendHead < normalSendWaiters.count {
+            let next = normalSendWaiters[normalSendHead]
+            normalSendHead += 1
+            if normalSendHead >= 64 && normalSendHead * 2 >= normalSendWaiters.count {
+                normalSendWaiters.removeFirst(normalSendHead)
+                normalSendHead = 0
+            }
+            next.resume()
+            return
+        }
+        if !normalSendWaiters.isEmpty {
+            normalSendWaiters.removeAll(keepingCapacity: normalSendWaiters.count <= 32)
+            normalSendHead = 0
+        }
+        isSending = false
     }
 
-    private func sendSealedMessage(_ message: ChannelMessage) async throws {
-        await acquireSendLock()
+    private func sendSealedMessage(_ message: ChannelMessage, priority: Bool = false) async throws {
+        await acquireSendLock(priority: priority)
         defer { releaseSendLock() }
         guard !closed else {
             throw HostRPCError.disconnected(closeReason)
@@ -663,7 +750,7 @@ public actor EncryptedChannelTransport: SartoBinaryPortTransport {
     }
 
     private func sendWebSocketText(_ text: String) async throws {
-        await acquireSendLock()
+        await acquireSendLock(priority: true)
         defer { releaseSendLock() }
         guard !closed else {
             throw HostRPCError.disconnected(closeReason)
@@ -683,6 +770,7 @@ public actor EncryptedChannelTransport: SartoBinaryPortTransport {
         activeDownloads.removeAll()
         let resolved = (error as? PortRPCError) ?? HostRPCError.disconnected(closeReason ?? error.localizedDescription)
         incomingContinuation.finish(throwing: resolved)
+        addressesContinuation.finish()
     }
 
     // MARK: - Outbox Ack Accounting & Coalescing (src/shared/remote/acks.ts)
@@ -716,7 +804,7 @@ public actor EncryptedChannelTransport: SartoBinaryPortTransport {
         unackedCount = 0
         unackedBytes = 0
         let ackData = Data("{\"type\":\"ack\",\"received\":\(receivedCount)}".utf8)
-        try? await sendSealedMessage(.json(ackData))
+        try? await sendSealedMessage(.json(ackData), priority: true)
     }
 
     // MARK: - Client Keepalive Heartbeat (src/shared/remote/keepalive.ts)
@@ -754,7 +842,7 @@ public actor EncryptedChannelTransport: SartoBinaryPortTransport {
             if quiet >= keepaliveInterval {
                 awaitingPongSince = ProcessInfo.processInfo.systemUptime
                 do {
-                    try await sendSealedMessage(.json(Self.pingPayload))
+                    try await sendSealedMessage(.json(Self.pingPayload), priority: true)
                 } catch {
                     return nil
                 }
@@ -764,6 +852,38 @@ public actor EncryptedChannelTransport: SartoBinaryPortTransport {
             }
         }
         return UInt64(nextSleepSeconds * 1_000_000_000)
+    }
+
+    /// Checks now that the host still answers, rather than waiting for the keepalive to notice: sends a
+    /// ping and waits up to `timeout` for anything inbound. A link that stays silent is torn down, the
+    /// same way a keepalive timeout ends it (its streams finish, so the owner reconnects), and false is
+    /// returned. Meant for moments a link has likely died unseen: the app resuming after iOS suspended
+    /// it, or the device's network path changing.
+    public func probeLiveness(timeout: TimeInterval) async -> Bool {
+        guard !closed else { return false }
+        guard !Task.isCancelled else { return true }
+        // Hosts before protocol 3 do not answer pings; only the socket itself can be judged.
+        guard welcome.`protocol` >= 3 else { return true }
+        let sentAt = ProcessInfo.processInfo.systemUptime
+        do {
+            try await sendSealedMessage(.json(Self.pingPayload), priority: true)
+        } catch {
+            return false
+        }
+        let safeTimeout = timeout.isFinite ? max(0.2, timeout) : 0.2
+        let deadline = ProcessInfo.processInfo.systemUptime + safeTimeout
+        while !closed {
+            if lastInboundAt >= sentAt { return true }
+            if ProcessInfo.processInfo.systemUptime >= deadline { break }
+            do {
+                try await Task.sleep(nanoseconds: 40_000_000)
+            } catch {
+                return !closed
+            }
+        }
+        guard !closed, !Task.isCancelled else { return !closed }
+        handleTransportFatal(error: HostRPCError.disconnected("Keepalive timeout"))
+        return false
     }
 
     // MARK: - Inbound Receive Loop & Zero-CoW Stream Downloads
@@ -777,6 +897,7 @@ public actor EncryptedChannelTransport: SartoBinaryPortTransport {
             keepaliveTask?.cancel()
             keepaliveTask = nil
             incomingContinuation.finish()
+            addressesContinuation.finish()
         } else {
             handleTransportFatal(error: error)
         }
@@ -844,9 +965,9 @@ public actor EncryptedChannelTransport: SartoBinaryPortTransport {
             switch msgType {
             case "ping":
                 if let id = probe?.id, let pongData = try? JSONValue.object(["type": .string("pong"), "id": id]).jsonData() {
-                    try? await sendSealedMessage(.json(pongData))
+                    try? await sendSealedMessage(.json(pongData), priority: true)
                 } else {
-                    try? await sendSealedMessage(.json(Self.pongPayload))
+                    try? await sendSealedMessage(.json(Self.pongPayload), priority: true)
                 }
             case "pong":
                 lastPongAt = ProcessInfo.processInfo.systemUptime
@@ -862,6 +983,7 @@ public actor EncryptedChannelTransport: SartoBinaryPortTransport {
                 awaitedDownloads.removeAll()
                 activeDownloads.removeAll()
                 incomingContinuation.finish(throwing: HostRPCError.disconnected(reason ?? "closed"))
+                addressesContinuation.finish()
                 return false
             default:
                 break
@@ -873,7 +995,20 @@ public actor EncryptedChannelTransport: SartoBinaryPortTransport {
         await recordOutboxMessage(bytes: jsonData.count)
 
         if let msgType {
-            if msgType == "addresses" || msgType == "terminal" || msgType == "renamed" || msgType == "host.renamed" || msgType == "relay.regions" {
+            if msgType == "addresses" {
+                struct AddressesEnvelope: Decodable { let addresses: [DirectAddress]? }
+                if let env = try? JSONDecoder().decode(AddressesEnvelope.self, from: jsonData),
+                   let raw = env.addresses {
+                    let valid = raw.prefix(WelcomeMessage.maxAddresses).filter {
+                        !$0.host.isEmpty && (1...65535).contains($0.port)
+                    }
+                    addressesContinuation.yield(Array(valid))
+                }
+                return true
+            }
+            // "terminal" control messages intentionally fall through to `inboundMessages`
+            // so session listeners (including `sarto-ios`) can observe terminal availability updates.
+            if msgType == "renamed" || msgType == "host.renamed" || msgType == "relay.regions" {
                 return true
             }
             if msgType == "stream.end", let streamNum = probe?.stream,

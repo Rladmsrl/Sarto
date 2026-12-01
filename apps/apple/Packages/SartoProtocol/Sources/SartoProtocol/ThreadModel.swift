@@ -1080,23 +1080,28 @@ public struct SessionUsage: Codable, Sendable, Equatable {
     public let cost: SessionCost?
     public let tokens: TokenTotals?
     public let cache: PromptCacheInfo?
+    public let pending: Bool?
 
     public init(
         used: Double,
         size: Double,
         cost: SessionCost? = nil,
         tokens: TokenTotals? = nil,
-        cache: PromptCacheInfo? = nil
+        cache: PromptCacheInfo? = nil,
+        pending: Bool? = nil
     ) {
         self.used = used
         self.size = size
         self.cost = cost
         self.tokens = tokens
         self.cache = cache
+        self.pending = pending
     }
 
+    public var isPending: Bool { pending == true }
+
     public var fillRatio: Double {
-        guard size > 0 else { return 0 }
+        guard !isPending, size > 0 else { return 0 }
         return max(0, min(1, used / size))
     }
 }

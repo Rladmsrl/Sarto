@@ -198,9 +198,12 @@ final class PrismIslandPanelController {
             if model.geometry != g { model.geometry = g }
         }
 
+        let maxCollapsed = g.hasNotch
+            ? g.notchWidth + 2 * max(IslandMetrics.collapsedNotchWing, ((IslandMetrics.collapsedWidth - g.notchWidth) / 2).rounded(.up))
+            : IslandMetrics.collapsedWidth
         let width = max(
-            model.openWidth(for: g),
-            model.collapsedWidth(for: g),
+            model.maxOpenWidth(for: g),
+            maxCollapsed,
             IslandMetrics.grownWidth
         ) + 2 * IslandMetrics.margin
         let height = g.maxHeight + IslandMetrics.margin

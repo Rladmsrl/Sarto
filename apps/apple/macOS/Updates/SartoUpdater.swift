@@ -117,6 +117,8 @@ final class SartoUpdater {
     @ObservationIgnored private var scheduled: Task<Void, Never>?
     @ObservationIgnored private var checking: Task<Void, Never>?
     @ObservationIgnored private var downloading: Task<Void, Never>?
+    @ObservationIgnored private var restoreTask: Task<Void, Never>?
+    @ObservationIgnored private var stagingCleanupTask: Task<Void, Never>?
     @ObservationIgnored private var found: UpdateFile?
     @ObservationIgnored private var run: SourceRun?
     /// When a check last finished, for the time Settings shows.
@@ -240,7 +242,7 @@ final class SartoUpdater {
         started = true
         guard case .idle = state else { return }
         log.info("Updates in \(self.mode.rawValue, privacy: .public) mode, \(self.canInstallHere ? "installable" : "not installable here", privacy: .public)")
-        Task { await self.restoreStaged() }
+        restoreTask = Task { await self.restoreStaged() }
         scheduleChecks(after: Self.firstCheckDelay)
         watchForAutoInstall()
     }
@@ -818,6 +820,11 @@ final class SartoUpdater {
     /// Downloads the zip from the sources of `run` in turn, checks it, unpacks it and checks the
     /// app inside; returns the staged app.
     private func fetchAndStage(file: UpdateFile, asset: UpdateAsset, run: SourceRun) async throws -> URL {
+        // Wait for startup staging cleanup before creating a new staging directory so it cannot
+        // delete the freshly created folder while downloading or unpacking.
+        await restoreTask?.value
+        await stagingCleanupTask?.value
+        try Task.checkCancellation()
         let root = try Self.stagingRoot()
         let appName = Bundle.main.bundleURL.lastPathComponent
         // A delta from the running version builds the new app from this one, for a fraction of the
@@ -1041,14 +1048,17 @@ final class SartoUpdater {
         } else if staged != nil {
             setStaged(nil)
         }
-        if let root = try? Self.stagingRoot(),
-           let entries = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) {
-            for entry in entries where entry.standardizedFileURL != keep?.standardizedFileURL {
-                try? FileManager.default.removeItem(at: entry)
-            }
-        }
+        let keepDir = keep?.standardizedFileURL
         let running = Bundle.main.bundleURL
-        Task.detached(priority: .utility) { BundleSwap.removeLeftovers(beside: running) }
+        stagingCleanupTask = Task.detached(priority: .utility) {
+            if let root = try? Self.stagingRoot(),
+               let entries = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) {
+                for entry in entries where entry.standardizedFileURL != keepDir {
+                    try? FileManager.default.removeItem(at: entry)
+                }
+            }
+            BundleSwap.removeLeftovers(beside: running)
+        }
         if keep != nil, let staged, case .idle = state {
             found = nil
             dispatch(.downloaded(version: staged.version, notes: staged.notes))

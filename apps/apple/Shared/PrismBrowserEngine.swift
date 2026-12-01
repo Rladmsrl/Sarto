@@ -2,10 +2,8 @@ import Foundation
 import SartoProtocol
 import Observation
 import SwiftUI
-#if os(macOS)
 import AppKit
 import WebKit
-#endif
 
 // MARK: - Browser State Models (faithful Swift mirror of src/shared/browser.ts & src/shared/control.ts)
 
@@ -103,11 +101,9 @@ public final class PrismBrowserTab: Identifiable {
     @ObservationIgnored var pendingDialogs: [String] = []
     @ObservationIgnored var lastLoadError: String? = nil
 
-    #if os(macOS)
     @ObservationIgnored public let webView: WKWebView
     @ObservationIgnored var navigationContinuations: [UUID: CheckedContinuation<Void, Error>] = [:]
     @ObservationIgnored var bridgeHandler: PrismWebViewBridge?
-    #endif
 
     public var displayTitle: String {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -130,7 +126,6 @@ public final class PrismBrowserTab: Identifiable {
         self.url = initialURL
         self.title = ""
 
-        #if os(macOS)
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
         config.defaultWebpagePreferences.allowsContentJavaScript = true
@@ -153,7 +148,6 @@ public final class PrismBrowserTab: Identifiable {
         wv.allowsMagnification = true
         wv.setValue(false, forKey: "drawsBackground")
         self.webView = wv
-        #endif
     }
 
     func appendConsole(_ entry: PrismBrowserConsoleEntry) {
@@ -170,7 +164,6 @@ public final class PrismBrowserTab: Identifiable {
         }
     }
 
-    #if os(macOS)
     func resolveNavigations(error: Error? = nil) {
         let waiters = Array(navigationContinuations.values)
         navigationContinuations.removeAll()
@@ -191,7 +184,6 @@ public final class PrismBrowserTab: Identifiable {
         webView.stopLoading()
         bridgeHandler = nil
     }
-    #endif
 }
 
 @MainActor
@@ -238,7 +230,6 @@ public final class PrismBrowserSessionState {
 
 // MARK: - WKWebView Delegate Bridge (macOS)
 
-#if os(macOS)
 @MainActor
 final class PrismWebViewBridge: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     weak var controller: PrismBrowserController?
@@ -445,7 +436,6 @@ final class PrismWebViewBridge: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         tab.estimatedProgress = webView.estimatedProgress
     }
 }
-#endif
 
 // MARK: - Main Browser Controller (Manages per-session tabs, policy, control & all 17 MCP tools)
 
@@ -569,9 +559,7 @@ public final class PrismBrowserController {
 
     public func removeSession(_ sessionId: String) {
         guard let s = sessions.removeValue(forKey: sessionId) else { return }
-        #if os(macOS)
         for tab in s.tabs { tab.tearDown() }
-        #endif
         releaseAllWaiters(in: s, error: BrowserToolError(code: "no_page", message: "The session closed."))
     }
 
@@ -583,11 +571,9 @@ public final class PrismBrowserController {
         let targetURL = urlString.flatMap { BrowserPolicy.normalizeUserInputURL($0)?.absoluteString } ?? "about:blank"
         let tab = createTab(in: s, opener: .user, initialURL: targetURL)
         s.selectedTabID = tab.id
-        #if os(macOS)
         if let url = URL(string: targetURL) {
             tab.webView.load(URLRequest(url: url))
         }
-        #endif
         return tab
     }
 
@@ -603,9 +589,7 @@ public final class PrismBrowserController {
         }
         tab.url = normalized.absoluteString
         s.notice = nil
-        #if os(macOS)
         tab.webView.load(URLRequest(url: normalized))
-        #endif
     }
 
     public func selectUserTab(sessionId: String, tabId: String) {
@@ -618,9 +602,7 @@ public final class PrismBrowserController {
         let s = state(for: sessionId)
         guard let idx = s.tabs.firstIndex(where: { $0.id == tabId }) else { return }
         let removed = s.tabs.remove(at: idx)
-        #if os(macOS)
         removed.tearDown()
-        #endif
         if s.selectedTabID == tabId {
             if !s.tabs.isEmpty {
                 let nextIdx = min(idx, s.tabs.count - 1)
@@ -635,21 +617,16 @@ public final class PrismBrowserController {
     }
 
     public func goBack(sessionId: String) {
-        #if os(macOS)
         state(for: sessionId).selectedTab?.webView.goBack()
-        #endif
     }
 
     public func goForward(sessionId: String) {
-        #if os(macOS)
         state(for: sessionId).selectedTab?.webView.goForward()
-        #endif
     }
 
     public func reload(sessionId: String) {
         let s = state(for: sessionId)
         s.notice = nil
-        #if os(macOS)
         if let tab = s.selectedTab {
             if tab.webView.url == nil, let url = URL(string: tab.url) {
                 tab.webView.load(URLRequest(url: url))
@@ -657,23 +634,18 @@ public final class PrismBrowserController {
                 tab.webView.reload()
             }
         }
-        #endif
     }
 
     public func stopLoading(sessionId: String) {
-        #if os(macOS)
         state(for: sessionId).selectedTab?.webView.stopLoading()
-        #endif
     }
 
     public func openSelectedInSystemBrowser(sessionId: String) {
-        #if os(macOS)
         guard let raw = state(for: sessionId).selectedTab?.url,
               let url = URL(string: raw),
               BrowserPolicy.isHttp(url)
         else { return }
         NSWorkspace.shared.open(url)
-        #endif
     }
 
     public func pulseHeldClick(sessionId: String) {
@@ -696,7 +668,6 @@ public final class PrismBrowserController {
         let isMobile = size?.mobile ?? false
         tab.viewport = size
 
-        #if os(macOS)
         tab.webView.customUserAgent = isMobile ? Self.mobileUserAgent : nil
         if let size, tab.webView.superview == nil {
             tab.webView.frame = NSRect(x: 0, y: 0, width: size.width, height: size.height)
@@ -712,9 +683,6 @@ public final class PrismBrowserController {
             tab.webView.reload()
         }
         return needsReload
-        #else
-        return false
-        #endif
     }
 
     private func markAgentUsed(_ tab: PrismBrowserTab) {
@@ -779,12 +747,6 @@ public final class PrismBrowserController {
     // MARK: - Host Event Entry Point: All 16 MCP `browser_*` Tools
 
     public func handleDeviceCall(_ call: BrowserDeviceCall) async -> BrowserCallAnswer {
-        #if !os(macOS)
-        return .error(BrowserToolError(
-            code: "unavailable",
-            message: "The built-in browser is available only on macOS."
-        ))
-        #else
         let s = state(for: call.sessionId)
         if let allowTabID = call.allowTab,
            let tab = s.tabs.first(where: { $0.id == allowTabID }) {
@@ -799,10 +761,8 @@ public final class PrismBrowserController {
         } catch {
             return .error(BrowserToolError(code: "invalid", message: error.localizedDescription))
         }
-        #endif
     }
 
-    #if os(macOS)
     private func executeCall(_ call: BrowserDeviceCall, in s: PrismBrowserSessionState) async throws -> BrowserCallResult {
         if call.tool == "browser_ask_user" {
             return try await runAskUser(call: call, in: s)
@@ -1771,7 +1731,6 @@ public final class PrismBrowserController {
         guard let png = rep.representation(using: .png, properties: [:]) else { return nil }
         return png.base64EncodedString()
     }
-    #endif
 
     // MARK: - Shared Private Helpers
 
@@ -1781,13 +1740,11 @@ public final class PrismBrowserController {
         initialURL: String
     ) -> PrismBrowserTab {
         let tab = PrismBrowserTab(opener: opener, initialURL: initialURL)
-        #if os(macOS)
         let bridge = PrismWebViewBridge(controller: self, tab: tab, sessionId: s.sessionId)
         tab.bridgeHandler = bridge
         tab.webView.navigationDelegate = bridge
         tab.webView.uiDelegate = bridge
         tab.webView.configuration.userContentController.add(bridge, name: "prismBrowser")
-        #endif
         s.tabs.append(tab)
         return tab
     }
@@ -1892,7 +1849,6 @@ private extension Array {
 
 // MARK: - Injected WKUserScript Automation Bridge (DOM Accessibility Outline, Actions, Console & Network)
 
-#if os(macOS)
 private enum PrismBrowserScripts {
     static let bootstrap = #"""
     (function () {
@@ -2407,4 +2363,3 @@ private enum PrismBrowserScripts {
     })();
     """#
 }
-#endif

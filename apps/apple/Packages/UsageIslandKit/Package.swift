@@ -1,4 +1,4 @@
-// swift-tools-version:5.10
+// swift-tools-version: 6.0
 import PackageDescription
 
 // The Mac app's usage views, whose figures the Sarto daemon computes: UsageCore picks which agent
@@ -6,20 +6,31 @@ import PackageDescription
 // segmented rings and count-up, from llm-usage-island.
 let package = Package(
     name: "UsageIslandKit",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS(.v15)],
     products: [
         .library(name: "UsageCore", targets: ["UsageCore"]),
         .library(name: "MenuBarKit", targets: ["MenuBarKit"]),
     ],
     targets: [
-        .target(name: "UsageCore"),
+        .target(
+            name: "UsageCore",
+            swiftSettings: [
+                .swiftLanguageMode(.v6),
+            ]
+        ),
         .target(
             name: "MenuBarKit",
-            resources: [.copy("Fonts")]
+            resources: [.copy("Fonts")],
+            swiftSettings: [
+                .swiftLanguageMode(.v6),
+            ]
         ),
         .testTarget(
             name: "UsageCoreTests",
-            dependencies: ["UsageCore"]
+            dependencies: ["UsageCore"],
+            swiftSettings: [
+                .swiftLanguageMode(.v6),
+            ]
         ),
     ]
 )

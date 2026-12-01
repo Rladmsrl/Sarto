@@ -104,8 +104,8 @@ struct PrismIslandRootView: View {
                 IslandShape(radius: radius, shoulders: true, shoulderWidth: shoulder)
                     .fill(chassisFill)
                     .shadow(
-                        color: .black.opacity(mode == .open ? 0.44 : (mode == .grown ? 0.28 : 0.18)),
-                        radius: mode == .open ? 22 : 10,
+                        color: .black.opacity(mode == .open ? 0.36 : (mode == .grown ? 0.28 : 0.18)),
+                        radius: mode == .open ? 20 : 10,
                         y: mode == .open ? 9 : 4
                     )
 
@@ -175,8 +175,13 @@ struct PrismIslandRootView: View {
             .animation(model.animation(to: .collapsed), value: model.isIdleForUsage)
             .animation(model.animation(to: .collapsed), value: model.showsCollapsedArcade)
             .animation(model.animation(to: .collapsed), value: model.collapsedQuiet)
+            .animation(model.animation(to: .collapsed), value: model.collapsedParts)
             .animation(model.animation(to: .open), value: model.panelHeight(for: screenID))
+            .animation(model.animation(to: .open), value: model.asking)
             .animation(model.animation(to: mode), value: mode)
+            .onChange(of: model.asking) { _, _ in
+                model.onHitAreaChange?()
+            }
 
             Spacer(minLength: 0)
         }
@@ -193,9 +198,9 @@ struct PrismIslandRootView: View {
                     screenID: screenID,
                     isMeasuring: true
                 )
-                .padding(.horizontal, 10)
-                .padding(.top, 2)
-                .padding(.bottom, 8)
+                .padding(.horizontal, IslandMetrics.bodyInset)
+                .padding(.top, 6)
+                .padding(.bottom, 10)
                 .frame(width: model.openWidth(for: g))
                 .fixedSize(horizontal: false, vertical: true)
                 .background(
@@ -286,6 +291,7 @@ private struct IslandLeadMarks: View {
     let collapsed: IslandCollapsedState?
     let aura: IslandAuraState
     var size: CGFloat = IslandMetrics.wingMark
+    var overlap: CGFloat = IslandMetrics.markOverlap
 
     var body: some View {
         if let agents = collapsed?.agents, agents.count == 1, let accent {
@@ -311,10 +317,10 @@ private struct IslandLeadMarks: View {
                     }
                 }
         } else if let agents = collapsed?.agents, !agents.isEmpty {
-            IslandMarkStack(agents: agents, size: size)
+            IslandMarkStack(agents: agents, size: size, overlap: overlap)
                 .opacity(collapsed?.signal == .limited ? 0.5 : 1)
         } else {
-            SartoEmblem(size: size, active: aura != .calm).padding(2)
+            SartoEmblem(size: size, active: aura != .calm)
         }
     }
 
@@ -409,7 +415,7 @@ private struct IslandStatePill<Content: View>: View {
             .foregroundStyle(tint)
             .lineLimit(1)
             .minimumScaleFactor(0.82)
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 7)
             .frame(height: 20)
             .background(Capsule().fill(fill ?? tint.opacity(0.16)))
             .fixedSize(horizontal: false, vertical: true)
@@ -470,35 +476,55 @@ private struct IslandCollapsedContent: View {
         geometry g: IslandGeometry,
         collapsed c: IslandCollapsedState?
     ) -> some View {
+        let fullWing = model.fullCollapsedWingWidth(for: g)
         let wing = model.collapsedWingWidth(for: g)
         return HStack(spacing: 0) {
             IslandLeadMarks(collapsed: c, aura: model.auraState)
                 .fixedSize()
-            .padding(.leading, 12)
-            .padding(.trailing, 4)
-            .frame(width: wing, alignment: .leading)
+                .background(
+                    GeometryReader { proxy in
+                        Color.clear
+                            .onAppear { model.setCollapsedPartWidth("left", proxy.size.width) }
+                            .onChange(of: proxy.size.width) { _, w in model.setCollapsedPartWidth("left", w) }
+                    }
+                )
+                .padding(.leading, 8)
+                .padding(.trailing, 4)
+                .frame(width: wing, alignment: .leading)
 
             Color.clear
                 .frame(width: g.notchWidth)
 
-            HStack(spacing: 6) {
-                if let signal = c?.signal, c?.fact?.isPill != true {
-                    IslandSignalView(signal: signal, reduceMotion: model.reduceMotion, paused: model.suspended)
-                }
-                if let fact = c?.fact {
-                    IslandFactView(fact: fact, strings: model.strings, animates: model.animatesStrikes, paused: model.suspended)
-                        .monospacedDigit()
-                        .lineLimit(1)
+            // Keep the right wing's intrinsic measurement bounded by `fullWing - 12.5` so long
+            // English pills shrink cleanly instead of overflowing under the hardware notch.
+            ClampedWidthLayout(maxWidth: max(0, fullWing - 12.5)) {
+                HStack(spacing: 5) {
+                    if let signal = c?.signal, c?.fact?.isPill != true {
+                        IslandSignalView(signal: signal, size: 11.5, reduceMotion: model.reduceMotion, paused: model.suspended)
+                    }
+                    if let fact = c?.fact {
+                        IslandFactView(fact: fact, strings: model.strings, animates: model.animatesStrikes, paused: model.suspended)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                    }
                 }
             }
+            .fixedSize(horizontal: true, vertical: false)
+            .background(
+                GeometryReader { proxy in
+                    Color.clear
+                        .onAppear { model.setCollapsedPartWidth("right", proxy.size.width) }
+                        .onChange(of: proxy.size.width) { _, w in model.setCollapsedPartWidth("right", w) }
+                }
+            )
             .padding(.leading, 4)
-            .padding(.trailing, 12)
+            .padding(.trailing, 8.5)
             .frame(width: wing, alignment: .trailing)
         }
     }
 
     private func plainCollapsedBar(collapsed c: IslandCollapsedState?) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             IslandLeadMarks(collapsed: c, aura: model.auraState)
                 .fixedSize()
 
@@ -514,9 +540,9 @@ private struct IslandCollapsedContent: View {
             }
 
             if (c?.signal != nil && c?.fact?.isPill != true) || c?.fact != nil {
-                HStack(spacing: 7) {
+                HStack(spacing: 5) {
                     if let signal = c?.signal, c?.fact?.isPill != true {
-                        IslandSignalView(signal: signal, reduceMotion: model.reduceMotion, paused: model.suspended)
+                        IslandSignalView(signal: signal, size: 11.5, reduceMotion: model.reduceMotion, paused: model.suspended)
                     }
                     if let fact = c?.fact {
                         IslandFactView(fact: fact, strings: model.strings, animates: model.animatesStrikes, paused: model.suspended)
@@ -528,34 +554,7 @@ private struct IslandCollapsedContent: View {
             }
         }
         .padding(.leading, 10)
-        .padding(.trailing, 12)
-    }
-}
-
-/// The strike stage with the live speed read here, so a token-rate change redraws only the
-/// stage and not the bar around it. With a session id it follows that session's speed only.
-private struct IslandLiveStrikeStage: View {
-    var model: PrismIslandModel
-    let agents: [IslandAgentIdentity]
-    let sessionId: String?
-    let runningCount: Int
-    let notchGapWidth: CGFloat
-    let leftWingWidth: CGFloat
-    let paused: Bool
-
-    var body: some View {
-        let telemetry = model.telemetry
-        let tps = sessionId == nil || telemetry?.sessionId == sessionId ? telemetry?.tps : nil
-        IslandPixelStrikeStage(
-            agents: agents,
-            tps: tps,
-            runningCount: runningCount,
-            notchGapWidth: notchGapWidth,
-            leftWingWidth: leftWingWidth,
-            paused: paused,
-            reduceMotion: !model.animatesStrikes,
-            framesPerSecond: model.strikeFramesPerSecond
-        )
+        .padding(.trailing, 10)
     }
 }
 
@@ -668,6 +667,114 @@ private struct IslandGrownContent: View {
 
 // MARK: - 3. Expanded Interactive Panel (Approval-First + Compact `Sessions | Usage` Tab Switcher)
 
+/// Compact status pill shown in the expanded panel's header wing during approval/attention mode.
+private struct IslandHeaderPill: View {
+    let text: String
+    let foreground: Color
+    let background: Color
+    var dot = false
+
+    var body: some View {
+        HStack(spacing: 5) {
+            if dot { Circle().fill(foreground).frame(width: 5, height: 5) }
+            Text(text)
+                .font(IslandFonts.ui(11, .semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .truncationMode(.tail)
+        }
+        .foregroundStyle(foreground)
+        .padding(.horizontal, 7.5)
+        .frame(height: 20)
+        .background(Capsule().fill(background))
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// Priority-ordered status pills for the expanded header: up to 1 pill beside a physical notch
+/// or 2 on non-notch displays, falling back to today's session count.
+private struct IslandHeaderSummary: View {
+    var model: PrismIslandModel
+    let hasNotch: Bool
+
+    private struct Badge: Identifiable {
+        let id: String
+        let text: String
+        let foreground: Color
+        let background: Color
+        let dot: Bool
+    }
+
+    var body: some View {
+        let s = model.summary
+        let waitTotal = max(s.waiting, model.requests.count)
+        let done = model.rows.filter { $0.status == "unread" }.count
+        var badges: [Badge] = []
+        if waitTotal > 0 {
+            badges.append(
+                Badge(
+                    id: "waiting",
+                    text: model.strings.text("summary.waiting", ["count": "\(waitTotal)"]),
+                    foreground: IslandTheme.headerAmberText,
+                    background: IslandTheme.headerAmberTint,
+                    dot: true
+                )
+            )
+        }
+        if s.failed > 0 {
+            badges.append(
+                Badge(
+                    id: "failed",
+                    text: model.strings.text("summary.failed", ["count": "\(s.failed)"]),
+                    foreground: IslandTheme.danger,
+                    background: IslandTheme.headerRedTint,
+                    dot: true
+                )
+            )
+        }
+        if s.running > 0 {
+            badges.append(
+                Badge(
+                    id: "running",
+                    text: model.strings.text("summary.running", ["count": "\(s.running)"]),
+                    foreground: IslandTheme.quote,
+                    background: IslandTheme.headerPillFill,
+                    dot: false
+                )
+            )
+        }
+        if done > 0 {
+            badges.append(
+                Badge(
+                    id: "done",
+                    text: model.strings.text("summary.done", ["count": "\(done)"]),
+                    foreground: IslandTheme.headerBlueText,
+                    background: IslandTheme.headerBlueTint,
+                    dot: true
+                )
+            )
+        }
+
+        return HStack(spacing: 5) {
+            if !badges.isEmpty {
+                ForEach(Array(badges.prefix(hasNotch ? 1 : 2))) { badge in
+                    IslandHeaderPill(
+                        text: badge.text,
+                        foreground: badge.foreground,
+                        background: badge.background,
+                        dot: badge.dot
+                    )
+                }
+            } else if s.today > 0 {
+                Text(model.strings.text("today", ["count": "\(s.today)"]))
+                    .font(IslandFonts.ui(11.5, .medium))
+                    .foregroundStyle(IslandTheme.secondary)
+                    .lineLimit(1)
+            }
+        }
+    }
+}
+
 private struct IslandPanelContent: View {
     var model: PrismIslandModel
     @ObservedObject var usageStore: PrismUsageStore
@@ -686,28 +793,34 @@ private struct IslandPanelContent: View {
         let sessionDotColor: Color = model.summary.waiting > 0
             ? IslandTheme.attention
             : (model.summary.failed > 0 ? IslandTheme.danger : model.prismTokens.island.accent)
+        let headerPadding: CGFloat = (g.hasNotch && !model.asking) ? 12 : IslandMetrics.panelRail
 
         VStack(spacing: 0) {
             // Top header band: Approval identity when asking, otherwise light `Sessions | Usage` tab
             // switcher + quick actions. Around a notch each side keeps to its wing, so nothing
             // slides under the notch however long the summary or the tab names get.
-            IslandNotchColumns(geometry: g, totalWidth: model.openWidth(for: g), padding: 12) {
+            IslandNotchColumns(geometry: g, totalWidth: model.openWidth(for: g), padding: headerPadding) {
                 HStack(spacing: 6) {
                     if model.asking {
                         if model.note == nil, let req = model.requests.first {
                             if let row = model.row(for: req.rowKey) {
-                                IslandMarkView(agent: row.agent, size: IslandMetrics.wingMark)
+                                IslandMarkView(agent: row.agent, size: IslandMetrics.headerMark)
                             } else {
-                                SartoEmblem(size: IslandMetrics.wingMark, active: true).padding(2)
+                                SartoEmblem(size: IslandMetrics.headerMark, active: true)
                             }
                         } else {
-                            IslandLeadMarks(collapsed: model.collapsed, aura: model.auraState)
+                            IslandLeadMarks(
+                                collapsed: model.collapsed,
+                                aura: model.auraState,
+                                size: IslandMetrics.headerMark,
+                                overlap: 5.2
+                            )
                         }
                         if let signal = model.collapsed?.signal {
-                            IslandSignalView(signal: signal, reduceMotion: model.reduceMotion, paused: model.suspended)
+                            IslandSignalView(signal: signal, size: 13, reduceMotion: model.reduceMotion, paused: model.suspended)
                         }
                     } else {
-                        HStack(spacing: 3) {
+                        HStack(spacing: 2.5) {
                             IslandHeaderTabPill(
                                 title: model.strings.text("tab.sessions"),
                                 active: activeTab == .sessions,
@@ -750,11 +863,7 @@ private struct IslandPanelContent: View {
                 }
             } trailing: {
                 if model.asking {
-                    Text(model.summaryText)
-                        .font(IslandFonts.ui(11.5, .medium))
-                        .foregroundStyle(IslandTheme.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                    IslandHeaderSummary(model: model, hasNotch: g.hasNotch)
                 } else {
                     HStack(spacing: 4) {
                         IslandHeaderIconButton(
@@ -778,9 +887,9 @@ private struct IslandPanelContent: View {
                     }
                 }
             }
-            .frame(height: g.notchHeight)
+            .frame(height: model.headerHeight(for: g))
 
-            // Subtle Prism spectral hairline under header when running
+            // Prism spectral hairline when running, subtle structural hairline otherwise
             if model.auraState == .running {
                 LinearGradient(
                     colors: [
@@ -794,7 +903,12 @@ private struct IslandPanelContent: View {
                     endPoint: .trailing
                 )
                 .frame(height: 1)
-                .padding(.horizontal, 14)
+                .padding(.horizontal, IslandMetrics.panelRail)
+            } else {
+                Rectangle()
+                    .fill(IslandTheme.hairline)
+                    .frame(height: 1)
+                    .padding(.horizontal, IslandMetrics.panelRail)
             }
 
             ScrollView(.vertical) {
@@ -805,9 +919,9 @@ private struct IslandPanelContent: View {
                     gameStore: gameStore,
                     screenID: screenID
                 )
-                .padding(.horizontal, 10)
-                .padding(.top, 2)
-                .padding(.bottom, 8)
+                .padding(.horizontal, IslandMetrics.bodyInset)
+                .padding(.top, 6)
+                .padding(.bottom, 10)
                 .background(
                     GeometryReader { proxy in
                         Color.clear
@@ -817,7 +931,7 @@ private struct IslandPanelContent: View {
                 )
             }
             .scrollIndicators(.never)
-            .frame(height: max(0, model.frameSize(for: g, mode: .open, screenID: screenID).height - g.notchHeight))
+            .frame(height: max(0, model.frameSize(for: g, mode: .open, screenID: screenID).height - model.openTopBand(for: g)))
         }
     }
 }
@@ -878,7 +992,7 @@ private struct IslandHeaderTabPill: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 7)
             .frame(height: 20)
             .background(
                 Capsule()
@@ -930,9 +1044,13 @@ private struct IslandPanelBody: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let note = model.note {
-                IslandNoteView(note: note).padding(.vertical, 4)
+                IslandNoteView(note: note)
+                    .padding(.horizontal, IslandMetrics.bodyInset)
+                    .padding(.vertical, 2)
             } else if let request = model.requests.first {
-                IslandRequestCard(model: model, request: request).padding(.vertical, 4)
+                IslandRequestCard(model: model, request: request)
+                    .padding(.horizontal, IslandMetrics.bodyInset)
+                    .padding(.vertical, 2)
             } else if model.effectiveExpandedTab == .usage {
                 IslandExpandedUsageTab(
                     model: model,
@@ -940,6 +1058,7 @@ private struct IslandPanelBody: View {
                     settingsStore: settingsStore,
                     isMeasuring: isMeasuring
                 )
+                .padding(.horizontal, IslandMetrics.bodyInset)
             } else if model.effectiveExpandedTab == .arcade, gameStore.visible, let gState = gameStore.state {
                 IslandExpandedArcadeTab(
                     model: model,
@@ -948,6 +1067,7 @@ private struct IslandPanelBody: View {
                     screenID: screenID,
                     isMeasuring: isMeasuring
                 )
+                .padding(.horizontal, IslandMetrics.bodyInset)
             } else {
                 if model.rows.isEmpty {
                     IslandEmptyPanel(model: model)
@@ -958,7 +1078,6 @@ private struct IslandPanelBody: View {
                             IslandSessionRow(model: model, row: row, oneLine: oneLine)
                         }
                     }
-                    .padding(.top, 2)
 
                     let more = model.rows.count - model.listRows.count
                     if more > 0 {
@@ -968,17 +1087,23 @@ private struct IslandPanelBody: View {
 
                 if let tel = model.telemetry {
                     IslandTelemetryStrip(telemetry: tel, strings: model.strings)
+                        .padding(.horizontal, IslandMetrics.bodyInset)
                         .padding(.top, 6)
                 }
 
                 if !model.notices.isEmpty {
-                    VStack(spacing: 1) {
+                    VStack(spacing: 2) {
                         ForEach(model.notices) { notice in
                             IslandNoticeRow(model: model, notice: notice)
                         }
                     }
                     .padding(.top, 6)
-                    .overlay(alignment: .top) { Rectangle().fill(IslandTheme.line).frame(height: 1) }
+                    .overlay(alignment: .top) {
+                        Rectangle()
+                            .fill(IslandTheme.hairline)
+                            .frame(height: 1)
+                            .padding(.horizontal, IslandMetrics.bodyInset)
+                    }
                     .padding(.top, 6)
                 }
 
@@ -1881,23 +2006,29 @@ private struct IslandTelemetryStrip: View {
             Spacer(minLength: 6)
 
             if telemetry.contextTotal > 0 {
-                let fill = max(0, min(1, telemetry.contextFillRatio))
-                HStack(spacing: 6) {
-                    Text("\(strings.text("telemetry.context")) \(Int(round(fill * 100)))%")
+                if telemetry.contextPending {
+                    Text("\(strings.text("telemetry.context")) —")
                         .font(IslandFonts.mono(10.5, .medium))
                         .foregroundStyle(IslandTheme.secondary)
-                    IslandMicroBar(
-                        fraction: fill,
-                        fill: LinearGradient(
-                            colors: [IslandTheme.prismCobalt, IslandTheme.prismIris],
-                            startPoint: .leading,
-                            endPoint: .trailing
-                        ),
-                        height: 4,
-                        track: IslandTheme.track,
-                        animates: false
-                    )
-                    .frame(width: 48)
+                } else {
+                    let fill = max(0, min(1, telemetry.contextFillRatio))
+                    HStack(spacing: 6) {
+                        Text("\(strings.text("telemetry.context")) \(Int(round(fill * 100)))%")
+                            .font(IslandFonts.mono(10.5, .medium))
+                            .foregroundStyle(IslandTheme.secondary)
+                        IslandMicroBar(
+                            fraction: fill,
+                            fill: LinearGradient(
+                                colors: [IslandTheme.prismCobalt, IslandTheme.prismIris],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            ),
+                            height: 4,
+                            track: IslandTheme.track,
+                            animates: false
+                        )
+                        .frame(width: 48)
+                    }
                 }
             }
         }
@@ -1921,52 +2052,91 @@ private struct IslandSessionRow: View {
     let row: IslandRowItem
     let oneLine: Bool
     @State private var hover = false
+    @Environment(\.prismTokens) private var tokens
 
     var body: some View {
         let status = model.status(of: row)
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 8) {
-                IslandMarkView(agent: row.agent, size: 14)
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
+        let unread = status == "unread"
+        let highlighted = hover || model.selectedRowKey == row.key
+        let rowFill: Color = unread
+            ? (highlighted ? IslandTheme.unreadHoverTint : IslandTheme.unreadTint)
+            : (highlighted ? IslandTheme.rowHover : Color.clear)
+        let rowStroke: Color = highlighted
+            ? (unread ? IslandTheme.unreadHoverBorder : IslandTheme.rowHoverBorder)
+            : Color.clear
+
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 9) {
+                IslandMarkView(agent: row.agent, size: 15)
+                HStack(alignment: .center, spacing: 6) {
                     Text(model.title(of: row))
-                        .font(IslandFonts.ui(13, .medium))
-                        .foregroundStyle(row.group == "idle" ? IslandTheme.quote : IslandTheme.text)
+                        .font(IslandFonts.ui(13, unread ? .semibold : (row.group == "idle" ? .regular : .medium)))
+                        .foregroundStyle(unread ? tokens.island.text : (row.group == "idle" ? tokens.island.quote : tokens.island.text))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                         .layoutPriority(1)
                     if !row.project.isEmpty {
-                        Text(row.project)
-                            .font(IslandFonts.ui(12))
-                            .foregroundStyle(IslandTheme.tertiary)
+                        ClampedWidthLayout(maxWidth: 96) {
+                            Text(row.project)
+                                .font(IslandFonts.ui(11, .medium))
+                                .foregroundStyle(tokens.island.pillText)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(tokens.island.pillFill))
+                        }
+                        .clipped()
+                        .layoutPriority(2)
+                    }
+                    if let hostName = row.hostName, !hostName.isEmpty {
+                        ClampedWidthLayout(maxWidth: 84) {
+                            Text(hostName)
+                                .font(IslandFonts.ui(10.5, .medium))
+                                .foregroundStyle(tokens.island.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(tokens.island.card))
+                        }
+                        .clipped()
+                        .layoutPriority(0)
                     }
                 }
-                .lineLimit(1)
-                .truncationMode(.tail)
 
                 Spacer(minLength: 8)
 
                 if oneLine { trailing(status) }
-                indicator(status).frame(width: 16, height: 16)
+                if hasIndicator(status) {
+                    indicator(status).frame(width: 14, height: 14)
+                }
             }
 
             if !oneLine {
                 HStack(spacing: 8) {
                     detail(status)
-                        .font(IslandFonts.ui(12))
+                        .font(IslandFonts.ui(11.5))
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Spacer(minLength: 8)
                     trailing(status)
                 }
-                .padding(.leading, 22)
+                .padding(.leading, 24)
             }
         }
-        .padding(.leading, row.isSubagent ? 24 : 10)
-        .padding(.trailing, 10)
-        .padding(.top, oneLine ? 0 : 7)
-        .padding(.bottom, oneLine ? 0 : 8)
-        .frame(height: oneLine ? 32 : nil)
+        .padding(.leading, row.isSubagent ? 24 : IslandMetrics.bodyInset)
+        .padding(.trailing, IslandMetrics.bodyInset)
+        .padding(.top, oneLine ? 0 : 8)
+        .padding(.bottom, oneLine ? 0 : 9)
+        .frame(height: oneLine ? 34 : nil)
         .background(
-            RoundedRectangle(cornerRadius: oneLine ? 8 : 9, style: .continuous)
-                .fill(hover || model.selectedRowKey == row.key ? IslandTheme.rowHover : Color.clear)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(rowFill)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(rowStroke, lineWidth: 0.5)
+                )
         )
         .contentShape(Rectangle())
         .onHover { hover = $0 }
@@ -2006,30 +2176,48 @@ private struct IslandSessionRow: View {
 
     @ViewBuilder
     private func trailing(_ status: String) -> some View {
-        switch status {
-        case "running", "starting", "stuck":
-            if let plan = row.plan {
-                HStack(spacing: 5) {
-                    IslandPlanRing(done: plan.done, total: plan.total, size: 12)
-                    Text(model.strings.text("plan", ["done": "\(plan.done)", "total": "\(plan.total)"]))
-                        .foregroundStyle(IslandTheme.tertiary)
-                        .monospacedDigit()
-                }
-                .font(IslandFonts.ui(12))
+        let showOpenHint = oneLine && hover && !["running", "starting", "stuck"].contains(status)
+        if showOpenHint {
+            Text(model.openLabel + " ↗")
+                .font(IslandFonts.ui(11.5, .medium))
+                .foregroundStyle(IslandTheme.quote)
+                .lineLimit(1)
                 .fixedSize()
-            } else if let time = model.duration(since: row.turnStartedAt ?? row.since) {
-                IslandTimeText(text: time)
+        } else {
+            switch status {
+            case "running", "starting", "stuck":
+                if let plan = row.plan {
+                    HStack(spacing: 4.5) {
+                        IslandPlanRing(done: plan.done, total: plan.total, size: 12)
+                        Text(model.strings.text("plan", ["done": "\(plan.done)", "total": "\(plan.total)"]))
+                            .foregroundStyle(IslandTheme.tertiary)
+                            .monospacedDigit()
+                    }
+                    .font(IslandFonts.ui(11.5))
+                    .fixedSize()
+                } else if let time = model.duration(since: row.turnStartedAt ?? row.since) {
+                    IslandTimeText(text: time)
+                }
+            case "limited":
+                if let resets = row.limit?.resetsAt {
+                    IslandTimeText(text: model.strings.text("resets", ["day": model.resetDay(resets)]))
+                }
+            case "sign_in":
+                EmptyView()
+            default:
+                if let time = model.ago(since: row.since) {
+                    IslandTimeText(text: time)
+                }
             }
-        case "limited":
-            if let resets = row.limit?.resetsAt {
-                IslandTimeText(text: model.strings.text("resets", ["day": model.resetDay(resets)]))
-            }
-        case "sign_in":
-            EmptyView()
+        }
+    }
+
+    private func hasIndicator(_ status: String) -> Bool {
+        switch status {
+        case "waiting", "sign_in", "failed", "limited", "stuck", "running", "starting", "unread":
+            return true
         default:
-            if let time = model.ago(since: row.since) {
-                IslandTimeText(text: time)
-            }
+            return model.cacheEndingShare(row.cache) != nil
         }
     }
 
@@ -2056,7 +2244,10 @@ private struct IslandSessionRow: View {
             if let share = model.cacheEndingShare(row.cache) {
                 IslandCacheRing(share: share)
             } else if status == "unread" {
-                Circle().fill(IslandTheme.unread).frame(width: 6, height: 6)
+                Circle()
+                    .fill(IslandTheme.unread)
+                    .frame(width: 6.5, height: 6.5)
+                    .background(Circle().fill(IslandTheme.unread.opacity(0.2)).frame(width: 11.5, height: 11.5))
             }
         }
     }
@@ -2086,13 +2277,13 @@ private struct IslandMoreRow: View {
                 .foregroundStyle(IslandTheme.secondary)
             Spacer(minLength: 8)
             Text(model.strings.text("viewInSarto") + " ↗")
-                .foregroundStyle(IslandTheme.tertiary)
+                .foregroundStyle(hover ? IslandTheme.quote : IslandTheme.tertiary)
         }
         .font(IslandFonts.ui(12, .medium))
-        .padding(.horizontal, 10)
+        .padding(.horizontal, IslandMetrics.bodyInset)
         .frame(height: 30)
         .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .fill(hover ? IslandTheme.rowHover : Color.clear)
         )
         .contentShape(Rectangle())
@@ -2110,7 +2301,9 @@ private struct IslandNoticeRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            if let first = notice.marks.first {
+            if notice.marks.count > 1 {
+                IslandMarkStack(agents: notice.marks, size: 14, overlap: IslandMetrics.markOverlapSmall)
+            } else if let first = notice.marks.first {
                 IslandMarkView(agent: first, size: 14)
             } else {
                 SartoEmblem(size: 14, active: false)
@@ -2149,10 +2342,10 @@ private struct IslandNoticeRow: View {
                 IslandTimeText(text: trailing)
             }
         }
-        .padding(.horizontal, 10)
-        .frame(height: 30)
+        .padding(.horizontal, IslandMetrics.bodyInset)
+        .frame(height: 32)
         .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .fill(hover ? IslandTheme.rowHover : Color.clear)
         )
         .contentShape(Rectangle())
@@ -2208,21 +2401,32 @@ private struct IslandPanelFooter: View {
     var model: PrismIslandModel
 
     var body: some View {
-        HStack {
-            IslandFooterButton(label: "+ " + model.strings.text("newSession")) {
-                model.newSession()
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(IslandTheme.hairline)
+                .frame(height: 1)
+                .padding(.horizontal, IslandMetrics.bodyInset)
+            HStack {
+                IslandFooterButton(label: "+ " + model.strings.text("newSession"), primary: true) {
+                    model.newSession()
+                }
+                Spacer()
+                IslandFooterButton(label: model.strings.text("openSarto") + " ↗", primary: false) {
+                    model.openRow(nil)
+                }
+                // Optically align the trailing text to the 16 pt rail while letting the hover pill pad out.
+                .padding(.trailing, -8)
             }
-            Spacer()
-            IslandFooterButton(label: model.strings.text("openSarto") + " ↗") {
-                model.openRow(nil)
-            }
+            .padding(.horizontal, IslandMetrics.bodyInset)
+            .padding(.top, 8)
         }
-        .padding(.top, 6)
+        .padding(.top, 8)
     }
 }
 
 private struct IslandFooterButton: View {
     let label: String
+    var primary: Bool = false
     let action: () -> Void
     @State private var hover = false
 
@@ -2230,12 +2434,16 @@ private struct IslandFooterButton: View {
         Button(action: action) {
             Text(label)
                 .font(IslandFonts.ui(11.5, .medium))
-                .foregroundStyle(hover ? IslandTheme.text : IslandTheme.secondary)
-                .padding(.horizontal, 10)
+                .foregroundStyle(primary ? IslandTheme.text : (hover ? IslandTheme.text : IslandTheme.secondary))
+                .padding(.horizontal, primary ? 10 : 8)
                 .frame(height: 26)
                 .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(hover ? IslandTheme.rowHover : Color.clear)
+                    RoundedRectangle(cornerRadius: primary ? 8 : 7, style: .continuous)
+                        .fill(
+                            primary
+                                ? (hover ? IslandTheme.footerButtonHover : IslandTheme.footerButtonFill)
+                                : (hover ? IslandTheme.rowHover : Color.clear)
+                        )
                 )
                 .contentShape(Rectangle())
         }
@@ -2268,6 +2476,7 @@ private struct IslandNoteView: View {
 private struct IslandRequestCard: View {
     var model: PrismIslandModel
     let request: IslandPendingRequest
+    @Environment(\.prismTokens) private var tokens
 
     var body: some View {
         let row = model.row(for: request.rowKey)
@@ -2305,7 +2514,7 @@ private struct IslandRequestCard: View {
             if !request.lines.isEmpty {
                 if request.code {
                     Text(request.lines.joined(separator: "\n"))
-                        .font(IslandFonts.mono(12))
+                        .font(IslandFonts.mono(11.5))
                         .foregroundStyle(IslandTheme.text)
                         .lineLimit(3)
                         .padding(.horizontal, 11)
@@ -2313,11 +2522,11 @@ private struct IslandRequestCard: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(IslandTheme.surface)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .stroke(IslandTheme.line, lineWidth: 0.75)
+                                .fill(tokens.island.codeSurface)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(tokens.island.codeBorder, lineWidth: 0.5)
+                                )
                         )
                 } else {
                     Text(request.lines.joined(separator: "\n"))
@@ -2329,7 +2538,7 @@ private struct IslandRequestCard: View {
             }
 
             if request.kind == "question" && !request.options.isEmpty {
-                VStack(spacing: 4) {
+                VStack(spacing: 5) {
                     ForEach(Array(request.options.enumerated()), id: \.element.id) { index, option in
                         IslandOptionRow(
                             index: index,
@@ -2340,22 +2549,22 @@ private struct IslandRequestCard: View {
                         }
                     }
                 }
-                .padding(.top, 8)
+                .padding(.top, 9)
 
                 HStack {
                     cardFooter
                     Spacer(minLength: 0)
                 }
-                .padding(.top, 8)
+                .padding(.top, 9)
             } else {
                 ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 6) {
                         cardFooter
-                        Spacer(minLength: 8)
+                        Spacer(minLength: 6)
                         cardButtons(fill: false)
                     }
                     VStack(alignment: .trailing, spacing: 8) {
-                        HStack(spacing: 8) { cardButtons(fill: false) }
+                        HStack(spacing: 6) { cardButtons(fill: false) }
                         HStack {
                             cardFooter
                             Spacer(minLength: 0)
@@ -2366,14 +2575,18 @@ private struct IslandRequestCard: View {
                         cardFooter
                     }
                 }
-                .padding(.top, 10)
+                .padding(.top, 11)
             }
         }
-        .padding(12)
-        .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(IslandTheme.card))
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .stroke(IslandTheme.attention.opacity(0.22), lineWidth: 0.85)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 13)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(IslandTheme.card)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(IslandTheme.cardBorder, lineWidth: 0.5)
+                )
         )
         .disabled(pending)
         .opacity(pending ? 0.6 : 1)
@@ -2431,6 +2644,7 @@ private struct IslandOptionRow: View {
     let recommendedText: String
     let action: () -> Void
     @State private var hover = false
+    @Environment(\.prismTokens) private var tokens
 
     var body: some View {
         Button(action: action) {
@@ -2452,11 +2666,15 @@ private struct IslandOptionRow: View {
                         .foregroundStyle(IslandTheme.success)
                 }
             }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 9)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8.5)
             .background(
                 RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(hover ? IslandTheme.cardHover : IslandTheme.surface)
+                    .fill(hover ? tokens.island.cardHover : tokens.island.codeSurface)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .strokeBorder(hover ? tokens.island.lineStrong : tokens.island.codeBorder, lineWidth: 0.5)
+                    )
             )
             .contentShape(Rectangle())
         }
@@ -2479,20 +2697,20 @@ private struct IslandActionButton: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 switch style {
                 case "deny":
                     IslandCrossShape()
-                        .stroke(IslandTheme.danger, style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
-                        .frame(width: 9, height: 9)
+                        .stroke(IslandTheme.danger, style: StrokeStyle(lineWidth: 1.7, lineCap: .round))
+                        .frame(width: 8.5, height: 8.5)
                 case "allow_once", "recommended":
                     IslandCheckShape()
-                        .stroke(tokens.island.onPrimaryButton, style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round))
-                        .frame(width: 11, height: 9)
+                        .stroke(tokens.island.onPrimaryButton, style: StrokeStyle(lineWidth: 1.7, lineCap: .round, lineJoin: .round))
+                        .frame(width: 10, height: 8.5)
                 case "allow_always":
                     IslandDoubleCheckShape()
-                        .stroke(IslandTheme.usageGreen, style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round))
-                        .frame(width: 15, height: 9)
+                        .stroke(IslandTheme.usageGreen, style: StrokeStyle(lineWidth: 1.7, lineCap: .round, lineJoin: .round))
+                        .frame(width: 14, height: 8.5)
                 default:
                     EmptyView()
                 }
@@ -2502,14 +2720,14 @@ private struct IslandActionButton: View {
                     .multilineTextAlignment(.leading)
                 if fill { Spacer(minLength: 0) }
             }
-            .font(IslandFonts.ui(12.5, .semibold))
+            .font(IslandFonts.ui(11.5, .semibold))
             .foregroundStyle(isPrimary ? tokens.island.onPrimaryButton : tokens.island.text)
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 10)
             .padding(.vertical, fill ? 6 : 0)
-            .frame(minHeight: 30)
+            .frame(minHeight: 29)
             .frame(maxWidth: fill ? .infinity : nil, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .fill(
                         isPrimary
                             ? (hover ? tokens.island.primaryButtonHover : tokens.island.primaryButton)
@@ -2567,63 +2785,6 @@ private struct IslandDoubleCheckShape: Shape {
     }
 }
 
-// MARK: - 4. Strike Lane (the window's running rail)
-
-/// The app-to-agent strike animation across the full width, with the session's title centred on
-/// a band of the island's black the pixel streams fade into. The island's stack and the window's
-/// running sessions rail both show a session this way.
-struct IslandStrikeLane: View {
-    var model: PrismIslandModel
-    let row: IslandRowItem
-    let paused: Bool
-    var showsElapsed = true
-    @Environment(\.prismTokens) private var tokens
-
-    var body: some View {
-        let title = model.title(of: row)
-
-        ZStack {
-            IslandLiveStrikeStage(
-                model: model,
-                agents: [row.agent],
-                sessionId: row.sessionId,
-                runningCount: 1,
-                notchGapWidth: 0,
-                leftWingWidth: 0,
-                paused: paused
-            )
-
-            HStack(spacing: 7) {
-                Text(title)
-                    .font(IslandFonts.ui(12.5, .medium))
-                    .foregroundStyle(IslandTheme.text)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .contentTransition(.opacity)
-                if showsElapsed, let since = row.turnStartedAt ?? row.since {
-                    IslandTurnDurationLabel(sinceMs: since, strings: model.strings, paused: paused)
-                }
-            }
-            .padding(.horizontal, 30)
-            .padding(.vertical, 4)
-            .background(
-                LinearGradient(
-                    stops: [
-                        .init(color: tokens.island.surface.opacity(0), location: 0),
-                        .init(color: tokens.island.surface.opacity(0.94), location: 0.22),
-                        .init(color: tokens.island.surface.opacity(0.94), location: 0.78),
-                        .init(color: tokens.island.surface.opacity(0), location: 1),
-                    ],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
-            )
-            .frame(maxWidth: IslandLaneMetrics.titleWidth)
-            .animation(model.animatesStrikes ? .easeInOut(duration: 0.3) : nil, value: title)
-        }
-    }
-}
-
 /// Self-contained leaf view that ticks collapsed running minutes without a global 1Hz model timer.
 private struct IslandRunningElapsedLabel: View {
     let sinceMs: Double
@@ -2644,61 +2805,6 @@ private struct IslandRunningElapsedLabel: View {
         let minutes = max(0, Int(now.timeIntervalSince1970 - sinceMs / 1000) / 60)
         if minutes < 60 { return strings.text("fact.minutes", ["m": "\(minutes)"]) }
         return strings.text("fact.hoursMinutes", ["h": "\(minutes / 60)", "m": "\(minutes % 60)"])
-    }
-}
-
-/// Self-contained leaf view for `IslandStrikeLane` elapsed duration: 1s ticks under a minute,
-/// then 15s ticks once it displays minutes, paused whenever the lane is suspended or hidden.
-private struct IslandTurnDurationLabel: View {
-    let sinceMs: Double
-    let strings: IslandStrings
-    let paused: Bool
-
-    var body: some View {
-        if paused {
-            label(at: Date())
-        } else {
-            TimelineView(IslandElapsedSchedule(sinceMs: sinceMs)) { context in
-                label(at: context.date)
-            }
-        }
-    }
-
-    private func label(at date: Date) -> some View {
-        let seconds = max(0, Int(date.timeIntervalSince1970 - sinceMs / 1000))
-        let text: String
-        if seconds < 60 {
-            text = strings.text("duration.seconds", ["s": "\(seconds)"])
-        } else {
-            let minutes = seconds / 60
-            if minutes < 60 {
-                text = strings.text("duration.minutes", ["m": "\(minutes)"])
-            } else if minutes < 24 * 60 {
-                text = strings.text("duration.hoursMinutes", ["h": "\(minutes / 60)", "m": "\(minutes % 60)"])
-            } else {
-                text = strings.text("duration.days", ["d": "\(minutes / (24 * 60))"])
-            }
-        }
-        return Text(text)
-            .font(IslandFonts.mono(10, .medium))
-            .foregroundStyle(IslandTheme.secondary)
-            .monospacedDigit()
-            .fixedSize()
-    }
-}
-
-/// Ticks each second for the first minute of a turn, then every 15 seconds once it shows minutes.
-private struct IslandElapsedSchedule: TimelineSchedule {
-    let sinceMs: Double
-
-    func entries(from startDate: Date, mode: TimelineScheduleMode) -> AnyIterator<Date> {
-        let minuteMark = Date(timeIntervalSince1970: sinceMs / 1000 + 60)
-        var next = startDate
-        return AnyIterator {
-            let current = next
-            next = current.addingTimeInterval(current < minuteMark ? 1 : 15)
-            return current
-        }
     }
 }
 

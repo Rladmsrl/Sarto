@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -5,11 +6,6 @@ import SartoProtocol
 import PrismDesign
 import SwiftUI
 import UniformTypeIdentifiers
-#if os(macOS)
-import AppKit
-#elseif os(iOS)
-import UIKit
-#endif
 
 // MARK: - Attachment Limits (matching src/shared/attachments.ts)
 
@@ -219,6 +215,9 @@ public final class ComposerDraftStore {
     private let fileURL: URL
     private let ioQueue = DispatchQueue(label: "dev.sarto.composer-drafts.io", qos: .utility)
     private var cache: [String: PersistedComposerDraft] = [:]
+    private var dirtyScopes: Set<String> = []
+    private var isLoaded = false
+    private var loadTask: Task<[String: PersistedComposerDraft], Never>?
     private var flushTask: Task<Void, Never>?
 
     public init(fileURL: URL? = nil) {
@@ -232,7 +231,57 @@ public final class ComposerDraftStore {
                 .appendingPathComponent("Sarto", isDirectory: true)
                 .appendingPathComponent("composer-drafts.json", isDirectory: false)
         }
-        self.cache = Self.loadFromDisk(url: self.fileURL)
+    }
+
+    /// Loads persisted drafts off the main thread on `ioQueue` (serialized with writes) and merges
+    /// any scopes not explicitly modified or removed before load completion. All concurrent and
+    /// subsequent callers observe the same merged cache snapshot.
+    public func loadAsync() async -> [String: PersistedComposerDraft] {
+        if isLoaded {
+            return cache
+        }
+        let task: Task<[String: PersistedComposerDraft], Never>
+        if let existing = loadTask {
+            task = existing
+        } else {
+            let url = fileURL
+            let queue = ioQueue
+            let created = Task<[String: PersistedComposerDraft], Never> {
+                await withCheckedContinuation { continuation in
+                    queue.async {
+                        continuation.resume(returning: Self.loadFromDisk(url: url))
+                    }
+                }
+            }
+            loadTask = created
+            task = created
+        }
+        let diskDrafts = await task.value
+        if !isLoaded {
+            finishLoading(diskDrafts)
+        }
+        return cache
+    }
+
+    /// Synchronous counterpart to `loadAsync()`, used only during app termination when an immediate
+    /// flush must merge with disk before `loadAsync()` finishes.
+    public func loadSync() -> [String: PersistedComposerDraft] {
+        if isLoaded {
+            return cache
+        }
+        let url = fileURL
+        let diskDrafts = ioQueue.sync { Self.loadFromDisk(url: url) }
+        finishLoading(diskDrafts)
+        return cache
+    }
+
+    private func finishLoading(_ diskDrafts: [String: PersistedComposerDraft]) {
+        isLoaded = true
+        loadTask = nil
+        for (scope, draft) in diskDrafts where !dirtyScopes.contains(scope) {
+            cache[scope] = draft
+        }
+        dirtyScopes.removeAll()
     }
 
     public func allDrafts() -> [String: PersistedComposerDraft] {
@@ -240,6 +289,9 @@ public final class ComposerDraftStore {
     }
 
     public func update(scope: String, draft: PersistedComposerDraft) {
+        if !isLoaded {
+            dirtyScopes.insert(scope)
+        }
         if draft.isEmpty {
             cache.removeValue(forKey: scope)
         } else {
@@ -249,6 +301,12 @@ public final class ComposerDraftStore {
     }
 
     public func remove(scope: String) {
+        if !isLoaded {
+            dirtyScopes.insert(scope)
+            cache.removeValue(forKey: scope)
+            scheduleFlush()
+            return
+        }
         if cache.removeValue(forKey: scope) != nil {
             scheduleFlush()
         }
@@ -257,6 +315,11 @@ public final class ComposerDraftStore {
     public func flushNow() {
         flushTask?.cancel()
         flushTask = nil
+        if !isLoaded {
+            guard !dirtyScopes.isEmpty else { return }
+            writeToDisk(wait: true, mergeExistingFromDisk: true, dirtyOverlay: dirtyScopes)
+            return
+        }
         writeToDisk(wait: true)
     }
 
@@ -264,17 +327,32 @@ public final class ComposerDraftStore {
         flushTask?.cancel()
         flushTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: Self.debounceNs)
-            guard !Task.isCancelled else { return }
-            self?.writeToDisk(wait: false)
+            guard !Task.isCancelled, let self else { return }
+            if !self.isLoaded {
+                _ = await self.loadAsync()
+                guard !Task.isCancelled else { return }
+            }
+            self.writeToDisk(wait: false)
         }
     }
 
-    private func writeToDisk(wait: Bool) {
-        let snapshot = cache.filter { !$0.value.isEmpty }
+    private func writeToDisk(
+        wait: Bool,
+        mergeExistingFromDisk: Bool = false,
+        dirtyOverlay: Set<String> = []
+    ) {
+        let localSnapshot = cache.filter { !$0.value.isEmpty }
         let targetURL = fileURL
         let maxBytes = Self.maxDraftBytes
 
         let work: @Sendable () -> Void = {
+            var snapshot = localSnapshot
+            if mergeExistingFromDisk {
+                let onDisk = Self.loadFromDisk(url: targetURL)
+                for (scope, draft) in onDisk where !dirtyOverlay.contains(scope) && !draft.isEmpty {
+                    snapshot[scope] = draft
+                }
+            }
             if snapshot.isEmpty {
                 try? FileManager.default.removeItem(at: targetURL)
                 return
@@ -303,20 +381,18 @@ public final class ComposerDraftStore {
             }
             assembled.append(0x7D)
 
+            let fm = FileManager.default
             let dir = targetURL.deletingLastPathComponent()
-            #if os(macOS)
-            try? FileManager.default.createDirectory(
+            try? fm.createDirectory(
                 at: dir,
                 withIntermediateDirectories: true,
                 attributes: [.posixPermissions: 0o700]
             )
-            #else
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            #endif
-            try? assembled.write(to: targetURL, options: [.atomic])
-            #if os(macOS)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: targetURL.path)
-            #endif
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.resolvingSymlinksInPath().path)
+            let resolved = targetURL.resolvingSymlinksInPath()
+            if (try? Self.writeOwnerOnlyAtomically(data: assembled, to: resolved)) != nil {
+                try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: resolved.path)
+            }
         }
 
         if wait {
@@ -326,7 +402,40 @@ public final class ComposerDraftStore {
         }
     }
 
-    private static func loadFromDisk(url: URL) -> [String: PersistedComposerDraft] {
+    private nonisolated static func writeOwnerOnlyAtomically(data: Data, to url: URL) throws {
+        let tempPath = url.deletingLastPathComponent()
+            .appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+            .path
+        let fd = open(tempPath, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        var ok = data.withUnsafeBytes { raw -> Bool in
+            guard var base = raw.baseAddress else { return true }
+            var remaining = raw.count
+            while remaining > 0 {
+                let written = write(fd, base, remaining)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                remaining -= written
+                base = base.advanced(by: written)
+            }
+            return true
+        }
+        if ok && fsync(fd) != 0 { ok = false }
+        let savedErrno = errno
+        if close(fd) != 0 { ok = false }
+        if ok && rename(tempPath, url.path) != 0 { ok = false }
+        if !ok {
+            let finalErrno = errno != 0 ? errno : savedErrno
+            unlink(tempPath)
+            throw POSIXError(POSIXErrorCode(rawValue: finalErrno) ?? .EIO)
+        }
+    }
+
+    private nonisolated static func loadFromDisk(url: URL) -> [String: PersistedComposerDraft] {
         guard let data = try? Data(contentsOf: url),
               let decoded = try? JSONDecoder().decode([String: PersistedComposerDraft].self, from: data)
         else { return [:] }
@@ -804,25 +913,14 @@ public enum PrismImageDecoder {
     }
 
     private static func platformImage(_ cgImage: CGImage) -> Image {
-        #if os(macOS)
-        return Image(nsImage: NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height)))
-        #else
-        return Image(uiImage: UIImage(cgImage: cgImage))
-        #endif
+        Image(nsImage: NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height)))
     }
 
     /// Formats ImageIO cannot read (such as SVG or PDF) still go through the platform image class.
     private static func decodePlatformImage(_ data: Data) -> (image: Image, cost: Int)? {
         guard data.count <= AttachmentLimits.maxSourceImageBytes else { return nil }
-        #if os(macOS)
         guard let nsImage = NSImage(data: data) else { return nil }
         return (Image(nsImage: nsImage), data.count)
-        #elseif os(iOS)
-        guard let uiImage = UIImage(data: data) else { return nil }
-        return (Image(uiImage: uiImage), data.count)
-        #else
-        return nil
-        #endif
     }
 
     /// Length plus a hash of evenly spaced 64-byte windows: constant time for any size, and
@@ -1200,9 +1298,7 @@ public struct PrismTextAttachmentSheetView: View {
         }
         .padding(18)
         .background(tokens.background)
-        #if os(macOS)
         .frame(minWidth: 540, minHeight: 380)
-        #endif
         .task(id: item.id) {
             if let local = item.pastedTextBody {
                 loadedText = local
@@ -1281,9 +1377,7 @@ public struct PrismImageLightboxView: View {
         }
         .padding(18)
         .background(tokens.background)
-        #if os(macOS)
         .frame(minWidth: 420, minHeight: 320)
-        #endif
         .task(id: item.id) {
             image = await PrismImageDecoder.decodedImage(from: item.data, cacheKey: item.id.uuidString)
         }

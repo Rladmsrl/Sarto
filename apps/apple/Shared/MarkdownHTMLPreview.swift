@@ -3,11 +3,7 @@ import PrismDesign
 import SartoProtocol
 import SwiftUI
 import WebKit
-#if os(macOS)
 import AppKit
-#else
-import UIKit
-#endif
 
 // MARK: - Prism Theme Snapshot for HTML Document Styling (Sendable, Zero Raw Colors)
 
@@ -66,7 +62,6 @@ struct MarkdownPreviewTheme: Sendable, Equatable {
 
     @MainActor
     private static func cssRGBA(_ color: Color) -> String {
-        #if os(macOS)
         let ns = NSColor(color).usingColorSpace(.sRGB) ?? NSColor.labelColor.usingColorSpace(.sRGB) ?? .white
         let r = Int((ns.redComponent * 255).rounded())
         let g = Int((ns.greenComponent * 255).rounded())
@@ -76,12 +71,6 @@ struct MarkdownPreviewTheme: Sendable, Equatable {
             return "rgb(\(r), \(g), \(b))"
         }
         return "rgba(\(r), \(g), \(b), \(a))"
-        #else
-        let ui = UIColor(color)
-        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
-        ui.getRed(&r, green: &g, blue: &b, alpha: &a)
-        return "rgba(\(Int(r * 255)), \(Int(g * 255)), \(Int(b * 255)), \(a))"
-        #endif
     }
 }
 
@@ -2266,7 +2255,6 @@ struct GitHubMarkdownHTMLRenderer {
 
 // MARK: - Sandboxed Full-Pane WebKit Document View
 
-#if os(macOS)
 struct MarkdownDocumentWebView: NSViewRepresentable {
     let html: String
     let isDark: Bool
@@ -2364,4 +2352,3 @@ struct MarkdownDocumentWebView: NSViewRepresentable {
         }
     }
 }
-#endif

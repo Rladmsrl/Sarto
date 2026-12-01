@@ -927,7 +927,7 @@ public enum ComposerChipsParser {
         var candidates = trimmed == token ? [token] : [token, trimmed]
 
         // Allow unspaced CJK text immediately after an ASCII path/extension or trailing `/`
-        // (e.g. `@README.md看看`, `@App.swift:10-20分析一下`, `@说明.md看看`).
+        // (e.g. `@README.md<CJK>`, `@App.swift:10-20<CJK>`, `@<non-ASCII>.md<CJK>`).
         let scalars = Array(trimmed.unicodeScalars)
         if let firstNonASCII = scalars.firstIndex(where: { $0.value > 0x7F }), firstNonASCII > 0 {
             let asciiPrefix = trimTrailingPunctuation(String(String.UnicodeScalarView(scalars[0..<firstNonASCII])))

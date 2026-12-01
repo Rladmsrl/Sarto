@@ -3,10 +3,8 @@ import SartoProtocol
 import PrismDesign
 import SwiftUI
 import WebKit
-#if os(macOS)
 import AppKit
 import UniformTypeIdentifiers
-#endif
 
 // MARK: - 1. Multi-Language Syntax Highlighter (Cached, Theme-Aware, Search-Highlightable)
 
@@ -650,7 +648,6 @@ public struct OfflineDiagramCardView: View {
                     }
                 }
 
-                #if os(macOS)
                 if let svgCode = compiled?.exportSVG {
                     Button {
                         Self.saveSVGToDisk(svgCode, defaultName: kind.sourceLanguage == "mermaid" ? "mermaid-diagram.svg" : "diagram.svg")
@@ -662,7 +659,6 @@ public struct OfflineDiagramCardView: View {
                     .buttonStyle(.plain)
                     .help(l10n.tr("thread.diagram.downloadSvg"))
                 }
-                #endif
 
                 Button {
                     copyRawSource()
@@ -738,10 +734,8 @@ public struct OfflineDiagramCardView: View {
     }
 
     private func copyRawSource() {
-        #if os(macOS)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(kind.rawSource, forType: .string)
-        #endif
         copied = true
         copyResetTask?.cancel()
         copyResetTask = Task { @MainActor in
@@ -751,7 +745,6 @@ public struct OfflineDiagramCardView: View {
         }
     }
 
-    #if os(macOS)
     @MainActor
     fileprivate static func saveSVGToDisk(_ svg: String, defaultName: String = "diagram.svg") {
         let panel = NSSavePanel()
@@ -781,7 +774,6 @@ public struct OfflineDiagramCardView: View {
             panel.begin(completionHandler: handleResponse)
         }
     }
-    #endif
 
     fileprivate struct CompiledDiagramBundle: Sendable {
         let inlineHTML: String
@@ -812,7 +804,6 @@ public struct OfflineDiagramCardView: View {
 
         @MainActor
         private static func cssRGBA(_ color: Color) -> String {
-            #if os(macOS)
             let ns = NSColor(color).usingColorSpace(.sRGB) ?? NSColor.labelColor.usingColorSpace(.sRGB) ?? .white
             let r = Int((ns.redComponent * 255).rounded())
             let g = Int((ns.greenComponent * 255).rounded())
@@ -822,16 +813,6 @@ public struct OfflineDiagramCardView: View {
                 return "rgb(\(r), \(g), \(b))"
             }
             return "rgba(\(r), \(g), \(b), \(a))"
-            #else
-            let ui = UIColor(color)
-            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
-            ui.getRed(&r, green: &g, blue: &b, alpha: &a)
-            let alpha = Double((a * 1000).rounded()) / 1000.0
-            if alpha >= 0.999 {
-                return "rgb(\(Int((r * 255).rounded())), \(Int((g * 255).rounded())), \(Int((b * 255).rounded())))"
-            }
-            return "rgba(\(Int((r * 255).rounded())), \(Int((g * 255).rounded())), \(Int((b * 255).rounded())), \(alpha))"
-            #endif
         }
     }
 
@@ -1156,7 +1137,6 @@ private struct DiagramInspectorSheet: View {
             contentArea
         }
         .background(tokens.codeBackground)
-        #if os(macOS)
         .frame(
             minWidth: 760,
             idealWidth: 1100,
@@ -1165,7 +1145,6 @@ private struct DiagramInspectorSheet: View {
             idealHeight: 720,
             maxHeight: .infinity
         )
-        #endif
     }
 
     private var headerBar: some View {
@@ -1211,7 +1190,6 @@ private struct DiagramInspectorSheet: View {
             }
             .buttonStyle(.plain)
 
-            #if os(macOS)
             if let svg = bundle.exportSVG {
                 Button {
                     OfflineDiagramCardView.saveSVGToDisk(
@@ -1229,7 +1207,6 @@ private struct DiagramInspectorSheet: View {
                 .buttonStyle(.plain)
                 .help(l10n.tr("thread.diagram.downloadSvg"))
             }
-            #endif
 
             Button {
                 copyRawSource()
@@ -1369,7 +1346,6 @@ private struct DiagramInspectorSheet: View {
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                #if os(macOS)
                 Text(l10n.tr("thread.diagram.panHint"))
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(tokens.mutedForeground)
@@ -1382,7 +1358,6 @@ private struct DiagramInspectorSheet: View {
                     )
                     .padding(14)
                     .allowsHitTesting(false)
-                #endif
             }
             .opacity(showSource ? 0 : 1)
             .allowsHitTesting(!showSource)
@@ -1420,10 +1395,8 @@ private struct DiagramInspectorSheet: View {
     }
 
     private func copyRawSource() {
-        #if os(macOS)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(kind.rawSource, forType: .string)
-        #endif
         copied = true
         copyResetTask?.cancel()
         copyResetTask = Task { @MainActor in
@@ -1443,7 +1416,6 @@ private func isAllowedOfflineNavigation(_ navigationAction: WKNavigationAction) 
     return url.absoluteString == "about:blank"
 }
 
-#if os(macOS)
 private final class NonHijackingWKWebView: WKWebView {
     var allowInnerScroll: Bool = false
 
@@ -1835,7 +1807,7 @@ private struct DiagramInspectorWebView: NSViewRepresentable {
                       vp.scrollTop = Math.max(0, vp.scrollHeight * \(ry) - vp.clientHeight / 2);
                     })()
                     """
-                    webView.evaluateJavaScript(restoreJS, completionHandler: nil)
+                    _ = try? await webView.evaluateJavaScript(restoreJS)
                 }
             }
         }
@@ -1907,121 +1879,6 @@ private struct SandboxedHTMLView: NSViewRepresentable {
         }
     }
 }
-#else
-import UIKit
-
-private struct DiagramInspectorWebView: UIViewRepresentable {
-    let html: String
-    let isDark: Bool
-    @Binding var zoomLevel: CGFloat
-    @Binding var isFitMode: Bool
-    @Binding var measuredContentSize: CGSize
-    let zoomRequestID: Int
-    let zoomRequest: DiagramInspectorZoomRequest
-
-    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
-
-    func makeUIView(context: Context) -> WKWebView {
-        let cfg = WKWebViewConfiguration()
-        cfg.websiteDataStore = .nonPersistent()
-        cfg.defaultWebpagePreferences.allowsContentJavaScript = false
-        let web = WKWebView(frame: .zero, configuration: cfg)
-        web.isOpaque = false
-        web.backgroundColor = .clear
-        web.scrollView.backgroundColor = .clear
-        web.scrollView.minimumZoomScale = 0.25
-        web.scrollView.maximumZoomScale = 4.0
-        web.navigationDelegate = context.coordinator
-        context.coordinator.lastHTML = html
-        web.loadHTMLString(html, baseURL: nil)
-        return web
-    }
-
-    func updateUIView(_ webView: WKWebView, context: Context) {
-        context.coordinator.parent = self
-        if context.coordinator.lastHTML != html {
-            context.coordinator.lastHTML = html
-            webView.loadHTMLString(html, baseURL: nil)
-        }
-    }
-
-    @MainActor
-    final class Coordinator: NSObject, WKNavigationDelegate {
-        var parent: DiagramInspectorWebView
-        var lastHTML: String = ""
-
-        init(parent: DiagramInspectorWebView) { self.parent = parent }
-
-        func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
-            decisionHandler(isAllowedOfflineNavigation(navigationAction) ? .allow : .cancel)
-        }
-    }
-}
-
-private struct SandboxedHTMLView: UIViewRepresentable {
-    let html: String
-    let isDark: Bool
-    @Binding var measuredHeight: CGFloat
-    let minHeight: CGFloat
-    let maxHeight: CGFloat
-    var allowScroll: Bool = false
-
-    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
-
-    func makeUIView(context: Context) -> WKWebView {
-        let cfg = WKWebViewConfiguration()
-        cfg.websiteDataStore = .nonPersistent()
-        cfg.defaultWebpagePreferences.allowsContentJavaScript = false
-        let web = WKWebView(frame: .zero, configuration: cfg)
-        web.isOpaque = false
-        web.backgroundColor = .clear
-        web.scrollView.backgroundColor = .clear
-        web.scrollView.isScrollEnabled = allowScroll
-        web.navigationDelegate = context.coordinator
-        context.coordinator.lastHTML = html
-        context.coordinator.loadGeneration &+= 1
-        web.loadHTMLString(html, baseURL: nil)
-        return web
-    }
-
-    func updateUIView(_ webView: WKWebView, context: Context) {
-        context.coordinator.parent = self
-        webView.scrollView.isScrollEnabled = allowScroll
-        if context.coordinator.lastHTML != html {
-            context.coordinator.lastHTML = html
-            context.coordinator.loadGeneration &+= 1
-            webView.loadHTMLString(html, baseURL: nil)
-        }
-    }
-
-    @MainActor
-    final class Coordinator: NSObject, WKNavigationDelegate {
-        var parent: SandboxedHTMLView
-        var lastHTML: String = ""
-        var loadGeneration: UInt64 = 0
-
-        init(parent: SandboxedHTMLView) { self.parent = parent }
-
-        func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
-            decisionHandler(isAllowedOfflineNavigation(navigationAction) ? .allow : .cancel)
-        }
-
-        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            let expectedGen = loadGeneration
-            webView.evaluateJavaScript("Math.ceil(document.body.scrollHeight)") { [weak self] val, _ in
-                Task { @MainActor [weak self] in
-                    guard let self, self.loadGeneration == expectedGen else { return }
-                    let h = (val as? NSNumber)?.doubleValue ?? Double(self.parent.minHeight)
-                    let clamped = max(self.parent.minHeight, min(self.parent.maxHeight, CGFloat(h)))
-                    if abs(self.parent.measuredHeight - clamped) > 1 {
-                        self.parent.measuredHeight = clamped
-                    }
-                }
-            }
-        }
-    }
-}
-#endif
 
 // MARK: - 4b. Offline LaTeX -> Native MathML & Inline Typographic Converter
 
@@ -3003,10 +2860,8 @@ public struct ANSIShellBlockView: View {
                         .help(l10n.tr("thread.code.runInTerminal"))
                     }
                     Button {
-                        #if os(macOS)
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(command, forType: .string)
-                        #endif
                         copied = true
                         Task { @MainActor in
                             try? await Task.sleep(for: .seconds(1.2))
@@ -3386,7 +3241,6 @@ public struct MarkdownImageBlockView: View {
                     }
                 }
                 .buttonStyle(.plain)
-                #if os(macOS)
                 .contextMenu {
                     Button {
                         onPreview(PrismImagePreviewItem(
@@ -3402,7 +3256,6 @@ public struct MarkdownImageBlockView: View {
                         Label(l10n.tr("contextMenu.revealInFinder"), systemImage: "folder")
                     }
                 }
-                #endif
             } else if let remote = Self.remoteURL(url) {
                 if remoteLoadApproved || Self.approvedRemoteURLs.contains(remote.absoluteString) {
                     remoteImage(remote)
@@ -3521,7 +3374,6 @@ public struct MarkdownImageBlockView: View {
     }
 }
 
-#if os(macOS)
 // MARK: - 7. Unified Multi-Block Markdown Prose View (Continuous Selection Across Paragraphs/Lists)
 
 /// Renders a contiguous run of Markdown prose blocks (headings, paragraphs, bullet/ordered lists,
@@ -4589,4 +4441,3 @@ private enum ThreadProseAttributedBuilder {
         return NSFont.monospacedSystemFont(ofSize: resolved, weight: weight)
     }
 }
-#endif

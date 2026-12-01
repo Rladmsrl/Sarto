@@ -1,9 +1,7 @@
 import Foundation
 import SartoProtocol
-#if os(macOS)
 import AppKit
 import UniformTypeIdentifiers
-#endif
 
 /// Exports a session's thread replica to a clean Markdown transcript.
 /// Adapted from Kettu's conversation-markdown.ts formatting conventions.
@@ -114,7 +112,6 @@ public enum SessionMarkdownExporter {
         return "\(trimmed).md"
     }
 
-    #if os(macOS)
     @MainActor
     public static func saveWithPanel(replica: ThreadReplica, agentName: String) async throws -> URL? {
         let panel = NSSavePanel()
@@ -135,7 +132,6 @@ public enum SessionMarkdownExporter {
         }.value
         return url
     }
-    #endif
 
     // MARK: - Helpers
 

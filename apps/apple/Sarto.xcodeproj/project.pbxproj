@@ -9,7 +9,6 @@
 /* Begin PBXBuildFile section */
 		0297F6925F4EFC139718B504 /* ProblemReportSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9AAEBEF75C0101D9D12EC46D /* ProblemReportSheetView.swift */; };
 		07ECB6489628855792DF74D9 /* SidebarTreeModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE2C17D8FF7A1DEB504A406F /* SidebarTreeModel.swift */; };
-		0B75F77CDF798A622E1F92B3 /* NewSessionSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6712122435D26B2E54B63ED2 /* NewSessionSheet.swift */; };
 		115170A3CDDA9AE75F9E9C31 /* UpdateInstallFlow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 592032CA7B05DB2AF7078ADE /* UpdateInstallFlow.swift */; };
 		118BA9FA6630761D61570B6E /* GameStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 28E3331BD2B52035AE3A98E6 /* GameStore.swift */; };
 		12972DE2CD03F94124F5A2B1 /* TurnUsageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0048AE1B2D790452E42D6CB /* TurnUsageView.swift */; };
@@ -143,7 +142,6 @@
 		5A13A053ABC104FF18DA711D /* SessionMarkdownExporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionMarkdownExporter.swift; sourceTree = "<group>"; };
 		6062AAAD8F2BE7FA1F5AAAB3 /* GameConfirmModalView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GameConfirmModalView.swift; sourceTree = "<group>"; };
 		60CB420A93F43011A3FA6C09 /* PrismDeviceController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrismDeviceController.swift; sourceTree = "<group>"; };
-		6712122435D26B2E54B63ED2 /* NewSessionSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NewSessionSheet.swift; sourceTree = "<group>"; };
 		6B748B129F3FA2A2C7B95F84 /* SyncApprovalPanelController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncApprovalPanelController.swift; sourceTree = "<group>"; };
 		6DF8057CDD3F104C861F4669 /* BalatroCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BalatroCardView.swift; sourceTree = "<group>"; };
 		70F21ACDBB51B4C78F02C882 /* SartoAppPaths.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SartoAppPaths.swift; sourceTree = "<group>"; };
@@ -403,7 +401,6 @@
 				529CC156A8D0B2B380210FA5 /* FolderSettingsEntryCardView.swift */,
 				34CDC75E31D5D926F3249B53 /* GitFlowViews.swift */,
 				1EAD0A984A098F76C6D042C8 /* MarkdownHTMLPreview.swift */,
-				6712122435D26B2E54B63ED2 /* NewSessionSheet.swift */,
 				CCB0CBD9D94ADC69A968A020 /* PrismBrowserEngine.swift */,
 				8992E1D1C10EA5BBED6C3C0F /* PrismBrowserPaneView.swift */,
 				60CB420A93F43011A3FA6C09 /* PrismDeviceController.swift */,
@@ -593,7 +590,6 @@
 				38E975FA1D7E0C8D9B92E7A9 /* MacWorkbenchView.swift in Sources */,
 				A2E3DDFE1D2880B8604ACDE1 /* MarkdownHTMLPreview.swift in Sources */,
 				903625ACFC070358C073B5CE /* MenuBarPanelViews.swift in Sources */,
-				0B75F77CDF798A622E1F92B3 /* NewSessionSheet.swift in Sources */,
 				6054F04722CD4A7578B03989 /* NewSessionStageView.swift in Sources */,
 				C4F3201A9EEED7035841FD28 /* PrismBrowserEngine.swift in Sources */,
 				C80EB2BA65065A37E796A618 /* PrismBrowserPaneView.swift in Sources */,
@@ -705,6 +701,7 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SARTO_BUILD_CHANNEL = "";
 				SARTO_GIT_COMMIT = "";
+				SARTO_UPDATE_MODE = "";
 				SARTO_VERSION = "";
 				SDKROOT = macosx;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
@@ -723,7 +720,6 @@
 				COMBINE_HIDPI_IMAGES = YES;
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
-				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = macOS/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = Sarto;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
@@ -747,7 +743,6 @@
 				COMBINE_HIDPI_IMAGES = YES;
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
-				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = macOS/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = Sarto;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
@@ -816,6 +811,7 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SARTO_BUILD_CHANNEL = "";
 				SARTO_GIT_COMMIT = "";
+				SARTO_UPDATE_MODE = "";
 				SARTO_VERSION = "";
 				SDKROOT = macosx;
 				SWIFT_COMPILATION_MODE = wholemodule;

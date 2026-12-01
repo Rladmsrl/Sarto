@@ -1935,7 +1935,7 @@ struct AdvancedServiceSettingsSectionView: View {
                                 return value
                             }
                             let daemonMeta = daemonTags.isEmpty ? "" : " · " + daemonTags.joined(separator: " · ")
-                            healthMetric(label: "Daemon", value: "v\(st.version)\(daemonMeta) · PID \(st.pid)")
+                            healthMetric(label: l10n.tr("settings.advanced.daemon"), value: "v\(st.version)\(daemonMeta) · PID \(st.pid)")
                             healthMetric(label: l10n.tr("settings.advanced.uptime"), value: formatUptime(startedAtMs: st.startedAt))
                         }
                         HStack(spacing: 8) {
@@ -2335,12 +2335,12 @@ struct UpdatesAboutSettingsSectionView: View {
                             let info = Bundle.main.infoDictionary ?? [:]
                             let appVer = (info["SartoVersion"] as? String).flatMap { $0.isEmpty ? nil : $0 }
                                 ?? (info["CFBundleShortVersionString"] as? String) ?? "0.2.0"
-                            let buildNo = (info["CFBundleVersion"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "2"
+                            let buildNo = (info["CFBundleVersion"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "4"
                             let commit = (info["SartoGitCommit"] as? String).flatMap { $0.isEmpty ? nil : $0 }
                             let channel = (info["SartoBuildChannel"] as? String).flatMap { $0.isEmpty ? nil : $0 }
                             let buildSuffix = ([buildNo, commit].compactMap { $0 }).joined(separator: " · ")
                             let channelSuffix = (channel != nil && channel != "stable") ? " [\(channel!)]" : ""
-                            Text("macOS Native ADE · v\(appVer) (\(buildSuffix))\(channelSuffix)")
+                            Text(l10n.tr("settings.advanced.aboutPlatform", appVer, buildSuffix, channelSuffix))
                                 .font(.system(size: 11, design: .monospaced))
                                 .foregroundStyle(tokens.mutedForeground)
                         }

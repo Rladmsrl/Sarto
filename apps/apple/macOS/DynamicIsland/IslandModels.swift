@@ -222,6 +222,7 @@ struct IslandLiveTelemetry: Equatable, Sendable {
     let contextFillRatio: Double
     let contextUsed: Double
     let contextTotal: Double
+    let contextPending: Bool
     let isStreaming: Bool
 }
 
@@ -315,13 +316,33 @@ enum IslandTheme {
     static let surface = tokens.surface
     static let card = tokens.card
     static let focusCard = tokens.focusCard
+    static let codeSurface = tokens.codeSurface
     static let line = tokens.line
+    static let hairline = tokens.hairline
+    static let lineStrong = tokens.lineStrong
     static let track = tokens.track
     static let cardHover = tokens.cardHover
+    static let cardBorder = tokens.cardBorder
+    static let codeBorder = tokens.codeBorder
     static let rowHover = tokens.rowHover
+    static let rowHoverBorder = tokens.rowHoverBorder
+    static let unreadTint = tokens.unreadTint
+    static let unreadHoverTint = tokens.unreadHoverTint
+    static let unreadHoverBorder = tokens.unreadHoverBorder
+    static let pillFill = tokens.pillFill
+    static let pillText = tokens.pillText
+    static let headerPillFill = tokens.headerPillFill
+    static let headerBlueTint = tokens.headerBlueTint
+    static let headerBlueText = tokens.headerBlueText
+    static let headerAmberTint = tokens.headerAmberTint
+    static let headerAmberText = tokens.headerAmberText
+    static let headerRedTint = tokens.headerRedTint
+    static let footerButtonFill = tokens.footerButtonFill
+    static let footerButtonHover = tokens.footerButtonHover
     static let button = tokens.button
     static let buttonHover = tokens.buttonHover
     static let primaryButton = tokens.primaryButton
+    static let primaryButtonHover = tokens.primaryButtonHover
     static let text = tokens.text
     static let quote = tokens.quote
     static let secondary = tokens.secondary
@@ -346,19 +367,34 @@ enum IslandTheme {
 
 enum IslandMetrics {
     static let shoulder: CGFloat = 7
-    static let collapsedRadius: CGFloat = 13
-    /// Unified collapsed width on displays without a hardware notch.
+    static let collapsedRadius: CGFloat = 11
+    /// Collapsed width on displays without a hardware notch for Arcade / dual-meter usage strip.
     static let collapsedWidth: CGFloat = 336
-    /// Unified wing width on each side of a physical hardware notch while collapsed.
+    /// Compact collapsed width on displays without a hardware notch for agent status.
+    static let collapsedAgentWidth: CGFloat = 304
+    /// Wing width on each side of a physical hardware notch for Arcade / dual-meter usage strip.
     static let collapsedNotchWing: CGFloat = 112
-    static let grownWidth: CGFloat = 388
-    static let grownBody: CGFloat = 46
+    static let wingMin: CGFloat = 28
+    static let grownWidth: CGFloat = 380
+    static let grownBody: CGFloat = 44
     static let grownRadius: CGFloat = 20
-    static let openWidth: CGFloat = 468
+    static let openWidth: CGFloat = 432
+    /// Panel wings beside the notch (standard 2-tab or approval mode; fits English "Sessions" + "Usage" with dots).
     static let openWings: CGFloat = 304
+    /// Wider panel wings beside a notch when the 3rd Arcade tab is also visible.
+    static let openWingsWithArcade: CGFloat = 428
     static let openRadius: CGFloat = 26
-    static let wingMark: CGFloat = 18
-    static let markOverlap: CGFloat = 5
+    /// Unified left/right alignment rail across header, rows, notices, cards and footer.
+    static let panelRail: CGFloat = 16
+    /// Horizontal padding on the panel body; rows add another 8 pt to land on `panelRail`.
+    static let bodyInset: CGFloat = 8
+    static let wingMark: CGFloat = 16.5
+    static let headerMark: CGFloat = 18
+    /// Overlap between stacked agent marks in the collapsed wing and notice rows.
+    static let markOverlap: CGFloat = 4.8
+    static let markOverlapSmall: CGFloat = 4.2
+    /// Shape-hugging silhouette cutout radius around foreground marks in a stack.
+    static let markHaloRadius: CGFloat = 1.35
     static let maxHeightShare: CGFloat = 0.7
     static let margin: CGFloat = 28
     static let bandHeight: CGFloat = 32
@@ -366,12 +402,6 @@ enum IslandMetrics {
     static let twoLineRows = 4
     /// Center spacer width on screens without a physical notch (such as external 4K monitors).
     static let plainMiddle: CGFloat = 192
-}
-
-/// The strike lane the window's running rail shows for each session.
-enum IslandLaneMetrics {
-    /// Widest the centred title band gets, leaving the two marks and some runway clear.
-    static let titleWidth: CGFloat = 300
 }
 
 enum IslandFonts {

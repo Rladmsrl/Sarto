@@ -93,6 +93,44 @@ struct MacWorkbenchView: View {
         )
     }
 
+    private func setupWorkbenchLifecycle() async {
+        let daemonRef = daemon
+        let stateRef = state
+        let activeTab = $activeWorkbenchTab
+        let showDrawer = $showWorkbenchDrawer
+        stateRef.onReconnectLocalDaemon = {
+            try await daemonRef.connectOrStartHosts(
+                daemonEntryPath: SartoState.resolveDaemonBundlePath(),
+                relayOrigin: stateRef.relayOrigin
+            )
+        }
+        stateRef.onFocusTerminalTab = { [weak stateRef] terminalID, sessionID in
+            Task { @MainActor in
+                guard let state = stateRef else { return }
+                if let sessionID, state.selectedSessionID != sessionID,
+                   state.sessionSummary(for: sessionID) != nil {
+                    await state.selectSession(sessionID)
+                }
+                NSApp.activate(ignoringOtherApps: true)
+                if let mainWindow = NSApp.windows.first(where: {
+                    $0.isVisible && $0.identifier?.rawValue != "settings" && !($0 is NSPanel)
+                }) {
+                    mainWindow.makeKeyAndOrderFront(nil)
+                }
+                let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                withAnimation(PrismSpringSpec.default.animation(tier: state.motionTier, reduceMotion: reduceMotion)) {
+                    activeTab.wrappedValue = .terminal
+                    showDrawer.wrappedValue = true
+                }
+                await state.workspace.focusTerminal(id: terminalID)
+            }
+        }
+        await stateRef.workspace.refreshGit()
+        if !stateRef.relayOrigin.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            await stateRef.probeRelay()
+        }
+    }
+
     private var runSetupInitialFocus: PrismRunSetupColumn {
         if case .runSetup(let focus) = ui.activePopover { return focus }
         return .model
@@ -244,37 +282,7 @@ struct MacWorkbenchView: View {
         ))
         .preferredColorScheme(state.palette.colorScheme)
         .task {
-            state.onReconnectLocalDaemon = { [daemon, state] in
-                try await daemon.connectOrStartHosts(
-                    daemonEntryPath: SartoState.resolveDaemonBundlePath(),
-                    relayOrigin: state.relayOrigin
-                )
-            }
-            state.onFocusTerminalTab = { [weak state] terminalID, sessionID in
-                Task { @MainActor in
-                    guard let state else { return }
-                    if let sessionID, state.selectedSessionID != sessionID,
-                       state.sessionSummary(for: sessionID) != nil {
-                        await state.selectSession(sessionID)
-                    }
-                    NSApp.activate(ignoringOtherApps: true)
-                    if let mainWindow = NSApp.windows.first(where: {
-                        $0.isVisible && $0.identifier?.rawValue != "settings" && !($0 is NSPanel)
-                    }) {
-                        mainWindow.makeKeyAndOrderFront(nil)
-                    }
-                    let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-                    withAnimation(PrismSpringSpec.default.animation(tier: state.motionTier, reduceMotion: reduceMotion)) {
-                        activeWorkbenchTab = .terminal
-                        showWorkbenchDrawer = true
-                    }
-                    await state.workspace.focusTerminal(id: terminalID)
-                }
-            }
-            await state.workspace.refreshGit()
-            if !state.relayOrigin.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                await state.probeRelay()
-            }
+            await setupWorkbenchLifecycle()
         }
         .onChange(of: state.selectedSessionID) { _, _ in
             ui.highlightedEntryID = nil
@@ -5907,6 +5915,7 @@ private struct InSessionTelemetryTrayView: View {
             cacheMode: state.currentCacheMode,
             totalTokens: state.activeContextTotal,
             contextFill: state.activeContextFill,
+            contextPending: state.activeContextPending,
             speedExpanded: speedExpanded,
             cacheExpanded: cacheExpanded,
             contextExpanded: contextExpanded,
@@ -5918,6 +5927,7 @@ private struct InSessionTelemetryTrayView: View {
                         modelName: state.activeModelDisplayName,
                         usedTokens: state.activeContextUsed,
                         totalTokens: state.activeContextTotal,
+                        contextPending: state.activeContextPending,
                         turnContextDelta: state.currentTurnContextDelta,
                         strata: state.activeContextStrata,
                         detailLists: state.activeContextDetailLists,

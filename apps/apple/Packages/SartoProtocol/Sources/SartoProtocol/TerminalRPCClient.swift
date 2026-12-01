@@ -37,6 +37,7 @@ public actor SartoTerminalSession {
     private var nextRequestID = 1
     private var pending: [Int: CheckedContinuation<JSONValue, Error>] = [:]
     private var outboundQueue: [QueuedSend] = []
+    private var outboundHead = 0
     private var isSendingOutbound = false
     private var isClosed = false
     private var closeError: Error = HostRPCError.disconnected("Terminal disconnected")
@@ -134,6 +135,7 @@ public actor SartoTerminalSession {
         }
         listenerTask?.cancel()
         outboundQueue.removeAll()
+        outboundHead = 0
         await transport.close()
         failAllPending(with: closeError)
         finishAllEventSubscribers()
@@ -279,8 +281,13 @@ public actor SartoTerminalSession {
     }
 
     private func drainOutboundQueue() async {
-        while !outboundQueue.isEmpty {
-            let item = outboundQueue.removeFirst()
+        while outboundHead < outboundQueue.count {
+            let item = outboundQueue[outboundHead]
+            outboundHead += 1
+            if outboundHead >= 64 && outboundHead * 2 >= outboundQueue.count {
+                outboundQueue.removeFirst(outboundHead)
+                outboundHead = 0
+            }
             guard !isClosed else {
                 failRequest(id: item.id, error: closeError)
                 continue
@@ -294,6 +301,8 @@ public actor SartoTerminalSession {
                 failRequest(id: item.id, error: error)
             }
         }
+        outboundQueue.removeAll(keepingCapacity: outboundQueue.count <= 32)
+        outboundHead = 0
         isSendingOutbound = false
     }
 
@@ -339,6 +348,7 @@ public actor SartoTerminalSession {
             }
         }
         outboundQueue.removeAll()
+        outboundHead = 0
         failAllPending(with: closeError)
         finishAllEventSubscribers()
     }

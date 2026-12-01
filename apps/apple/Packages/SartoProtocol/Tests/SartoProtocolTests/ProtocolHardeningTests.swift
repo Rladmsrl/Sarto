@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Synchronization
 import Testing
 @testable import SartoProtocol
 #if os(macOS)
@@ -218,6 +219,284 @@ struct ProtocolHardeningTests {
         await #expect(throws: HostRPCError.self) {
             _ = try await session.listProjects()
         }
+    }
+
+    @Test("probeLiveness: true once the host answers, false and torn down when it stays silent")
+    func probeLivenessAnsweredAndSilent() async throws {
+        // Answered: the host replies to the probe's ping with a pong.
+        do {
+            let (clientChan, hostChan) = try makeNoiseChannelPair()
+            let driver = MockWebSocketDriver()
+            for f in try hostChan.seal(.json(try makeWelcomeJSON())) { driver.pushInbound(.data(f)) }
+            let transport = try await EncryptedChannelTransport(
+                driver: driver,
+                channel: clientChan,
+                hello: HelloMessage(client: HelloClientInfo(kind: "ios", version: "0.2.0", platform: "ios")),
+                keepaliveInterval: 600,
+                keepaliveTimeout: 600
+            )
+            // The hello was already sent; answer every later frame (the probe's ping) with a pong.
+            let pong = try hostChan.seal(.json(Data("{\"type\":\"pong\"}".utf8)))
+            driver.onSend = { [driver] _, index in
+                guard index >= 1 else { return }
+                for f in pong { driver.pushInbound(.data(f)) }
+            }
+            let alive = await transport.probeLiveness(timeout: 1)
+            #expect(alive)
+            #expect(driver.isCancelled == false)
+        }
+
+        // Silent: nothing comes back, so the probe gives up and closes the link.
+        do {
+            let (clientChan, hostChan) = try makeNoiseChannelPair()
+            let driver = MockWebSocketDriver()
+            for f in try hostChan.seal(.json(try makeWelcomeJSON())) { driver.pushInbound(.data(f)) }
+            let transport = try await EncryptedChannelTransport(
+                driver: driver,
+                channel: clientChan,
+                hello: HelloMessage(client: HelloClientInfo(kind: "ios", version: "0.2.0", platform: "ios")),
+                keepaliveInterval: 600,
+                keepaliveTimeout: 600
+            )
+            let session = SartoHostSession(transport: transport)
+            let started = ProcessInfo.processInfo.systemUptime
+            let alive = await transport.probeLiveness(timeout: 0.2)
+            #expect(!alive)
+            #expect(ProcessInfo.processInfo.systemUptime - started < 1)
+            #expect(driver.isCancelled)
+            // The probe's ping went out after the hello.
+            let sent = driver.snapshotSent()
+            #expect(sent.count == 2)
+            var opened: [ChannelMessage] = []
+            for message in sent {
+                if case .data(let frame) = message, let msg = try hostChan.open(frame: frame) {
+                    opened.append(msg)
+                }
+            }
+            if opened.count == 2, case .json(let data) = opened[1] {
+                #expect(try JSONDecoder().decode([String: JSONValue].self, from: data) == ["type": .string("ping")])
+            } else {
+                Issue.record("Expected the probe's {\"type\":\"ping\"} after the hello")
+            }
+            // Requests on the dead link fail instead of hanging.
+            await #expect(throws: HostRPCError.self) {
+                _ = try await session.listProjects()
+            }
+            // A closed link answers false right away.
+            #expect(await transport.probeLiveness(timeout: 1) == false)
+        }
+    }
+
+    @Test("Cancelling probeLiveness exits promptly without spinning and keeps a healthy connection open")
+    func probeLivenessCancellationDoesNotSpinOrDisconnect() async throws {
+        let (clientChan, hostChan) = try makeNoiseChannelPair()
+        let driver = MockWebSocketDriver()
+        for f in try hostChan.seal(.json(try makeWelcomeJSON())) { driver.pushInbound(.data(f)) }
+        let transport = try await EncryptedChannelTransport(
+            driver: driver,
+            channel: clientChan,
+            hello: HelloMessage(client: HelloClientInfo(kind: "ios", version: "0.2.0", platform: "ios")),
+            keepaliveInterval: 600,
+            keepaliveTimeout: 600
+        )
+
+        // Start a long probe that receives no pong, then cancel it quickly.
+        let started = ProcessInfo.processInfo.systemUptime
+        let probeTask = Task {
+            await transport.probeLiveness(timeout: 10.0)
+        }
+        #expect(await eventually { driver.snapshotSent().count >= 2 })
+        probeTask.cancel()
+        let result = await probeTask.value
+        let elapsed = ProcessInfo.processInfo.systemUptime - started
+
+        #expect(result == true)
+        #expect(elapsed < 1.0)
+        #expect(driver.isCancelled == false)
+
+        // The healthy link still works and answers a subsequent liveness probe.
+        let pong = try hostChan.seal(.json(Data("{\"type\":\"pong\"}".utf8)))
+        driver.onSend = { [driver] _, index in
+            guard index >= 2 else { return }
+            for f in pong { driver.pushInbound(.data(f)) }
+        }
+        #expect(await transport.probeLiveness(timeout: 1.0) == true)
+        #expect(driver.isCancelled == false)
+        await transport.close()
+    }
+
+    @Test("Discovery handshake cancels driver immediately on task cancellation and addressesUpdates buffers newest only")
+    func discoveryCancellationAndBoundedAddressesBuffer() async throws {
+        // 1) Cancelling during pair-confirm wait cancels the driver right away.
+        do {
+            let (clientChan, hostChan) = try makeNoiseChannelPair()
+            let driver = MockWebSocketDriver()
+            let hostNonce = Data(repeating: 0x42, count: DiscoveryPairProtocol.nonceBytes)
+            let nonceJSON = try JSONEncoder().encode([
+                "type": "pair-nonce",
+                "nonce": BaseEncoding.base64URLEncode(hostNonce),
+            ])
+            for f in try hostChan.seal(.json(nonceJSON)) {
+                driver.pushInbound(.data(f))
+            }
+
+            let started = ProcessInfo.processInfo.systemUptime
+            let connectTask = Task {
+                try await EncryptedChannelTransport(
+                    driver: driver,
+                    channel: clientChan,
+                    hello: HelloMessage(client: HelloClientInfo(kind: "ios", version: "0.3.6", platform: "ios")),
+                    welcomeTimeout: nil,
+                    confirmDiscoveryCode: { _ in true }
+                )
+            }
+            // Wait until pair-commit, pair-reveal, hello, and pair-confirm have been sent.
+            #expect(await eventually { driver.snapshotSent().count >= 4 })
+            connectTask.cancel()
+            await #expect(throws: Error.self) {
+                _ = try await connectTask.value
+            }
+            #expect(driver.isCancelled)
+            #expect(ProcessInfo.processInfo.systemUptime - started < 1.0)
+        }
+
+        // 2) addressesUpdates keeps only the newest addresses payload when unread.
+        do {
+            let (clientChan, hostChan) = try makeNoiseChannelPair()
+            let driver = MockWebSocketDriver()
+            for f in try hostChan.seal(.json(try makeWelcomeJSON())) { driver.pushInbound(.data(f)) }
+            let transport = try await EncryptedChannelTransport(
+                driver: driver,
+                channel: clientChan,
+                hello: HelloMessage(client: HelloClientInfo(kind: "ios", version: "0.3.6", platform: "ios")),
+                keepaliveInterval: 600,
+                keepaliveTimeout: 600
+            )
+            for port in [4101, 4102, 4103] {
+                let payload = Data("{\"type\":\"addresses\",\"addresses\":[{\"host\":\"10.0.0.5\",\"port\":\(port)}]}".utf8)
+                for f in try hostChan.seal(.json(payload)) {
+                    driver.pushInbound(.data(f))
+                }
+            }
+            #expect(await eventually { await transport.currentReceivedCount == 3 })
+            await transport.close()
+
+            var received: [[DirectAddress]] = []
+            for await batch in transport.addressesUpdates {
+                received.append(batch)
+            }
+            #expect(received == [[DirectAddress(host: "10.0.0.5", port: 4103)]])
+        }
+    }
+
+    @Test("EncryptedChannelTransport cancels stalled hello send immediately on task cancellation")
+    func cancelsStalledHelloSendOnTaskCancellation() async throws {
+        final class BlockingSendDriver: ChannelWebSocketDriver, @unchecked Sendable {
+            private struct State {
+                var cancelled = false
+                var sendContinuation: CheckedContinuation<Void, Error>?
+                var sendEnteredContinuation: CheckedContinuation<Void, Never>?
+                var didEnterSend = false
+            }
+
+            private let state = Mutex(State())
+
+            var isCancelled: Bool {
+                state.withLock { $0.cancelled }
+            }
+
+            func waitForSendToStart() async {
+                await withCheckedContinuation { cont in
+                    let alreadyEntered = state.withLock { s -> Bool in
+                        if s.didEnterSend { return true }
+                        s.sendEnteredContinuation = cont
+                        return false
+                    }
+                    if alreadyEntered {
+                        cont.resume()
+                    }
+                }
+            }
+
+            func send(_ message: URLSessionWebSocketTask.Message) async throws {
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                    let (alreadyCancelled, enteredCont) = state.withLock { s -> (Bool, CheckedContinuation<Void, Never>?) in
+                        s.didEnterSend = true
+                        let waiter = s.sendEnteredContinuation
+                        s.sendEnteredContinuation = nil
+                        if s.cancelled { return (true, waiter) }
+                        s.sendContinuation = cont
+                        return (false, waiter)
+                    }
+                    enteredCont?.resume()
+                    if alreadyCancelled {
+                        cont.resume(throwing: HostRPCError.disconnected("cancelled"))
+                    }
+                }
+            }
+
+            func receive() async throws -> URLSessionWebSocketTask.Message {
+                throw HostRPCError.disconnected("unused")
+            }
+
+            func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+                let pending = state.withLock { s -> CheckedContinuation<Void, Error>? in
+                    s.cancelled = true
+                    let cont = s.sendContinuation
+                    s.sendContinuation = nil
+                    return cont
+                }
+                pending?.resume(throwing: HostRPCError.disconnected("cancelled"))
+            }
+        }
+
+        let (clientChannel, _) = try makeNoiseChannelPair()
+        let driver = BlockingSendDriver()
+        let hello = HelloMessage(
+            client: HelloClientInfo(kind: "ios", version: "0.3.1", platform: "ios"),
+            features: ["bytes"]
+        )
+
+        let start = Date()
+        let connectTask = Task {
+            try await EncryptedChannelTransport(
+                driver: driver,
+                channel: clientChannel,
+                hello: hello,
+                welcomeTimeout: 10.0
+            )
+        }
+        await driver.waitForSendToStart()
+        connectTask.cancel()
+        await #expect(throws: Error.self) {
+            _ = try await connectTask.value
+        }
+        #expect(driver.isCancelled)
+        #expect(Date().timeIntervalSince(start) < 2.0)
+    }
+
+    @Test("PushEnvelope.extractSealedBase64 and UsageWindowForecastInfo public init")
+    func pushEnvelopeExtractAndForecastInit() {
+        #expect(PushEnvelope.extractSealedBase64(from: ["sarto": "abc"]) == "abc")
+        #expect(PushEnvelope.extractSealedBase64(from: ["envelope": "def"]) == "def")
+        #expect(PushEnvelope.extractSealedBase64(from: ["data": ["envelope": "ghi"]]) == "ghi")
+        #expect(PushEnvelope.extractSealedBase64(from: ["sarto": "", "envelope": "fallback"]) == "fallback")
+        #expect(PushEnvelope.extractSealedBase64(from: ["data": ["other": "x"]]) == nil)
+        #expect(PushEnvelope.extractSealedBase64(from: [:]) == nil)
+
+        let defaultForecast = UsageWindowForecastInfo()
+        #expect(defaultForecast.status == .insufficient)
+        #expect(defaultForecast.estimatedRemainingTokens == nil)
+        #expect(defaultForecast.windowTokens == 0)
+
+        let steadyForecast = UsageWindowForecastInfo(
+            status: .steady,
+            estimatedRemainingTokens: 500_000,
+            windowTokens: 120_000
+        )
+        #expect(steadyForecast.status == .steady)
+        #expect(steadyForecast.estimatedRemainingTokens == 500_000)
+        #expect(steadyForecast.windowTokens == 120_000)
     }
 
     @Test("Outbox receivedCount excludes ping/pong/standby/closing, counts addresses and .bytes > 1 MiB, and coalesces acks")

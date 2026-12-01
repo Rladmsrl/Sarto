@@ -768,12 +768,7 @@ public enum ThreadTimelineBuilder {
             items.append(.textQuestionCard(id: pending.id, questions: pending.questions))
         }
 
-        #if os(macOS)
         let navEntries = Self.extractNavEntries(from: visible, entryExtras: replica.entryExtras, l10n: l10n)
-        #else
-        // Only the macOS timeline rail reads these.
-        let navEntries: [ThreadTimelineNavEntry] = []
-        #endif
         let snapshot = ThreadTimelineSnapshot(
             latestPlan: latestPlan,
             items: items,

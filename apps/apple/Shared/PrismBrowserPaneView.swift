@@ -1,10 +1,8 @@
 import SartoProtocol
 import PrismDesign
 import SwiftUI
-#if os(macOS)
 import AppKit
 import WebKit
-#endif
 
 // MARK: - Native Built-in Browser Workbench Pane (Obsidian Prism Tokens)
 
@@ -625,14 +623,9 @@ public struct BrowserWorkbenchView: View {
 
     @ViewBuilder
     private func fullWebView(tab: PrismBrowserTab) -> some View {
-        #if os(macOS)
         PrismWKWebViewHost(webView: tab.webView)
             .id(tab.id)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-        #else
-        nonMacWebViewPlaceholder(tab: tab)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        #endif
     }
 
     private func fittedWebView(tab: PrismBrowserTab, viewport vp: BrowserPageSize) -> some View {
@@ -646,14 +639,10 @@ public struct BrowserWorkbenchView: View {
 
             VStack(spacing: 0) {
                 ZStack {
-                    #if os(macOS)
                     PrismWKWebViewHost(webView: tab.webView)
                         .id(tab.id)
                         .frame(width: CGFloat(vp.width), height: CGFloat(vp.height))
                         .scaleEffect(scale, anchor: .center)
-                    #else
-                    nonMacWebViewPlaceholder(tab: tab)
-                    #endif
                 }
                 .frame(width: displayW, height: displayH)
                 .clipped()
@@ -693,18 +682,6 @@ public struct BrowserWorkbenchView: View {
         .background(tokens.sidebar.opacity(0.35))
     }
 
-    #if !os(macOS)
-    private func nonMacWebViewPlaceholder(tab: PrismBrowserTab) -> some View {
-        VStack(spacing: 10) {
-            Image(systemName: "globe")
-                .font(.system(size: 26))
-                .foregroundStyle(tokens.mutedForeground)
-            Text(tab.url)
-                .font(.system(size: 12, design: .monospaced))
-                .foregroundStyle(tokens.secondaryForeground)
-        }
-    }
-    #endif
 
     private func viewportSizeMenu(sessionId: String, tab: PrismBrowserTab?) -> some View {
         let current = tab?.viewport
@@ -778,9 +755,7 @@ public struct BrowserWorkbenchView: View {
                     .strokeBorder(current != nil ? tokens.borderEtched : Color.clear, lineWidth: 1)
             )
         }
-        #if os(macOS)
         .menuStyle(.borderlessButton)
-        #endif
         .menuIndicator(.hidden)
         .fixedSize()
         .disabled(tab == nil)
@@ -868,7 +843,6 @@ public struct BrowserWorkbenchView: View {
     }
 }
 
-#if os(macOS)
 private struct PrismWKWebViewHost: NSViewRepresentable {
     let webView: WKWebView
 
@@ -900,4 +874,3 @@ private struct PrismWKWebViewHost: NSViewRepresentable {
         ])
     }
 }
-#endif

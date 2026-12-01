@@ -57,6 +57,7 @@ enum IslandMarkImageCache {
     private final class Store: @unchecked Sendable {
         private let lock = NSLock()
         private var cache: [String: NSImage] = [:]
+        private var haloCache: [String: NSImage] = [:]
 
         func get(_ key: String) -> NSImage? {
             lock.lock()
@@ -68,6 +69,18 @@ enum IslandMarkImageCache {
             lock.lock()
             defer { lock.unlock() }
             cache[key] = image
+        }
+
+        func getHalo(_ key: String) -> NSImage? {
+            lock.lock()
+            defer { lock.unlock() }
+            return haloCache[key]
+        }
+
+        func setHalo(_ image: NSImage, for key: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            haloCache[key] = image
         }
     }
 
@@ -83,6 +96,65 @@ enum IslandMarkImageCache {
         else { return nil }
         store.set(image, for: harness)
         return image
+    }
+
+    /// Shape-hugging dilated silhouette of a mark's alpha channel, drawn once per harness and size
+    /// so stacked marks can punch a crisp transparent breathing gap through the layer behind.
+    @MainActor
+    static func silhouette(for harness: String, size: CGFloat, halo: CGFloat) -> NSImage? {
+        let key = "\(harness)@\(Int((size * 10).rounded()))/\(Int((halo * 100).rounded()))"
+        if let hit = store.getHalo(key) { return hit }
+        guard let source = image(for: harness) else { return nil }
+        let canvas = size + 2 * halo
+        let scale: CGFloat = 3
+        let px = max(1, Int(ceil(canvas * scale)))
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: px,
+            pixelsHigh: px,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else { return nil }
+        rep.size = NSSize(width: canvas, height: canvas)
+        guard let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = ctx
+        ctx.imageInterpolation = .high
+        let aspect = source.size.height > 0 ? source.size.width / source.size.height : 1
+        let drawW = aspect >= 1 ? size : size * aspect
+        let drawH = aspect >= 1 ? size / max(aspect, 0.001) : size
+        let baseX = halo + (size - drawW) / 2
+        let baseY = halo + (size - drawH) / 2
+        let steps = 12
+        for i in 0..<steps {
+            let angle = (2 * CGFloat.pi * CGFloat(i)) / CGFloat(steps)
+            let rect = NSRect(
+                x: baseX + cos(angle) * halo,
+                y: baseY + sin(angle) * halo,
+                width: drawW,
+                height: drawH
+            )
+            source.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
+        }
+        source.draw(
+            in: NSRect(x: baseX, y: baseY, width: drawW, height: drawH),
+            from: .zero,
+            operation: .sourceOver,
+            fraction: 1
+        )
+        // Fill the combined alpha footprint solid so `destinationOut` erases cleanly at full opacity.
+        NSColor.black.setFill()
+        NSRect(x: 0, y: 0, width: canvas, height: canvas).fill(using: .sourceIn)
+        NSGraphicsContext.restoreGraphicsState()
+        let result = NSImage(size: NSSize(width: canvas, height: canvas))
+        result.addRepresentation(rep)
+        store.setHalo(result, for: key)
+        return result
     }
 
     /// Pre-warms CoreSVG on the main actor during startup idle time without cross-thread
@@ -140,23 +212,91 @@ struct IslandMarkView: View {
     }
 }
 
-/// Up to three overlapping agent marks, front-most first, each cutout in obsidian black.
+/// Up to three agent marks overlapping tightly with a frameless shape-hugging cutout around each
+/// foreground glyph (no opaque square tiles, transparent over any row or island surface).
 struct IslandMarkStack: View {
     let agents: [IslandAgentIdentity]
     var size: CGFloat = IslandMetrics.wingMark
+    var overlap: CGFloat = IslandMetrics.markOverlap
+    var halo: CGFloat = IslandMetrics.markHaloRadius
 
     var body: some View {
-        HStack(spacing: -(IslandMetrics.markOverlap + 4)) {
-            ForEach(Array(agents.prefix(3).enumerated()), id: \.offset) { index, agent in
-                IslandMarkView(agent: agent, size: size)
-                    .padding(2)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(IslandTheme.surface)
-                    )
-                    .zIndex(Double(3 - index))
+        let items = Array(agents.prefix(3))
+        if items.count <= 1, let first = items.first {
+            IslandMarkView(agent: first, size: size)
+        } else if !items.isEmpty {
+            let step = max(4, size - overlap)
+            let totalWidth = size + CGFloat(items.count - 1) * step
+            let pad = halo + 2
+            ZStack(alignment: .leading) {
+                // Draw back-to-front so the leading (most urgent) agent sits on top and punches a
+                // crisp silhouette gap into the marks behind it.
+                ForEach(Array(items.indices.reversed()), id: \.self) { index in
+                    let x = CGFloat(index) * step
+                    if index < items.count - 1 {
+                        IslandMarkSilhouetteCutout(agent: items[index], size: size, halo: halo)
+                            .offset(x: x)
+                            .blendMode(.destinationOut)
+                    }
+                    IslandMarkView(agent: items[index], size: size)
+                        .offset(x: x)
+                }
+            }
+            .frame(width: totalWidth, height: size, alignment: .leading)
+            // Give the offscreen compositing group room for the dilated halo and account color dot.
+            .padding(pad)
+            .compositingGroup()
+            .padding(-pad)
+        }
+    }
+}
+
+/// Alpha footprint of a mark plus its optional account color dot, used with `destinationOut` to
+/// carve a shape-hugging breathing gap out of the marks stacked behind it.
+private struct IslandMarkSilhouetteCutout: View {
+    let agent: IslandAgentIdentity
+    let size: CGFloat
+    let halo: CGFloat
+
+    var body: some View {
+        ZStack(alignment: .bottomTrailing) {
+            Group {
+                if agent.harness == "antigravity" || agent.id == "antigravity" {
+                    ZStack {
+                        AntigravitySwooshPath()
+                            .fill(Color.black)
+                        AntigravitySwooshPath()
+                            .stroke(
+                                Color.black,
+                                style: StrokeStyle(lineWidth: halo * 2, lineCap: .round, lineJoin: .round)
+                            )
+                    }
+                    .frame(width: size, height: size)
+                } else if let mask = IslandMarkImageCache.silhouette(for: agent.harness, size: size, halo: halo) {
+                    Image(nsImage: mask)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: size + 2 * halo, height: size + 2 * halo)
+                } else {
+                    RoundedRectangle(cornerRadius: size * 0.28 + halo, style: .continuous)
+                        .fill(Color.black)
+                        .frame(width: size + 2 * halo, height: size + 2 * halo)
+                }
+            }
+            .frame(width: size, height: size)
+
+            if let colorName = agent.color, IslandAssets.agentDotHex[colorName] != nil {
+                let diameter = max(3, min(7, (size / 4).rounded()))
+                let ring = min(1.5, diameter / 4)
+                let cutout = diameter + 2 * halo
+                Circle()
+                    .fill(Color.black)
+                    .frame(width: cutout, height: cutout)
+                    .offset(x: ring + halo, y: ring + halo)
             }
         }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
     }
 }
 
@@ -426,6 +566,7 @@ enum IslandSignal: Equatable, Sendable {
 
 struct IslandWaitingDot: View {
     var size: CGFloat = 8
+    var frameSize: CGFloat = 14
 
     var body: some View {
         Circle()
@@ -434,9 +575,9 @@ struct IslandWaitingDot: View {
             .background(
                 Circle()
                     .fill(IslandTheme.attentionDot.opacity(0.24))
-                    .frame(width: size + 6, height: size + 6)
+                    .frame(width: size + (size >= 8 ? 6 : 4.5), height: size + (size >= 8 ? 6 : 4.5))
             )
-            .frame(width: 14, height: 14)
+            .frame(width: frameSize, height: frameSize)
     }
 }
 
@@ -466,28 +607,34 @@ struct IslandSignalView: View {
     var body: some View {
         switch signal {
         case .waiting:
-            IslandWaitingDot(size: size >= 14 ? 8 : 7)
+            IslandWaitingDot(size: size >= 14 ? 8 : 6.5, frameSize: size)
         case .failed:
             Image(systemName: "exclamationmark.triangle")
-                .font(.system(size: size - 2, weight: .medium))
+                .font(.system(size: max(10, size - 2), weight: .medium))
                 .foregroundStyle(IslandTheme.danger)
                 .frame(width: size, height: size)
         case .running(let pattern):
-            IslandTurnDots(pattern: pattern, size: 12, reduceMotion: reduceMotion, paused: paused)
+            let dots = size >= 14 ? 12 : min(11, size)
+            IslandTurnDots(pattern: pattern, size: dots, reduceMotion: reduceMotion, paused: paused)
                 .frame(width: size, height: size)
         case .stuck:
             Image(systemName: "clock")
-                .font(.system(size: size - 2, weight: .medium))
+                .font(.system(size: max(10, size - 1.5), weight: .medium))
                 .foregroundStyle(IslandTheme.warning)
                 .frame(width: size, height: size)
         case .limited:
-            IslandLimitRing(size: size - 1)
+            IslandLimitRing(size: max(11, size - 1))
                 .frame(width: size, height: size)
         case .unread:
-            let dot: CGFloat = size >= 14 ? 8 : 6
+            let dot: CGFloat = size >= 14 ? 7 : 6.5
             Circle()
                 .fill(IslandTheme.unread)
                 .frame(width: dot, height: dot)
+                .background(
+                    Circle()
+                        .fill(IslandTheme.unread.opacity(0.2))
+                        .frame(width: dot + 4.5, height: dot + 4.5)
+                )
                 .frame(width: size, height: size)
         }
     }
@@ -882,963 +1029,5 @@ enum IslandPixelSpriteCache {
             palette: [base.color, IslandTheme.prismCobalt, IslandTheme.prismIris],
             launchIndices: launch.isEmpty ? Array(cells.indices) : launch
         )
-    }
-}
-
-/// Real-time duplex pulse & impact physics engine (Scheme C: App ⇄ Agents) for the Dynamic Island.
-/// Top lane: Sarto App icon (left) fires blue-white command pulses into active Agent(s) (right).
-/// Bottom lane: struck Agent(s) recoil, flash, and fire back dense brand-colored Token pixel streaks
-/// that charge the App icon bottom-up until a full-charge overdrive shockwave bursts.
-@MainActor
-final class IslandStrikeSimulation {
-    enum ShotLane {
-        case command // Left -> Right (App -> Agent, upper lane)
-        case token   // Right -> Left (Agent -> App, lower lane)
-    }
-
-    struct AgentSlot {
-        let index: Int
-        let x: CGFloat
-        let y: CGFloat
-        let size: CGFloat
-        var half: CGFloat { size * 0.5 }
-    }
-
-    struct PixelShot {
-        var lane: ShotLane
-        var x: CGFloat
-        var y: CGFloat
-        var vx: CGFloat
-        var vy: CGFloat
-        var color: Color
-        var tailLength: Int
-        var thick: Bool
-        var targetAgentIndex: Int
-    }
-
-    struct PixelSpark {
-        var x: CGFloat
-        var y: CGFloat
-        var vx: CGFloat
-        var vy: CGFloat
-        var gravity: CGFloat
-        var age: Double
-        var life: Double
-        var color: Color
-        var size: CGFloat
-    }
-
-    struct Shockwave {
-        var age: Double
-        var duration: Double
-        var dir: CGFloat
-        var color: Color
-        var accent: Color
-    }
-
-    struct SpeedLine {
-        var x: CGFloat
-        var y: CGFloat
-        var length: CGFloat
-        var speed: CGFloat
-        var dir: CGFloat
-        var alpha: Double
-    }
-
-    struct MissingPixel {
-        var agentIndex: Int
-        var cellIndex: Int
-        var ttl: Double
-    }
-
-    private(set) var shots: [PixelShot] = []
-    private(set) var sparks: [PixelSpark] = []
-    private(set) var shockwaves: [Shockwave] = []
-    private(set) var speedLines: [SpeedLine] = []
-    private(set) var missingPixels: [MissingPixel] = []
-    private(set) var chargeHistory: [Color] = []
-
-    private(set) var elapsed: Double = 0
-    private(set) var appKick: Double = 0
-    private(set) var appSquash: Double = 0
-    private(set) var appFlash: Double = 0
-    private(set) var appCharge: Double = 0
-    private(set) var agentSquash: [Double] = [0, 0, 0]
-    private(set) var agentFlash: [Double] = [0, 0, 0]
-    private(set) var agentKick: [Double] = [0, 0, 0]
-    private(set) var arenaShake: Double = 0
-
-    private var lastTimestamp: Double?
-    private var commandCarry: Double = 0.85
-    private var rngState: UInt64 = 0x5EED_CAFE_C0DE
-    private var commandCounter: Int = 0
-    private var tokenCounter: Int = 0
-
-    private static let commandColors: [Color] = [
-        Color(hex: 0x5AA2FF),
-        Color(hex: 0x86C5FF),
-        Color(hex: 0x9F8CFF),
-        Color.white,
-    ]
-
-    init() {
-        speedLines = (0..<6).map { idx in
-            let isTop = idx % 2 == 0
-            return SpeedLine(
-                x: nextCGFloat(0, 1),
-                y: isTop ? nextCGFloat(0.16, 0.42) : nextCGFloat(0.58, 0.84),
-                length: nextCGFloat(7, 18),
-                speed: nextCGFloat(0.65, 1.35),
-                dir: isTop ? 1 : -1,
-                alpha: Double(nextCGFloat(0.05, 0.13))
-            )
-        }
-    }
-
-    private func nextUnit() -> Double {
-        rngState = rngState &* 6364136223846793005 &+ 1442695040888963407
-        let shifted = (rngState >> 11) & 0x1FFFFF_FFFFFFFF
-        return Double(shifted) / Double(0x200000_00000000)
-    }
-
-    private func nextCGFloat(_ lo: CGFloat, _ hi: CGFloat) -> CGFloat {
-        lo + (hi - lo) * CGFloat(nextUnit())
-    }
-
-    static func computeAgentSlots(
-        count: Int,
-        anchorX: CGFloat,
-        arenaHeight: CGFloat,
-        appSize: CGFloat
-    ) -> [AgentSlot] {
-        let clamped = max(1, min(3, count))
-        let midY = arenaHeight * 0.5
-        switch clamped {
-        case 1:
-            return [AgentSlot(index: 0, x: anchorX, y: midY, size: appSize)]
-        case 2:
-            let s = min(13.5, max(11.0, (arenaHeight - 8) * 0.48))
-            let dy = min(arenaHeight * 0.5 - s * 0.5 - 2.5, s * 0.54)
-            return [
-                AgentSlot(index: 0, x: anchorX - 3.0, y: midY - dy, size: s),
-                AgentSlot(index: 1, x: anchorX + 3.5, y: midY + dy, size: s),
-            ]
-        default:
-            let s = min(11.0, max(9.5, (arenaHeight - 6) * 0.38))
-            let dy = min(arenaHeight * 0.5 - s * 0.5 - 2.0, s * 0.72)
-            return [
-                AgentSlot(index: 0, x: anchorX - 4.0, y: midY - dy, size: s),
-                AgentSlot(index: 1, x: anchorX + 4.5, y: midY, size: s),
-                AgentSlot(index: 2, x: anchorX - 4.0, y: midY + dy, size: s),
-            ]
-        }
-    }
-
-    func step(
-        timestamp: Double,
-        arenaWidth: CGFloat,
-        arenaHeight: CGFloat,
-        appCenterX: CGFloat,
-        appHalfSize: CGFloat,
-        agentSlots: [AgentSlot],
-        agentSprites: [IslandPixelSprite],
-        intensity: Double,
-        allPalettes: [Color]
-    ) {
-        let dt: Double
-        if let prev = lastTimestamp {
-            let raw = timestamp - prev
-            if raw <= 0 { return }
-            dt = min(0.05, raw)
-        } else {
-            dt = 1.0 / 60.0
-        }
-        lastTimestamp = timestamp
-        elapsed += dt
-
-        guard !agentSlots.isEmpty, !agentSprites.isEmpty else { return }
-
-        let midY = arenaHeight * 0.5
-        let clampedIntensity = max(0.25, min(1.0, intensity))
-        let palette = allPalettes.isEmpty ? agentSprites[0].palette : allPalettes
-
-        // 1. Top lane: App icon fires crisp command pulses toward active Agent(s) round-robin
-        let squadMultiplier = 1.0 + Double(max(0, agentSlots.count - 1)) * 0.28
-        let commandsPerSecond = (2.6 + 3.8 * clampedIntensity) * squadMultiplier
-        commandCarry += commandsPerSecond * dt
-        var burstCap = 2
-        while commandCarry >= 1.0 && burstCap > 0 {
-            commandCarry -= 1.0
-            burstCap -= 1
-            fireCommandPulse(
-                appCenterX: appCenterX,
-                appHalfSize: appHalfSize,
-                midY: midY,
-                agentSlots: agentSlots,
-                intensity: clampedIntensity
-            )
-        }
-
-        // 2. Advance both lanes of projectiles and resolve impacts on Agents (right) & App (left)
-        let appImpactX = appCenterX + appHalfSize - 1.0
-        var survivingShots: [PixelShot] = []
-        survivingShots.reserveCapacity(shots.count + 6)
-        var pendingReturns: [(slotIndex: Int, hitY: CGFloat)] = []
-
-        for var shot in shots {
-            shot.x += shot.vx * CGFloat(dt)
-            shot.y += shot.vy * CGFloat(dt)
-
-            switch shot.lane {
-            case .command:
-                let idx = min(max(0, shot.targetAgentIndex), agentSlots.count - 1)
-                let slot = agentSlots[idx]
-                let agentImpactX = slot.x - slot.half + 1.0
-                if shot.x >= agentImpactX {
-                    handleCommandHit(
-                        slot: slot,
-                        hitX: agentImpactX,
-                        hitY: shot.y,
-                        color: shot.color
-                    )
-                    pendingReturns.append((slotIndex: idx, hitY: shot.y))
-                } else if shot.x < arenaWidth + 24 {
-                    survivingShots.append(shot)
-                }
-
-            case .token:
-                if shot.x <= appImpactX {
-                    handleTokenImpactOnApp(
-                        hitX: appImpactX,
-                        hitY: shot.y,
-                        color: shot.color,
-                        appCenterX: appCenterX,
-                        midY: midY,
-                        intensity: clampedIntensity,
-                        palette: palette
-                    )
-                } else if shot.x > -24 {
-                    survivingShots.append(shot)
-                }
-            }
-        }
-        shots = survivingShots
-
-        // 3. Struck Agent(s) immediately fire back 2-3 dense brand-colored Token streaks on bottom lane
-        for ret in pendingReturns {
-            let slot = agentSlots[ret.slotIndex]
-            let sprite = agentSprites[ret.slotIndex % agentSprites.count]
-            fireTokenReturnBurst(
-                slot: slot,
-                sprite: sprite,
-                appCenterX: appCenterX,
-                appHalfSize: appHalfSize,
-                midY: midY,
-                intensity: clampedIntensity
-            )
-        }
-
-        // 4. Advance sparks with gravity & quadratic fade
-        sparks = sparks.compactMap { spark in
-            var s = spark
-            s.age += dt
-            guard s.age < s.life else { return nil }
-            s.vy += s.gravity * CGFloat(dt)
-            s.x += s.vx * CGFloat(dt)
-            s.y += s.vy * CGFloat(dt)
-            return s
-        }
-
-        // 5. Advance shockwave arcs
-        shockwaves = shockwaves.compactMap { wave in
-            var w = wave
-            w.age += dt
-            return w.age < w.duration ? w : nil
-        }
-
-        // 6. Advance dual-lane ambient speed lines (top -> right, bottom -> left)
-        for i in speedLines.indices {
-            let delta = speedLines[i].speed * CGFloat(dt) * CGFloat(0.65 + 0.9 * clampedIntensity)
-            speedLines[i].x += speedLines[i].dir * delta
-            if speedLines[i].dir > 0 && speedLines[i].x > 1.25 {
-                speedLines[i].x = -0.25
-                speedLines[i].y = nextCGFloat(0.14, 0.42)
-            } else if speedLines[i].dir < 0 && speedLines[i].x < -0.25 {
-                speedLines[i].x = 1.25
-                speedLines[i].y = nextCGFloat(0.58, 0.86)
-            }
-        }
-
-        // 7. Decay missing-pixel flickers and kinetic impulses
-        missingPixels = missingPixels.compactMap { item in
-            var m = item
-            m.ttl -= dt
-            return m.ttl > 0 ? m : nil
-        }
-        appKick = max(0, appKick - 9.5 * dt)
-        appSquash = max(0, appSquash - 8.2 * dt)
-        appFlash = max(0, appFlash - 6.8 * dt)
-        for i in 0..<3 {
-            agentSquash[i] = max(0, agentSquash[i] - 8.8 * dt)
-            agentFlash[i] = max(0, agentFlash[i] - 7.2 * dt)
-            agentKick[i] = max(0, agentKick[i] - 9.0 * dt)
-        }
-        arenaShake = max(0, arenaShake - 5.5 * dt)
-    }
-
-    private func fireCommandPulse(
-        appCenterX: CGFloat,
-        appHalfSize: CGFloat,
-        midY: CGFloat,
-        agentSlots: [AgentSlot],
-        intensity: Double
-    ) {
-        guard shots.count < 42 else { return }
-        let idx = commandCounter % agentSlots.count
-        commandCounter &+= 1
-        appKick = 1.0
-
-        let slot = agentSlots[idx]
-        let launchX = appCenterX + appHalfSize - 1.0
-        let launchY = midY - nextCGFloat(2.0, min(5.5, appHalfSize * 0.56))
-        let targetY = slot.y - nextCGFloat(0.0, slot.half * 0.45)
-
-        let dx = max(24, (slot.x - slot.half) - launchX)
-        let speed = CGFloat(285 + 165 * intensity) * nextCGFloat(0.94, 1.12)
-        let flightTime = dx / speed
-        let vy = (targetY - launchY) / max(0.08, flightTime)
-
-        let color = Self.commandColors[commandCounter % Self.commandColors.count]
-        shots.append(PixelShot(
-            lane: .command,
-            x: launchX,
-            y: launchY,
-            vx: speed,
-            vy: vy,
-            color: color,
-            tailLength: 3,
-            thick: false,
-            targetAgentIndex: idx
-        ))
-    }
-
-    private func handleCommandHit(
-        slot: AgentSlot,
-        hitX: CGFloat,
-        hitY: CGFloat,
-        color: Color
-    ) {
-        if slot.index < agentSquash.count {
-            agentSquash[slot.index] = max(agentSquash[slot.index], 0.82)
-            agentFlash[slot.index] = max(agentFlash[slot.index], 0.85)
-        }
-
-        // Crisp cyan-white micro sparks rebounding left off the Agent's impact face
-        let count = nextUnit() < 0.65 ? 2 : 1
-        for i in 0..<count where sparks.count < 48 {
-            sparks.append(PixelSpark(
-                x: hitX,
-                y: hitY,
-                vx: nextCGFloat(-75, -18),
-                vy: nextCGFloat(-65, 55),
-                gravity: 190,
-                age: 0,
-                life: Double(nextCGFloat(0.16, 0.30)),
-                color: i == 0 ? .white : color,
-                size: 1.85
-            ))
-        }
-    }
-
-    private func fireTokenReturnBurst(
-        slot: AgentSlot,
-        sprite: IslandPixelSprite,
-        appCenterX: CGFloat,
-        appHalfSize: CGFloat,
-        midY: CGFloat,
-        intensity: Double
-    ) {
-        if slot.index < agentKick.count {
-            agentKick[slot.index] = 1.0
-        }
-
-        let burstCount = intensity > 0.62 ? 3 : 2
-        let cellPx = slot.size / CGFloat(sprite.gridSize)
-
-        for b in 0..<burstCount where shots.count < 48 {
-            tokenCounter &+= 1
-            let launchX: CGFloat
-            let launchY: CGFloat
-            let tokenColor: Color
-
-            if !sprite.launchIndices.isEmpty {
-                let pick = sprite.launchIndices[Int(nextUnit() * Double(sprite.launchIndices.count)) % sprite.launchIndices.count]
-                let cell = sprite.cells[pick]
-                launchX = slot.x - slot.half + (CGFloat(cell.gx) + 0.5) * cellPx - CGFloat(b) * 3.2
-                launchY = slot.y - slot.half + (CGFloat(cell.gy) + 0.5) * cellPx + nextCGFloat(0.5, 2.5)
-                tokenColor = (b == 0) ? cell.color : sprite.palette[tokenCounter % max(1, sprite.palette.count)]
-                if missingPixels.count < 10 {
-                    missingPixels.append(MissingPixel(agentIndex: slot.index, cellIndex: pick, ttl: 0.14))
-                }
-            } else {
-                launchX = slot.x - slot.half - CGFloat(b) * 3.2
-                launchY = slot.y + nextCGFloat(0, 4)
-                tokenColor = sprite.palette[tokenCounter % max(1, sprite.palette.count)]
-            }
-
-            let targetY = midY + nextCGFloat(1.0, min(6.5, appHalfSize * 0.66))
-            let dx = max(24, launchX - (appCenterX + appHalfSize))
-            let speed = CGFloat(250 + 175 * intensity) * nextCGFloat(0.86, 1.14)
-            let flightTime = dx / speed
-            let vy = (targetY - launchY) / max(0.08, flightTime)
-
-            let tail = 2 + (intensity > 0.50 ? 1 : 0) + (b == 0 && nextUnit() > 0.45 ? 1 : 0)
-            shots.append(PixelShot(
-                lane: .token,
-                x: launchX,
-                y: launchY,
-                vx: -speed,
-                vy: vy,
-                color: tokenColor,
-                tailLength: tail,
-                thick: b == 0 && intensity > 0.64,
-                targetAgentIndex: slot.index
-            ))
-        }
-    }
-
-    private func handleTokenImpactOnApp(
-        hitX: CGFloat,
-        hitY: CGFloat,
-        color: Color,
-        appCenterX: CGFloat,
-        midY: CGFloat,
-        intensity: Double,
-        palette: [Color]
-    ) {
-        appSquash = max(appSquash, 0.48)
-        appFlash = max(appFlash, 0.34)
-        appCharge += 0.068 + 0.022 * intensity
-
-        chargeHistory.append(color)
-        if chargeHistory.count > 12 {
-            chargeHistory.removeFirst(chargeHistory.count - 12)
-        }
-
-        // Rebounding pixel sparks spraying rightward off the App icon's right impact face
-        let sparkCount = nextUnit() < (0.55 + 0.35 * intensity) ? 2 : 1
-        for i in 0..<sparkCount where sparks.count < 48 {
-            let whiteHot = i == 0 && nextUnit() < 0.25
-            sparks.append(PixelSpark(
-                x: hitX,
-                y: hitY,
-                vx: nextCGFloat(26, 108),
-                vy: nextCGFloat(-86, 86),
-                gravity: 230,
-                age: 0,
-                life: Double(nextCGFloat(0.20, 0.38)),
-                color: whiteHot ? .white : color,
-                size: 2.0
-            ))
-        }
-
-        // Full charge overdrive burst (shockwave + big recoil + celebratory sparks)
-        if appCharge >= 1.0 {
-            appCharge = 0
-            appSquash = 1.0
-            appFlash = 1.0
-            arenaShake = 1.0
-
-            let accent = palette[(tokenCounter + 1) % max(1, palette.count)]
-            shockwaves.append(Shockwave(age: 0, duration: 0.34, dir: 1, color: color, accent: accent))
-
-            let burstCount = 8
-            for i in 0..<burstCount where sparks.count < 54 {
-                let angle = Double(i) / Double(burstCount) * .pi * 2.0 + nextUnit() * 0.4
-                let spd = nextCGFloat(48, 125)
-                let c = i % 3 == 0 ? Color.white : palette[(tokenCounter + i) % max(1, palette.count)]
-                sparks.append(PixelSpark(
-                    x: appCenterX + nextCGFloat(-4, 4),
-                    y: midY + nextCGFloat(-5, 5),
-                    vx: CGFloat(cos(angle)) * spd + 18,
-                    vy: CGFloat(sin(angle)) * spd - 16,
-                    gravity: 190,
-                    age: 0,
-                    life: Double(nextCGFloat(0.26, 0.50)),
-                    color: c,
-                    size: 2.0
-                ))
-            }
-        }
-    }
-}
-
-/// Renders the kinetic Scheme C (Duplex Pulse Crossfire: App ⇄ Agents) arena inside the Dynamic Island.
-/// Supports 1-3 staggered Agent pixel sprites on the right (+ overflow badge for >3) and seamless
-/// tunneling across physical MacBook notches.
-/// Pixel blocks gathered by colour and by a twentieth of opacity, so a frame issues a few dozen
-/// fills instead of one per block; blocks keep the order their colour first appeared in.
-struct IslandInkBatch {
-    private struct Ink: Hashable {
-        let color: Color
-        let alphaStep: Int
-    }
-
-    private var order: [Ink] = []
-    private var paths: [Ink: Path] = [:]
-
-    mutating func add(_ rect: CGRect, color: Color, alpha: Double) {
-        let step = Int((max(0, min(1, alpha)) * 20).rounded())
-        guard step > 0 else { return }
-        let ink = Ink(color: color, alphaStep: step)
-        if paths[ink] == nil {
-            order.append(ink)
-            paths[ink] = Path()
-        }
-        paths[ink]?.addRect(rect)
-    }
-
-    func fill(in context: inout GraphicsContext) {
-        for ink in order {
-            guard let path = paths[ink] else { continue }
-            context.fill(path, with: .color(ink.color.opacity(Double(ink.alphaStep) / 20)))
-        }
-    }
-}
-
-struct IslandPixelStrikeStage: View {
-    let agents: [IslandAgentIdentity]
-    let tps: Double?
-    let runningCount: Int
-    let notchGapWidth: CGFloat
-    let leftWingWidth: CGFloat
-    let paused: Bool
-    let reduceMotion: Bool
-    /// 60 for the lively style, 30 for the calm one, which also fires fewer shots.
-    var framesPerSecond: Double = 60
-
-    @State private var sim = IslandStrikeSimulation()
-
-    private var activeAgents: [IslandAgentIdentity] {
-        if agents.isEmpty {
-            return [IslandAgentIdentity(id: "sarto", name: "Agent", harness: "claude-code", color: nil)]
-        }
-        return Array(agents.prefix(3))
-    }
-
-    private var normalizedIntensity: Double {
-        let speedBoost: Double = {
-            guard let tps, tps > 0 else { return 0.40 }
-            return min(1.0, 0.32 + (tps / 85.0) * 0.68)
-        }()
-        let multiBoost = min(0.32, Double(max(0, runningCount - 1)) * 0.14)
-        let intensity = min(1.0, max(speedBoost, 0.38 + multiBoost))
-        return framesPerSecond < 60 ? intensity * 0.7 : intensity
-    }
-
-    var body: some View {
-        let visibleAgents = activeAgents
-        let sprites = visibleAgents.map { IslandPixelSpriteCache.sprite(for: $0) }
-        let allPalettes = sprites.flatMap(\.palette)
-        let effectivePalette = allPalettes.isEmpty ? [IslandTheme.prismCobalt, IslandTheme.prismIris] : allPalettes
-        let policyFPS = PrismEnergyPolicy.framesPerSecond(
-            for: .streaming,
-            surface: .widget,
-            displayMaxFPS: 60,
-            conditions: PrismEnergyMonitor.shared.conditions
-        )
-        let effectiveFPS = PrismEnergyPolicy.capped(policyFPS, requestedFPS: Int(framesPerSecond.rounded()))
-
-        if reduceMotion || effectiveFPS <= 0 {
-            staticReducedMotionCanvas(sprites: sprites, palette: effectivePalette)
-        } else {
-            TimelineView(.animation(minimumInterval: 1.0 / Double(max(1, effectiveFPS)), paused: paused)) { timeline in
-                Canvas(rendersAsynchronously: false) { context, size in
-                    guard size.width > 40, size.height > 12 else { return }
-                    let appSize: CGFloat = min(20, max(16, size.height - 10))
-                    let appHalf = appSize * 0.5
-                    let appX: CGFloat = 10 + appHalf
-                    let squadAnchorX = resolveSquadAnchorX(size: size, appHalf: appHalf, agentCount: sprites.count)
-                    let slots = IslandStrikeSimulation.computeAgentSlots(
-                        count: sprites.count,
-                        anchorX: squadAnchorX,
-                        arenaHeight: size.height,
-                        appSize: appSize
-                    )
-
-                    sim.step(
-                        timestamp: timeline.date.timeIntervalSinceReferenceDate,
-                        arenaWidth: size.width,
-                        arenaHeight: size.height,
-                        appCenterX: appX,
-                        appHalfSize: appHalf,
-                        agentSlots: slots,
-                        agentSprites: sprites,
-                        intensity: normalizedIntensity,
-                        allPalettes: effectivePalette
-                    )
-
-                    drawArena(
-                        context: &context,
-                        size: size,
-                        appX: appX,
-                        appSize: appSize,
-                        slots: slots,
-                        sprites: sprites,
-                        palette: effectivePalette
-                    )
-                }
-            }
-        }
-    }
-
-    private func resolveSquadAnchorX(size: CGSize, appHalf: CGFloat, agentCount: Int) -> CGFloat {
-        if notchGapWidth > 0 {
-            let rightPad: CGFloat = agentCount > 1 ? 13 : (appHalf + 5)
-            let rightEarStart = leftWingWidth + notchGapWidth
-            let minAnchor = rightEarStart + (agentCount > 1 ? 11 : appHalf + 3)
-            let preferred = rightEarStart + (agentCount > 1 ? 38 : 36 + appHalf)
-            return max(minAnchor, min(size.width - rightPad, preferred))
-        }
-        let rightPad: CGFloat = agentCount > 1 ? 15 : (appHalf + 10)
-        return size.width - rightPad
-    }
-
-    private func staticReducedMotionCanvas(sprites: [IslandPixelSprite], palette: [Color]) -> some View {
-        Canvas(rendersAsynchronously: false) { context, size in
-            guard size.width > 40, size.height > 12 else { return }
-            let appSize: CGFloat = min(20, max(16, size.height - 10))
-            let appHalf = appSize * 0.5
-            let appX: CGFloat = 10 + appHalf
-            let squadAnchorX = resolveSquadAnchorX(size: size, appHalf: appHalf, agentCount: sprites.count)
-            let slots = IslandStrikeSimulation.computeAgentSlots(
-                count: sprites.count,
-                anchorX: squadAnchorX,
-                arenaHeight: size.height,
-                appSize: appSize
-            )
-            let midY = size.height * 0.5
-
-            drawPlaceholderAppIcon(
-                context: &context,
-                centerX: appX,
-                centerY: midY,
-                size: appSize,
-                kick: 0,
-                squash: 0,
-                flash: 0,
-                charge: 0.45,
-                jitterX: 0,
-                jitterY: 0,
-                chargeColors: palette
-            )
-
-            // Calm dual-lane pixel bridge: top cyan command dots, bottom brand-color token dots
-            let cell: CGFloat = 2.0
-            let tokenColor = palette.first ?? IslandTheme.prismCobalt
-            let midX = (appX + squadAnchorX) * 0.5
-            for i in -1...1 {
-                let x = snap(midX + CGFloat(i) * 7, step: cell)
-                if !isHiddenByNotch(x: x) {
-                    let topRect = CGRect(x: x, y: snap(midY - 4, step: cell), width: 2.2, height: 2.2)
-                    context.fill(Path(topRect), with: .color(Color(hex: 0x6BB0FF).opacity(0.72)))
-                    let botRect = CGRect(x: x, y: snap(midY + 2, step: cell), width: 2.2, height: 2.2)
-                    context.fill(Path(botRect), with: .color(tokenColor.opacity(0.80)))
-                }
-            }
-
-            for slot in slots {
-                let sprite = sprites[slot.index % sprites.count]
-                drawAgentSprite(
-                    context: &context,
-                    sprite: sprite,
-                    centerX: slot.x,
-                    centerY: slot.y,
-                    size: slot.size,
-                    kick: 0,
-                    squash: 0,
-                    flash: 0,
-                    missing: []
-                )
-            }
-        }
-    }
-
-    private func drawArena(
-        context: inout GraphicsContext,
-        size: CGSize,
-        appX: CGFloat,
-        appSize: CGFloat,
-        slots: [IslandStrikeSimulation.AgentSlot],
-        sprites: [IslandPixelSprite],
-        palette: [Color]
-    ) {
-        let midY = size.height * 0.5
-        let cell: CGFloat = 2.0
-        let appHalf = appSize * 0.5
-        let squadLeftEdge = slots.map { $0.x - $0.half }.min() ?? (size.width - 24)
-
-        // Micro screen-shake on full-charge overdrive burst
-        let shakeAmp = CGFloat(sim.arenaShake * sim.arenaShake) * 1.4
-        let frameIdx = floor(sim.elapsed * 60.0)
-        let shakeX: CGFloat = shakeAmp > 0.08 ? CGFloat(hashNoise(frameIdx, 1) - 0.5) * 2 * shakeAmp : 0
-        let shakeY: CGFloat = shakeAmp > 0.08 ? CGFloat(hashNoise(frameIdx, 2) - 0.5) * 2 * shakeAmp : 0
-
-        context.translateBy(x: shakeX, y: shakeY)
-
-        // 1. Subtle dual-lane velocity speed-lines in the runway channel
-        let runwayStart = appX + appHalf + 4
-        let runwayEnd = max(runwayStart + 2, squadLeftEdge - 4)
-        let runwaySpan = max(1, runwayEnd - runwayStart)
-        for line in sim.speedLines {
-            let lx = runwayStart + line.x * runwaySpan
-            let ly = snap(line.y * size.height, step: cell)
-            if isHiddenByNotch(x: lx) { continue }
-            let clippedX = max(runwayStart, lx)
-            let clippedEnd = min(runwayEnd, lx + line.length)
-            if clippedEnd > clippedX {
-                let rect = CGRect(x: clippedX, y: ly, width: clippedEnd - clippedX, height: 1.0)
-                let tint = line.dir > 0 ? Color(hex: 0x8CC4FF) : Color.white
-                context.fill(Path(rect), with: .color(tint.opacity(line.alpha)))
-            }
-        }
-
-        // 2. Subtle high-speed dashed energy beam along the bottom Token return lane when streaming fast
-        if normalizedIntensity > 0.60 {
-            let beamAlpha = (normalizedIntensity - 0.60) / 0.40 * 0.22
-            let phase = Int(floor(sim.elapsed * 28.0))
-            let beamColor = palette.first ?? IslandTheme.prismCobalt
-            var beamPath = Path()
-            let beamY = snap(midY + 3, step: cell)
-            var gx = snap(runwayStart + 2, step: cell)
-            var stepIndex = 0
-            while gx < runwayEnd - 2 {
-                if !isHiddenByNotch(x: gx) && (((stepIndex + phase) % 5 + 5) % 5) < 2 {
-                    beamPath.addRect(CGRect(x: gx, y: beamY, width: 1.7, height: 1.7))
-                }
-                gx += cell
-                stepIndex += 1
-            }
-            if !beamPath.isEmpty {
-                context.fill(beamPath, with: .color(beamColor.opacity(beamAlpha)))
-            }
-        }
-
-        // 3. Curved pixel shockwaves blasting rightward off the App icon on full charge
-        for wave in sim.shockwaves {
-            let p = CGFloat(wave.age / wave.duration)
-            let fade = Double(1.0 - p) * 0.92
-            let arcHalfH = appHalf * 0.85 + p * 8.5
-            let arcDepth = arcHalfH * 0.42
-            let frontX = appX + wave.dir * (appHalf + 1.5 + p * 18.0)
-
-            var primaryPath = Path()
-            var accentPath = Path()
-            var dy = -arcHalfH
-            while dy <= arcHalfH {
-                let u = dy / max(1, arcHalfH)
-                let wx = snap(frontX - wave.dir * arcDepth * u * u, step: cell)
-                let wy = snap(midY + dy, step: cell)
-                if !isHiddenByNotch(x: wx) && wx > 0 && wx < size.width - 2 && wy > 1 && wy < size.height - 2 {
-                    primaryPath.addRect(CGRect(x: wx, y: wy, width: 1.75, height: 1.75))
-                    if abs(u) < 0.55 {
-                        let px = wx - wave.dir * cell
-                        accentPath.addRect(CGRect(x: px, y: wy, width: 1.75, height: 1.75))
-                    }
-                }
-                dy += cell
-            }
-            if !primaryPath.isEmpty {
-                context.fill(primaryPath, with: .color(wave.color.opacity(fade)))
-            }
-            if !accentPath.isEmpty {
-                context.fill(accentPath, with: .color(wave.accent.opacity(fade * 0.65)))
-            }
-        }
-
-        // 4. Placeholder pixelated App icon (left) — fires top command pulses & absorbs bottom Token charge
-        let chargeTremble = CGFloat(sim.appCharge * 0.85 + sim.appSquash * 0.55)
-        let jitterX = chargeTremble > 0.16 ? CGFloat(hashNoise(frameIdx, 5) - 0.5) * 1.8 * chargeTremble : 0
-        let jitterY = chargeTremble > 0.16 ? CGFloat(hashNoise(frameIdx, 9) - 0.5) * 1.3 * chargeTremble : 0
-        drawPlaceholderAppIcon(
-            context: &context,
-            centerX: appX,
-            centerY: midY,
-            size: appSize,
-            kick: sim.appKick,
-            squash: sim.appSquash,
-            flash: sim.appFlash,
-            charge: sim.appCharge,
-            jitterX: jitterX,
-            jitterY: jitterY,
-            chargeColors: sim.chargeHistory.isEmpty ? palette : sim.chargeHistory
-        )
-
-        // 5. Flying grid-snapped duplex pixel comets (top: command ->, bottom: <- token), one
-        // fill per colour and opacity step instead of one per block.
-        var comets = IslandInkBatch()
-        for shot in sim.shots {
-            let dir: CGFloat = shot.vx >= 0 ? 1 : -1
-            let slope = shot.vy / max(1, abs(shot.vx))
-            for seg in 0..<shot.tailLength {
-                let sx = snap(shot.x - dir * CGFloat(seg) * cell, step: cell)
-                let sy = snap(shot.y - slope * CGFloat(seg) * cell, step: cell)
-                guard !isHiddenByNotch(x: sx) else { continue }
-                let a = max(0.18, 1.0 - Double(seg) / Double(shot.tailLength + 1) * 0.78)
-                let side: CGFloat = shot.lane == .command ? 1.65 : 1.80
-                comets.add(CGRect(x: sx, y: sy, width: side, height: side), color: shot.color, alpha: a)
-                if shot.thick && seg < 2 {
-                    comets.add(CGRect(x: sx, y: sy + cell, width: side, height: side), color: shot.color, alpha: a * 0.72)
-                }
-            }
-        }
-        comets.fill(in: &context)
-
-        // 6. Active running Agent pixel sprite squad (right: 1 centered, 2-3 staggered)
-        let hasMissing = !sim.missingPixels.isEmpty
-        for slot in slots {
-            let sprite = sprites[slot.index % sprites.count]
-            let missingSet: Set<Int> = hasMissing
-                ? Set(sim.missingPixels.lazy.filter { $0.agentIndex == slot.index }.map(\.cellIndex))
-                : []
-            let kick = slot.index < sim.agentKick.count ? sim.agentKick[slot.index] : 0
-            let squash = slot.index < sim.agentSquash.count ? sim.agentSquash[slot.index] : 0
-            let flash = slot.index < sim.agentFlash.count ? sim.agentFlash[slot.index] : 0
-            drawAgentSprite(
-                context: &context,
-                sprite: sprite,
-                centerX: slot.x,
-                centerY: slot.y,
-                size: slot.size,
-                kick: kick,
-                squash: squash,
-                flash: flash,
-                missing: missingSet
-            )
-        }
-
-        // 7. Rebounding pixel sparks on top
-        var sparks = IslandInkBatch()
-        for spark in sim.sparks {
-            let ratio = spark.age / spark.life
-            let alpha = max(0, 1.0 - ratio * ratio)
-            let px = snap(spark.x, step: cell)
-            let py = snap(spark.y, step: cell)
-            guard !isHiddenByNotch(x: px), px > 0, px < size.width - 1, py > 0, py < size.height - 1 else { continue }
-            sparks.add(CGRect(x: px, y: py, width: spark.size - 0.25, height: spark.size - 0.25), color: spark.color, alpha: alpha)
-        }
-        sparks.fill(in: &context)
-    }
-
-    private func drawAgentSprite(
-        context: inout GraphicsContext,
-        sprite: IslandPixelSprite,
-        centerX: CGFloat,
-        centerY: CGFloat,
-        size: CGFloat,
-        kick: Double,
-        squash: Double,
-        flash: Double,
-        missing: Set<Int>
-    ) {
-        let n = CGFloat(sprite.gridSize)
-        let step = size / n
-        // Command hits from left & return bursts both recoil the right-side Agent subtly rightward
-        let impact = max(squash, kick * 0.75)
-        let sx = CGFloat(1.0 - 0.13 * impact)
-        let sy = CGFloat(1.0 + 0.13 * impact)
-        let recoilX = CGFloat(2.0 * impact)
-
-        var localCtx = context
-        localCtx.translateBy(x: centerX + recoilX, y: centerY)
-        localCtx.scaleBy(x: sx, y: sy)
-        localCtx.translateBy(x: -size * 0.5, y: -size * 0.5)
-        localCtx.scaleBy(x: step, y: step)
-
-        for batch in sprite.colorBatches {
-            localCtx.fill(batch.path, with: .color(batch.color))
-        }
-        if !missing.isEmpty {
-            var dimPath = Path()
-            for idx in missing where idx < sprite.cells.count {
-                let cell = sprite.cells[idx]
-                dimPath.addRect(CGRect(x: CGFloat(cell.gx) + 0.05, y: CGFloat(cell.gy) + 0.05, width: 0.90, height: 0.90))
-            }
-            if !dimPath.isEmpty {
-                localCtx.fill(dimPath, with: .color(IslandTheme.surface.opacity(0.78)))
-            }
-        }
-        if flash > 0.04 {
-            localCtx.fill(sprite.silhouettePath, with: .color(Color.white.opacity(0.62 * flash)))
-        }
-    }
-
-    private func drawPlaceholderAppIcon(
-        context: inout GraphicsContext,
-        centerX: CGFloat,
-        centerY: CGFloat,
-        size: CGFloat,
-        kick: Double,
-        squash: Double,
-        flash: Double,
-        charge: Double,
-        jitterX: CGFloat,
-        jitterY: CGFloat,
-        chargeColors: [Color]
-    ) {
-        let sprite = IslandPixelSpriteCache.appSprite
-        let n = sprite.gridSize
-        let step = size / CGFloat(n)
-
-        // Token hits from right & command recoil both push/squash the left-side App icon slightly left
-        let compress = max(squash, kick * 0.45)
-        let scaleX = CGFloat(1.0 - 0.14 * compress)
-        let scaleY = CGFloat(1.0 + 0.14 * compress)
-        let knockX = CGFloat(-2.3 * squash - 1.2 * kick)
-
-        var localCtx = context
-        localCtx.translateBy(x: centerX + knockX + jitterX, y: centerY + jitterY)
-        localCtx.scaleBy(x: scaleX, y: scaleY)
-        localCtx.translateBy(x: -size * 0.5, y: -size * 0.5)
-        localCtx.scaleBy(x: step, y: step)
-
-        for batch in sprite.colorBatches {
-            localCtx.fill(batch.path, with: .color(batch.color))
-        }
-
-        // Charge fills the tile from the bottom row up: its lit dots take the colors of the tokens
-        // that came back, and the dark tile between them glows faintly.
-        let chargedFrom = Double(n - 1) - max(0, min(1, charge)) * Double(n - 2)
-        let startRow = max(1, Int(ceil(chargedFrom)))
-        if startRow < n - 1 {
-            for gy in startRow..<(n - 1) {
-                let rowColor = chargeColors.isEmpty
-                    ? IslandTheme.prismCobalt
-                    : chargeColors[(n - 1 - gy) % chargeColors.count]
-                if gy < sprite.litRowPaths.count, !sprite.litRowPaths[gy].isEmpty {
-                    localCtx.fill(sprite.litRowPaths[gy], with: .color(rowColor.opacity(0.78)))
-                }
-                if gy < sprite.dimRowPaths.count, !sprite.dimRowPaths[gy].isEmpty {
-                    localCtx.fill(sprite.dimRowPaths[gy], with: .color(rowColor.opacity(0.26)))
-                }
-            }
-        }
-        if flash > 0.02 {
-            localCtx.fill(sprite.silhouettePath, with: .color(Color.white.opacity(0.6 * flash)))
-        }
-    }
-
-    private func isHiddenByNotch(x: CGFloat) -> Bool {
-        guard notchGapWidth > 0 else { return false }
-        return x > leftWingWidth - 2 && x < leftWingWidth + notchGapWidth + 2
-    }
-
-    private func snap(_ value: CGFloat, step: CGFloat) -> CGFloat {
-        (value / step).rounded() * step
-    }
-
-    private func hashNoise(_ a: Double, _ b: Double) -> Double {
-        let v = sin(a * 127.1 + b * 311.7) * 43758.5453
-        return v - floor(v)
     }
 }

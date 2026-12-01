@@ -983,7 +983,7 @@ private enum RailPhaseFormatter {
         }
     }
 
-    /// Avoids redundant tags like `[处理] 正在处理` or `[Work] Working...`.
+    /// Avoids redundant tags like `[Work] Working...` (or localized equivalents).
     static func isRedundant(phaseLabel: String, in line: String) -> Bool {
         line.localizedCaseInsensitiveContains(phaseLabel)
     }

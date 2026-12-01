@@ -1,11 +1,7 @@
 import SartoProtocol
 import PrismDesign
 import SwiftUI
-#if os(macOS)
 import AppKit
-#elseif os(iOS)
-import UIKit
-#endif
 
 /// Obsidian Prism conversation stream:
 /// - Calm, folded 1-line Work Run rows ("Read 3 files · Edited MacWorkbenchView.swift +59 −16 · Ran 2 commands")
@@ -574,9 +570,7 @@ public struct SessionThreadView: View {
                             .padding(.top, 14)
                             .coordinateSpace(name: "thread-scroll-content")
                         }
-                        #if os(macOS)
                         .background(ThreadScrollViewportProbe())
-                        #endif
                         .id(replica.session.id)
                         .defaultScrollAnchor(startsAtBottom ? .bottom : .top)
                         .scrollIndicators(.hidden)
@@ -713,7 +707,6 @@ public struct SessionThreadView: View {
                     }
 
                     // Left-edge conversation timeline rail (spans full session outline; auto-hides on narrow windows)
-                    #if os(macOS)
                     let mergedNavEntries = ThreadTimelineBuilder.mergeNavEntries(
                         outline: outlineEntries,
                         loaded: timeline.navEntries
@@ -731,7 +724,6 @@ public struct SessionThreadView: View {
                         )
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     }
-                    #endif
 
                     // Stateful Jump to Latest button (shown ONLY when user actually scrolled up!)
                     let isRunningNow = replica.session.status == .running || replica.session.status == .starting
@@ -825,11 +817,9 @@ public struct SessionThreadView: View {
                 .environment(\.prismL10n, l10n)
                 .preferredColorScheme(tokens.palette.colorScheme)
         }
-        #if os(macOS)
         .onDisappear {
             PrismContextMenuPresenter.shared.dismiss()
         }
-        #endif
     }
 
     // MARK: - Scroll Following, Older History & Rail Jumps
@@ -2178,7 +2168,6 @@ public struct SessionThreadView: View {
 
     nonisolated fileprivate static func detectMissingLocalFile(for tool: ToolEntryData, isRemoteConnection: Bool) -> Bool {
         guard !isRemoteConnection else { return false }
-        #if os(macOS)
         let fileKinds: Set<String> = ["read", "edit", "delete", "move"]
         guard fileKinds.contains(tool.toolKind) else { return false }
         var candidate = tool.locations.first?.path
@@ -2194,9 +2183,6 @@ public struct SessionThreadView: View {
         }
         guard let path = candidate, path.hasPrefix("/") else { return false }
         return !FileManager.default.fileExists(atPath: path)
-        #else
-        return false
-        #endif
     }
 
     private func commandHeaderBlock(id: String, command: String) -> some View {
@@ -2227,7 +2213,6 @@ public struct SessionThreadView: View {
 
     // MARK: - 5. Structured Agent Markdown Reply (with Syntax Highlighting, Alerts, Diagrams, Math & Attachments)
 
-    #if os(macOS)
     private enum ReplyRenderSegment: Identifiable {
         case prose(id: Int, blocks: [MarkdownBlock])
         case block(MarkdownBlock)
@@ -2271,12 +2256,10 @@ public struct SessionThreadView: View {
         flushProse()
         return segments
     }
-    #endif
 
     private func agentReplyBlock(entryID: String, markdown: String, streaming: Bool, attachments: [ContentRef]) -> some View {
         let blocks = MarkdownBlockParser.parseCached(entryID: entryID, markdown: markdown)
         return VStack(alignment: .leading, spacing: 10) {
-            #if os(macOS)
             let segments = Self.groupedReplySegments(blocks)
             ForEach(segments) { segment in
                 switch segment {
@@ -2314,11 +2297,6 @@ public struct SessionThreadView: View {
                     markdownBlockView(entryID: entryID, block: block)
                 }
             }
-            #else
-            ForEach(blocks) { block in
-                markdownBlockView(entryID: entryID, block: block)
-            }
-            #endif
 
             if !attachments.isEmpty {
                 userRefsStrip(attachments)
@@ -2338,7 +2316,6 @@ public struct SessionThreadView: View {
         }
         .padding(.horizontal, 2)
         .environment(\.openURL, OpenURLAction { url in
-            #if os(macOS)
             if let filePath = ThreadProseTextView.resolveLocalFilePath(url: url, projectPath: replica.session.projectPath) {
                 // Agent text must never hand a local file to the system, which could launch it.
                 guard let onOpenProjectFile else { return .discarded }
@@ -2346,14 +2323,6 @@ public struct SessionThreadView: View {
                 onOpenProjectFile(rel)
                 return .handled
             }
-            #else
-            if url.isFileURL {
-                guard let onOpenProjectFile else { return .discarded }
-                let rel = ThreadTimelineBuilder.relativeDisplayPath(url.path, projectPath: replica.session.projectPath)
-                onOpenProjectFile(rel)
-                return .handled
-            }
-            #endif
             // Links come from agent output, so only web and mail links reach the system; other
             // schemes could open arbitrary apps.
             switch url.scheme?.lowercased() {
@@ -4005,7 +3974,7 @@ public struct SessionThreadView: View {
         case .imageData(_, let b64):
             let data = ThreadInlineImageData.shared.decode(b64)
             Button {
-                if let data { previewItem = PrismImagePreviewItem(title: "Image", data: data) }
+                if let data { previewItem = PrismImagePreviewItem(title: l10n.tr("thread.image.previewTitle"), data: data) }
             } label: {
                 if let img = PrismImageDecoder.swiftUIImage(from: data) {
                     img
@@ -4025,7 +3994,7 @@ public struct SessionThreadView: View {
         case .imageBlob(_, let hash):
             let data = loadedBlobs[hash]
             Button {
-                openImagePreview(title: "Image", immediateData: data, blobHash: hash)
+                openImagePreview(title: l10n.tr("thread.image.previewTitle"), immediateData: data, blobHash: hash)
             } label: {
                 ZStack {
                     if let img = PrismImageDecoder.swiftUIImage(from: data, cacheKey: "blob:\(hash)") {
@@ -4148,7 +4117,7 @@ public struct SessionThreadView: View {
         case .imageData(_, let b64):
             let data = ThreadInlineImageData.shared.decode(b64)
             if let img = PrismImageDecoder.swiftUIImage(from: data) {
-                Button { openImagePreview(title: "Image", immediateData: data, blobHash: nil) } label: {
+                Button { openImagePreview(title: l10n.tr("thread.image.previewTitle"), immediateData: data, blobHash: nil) } label: {
                     img.resizable().scaledToFill().frame(width: 22, height: 22)
                         .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 4, style: .continuous).strokeBorder(tokens.borderStrong, lineWidth: 0.75))
@@ -4157,7 +4126,7 @@ public struct SessionThreadView: View {
             }
         case .imageBlob(_, let hash):
             let data = loadedBlobs[hash]
-            Button { openImagePreview(title: "Image", immediateData: data, blobHash: hash) } label: {
+            Button { openImagePreview(title: l10n.tr("thread.image.previewTitle"), immediateData: data, blobHash: hash) } label: {
                 ZStack {
                     if let img = PrismImageDecoder.swiftUIImage(from: data, cacheKey: "blob:\(hash)") {
                         img.resizable().scaledToFill()
@@ -4228,7 +4197,6 @@ public struct SessionThreadView: View {
     }
 
     private static func currentThreadSelectedText() -> String? {
-        #if os(macOS)
         guard let tv = NSApp.keyWindow?.firstResponder as? NSTextView else { return nil }
         guard !tv.isEditable else { return nil }
         let range = tv.selectedRange()
@@ -4240,9 +4208,6 @@ public struct SessionThreadView: View {
             .replacingOccurrences(of: "\u{200B}", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return selected.isEmpty ? nil : selected
-        #else
-        return nil
-        #endif
     }
 
     // MARK: - Shared UI Helpers
@@ -4323,12 +4288,8 @@ public struct SessionThreadView: View {
     }
 
     private func copyToPasteboard(_ text: String) {
-        #if os(macOS)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
-        #elseif os(iOS)
-        UIPasteboard.general.string = text
-        #endif
     }
 }
 
@@ -4394,7 +4355,6 @@ struct DiffCountStatText: View {
 private enum ThreadScrollInput {
     private static var lastAt: TimeInterval = 0
 
-    #if os(macOS)
     private final class WeakViewBox {
         weak var view: NSView?
         init(_ view: NSView) { self.view = view }
@@ -4475,13 +4435,10 @@ private enum ThreadScrollInput {
 
     /// Page Up, Page Down, Home, End, the up and down arrows and Space.
     private static let scrollKeys: Set<Int> = [116, 121, 115, 119, 126, 125, 49]
-    #endif
 
     /// Starts watching input; the thread calls it when it appears.
     static func start() {
-        #if os(macOS)
         _ = monitor
-        #endif
     }
 
     static func clearRecent() {
@@ -4493,7 +4450,6 @@ private enum ThreadScrollInput {
     }
 }
 
-#if os(macOS)
 /// Transparent NSView attached to the thread ScrollView background so ThreadScrollInput only counts
 /// scroll-wheel events whose pointer falls inside the thread viewport.
 private struct ThreadScrollViewportProbe: NSViewRepresentable {
@@ -4524,7 +4480,6 @@ private struct ThreadScrollViewportProbe: NSViewRepresentable {
         ThreadScrollInput.unregisterViewport(nsView)
     }
 }
-#endif
 
 @Observable
 private final class ThreadScrollTracker {
@@ -4628,7 +4583,6 @@ private final class ThreadInlineImageData: @unchecked Sendable {
     }
 }
 
-#if os(macOS)
 /// Hosts the timeline rail and works out its active turn from the scroll tracker, so the thread
 /// view itself never reads the scroll position while the user scrolls.
 private struct ThreadNavRailHost: View {
@@ -4699,9 +4653,7 @@ private struct ThreadNavRailHost: View {
         return isFollowingBottom ? entries.count - 1 : 0
     }
 }
-#endif
 
-#if os(macOS)
 /// Left-edge conversation timeline rail inspired by makecindy/cindy's MessageNavRail (Apache-2.0,
 /// https://github.com/makecindy/cindy). Renders compact tick marks in the left gutter that bloom
 /// into a continuous Gaussian Dock-wave with vertical fisheye lens spread on hover/drag-scrub,
@@ -5319,7 +5271,6 @@ private struct SessionTimelineRailView: View {
         }
     }
 }
-#endif
 
 // MARK: - Per-Session Reading Position Store (mirrors src/renderer/src/features/session/reading-position.ts)
 

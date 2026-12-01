@@ -1,11 +1,7 @@
 import SartoProtocol
 import PrismDesign
 import SwiftUI
-#if os(macOS)
 import AppKit
-#elseif os(iOS)
-import UIKit
-#endif
 
 // The Git pane's lead: the branch's next step, its sync with the upstream and its pull request,
 // and the pull request draft (upstream's next-step-card.tsx, pane-top.tsx and create-pr-form.tsx).
@@ -13,12 +9,8 @@ import UIKit
 enum GitFlowClipboard {
     @MainActor
     static func copy(_ text: String) {
-        #if os(macOS)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
-        #elseif os(iOS)
-        UIPasteboard.general.string = text
-        #endif
     }
 }
 
@@ -655,9 +647,7 @@ public struct GitPullRequestDraftSheet: View {
             footer(form)
         }
         .padding(18)
-        #if os(macOS)
         .frame(minWidth: 500, idealWidth: 560, minHeight: 500, idealHeight: 560)
-        #endif
         .background(tokens.background)
         .onDisappear {
             copiedLabel = nil

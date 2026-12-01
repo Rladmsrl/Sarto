@@ -25,6 +25,7 @@ settings:
     SARTO_VERSION: ""
     SARTO_BUILD_CHANNEL: ""
     SARTO_GIT_COMMIT: ""
+    SARTO_UPDATE_MODE: ""
 
 targets:
   SartoMac:
@@ -60,7 +61,6 @@ targets:
       - package: SartoUpdate
     settings:
       base:
-        GENERATE_INFOPLIST_FILE: YES
         PRODUCT_BUNDLE_IDENTIFIER: dev.sarto.mac
         PRODUCT_NAME: Sarto
         INFOPLIST_KEY_CFBundleDisplayName: Sarto

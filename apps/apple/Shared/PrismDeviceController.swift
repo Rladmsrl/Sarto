@@ -2,12 +2,10 @@ import Foundation
 import SartoProtocol
 import Observation
 import SwiftUI
-#if os(macOS)
 import AppKit
 import AVFoundation
 import CoreMedia
 import CoreVideo
-#endif
 
 // MARK: - Unified Preview Target (Web / iOS / Android under one Workbench Entry)
 
@@ -29,7 +27,6 @@ public enum PreviewTargetMode: String, CaseIterable, Identifiable, Sendable {
 
 // MARK: - Native VideoToolbox / AVSampleBufferDisplayLayer Decoder (macOS)
 
-#if os(macOS)
 /// Hardware-accelerated H.264 (`avcC`) and HEVC (`hvcC`) live frame decoder backed by
 /// Apple's `AVSampleBufferDisplayLayer` (zero-copy Media Engine decoding).
 @MainActor
@@ -219,7 +216,6 @@ public final class PrismDeviceVideoSink {
         }
     }
 }
-#endif
 
 // MARK: - Mobile Device Stream & Control State Controller
 
@@ -254,9 +250,7 @@ public final class PrismDeviceController {
     @ObservationIgnored private var openTokenByDevice: [String: UInt64] = [:]
     @ObservationIgnored private var openTokenCounter: UInt64 = 0
 
-    #if os(macOS)
     @ObservationIgnored private var videoSinks: [String: PrismDeviceVideoSink] = [:]
-    #endif
 
     /// Lazy local `device-host` connector supplied by the macOS host app so `device-host` is never
     /// forked and `xcrun`/`adb` never polls while iOS/Android previews are unused.
@@ -271,7 +265,6 @@ public final class PrismDeviceController {
 
     public init() {}
 
-    #if os(macOS)
     public func videoSink(for deviceId: String) -> PrismDeviceVideoSink {
         if let existing = videoSinks[deviceId] { return existing }
         let sink = PrismDeviceVideoSink()
@@ -281,7 +274,6 @@ public final class PrismDeviceController {
         videoSinks[deviceId] = sink
         return sink
     }
-    #endif
 
     public func attach(localSession: SartoDeviceSession?) {
         resetBridgeState(cancelConnect: true)
@@ -387,10 +379,8 @@ public final class PrismDeviceController {
             self.bridge = nil
             self.isConnected = false
             self.lastAckedSeqByDevice.removeAll()
-            #if os(macOS)
             for (_, sink) in self.videoSinks { sink.reset() }
             self.videoSinks.removeAll()
-            #endif
             await localSession.close()
         }
     }
@@ -421,10 +411,8 @@ public final class PrismDeviceController {
         watchedDevice = nil
         lastAckedSeqByDevice.removeAll()
         openTokenByDevice.removeAll()
-        #if os(macOS)
         for (_, sink) in videoSinks { sink.reset() }
         videoSinks.removeAll()
-        #endif
         if case .local(let localSession) = previousBridge {
             Task { await localSession.close() }
         }
@@ -522,9 +510,7 @@ public final class PrismDeviceController {
         await stopWatchingIfNeeded(deviceId: device.id)
         do {
             try await bridge.closeDevice(deviceId: device.id, sessionId: sessionId, shutdown: shutdown)
-            #if os(macOS)
             videoSinks[device.id]?.reset()
-            #endif
             await refreshDevices()
         } catch {
             statusBanner = error.localizedDescription
@@ -561,9 +547,7 @@ public final class PrismDeviceController {
         do {
             if let screen = try await bridge.watch(deviceId: deviceId, sessionId: sessionId) {
                 screenByDevice[deviceId] = screen
-                #if os(macOS)
                 videoSink(for: deviceId).configure(screen: screen)
-                #endif
             }
             if let app = try? await bridge.appearance(deviceId: deviceId, sessionId: sessionId) {
                 appearanceByDevice[deviceId] = app
@@ -616,16 +600,12 @@ public final class PrismDeviceController {
         guard let pngData = try? await bridge.screenshot(deviceId: deviceId, sessionId: sessionId) else {
             return false
         }
-        #if os(macOS)
         guard let image = NSImage(data: pngData) else { return false }
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setData(pngData, forType: .png)
         pb.writeObjects([image])
         return true
-        #else
-        return !pngData.isEmpty
-        #endif
     }
 
     public func pulseHeld() {
@@ -641,14 +621,10 @@ public final class PrismDeviceController {
 
         case .deviceScreen(let deviceId, let screen):
             screenByDevice[deviceId] = screen
-            #if os(macOS)
             videoSink(for: deviceId).configure(screen: screen)
-            #endif
 
         case .deviceFrame(let deviceId, let seq, let kind, let data):
-            #if os(macOS)
             videoSink(for: deviceId).push(kind: kind, data: data)
-            #endif
             if streamStateByDevice[deviceId] != "live" {
                 streamStateByDevice[deviceId] = "live"
             }

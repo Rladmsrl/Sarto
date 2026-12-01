@@ -284,6 +284,7 @@ enum IslandProjector {
             contextFillRatio: state.activeContextFill,
             contextUsed: state.activeContextUsed,
             contextTotal: state.activeContextTotal,
+            contextPending: state.activeContextPending,
             isStreaming: state.activeIsStreaming
         )
     }
@@ -988,6 +989,9 @@ final class PrismIslandModel {
     var usageReady = false
     var panelHeight: CGFloat = 0
     private var panelHeightsByScreen: [UInt32: CGFloat] = [:]
+    /// Measured intrinsic widths of the collapsed agent-status wings (`"left"` / `"right"`), so
+    /// the notch wings hug their marks and status pill cleanly without excess black slack.
+    var collapsedParts: [String: CGFloat] = [:]
     var measuring: Bool = false
     /// Screen currently measuring the expanded body, so multi-monitor setups never mount duplicate
     /// hidden measurement trees or clobber another screen's measured height.
@@ -1099,8 +1103,28 @@ final class PrismIslandModel {
     }
 
     func openWidth(for g: IslandGeometry) -> CGFloat {
-        max(IslandMetrics.openWidth, g.notchWidth + IslandMetrics.openWings)
+        let wings = (arcadeAvailable && !asking) ? IslandMetrics.openWingsWithArcade : IslandMetrics.openWings
+        return max(IslandMetrics.openWidth, g.notchWidth + wings)
     }
+
+    /// Upper bound of `openWidth(for:)` across tab states, used to size the outer hosting `NSPanel`
+    /// once so dynamic tab/approval switches never clip.
+    func maxOpenWidth(for g: IslandGeometry) -> CGFloat {
+        max(IslandMetrics.openWidth, g.notchWidth + IslandMetrics.openWingsWithArcade)
+    }
+
+    /// Height of the expanded panel's header band, tall enough to clear the physical notch cleanly.
+    func headerHeight(for g: IslandGeometry) -> CGFloat {
+        max(g.notchHeight, 36)
+    }
+
+    /// Header band plus its 1 pt hairline divider.
+    func openTopBand(for g: IslandGeometry) -> CGFloat {
+        headerHeight(for: g) + 1
+    }
+
+    /// Short label shown on hovered one-line idle/done session rows.
+    var openLabel: String { strings.text("open") }
 
     func middleWidth(for g: IslandGeometry) -> CGFloat {
         g.hasNotch ? g.notchWidth : IslandMetrics.plainMiddle
@@ -1108,6 +1132,20 @@ final class PrismIslandModel {
 
     var openWidth: CGFloat { openWidth(for: geometry) }
     var middleWidth: CGFloat { middleWidth(for: geometry) }
+
+    /// True when the collapsed island shows the standard agent-status bar (rather than Arcade or
+    /// the dual-meter usage strip), allowing tighter dynamic wing widths around the notch.
+    var usesCompactCollapsedSizing: Bool {
+        !showsCollapsedArcade && !isIdleForUsage
+    }
+
+    func setCollapsedPartWidth(_ name: String, _ width: CGFloat) {
+        guard width.isFinite, width >= 0 else { return }
+        if abs((collapsedParts[name] ?? 0) - width) > 0.5 {
+            collapsedParts[name] = width
+            onHitAreaChange?()
+        }
+    }
 
     /// Active whenever at least one session is actively running and not blocked by an approval/error
     /// so the collapsed Dynamic Island displays the Scheme C duplex pulse crossfire (App ⇄ Agents).
@@ -1132,7 +1170,7 @@ final class PrismIslandModel {
         return Array((quotas[agent.id] ?? []).prefix(2))
     }
 
-    func collapsedWingWidth(for g: IslandGeometry) -> CGFloat {
+    func fullCollapsedWingWidth(for g: IslandGeometry) -> CGFloat {
         guard g.hasNotch else { return 0 }
         return max(
             IslandMetrics.collapsedNotchWing,
@@ -1140,11 +1178,23 @@ final class PrismIslandModel {
         )
     }
 
+    func collapsedWingWidth(for g: IslandGeometry) -> CGFloat {
+        guard g.hasNotch else { return 0 }
+        let fullWing = fullCollapsedWingWidth(for: g)
+        if usesCompactCollapsedSizing {
+            let leftNeed = 8 + (collapsedParts["left"] ?? IslandMetrics.wingMark) + 4
+            let rightNeed = 4 + (collapsedParts["right"] ?? 0) + 8.5
+            let snug = max(leftNeed, rightNeed, IslandMetrics.wingMin)
+            return min(fullWing, snug.rounded(.up))
+        }
+        return fullWing
+    }
+
     func collapsedWidth(for g: IslandGeometry) -> CGFloat {
         if g.hasNotch {
             return g.notchWidth + 2 * collapsedWingWidth(for: g)
         }
-        return IslandMetrics.collapsedWidth
+        return usesCompactCollapsedSizing ? IslandMetrics.collapsedAgentWidth : IslandMetrics.collapsedWidth
     }
 
     private var computedAura: IslandAuraState {
@@ -1259,9 +1309,10 @@ final class PrismIslandModel {
                 height: g.notchHeight + IslandMetrics.grownBody
             )
         case .open:
+            let topBand = openTopBand(for: g)
             let measured = panelHeight(for: screenID)
-            let body = min(max(measured, 72), g.maxHeight - g.notchHeight)
-            return CGSize(width: openWidth(for: g), height: g.notchHeight + body)
+            let body = min(max(measured, 72), g.maxHeight - topBand)
+            return CGSize(width: openWidth(for: g), height: topBand + body)
         }
     }
 

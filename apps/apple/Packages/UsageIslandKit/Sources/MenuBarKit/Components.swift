@@ -181,15 +181,6 @@ struct BrandPromptMark: View {
   }
 }
 
-public struct PressScaleStyle: ButtonStyle {
-  public init() {}
-  public func makeBody(configuration: Configuration) -> some View {
-    configuration.label
-      .scaleEffect(configuration.isPressed ? 0.97 : 1)
-      .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
-  }
-}
-
 /// Pressing squeezes a little, then springs back as the next page opens.
 public struct CellPressStyle: ButtonStyle {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -198,22 +189,6 @@ public struct CellPressStyle: ButtonStyle {
     configuration.label
       .scaleEffect(!reduceMotion && configuration.isPressed ? 0.95 : 1)
       .animation(configuration.isPressed ? .easeOut(duration: 0.1) : .spring(response: 0.35, dampingFraction: 0.55), value: configuration.isPressed)
-  }
-}
-
-public struct Tile<Content: View>: View {
-  var radius: CGFloat
-  let content: Content
-
-  public init(radius: CGFloat = 14, @ViewBuilder content: () -> Content) {
-    self.radius = radius
-    self.content = content()
-  }
-
-  public var body: some View {
-    content
-      .background(RoundedRectangle(cornerRadius: radius, style: .circular).fill(Palette.tile))
-      .overlay(RoundedRectangle(cornerRadius: radius, style: .circular).strokeBorder(Palette.line, lineWidth: 0.5))
   }
 }
 
@@ -234,12 +209,12 @@ public struct EdgeLine: View {
 }
 
 private struct ScrollOffsetKey: PreferenceKey {
-  static var defaultValue: CGFloat = 0
+  static let defaultValue: CGFloat = 0
   static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
 }
 
 private struct ContentHeightKey: PreferenceKey {
-  static var defaultValue: CGFloat = 0
+  static let defaultValue: CGFloat = 0
   static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
 
@@ -458,40 +433,6 @@ public struct PulsingIcon<Icon: View>: View {
     withTransaction(transaction) { pulse = false }
     DispatchQueue.main.async {
       withAnimation(.easeOut(duration: 2.2).repeatForever(autoreverses: false)) { pulse = true }
-    }
-  }
-}
-
-public struct BreathingDot: View {
-  let animate: Bool
-  var color: Color
-  var size: CGFloat
-  @State private var dim = false
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-  public init(animate: Bool, color: Color = Palette.ink2, size: CGFloat = 5) {
-    self.animate = animate
-    self.color = color
-    self.size = size
-  }
-
-  public var body: some View {
-    Circle()
-      .fill(color)
-      .frame(width: size, height: size)
-      .opacity(animate && !reduceMotion && dim ? 0.2 : 1)
-      .onAppear { updateAnimation() }
-      .onChange(of: animate) { _, _ in updateAnimation() }
-      .onChange(of: reduceMotion) { _, _ in updateAnimation() }
-  }
-
-  private func updateAnimation() {
-    guard animate, !reduceMotion else {
-      dim = false
-      return
-    }
-    withAnimation(.easeInOut(duration: 0.8).repeatForever(autoreverses: true)) {
-      dim = true
     }
   }
 }

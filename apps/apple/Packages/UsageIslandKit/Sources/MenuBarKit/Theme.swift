@@ -32,12 +32,13 @@ public enum MenuBarThemeStyle: String, CaseIterable, Equatable, Sendable {
   }
 }
 
+@MainActor
 public enum Palette {
   /// Synchronized by `MenuBarPanelState` whenever Sarto's active palette or accent changes.
-  public nonisolated(unsafe) static var currentStyle: MenuBarThemeStyle = .obsidian
-  public nonisolated(unsafe) static var currentAccentHex: UInt32 = 0x5B89D6
+  public static var currentStyle: MenuBarThemeStyle = .obsidian
+  public static var currentAccentHex: UInt32 = 0x5B89D6
 
-  static func hex(_ value: UInt32, _ alpha: CGFloat = 1) -> NSColor {
+  nonisolated static func hex(_ value: UInt32, _ alpha: CGFloat = 1) -> NSColor {
     NSColor(
       srgbRed: CGFloat((value >> 16) & 0xFF) / 255,
       green: CGFloat((value >> 8) & 0xFF) / 255,
@@ -46,18 +47,18 @@ public enum Palette {
     )
   }
 
-  public static func dynamic(_ light: NSColor, _ dark: NSColor) -> Color {
+  public nonisolated static func dynamic(_ light: NSColor, _ dark: NSColor) -> Color {
     Color(nsColor: NSColor(name: nil) { appearance in
       appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
     })
   }
 
   /// A solid color that differs between Light and Dark.
-  public static func dynamicHex(_ light: UInt32, _ dark: UInt32) -> Color {
+  public nonisolated static func dynamicHex(_ light: UInt32, _ dark: UInt32) -> Color {
     dynamic(hex(light), hex(dark))
   }
 
-  public static func solid(_ value: UInt32) -> Color { Color(nsColor: hex(value)) }
+  public nonisolated static func solid(_ value: UInt32) -> Color { Color(nsColor: hex(value)) }
 
   private static func neutral(_ lightAlpha: CGFloat, _ darkAlpha: CGFloat) -> Color {
     switch currentStyle {
@@ -186,13 +187,13 @@ public enum Palette {
   /// Prism accent mark inside the primary CTA pill.
   public static var brand: Color { Color(nsColor: hex(currentAccentHex)) }
   /// 30% or less left.
-  public static let warn = Color(nsColor: hex(0xF3A115))
+  public nonisolated static let warn = Color(nsColor: hex(0xF3A115))
   /// 10% or less left.
-  public static let error = Color(nsColor: hex(0xEF4444))
+  public nonisolated static let error = Color(nsColor: hex(0xEF4444))
   public static var focus: Color { Color(nsColor: hex(currentAccentHex)) }
 
   /// "warn" / "error" to their state color; anything else has none.
-  public static func level(_ level: String) -> Color? {
+  public nonisolated static func level(_ level: String) -> Color? {
     switch level {
     case "warn": return warn
     case "error": return error
@@ -211,6 +212,7 @@ public enum Motion {
 }
 
 /// Barlow Condensed for numbers (OFL, bundled). Falls back to a smaller system font.
+@MainActor
 public enum NumFont {
   private static let faces = ["BarlowCondensed-Light", "BarlowCondensed-Medium", "BarlowCondensed-SemiBold"]
   public private(set) static var available = false
@@ -241,7 +243,7 @@ public enum NumFont {
     return Text(string).font(.system(size: textSize, weight: textWeight)).monospacedDigit()
   }
 
-  public static func isPureNumber(_ string: String) -> Bool {
+  public nonisolated static func isPureNumber(_ string: String) -> Bool {
     var previousDigit = false
     var digits = 0
     for character in string {

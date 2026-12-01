@@ -262,10 +262,14 @@ public struct UsageWindowForecastInfo: Decodable, Sendable, Equatable {
     /// The account's tokens counted in the window so far.
     public let windowTokens: Double
 
-    init(status: UsageForecastStatus) {
+    public init(
+        status: UsageForecastStatus = .insufficient,
+        estimatedRemainingTokens: Double? = nil,
+        windowTokens: Double = 0
+    ) {
         self.status = status
-        self.estimatedRemainingTokens = nil
-        self.windowTokens = 0
+        self.estimatedRemainingTokens = estimatedRemainingTokens
+        self.windowTokens = windowTokens
     }
 
     private enum CodingKeys: String, CodingKey {

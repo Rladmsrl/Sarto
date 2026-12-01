@@ -60,6 +60,7 @@ public struct MiniTelemetryStripView<SpeedPopover: View, CachePopover: View, Con
     public let cacheMode: PrismCacheTelemetryMode
     public let totalTokens: Double
     public let contextFill: Double
+    public let contextPending: Bool
     @Binding public var speedExpanded: Bool
     @Binding public var cacheExpanded: Bool
     @Binding public var contextExpanded: Bool
@@ -77,6 +78,7 @@ public struct MiniTelemetryStripView<SpeedPopover: View, CachePopover: View, Con
         cacheMode: PrismCacheTelemetryMode = .session,
         totalTokens: Double = 0,
         contextFill: Double,
+        contextPending: Bool = false,
         speedExpanded: Binding<Bool>,
         cacheExpanded: Binding<Bool>,
         contextExpanded: Binding<Bool>,
@@ -89,6 +91,7 @@ public struct MiniTelemetryStripView<SpeedPopover: View, CachePopover: View, Con
         self.cacheMode = cacheMode
         self.totalTokens = totalTokens
         self.contextFill = contextFill
+        self.contextPending = contextPending
         self._speedExpanded = speedExpanded
         self._cacheExpanded = cacheExpanded
         self._contextExpanded = contextExpanded
@@ -98,7 +101,8 @@ public struct MiniTelemetryStripView<SpeedPopover: View, CachePopover: View, Con
     }
 
     public var body: some View {
-        let warn = contextFill >= 0.80
+        let hasMeasuredContext = totalTokens > 0 && !contextPending
+        let warn = hasMeasuredContext && contextFill >= 0.80
         HStack(spacing: 1) {
             if let tps, tps > 0 {
                 chip(.speed, isOpen: $speedExpanded) {
@@ -143,7 +147,7 @@ public struct MiniTelemetryStripView<SpeedPopover: View, CachePopover: View, Con
                         Circle()
                             .stroke(tokens.borderStrong.opacity(0.6), lineWidth: 1.75)
                         Circle()
-                            .trim(from: 0, to: max(contextFill > 0 ? 0.04 : 0.0, min(1.0, contextFill)))
+                            .trim(from: 0, to: hasMeasuredContext ? max(contextFill > 0 ? 0.04 : 0.0, min(1.0, contextFill)) : 0.0)
                             .stroke(
                                 warn ? tokens.warning : tokens.primary,
                                 style: StrokeStyle(lineWidth: 1.75, lineCap: .round)
@@ -152,7 +156,7 @@ public struct MiniTelemetryStripView<SpeedPopover: View, CachePopover: View, Con
                     }
                     .frame(width: 15, height: 15)
 
-                    Text(totalTokens > 0 ? "\(Int(round(contextFill * 100)))%" : "—")
+                    Text(hasMeasuredContext ? "\(Int(round(contextFill * 100)))%" : "—")
                         .font(.system(size: 11.5, weight: .medium, design: .monospaced))
                         .foregroundStyle(warn ? tokens.warning : chipForeground(.context, isOpen: contextExpanded))
                 }
@@ -680,6 +684,7 @@ public struct ContextTelemetryPopoverView: View {
     public let modelName: String
     public let usedTokens: Double
     public let totalTokens: Double
+    public let contextPending: Bool
     public let turnContextDelta: Double?
     public let strata: [ContextStratum]
     public let detailLists: [ContextDetailList]
@@ -693,6 +698,7 @@ public struct ContextTelemetryPopoverView: View {
         modelName: String,
         usedTokens: Double,
         totalTokens: Double,
+        contextPending: Bool = false,
         turnContextDelta: Double? = nil,
         strata: [ContextStratum] = [],
         detailLists: [ContextDetailList] = [],
@@ -702,6 +708,7 @@ public struct ContextTelemetryPopoverView: View {
         self.modelName = modelName
         self.usedTokens = usedTokens
         self.totalTokens = totalTokens
+        self.contextPending = contextPending
         self.turnContextDelta = turnContextDelta
         self.strata = strata
         self.detailLists = detailLists
@@ -710,12 +717,13 @@ public struct ContextTelemetryPopoverView: View {
     }
 
     private var fillRatio: Double {
-        guard totalTokens > 0 else { return 0 }
+        guard !contextPending, totalTokens > 0 else { return 0 }
         return max(0.0, min(1.0, usedTokens / totalTokens))
     }
 
     public var body: some View {
-        let warn = fillRatio > 0.82
+        let hasMeasuredContext = totalTokens > 0 && !contextPending
+        let warn = hasMeasuredContext && fillRatio > 0.82
         let content = VStack(alignment: .leading, spacing: 11) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .center) {
@@ -732,7 +740,7 @@ public struct ContextTelemetryPopoverView: View {
                                     .scaleEffect(0.65)
                             }
                         }
-                        Text(totalTokens > 0
+                        Text(hasMeasuredContext
                             ? l10n.tr("popover.contextHint", PrismTelemetryFormat.compactTokens(usedTokens), PrismTelemetryFormat.compactTokens(totalTokens))
                             : l10n.tr("popover.contextEmptyHint"))
                             .font(.system(size: 10.5, design: .monospaced))
@@ -740,12 +748,12 @@ public struct ContextTelemetryPopoverView: View {
                             .lineLimit(1)
                     }
                     Spacer(minLength: 8)
-                    Text(totalTokens > 0 ? "\(Int(round(fillRatio * 100)))%" : "—")
+                    Text(hasMeasuredContext ? "\(Int(round(fillRatio * 100)))%" : "—")
                         .font(.system(size: 22, weight: .medium, design: .monospaced))
                         .foregroundStyle(warn ? tokens.warning : tokens.prismCobalt)
                 }
 
-                if totalTokens > 0 {
+                if hasMeasuredContext {
                     GeometryReader { g in
                         ZStack(alignment: .leading) {
                             Capsule().fill(tokens.hoverWash)

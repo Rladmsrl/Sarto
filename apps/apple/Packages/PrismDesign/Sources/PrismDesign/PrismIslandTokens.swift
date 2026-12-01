@@ -16,9 +16,15 @@ public struct PrismIslandTokens: Sendable {
     public let rimOpen: Color
     public let card: Color
     public let focusCard: Color
+    public let codeSurface: Color
     public let cardHover: Color
+    public let cardBorder: Color
+    public let codeBorder: Color
     public let rowHover: Color
+    public let rowHoverBorder: Color
     public let line: Color
+    /// Hairline dividers inside the expanded panel (header, notices, footer).
+    public let hairline: Color
     /// Outlines that answer the pointer.
     public let lineStrong: Color
     /// Solid track of bars and rings drawn on the chassis.
@@ -28,6 +34,21 @@ public struct PrismIslandTokens: Sendable {
     public let primaryButton: Color
     public let primaryButtonHover: Color
     public let onPrimaryButton: Color
+    public let footerButtonFill: Color
+    public let footerButtonHover: Color
+
+    // Status tints and compact pills inside the expanded panel
+    public let unreadTint: Color
+    public let unreadHoverTint: Color
+    public let unreadHoverBorder: Color
+    public let pillFill: Color
+    public let pillText: Color
+    public let headerPillFill: Color
+    public let headerBlueTint: Color
+    public let headerBlueText: Color
+    public let headerAmberTint: Color
+    public let headerAmberText: Color
+    public let headerRedTint: Color
 
     // Translucent layers of the island's ink, which read alike over the chassis and over cards
     /// Rows at rest.
@@ -88,9 +109,14 @@ public struct PrismIslandTokens: Sendable {
             rimOpen: rimInk.opacity(0.14),
             card: Color(hex: cardHex),
             focusCard: Color(hex: 0x111116),
+            codeSurface: Color(hex: warm ? 0x0E0D0C : 0x0A0A0C),
             cardHover: Color(hex: 0x22222A),
-            rowHover: Color(hex: 0x14141A),
+            cardBorder: Color.white.opacity(0.08),
+            codeBorder: Color.white.opacity(0.06),
+            rowHover: Color(hex: 0x17171B),
+            rowHoverBorder: Color.white.opacity(0.075),
             line: Color.white.opacity(0.085),
+            hairline: Color.white.opacity(0.055),
             lineStrong: Color.white.opacity(0.12),
             track: Color(hex: 0x26262E),
             button: Color(hex: 0x26262E),
@@ -98,6 +124,19 @@ public struct PrismIslandTokens: Sendable {
             primaryButton: Color(hex: 0xF5F5F7),
             primaryButtonHover: .white,
             onPrimaryButton: .black,
+            footerButtonFill: Color.white.opacity(0.07),
+            footerButtonHover: Color.white.opacity(0.13),
+            unreadTint: Color(hex: 0x4C8DF6).opacity(0.06),
+            unreadHoverTint: Color(hex: 0x4C8DF6).opacity(0.11),
+            unreadHoverBorder: Color(hex: 0x4C8DF6).opacity(0.24),
+            pillFill: Color.white.opacity(0.055),
+            pillText: Color(hex: 0x8E8E98),
+            headerPillFill: Color.white.opacity(0.08),
+            headerBlueTint: Color(hex: 0x4C8DF6).opacity(0.15),
+            headerBlueText: Color(hex: 0x8AB4FF),
+            headerAmberTint: Color(hex: 0xF2B84B).opacity(0.16),
+            headerAmberText: Color(hex: 0xFBBF24),
+            headerRedTint: Color(hex: 0xEC635B).opacity(0.16),
             washQuiet: Color.white.opacity(0.035),
             wash: Color.white.opacity(0.045),
             washRaised: Color.white.opacity(0.06),

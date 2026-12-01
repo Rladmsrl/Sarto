@@ -27,12 +27,11 @@ const PATTERN = /(?<!\w)Color\(hex:/g
 /** @type {Record<string, number>} */
 const ALLOWED = {
   'apps/apple/Shared/GitFlowViews.swift': 6,
-  'apps/apple/Shared/NewSessionSheet.swift': 3,
   'apps/apple/Shared/SartoState.swift': 9,
   'apps/apple/Shared/ThreadRichContentViews.swift': 10,
   'apps/apple/Shared/WorkbenchPanes.swift': 9,
   'apps/apple/macOS/ComposerPopoversView.swift': 2,
-  'apps/apple/macOS/DynamicIsland/IslandSignals.swift': 9,
+  'apps/apple/macOS/DynamicIsland/IslandSignals.swift': 4,
   'apps/apple/macOS/MacSidebarView.swift': 5,
   'apps/apple/macOS/MacWorkbenchView.swift': 10,
   'apps/apple/macOS/NewSessionStageView.swift': 8,
