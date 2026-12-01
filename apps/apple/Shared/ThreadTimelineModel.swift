@@ -406,6 +406,7 @@ public enum ThreadTimelineBuilder {
         let language: PrismLanguage
         let canForkSession: Bool
         let canForkAtMessage: Bool
+        let isHostOnline: Bool
         let snapshotPlanCount: Int
         let turnStartedAt: Double?
     }
@@ -604,7 +605,8 @@ public enum ThreadTimelineBuilder {
         replica: ThreadReplica,
         l10n: PrismL10n,
         canForkSession: Bool = false,
-        canForkAtMessage: Bool = false
+        canForkAtMessage: Bool = false,
+        isHostOnline: Bool = true
     ) -> ThreadTimelineSnapshot {
         let cacheKey = SnapshotCacheKey(
             sessionId: replica.session.id,
@@ -614,6 +616,7 @@ public enum ThreadTimelineBuilder {
             language: l10n.language,
             canForkSession: canForkSession,
             canForkAtMessage: canForkAtMessage,
+            isHostOnline: isHostOnline,
             snapshotPlanCount: replica.snapshotPlan?.count ?? -1,
             turnStartedAt: replica.session.turnStartedAt
         )
@@ -622,7 +625,7 @@ public enum ThreadTimelineBuilder {
         }
         let previous = memoCache.parts(for: replica.session.id)
         let projectPath = replica.session.projectPath
-        let isLive = replica.session.status == .running || replica.session.status == .starting
+        let isLive = isHostOnline && (replica.session.status == .running || replica.session.status == .starting)
         let forkAllowedNow = canForkSession
             && replica.session.status != .starting
             && replica.session.status != .failed
@@ -749,8 +752,9 @@ public enum ThreadTimelineBuilder {
             segmentStart = segmentEnd
         }
 
-        // Live Turn Status row (hidden while the latest agent message is actively streaming prose).
-        if (isLive || replica.session.status == .awaitingPermission) && activeWritingIndex == nil {
+        // Live Turn Status row (hidden while the latest agent message is actively streaming prose
+        // or while the owning host is offline).
+        if (isLive || (isHostOnline && replica.session.status == .awaitingPermission)) && activeWritingIndex == nil {
             let status = computeLiveStatus(
                 entries: visible,
                 sessionStatus: replica.session.status,
@@ -762,7 +766,7 @@ public enum ThreadTimelineBuilder {
 
         // ACP text-fallback question card (e.g. Antigravity `agy acp` cancels `ask_question` and prints
         // `[1] [2] [3]` as plain text while holding an internal text-only pending question state).
-        if !isLive && !hasPendingPermission,
+        if isHostOnline && !isLive && !hasPendingPermission,
            let pending = extractPendingAcpTextQuestions(from: visible)
         {
             items.append(.textQuestionCard(id: pending.id, questions: pending.questions))

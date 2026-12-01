@@ -194,4 +194,27 @@ describe('the hosts socket', () => {
     await settle()
     expect(app.heard).toEqual([{ type: 'hosts:open' }])
   })
+
+  it('holds requests while a host is online before its main port opens', async () => {
+    const sockets = new HostSockets({ log: () => {} })
+    sockets.setHosts([status(A, 'online')])
+    const app = connect(sockets)
+    app.port.send({ type: 'hosts:connect', hostId: A })
+    app.port.send({ type: 'request', id: 6, method: 'sessions.changes', params: {} })
+    await settle()
+    await settle()
+    expect(app.heard).toEqual([])
+    const a = open(sockets, A)
+    await settle()
+    await settle()
+    expect(a.got).toMatchObject([{ type: 'request', method: 'sessions.changes' }])
+    const sent = a.got[0] as { id: number }
+    a.port.send({ type: 'response', id: sent.id, result: { full: true } })
+    await settle()
+    await settle()
+    expect(app.heard).toEqual([
+      { type: 'hosts:open' },
+      { type: 'response', id: 6, result: { full: true } },
+    ])
+  })
 })

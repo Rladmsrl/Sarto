@@ -46,6 +46,8 @@ public struct SessionThreadView: View {
     public let onRunCommandInTerminal: ((String) -> Void)?
     public let cardActions: ThreadEntryCardActions
     public let isRemoteConnection: Bool
+    /// False while the session's owning host is offline so cached turns never stay stuck thinking.
+    public let isHostOnline: Bool
     /// Whether the session's sent messages can be edited from; each message is then checked on its own.
     public let canEditFromMessage: Bool
     /// Whether editing from a sent message also reverts modified files (e.g. OpenCode).
@@ -431,6 +433,7 @@ public struct SessionThreadView: View {
         onRunCommandInTerminal: ((String) -> Void)? = nil,
         cardActions: ThreadEntryCardActions = .init(),
         isRemoteConnection: Bool = false,
+        isHostOnline: Bool = true,
         canEditFromMessage: Bool = false,
         canRewindFiles: Bool = false,
         onEditFromMessage: ((String) -> Void)? = nil,
@@ -465,6 +468,7 @@ public struct SessionThreadView: View {
         self.onRunCommandInTerminal = onRunCommandInTerminal
         self.cardActions = cardActions
         self.isRemoteConnection = isRemoteConnection
+        self.isHostOnline = isHostOnline
         self.canEditFromMessage = canEditFromMessage
         self.canRewindFiles = canRewindFiles
         self.onEditFromMessage = onEditFromMessage
@@ -477,7 +481,8 @@ public struct SessionThreadView: View {
             replica: replica,
             l10n: l10n,
             canForkSession: canForkSession,
-            canForkAtMessage: canForkAtMessage
+            canForkAtMessage: canForkAtMessage,
+            isHostOnline: isHostOnline
         )
         let hasPendingPerm = timeline.hasPendingPermission
 
@@ -544,7 +549,8 @@ public struct SessionThreadView: View {
                                     }
                                 }
 
-                                if let summary = resolveSessionSummary?(replica.session.id),
+                                if isHostOnline,
+                                   let summary = resolveSessionSummary?(replica.session.id),
                                    let still = summary.stillRunning,
                                    still.hasWork,
                                    replica.session.status != .running,
@@ -609,7 +615,7 @@ public struct SessionThreadView: View {
                             followGrowthUntil = 0
                             suppressAutoFollowUntil = 0
                             hasUnseenTurnEnd = false
-                            wasTurnRunning = (replica.session.status == .running || replica.session.status == .starting)
+                            wasTurnRunning = isHostOnline && (replica.session.status == .running || replica.session.status == .starting)
                             olderPrependAnchor = nil
                             tracker.reset()
                             loadedBlobs.removeAll()
@@ -668,7 +674,7 @@ public struct SessionThreadView: View {
                         handleOlderPageChange(old: old, new: new, timeline: timeline, proxy: proxy)
                     }
                     .onChange(of: replica.seq) { _, _ in
-                        let runningNow = (replica.session.status == .running || replica.session.status == .starting)
+                        let runningNow = isHostOnline && (replica.session.status == .running || replica.session.status == .starting)
                         if wasTurnRunning && !runningNow && !isFollowingBottom {
                             hasUnseenTurnEnd = true
                         }
@@ -726,7 +732,7 @@ public struct SessionThreadView: View {
                     }
 
                     // Stateful Jump to Latest button (shown ONLY when user actually scrolled up!)
-                    let isRunningNow = replica.session.status == .running || replica.session.status == .starting
+                    let isRunningNow = isHostOnline && (replica.session.status == .running || replica.session.status == .starting)
                     let isFailedNow = replica.session.status == .failed
                     let showJump = (!isFollowingBottom || selectionPausedFollow)
                         && isScrollable
@@ -3534,8 +3540,8 @@ public struct SessionThreadView: View {
 
     private func subagentCardView(sessionId: String) -> some View {
         let child = resolveSessionSummary?(sessionId)
-        let isRunning = child?.status == .running || child?.status == .starting
-        let isWaiting = child?.status == .awaitingPermission || (child?.permissionCount ?? 0) > 0
+        let isRunning = isHostOnline && (child?.status == .running || child?.status == .starting)
+        let isWaiting = isHostOnline && (child?.status == .awaitingPermission || (child?.permissionCount ?? 0) > 0)
         let isFailed = child?.status == .failed
         let statusColor = isWaiting ? tokens.warning : (isFailed ? tokens.danger : (isRunning ? tokens.prismCobalt : tokens.success))
         let statusLabel: String = {

@@ -200,17 +200,17 @@ public struct SidebarSessionNode: Identifiable, Sendable, Equatable {
         return nil
     }
 
-    public func rowStatus(rolledUp: Bool, nowMs: Double) -> SidebarRowStatus {
+    public func rowStatus(rolledUp: Bool, nowMs: Double, hostOnline: Bool = true) -> SidebarRowStatus {
         let ownFailed = summary.attention == "error" || summary.status == .failed
-        let ownStarting = summary.status == .starting
+        let ownStarting = hostOnline && summary.status == .starting
         let ownUnread = summary.attention == "unread"
         let (expiringMin, expired) = SidebarTreeBuilder.cacheState(for: summary, nowMs: nowMs)
 
         if !rolledUp || children.isEmpty {
             return SidebarRowStatus(
-                waiting: ownWaiting,
+                waiting: hostOnline ? ownWaiting : 0,
                 failed: ownFailed,
-                running: ownRunning,
+                running: hostOnline && ownRunning,
                 starting: ownStarting,
                 unread: ownUnread,
                 cacheExpiringMinutes: expiringMin,
@@ -219,13 +219,13 @@ public struct SidebarSessionNode: Identifiable, Sendable, Equatable {
             )
         }
 
-        let anyChildStarting = children.contains { $0.summary.status == .starting }
+        let anyChildStarting = hostOnline && children.contains { $0.summary.status == .starting }
         let anyChildFailed = children.contains { $0.summary.attention == "error" || $0.summary.status == .failed }
         let anyChildUnread = children.contains { $0.summary.attention == "unread" }
         return SidebarRowStatus(
-            waiting: totalWaiting,
+            waiting: hostOnline ? totalWaiting : 0,
             failed: ownFailed || anyChildFailed,
-            running: totalRunning,
+            running: hostOnline && totalRunning,
             starting: ownStarting || anyChildStarting,
             unread: ownUnread || anyChildUnread,
             cacheExpiringMinutes: expiringMin,

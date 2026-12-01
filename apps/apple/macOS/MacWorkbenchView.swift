@@ -938,6 +938,7 @@ struct MacWorkbenchView: View {
                     },
                     cardActions: cardActions,
                     isRemoteConnection: state.connectionMode.isRemote,
+                    isHostOnline: state.isActiveHostOnline,
                     canEditFromMessage: state.canEditActiveFromMessage,
                     canRewindFiles: state.canRewindActiveFiles,
                     onEditFromMessage: { entryId in
@@ -1027,7 +1028,7 @@ struct MacWorkbenchView: View {
             SubagentBarView(
                 agentName: agentDisplayName(for: summary.agentId),
                 parentTitle: state.parentSessionSummary?.title ?? state.parentSessionSummary?.id,
-                isRunning: summary.status == .running || summary.status == .awaitingPermission,
+                isRunning: state.isActiveHostOnline && (summary.status == .running || summary.status == .awaitingPermission),
                 canCancel: state.activeReplica?.session.subagent?.canCancel ?? true,
                 onStop: { Task { await state.cancelActiveTurn() } },
                 onBackToParent: state.parentSessionSummary.map { parent in
@@ -4468,7 +4469,8 @@ struct MacWorkbenchView: View {
             agentId = summary.agentId
             choices = state.agentOptionsById[agentId]?.config.first { $0.category == "model" }?.choices ?? []
             model = summary.model
-            busy = summary.status == .running || summary.status == .starting || summary.status == .awaitingPermission
+            busy = state.isActiveHostOnline
+                && (summary.status == .running || summary.status == .starting || summary.status == .awaitingPermission)
         }
         guard let limits = state.agents.first(where: { $0.id == agentId })?.limits, !limits.isEmpty else {
             return nil

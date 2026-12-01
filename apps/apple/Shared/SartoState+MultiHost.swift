@@ -53,7 +53,8 @@ public struct UnifiedHostSnapshot: Identifiable, Equatable, Sendable {
 
     /// Count of non-archived, non-subagent sessions currently awaiting permission or sign-in.
     public var waitingCount: Int {
-        sessions.reduce(0) { acc, s in
+        guard isOnline else { return 0 }
+        return sessions.reduce(0) { acc, s in
             guard s.archivedAt == nil, s.origin != "subagent", s.prepared == nil else { return acc }
             if s.permissionCount > 0 { return acc + s.permissionCount }
             if s.status == .awaitingPermission || s.status == .authRequired { return acc + 1 }
@@ -63,7 +64,8 @@ public struct UnifiedHostSnapshot: Identifiable, Equatable, Sendable {
 
     /// Count of non-archived, non-subagent sessions currently running or starting.
     public var runningCount: Int {
-        sessions.reduce(0) { acc, s in
+        guard isOnline else { return 0 }
+        return sessions.reduce(0) { acc, s in
             guard s.archivedAt == nil, s.origin != "subagent", s.prepared == nil else { return acc }
             return acc + ((s.status == .running || s.status == .starting) ? 1 : 0)
         }
@@ -103,6 +105,7 @@ final class HostPoolSlot {
     var mode: ConnectionMode
     var eventTask: Task<Void, Never>?
     var linkDropped: Bool = false
+    var lastKnownOnline: Bool = true
 
     var sessions: [SessionSummary] = []
     /// Where `sessions` stands in the host's index, for reading only its changes again.
@@ -137,6 +140,17 @@ final class HostPoolSlot {
         self.agent = agent
         self.terminal = terminal
         self.mode = mode
+    }
+
+    /// Drops cached watch tracking and stale thread replicas after a link drop, resync, or host restart
+    /// so subsequent opens always re-subscribe and fetch authoritative snapshots.
+    func invalidateLiveSessionCaches() {
+        watchedSessionOrder.removeAll()
+        replicas.removeAll()
+        replicaAccessOrder.removeAll()
+        inFlightSnapshotSessionIDs.removeAll()
+        snapshotRetryBySession.removeAll()
+        outlineBySession.removeAll()
     }
 }
 
@@ -274,6 +288,11 @@ public extension SartoState {
         return buildLocalHostSnapshot()
     }
 
+    /// True when the foreground workspace's host is currently reachable and live.
+    var isActiveHostOnline: Bool {
+        activeHostSnapshot.isOnline
+    }
+
     var onlineHostsCount: Int {
         unifiedHosts.filter(\.isOnline).count
     }
@@ -291,6 +310,7 @@ public extension SartoState {
 
         guard hasMultipleHosts else {
             let snap = activeHostSnapshot
+            guard snap.isOnline else { return [] }
             return [
                 LiveHostIslandSource(
                     hostId: activeHostID,
@@ -515,14 +535,25 @@ public extension SartoState {
             }
 
             if let existing = hostPool[host.id] {
+                let wasOnline = existing.lastKnownOnline
+                existing.lastKnownOnline = host.connection.isOnline
                 let nextMode = ConnectionMode.remoteHost(name: host.name, viaRelay: host.connection.viaRelay)
                 existing.mode = nextMode
                 if host.id != activeHostID {
                     publishBackgroundSnapshot(for: host.id)
                 }
-                if host.connection.isOnline && !existing.isLoaded {
+                if host.connection.isOnline && (!existing.isLoaded || !wasOnline) {
+                    if !wasOnline && host.id != activeHostID {
+                        existing.invalidateLiveSessionCaches()
+                        backgroundReplicaRevision &+= 1
+                    }
                     Task { @MainActor [weak self] in
-                        await self?.reloadBackgroundSlot(hostId: host.id)
+                        guard let self else { return }
+                        if self.activeHostID == host.id {
+                            await self.reloadAfterHostLinkReopened()
+                        } else {
+                            await self.reloadBackgroundSlot(hostId: host.id)
+                        }
                     }
                 }
                 continue
@@ -613,6 +644,8 @@ public extension SartoState {
 
             guard hostPool[hostId]?.agent === session else { return }
 
+            let bootChanged = cursor?.boot != nil && index.cursor?.boot != cursor?.boot
+
             if let loadedUpdate {
                 remoteAppUpdateStatusByHost[hostId] = loadedUpdate
             }
@@ -630,6 +663,9 @@ public extension SartoState {
                 }
                 slot.isLoaded = true
                 slot.error = nil
+                if bootChanged {
+                    await resyncWatchedSessions()
+                }
             } else {
                 slot.sessions = loadedSessions
                 slot.sessionsCursor = index.cursor
@@ -640,6 +676,10 @@ public extension SartoState {
                     var map: [String: AgentOptionsInfo] = [:]
                     for item in loadedOptions { map[item.agentId] = item }
                     slot.agentOptionsById = map
+                }
+                if bootChanged {
+                    slot.invalidateLiveSessionCaches()
+                    backgroundReplicaRevision &+= 1
                 }
                 slot.isLoaded = true
                 slot.error = nil
@@ -724,7 +764,18 @@ public extension SartoState {
 
         case .sessionPatches(let batch):
             guard var replica = slot.replicas[batch.sessionId] else { return }
-            if batch.seq <= replica.seq { return }
+            if batch.seq <= replica.seq {
+                let seqReset = ((batch.from ?? batch.seq) == 1 && replica.seq > 1)
+                    || batch.patches.contains(where: {
+                        if case .threadReset = $0 { return true }
+                        return false
+                    })
+                if seqReset {
+                    slot.replicas.removeValue(forKey: batch.sessionId)
+                    backgroundReplicaRevision &+= 1
+                }
+                return
+            }
             if (batch.from ?? batch.seq) <= replica.seq + 1, replica.apply(batch) {
                 slot.replicas[batch.sessionId] = replica
                 // The slot is not observed: only what the island and the rail show is announced.
@@ -768,16 +819,24 @@ public extension SartoState {
 
         case .hostLinkClosed:
             slot.linkDropped = true
+            slot.isLoaded = false
+            slot.watchedSessionOrder.removeAll()
+            slot.inFlightSnapshotSessionIDs.removeAll()
+            slot.snapshotRetryBySession.removeAll()
             publishBackgroundSnapshot(for: hostId)
 
         case .hostLinkOpen:
             let shouldReload = slot.linkDropped || !slot.isLoaded
             slot.linkDropped = false
             if shouldReload {
+                slot.invalidateLiveSessionCaches()
+                backgroundReplicaRevision &+= 1
                 await reloadBackgroundSlot(hostId: hostId)
             }
 
         case .resync:
+            slot.invalidateLiveSessionCaches()
+            backgroundReplicaRevision &+= 1
             await reloadBackgroundSlot(hostId: hostId)
 
         case .appUpdateState(let status):
@@ -891,7 +950,9 @@ public extension SartoState {
         let incoming: HostPoolSlot
         if let existing = hostPool[targetHostID] {
             incoming = existing
-            if !incoming.isLoaded {
+            let targetReachable = targetHostID == Self.localHostID
+                || otherHosts.contains(where: { $0.id == targetHostID && $0.connection.isOnline })
+            if !incoming.isLoaded && targetReachable {
                 await reloadBackgroundSlot(hostId: targetHostID)
                 guard switchGen == hostSwitchGeneration else { return false }
             }
@@ -1414,6 +1475,10 @@ public extension SartoState {
         let display = localHostDisplayName
         let version = localAppVersion
         if !preferSlot && activeHostID == Self.localHostID {
+            let localState: String = {
+                guard connectionMode.isLive else { return "offline" }
+                return hostLinkDropped ? "connecting" : "online"
+            }()
             return UnifiedHostSnapshot(
                 id: Self.localHostID,
                 name: display,
@@ -1421,7 +1486,7 @@ public extension SartoState {
                 platform: "darwin",
                 version: version,
                 isLocal: true,
-                connectionState: connectionMode.isLive ? "online" : "offline",
+                connectionState: localState,
                 viaRelay: false,
                 allowsTerminal: true,
                 sessions: sessions,
@@ -1484,6 +1549,7 @@ public extension SartoState {
             return other.version.isEmpty ? "0.0.0" : other.version
         }()
         if !preferSlot && activeHostID == other.id {
+            let liveState = (other.connection.isOnline && hostLinkDropped) ? "connecting" : other.connection.state
             return UnifiedHostSnapshot(
                 id: other.id,
                 name: cleanName,
@@ -1491,7 +1557,7 @@ public extension SartoState {
                 platform: other.platform,
                 version: resolvedVersion,
                 isLocal: false,
-                connectionState: hostLinkDropped ? "connecting" : other.connection.state,
+                connectionState: liveState,
                 viaRelay: other.connection.viaRelay,
                 allowsTerminal: other.connection.allowsTerminal,
                 sessions: sessions,
@@ -1505,7 +1571,8 @@ public extension SartoState {
             )
         }
         if !preferSlot, let cached = cachedHostSnapshot(other.id) {
-            let liveState = hostPool[other.id]?.linkDropped == true ? "connecting" : other.connection.state
+            let linkDropped = hostPool[other.id]?.linkDropped == true
+            let liveState = (other.connection.isOnline && linkDropped) ? "connecting" : other.connection.state
             if cached.connectionState == liveState
                 && cached.viaRelay == other.connection.viaRelay
                 && cached.directAddress == other.connection.address
@@ -1518,6 +1585,7 @@ public extension SartoState {
             }
         }
         if let slot = hostPool[other.id] {
+            let liveState = (other.connection.isOnline && slot.linkDropped) ? "connecting" : other.connection.state
             return UnifiedHostSnapshot(
                 id: other.id,
                 name: cleanName,
@@ -1525,7 +1593,7 @@ public extension SartoState {
                 platform: other.platform,
                 version: resolvedVersion,
                 isLocal: false,
-                connectionState: slot.linkDropped ? "connecting" : other.connection.state,
+                connectionState: liveState,
                 viaRelay: other.connection.viaRelay,
                 allowsTerminal: other.connection.allowsTerminal,
                 sessions: slot.sessions,

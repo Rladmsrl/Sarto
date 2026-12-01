@@ -271,21 +271,22 @@ enum IslandProjector {
     /// observation, which updates only `PrismIslandModel.telemetry`, never the rows.
     @MainActor
     static func buildTelemetry(state: SartoState) -> IslandLiveTelemetry? {
+        let isStreaming = state.isActiveHostOnline && state.activeIsStreaming
         let hasMetric = state.currentTPS != nil
             || state.currentCacheHit != nil
             || state.activeContextTotal > 0
-            || state.activeIsStreaming
+            || isStreaming
         guard hasMetric else { return nil }
         return IslandLiveTelemetry(
             sessionId: state.selectedSessionSummary?.id,
-            tps: state.currentTPS,
+            tps: isStreaming ? state.currentTPS : nil,
             tpsIsApprox: state.currentTPSIsApprox,
             cacheHitPercent: state.currentCacheHit ?? state.currentSessionCacheHit,
             contextFillRatio: state.activeContextFill,
             contextUsed: state.activeContextUsed,
             contextTotal: state.activeContextTotal,
             contextPending: state.activeContextPending,
-            isStreaming: state.activeIsStreaming
+            isStreaming: isStreaming
         )
     }
 

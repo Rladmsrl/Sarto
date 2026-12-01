@@ -599,7 +599,7 @@ public final class SartoState {
     /// The daemon's host in front, by its id, for reconnecting to it.
     @ObservationIgnored var lastOtherHostID: String? = nil
     /// The daemon lost its session with the host in front and is trying again.
-    @ObservationIgnored var hostLinkDropped = false
+    var hostLinkDropped = false
     /// Bumped by every connect so a slower, older connect never installs itself over a newer one.
     @ObservationIgnored var connectionGeneration: UInt64 = 0
     /// The mode of the last connection that went live, to tell a reconnect from a switch of host.
@@ -1678,12 +1678,14 @@ public final class SartoState {
     }
 
     public var activeBoardWaitingCount: Int {
-        activeSubagents.filter {
+        guard isActiveHostOnline else { return 0 }
+        return activeSubagents.filter {
             $0.permissionCount > 0 || $0.attention == "permission" || $0.status == .awaitingPermission
         }.count
     }
 
     public var activeBoardRunningCount: Int {
+        guard isActiveHostOnline else { return 0 }
         let runningAgents = activeSubagents.filter {
             let waiting = $0.permissionCount > 0 || $0.attention == "permission" || $0.status == .awaitingPermission
             return !waiting && ($0.status == .running || $0.status == .starting)
@@ -1693,7 +1695,10 @@ public final class SartoState {
     }
 
     public var isTurnBusy: Bool {
-        guard !showStudioHome, let status = activeReplica?.session.status ?? selectedSessionSummary?.status else {
+        guard !showStudioHome,
+              isActiveHostOnline,
+              let status = activeReplica?.session.status ?? selectedSessionSummary?.status
+        else {
             return false
         }
         return status == .running || status == .starting || status == .awaitingPermission
@@ -3467,6 +3472,7 @@ public final class SartoState {
 
     internal func scheduleRecentSessionPrefetch(excluding activeId: String?) {
         prefetchTask?.cancel()
+        guard isActiveHostOnline else { return }
         let candidates = prioritizedSessions
             .filter { $0.id != activeId && $0.archivedAt == nil && $0.origin != "subagent" }
             .prefix(3)
@@ -3475,12 +3481,22 @@ public final class SartoState {
         prefetchTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(320))
             for sid in candidates {
-                guard let self, !Task.isCancelled, let host = self.hostSession else { return }
+                guard let self, !Task.isCancelled, self.isActiveHostOnline, let host = self.hostSession else { return }
                 if self.replicas[sid] == nil {
-                    self.touchWatchedPool(sid, host: host)
-                    async let watchReq: Void = { _ = try? await host.watchSession(sessionId: sid) }()
+                    async let watchOK: Bool = {
+                        do {
+                            try await host.watchSession(sessionId: sid)
+                            return true
+                        } catch {
+                            return false
+                        }
+                    }()
                     async let snapReq: Void = self.reloadSnapshot(sessionId: sid)
-                    _ = await (watchReq, snapReq)
+                    let watched = await watchOK
+                    await snapReq
+                    if watched && self.hostSession === host {
+                        self.touchWatchedPool(sid, host: host)
+                    }
                 }
                 try? await Task.sleep(for: .milliseconds(80))
             }
@@ -3708,24 +3724,67 @@ public final class SartoState {
     }
 
     /// Watches the sessions in view again and reads them anew, after the host dropped what it kept.
-    private func resyncWatchedSessions() async {
+    internal func resyncWatchedSessions() async {
         guard let host = hostSession else { return }
-        let ids = watchedSessionOrder
-        for sid in ids.reversed() {
-            Task { @MainActor [weak self] in
-                try? await host.watchSession(sessionId: sid)
-                await self?.reloadSnapshot(sessionId: sid, force: true)
-            }
+        let previousWatched = watchedSessionOrder
+        let currentSelected = selectedSessionID
+        // The host's watch set may have been wiped (new session or restart): clear local watch
+        // state and non-selected stale replicas first so no session stays silently unwatched.
+        watchedSessionOrder.removeAll()
+        for (_, task) in activeOpenTasks { task.cancel() }
+        activeOpenTasks.removeAll()
+        inFlightSnapshotSessionIDs.removeAll()
+        snapshotRetryBySession.removeAll()
+        outlineBySession.removeAll()
+        for sid in Array(replicas.keys) where sid != currentSelected {
+            replicas.removeValue(forKey: sid)
         }
-        if let id = selectedSessionID, !ids.contains(id) {
+        replicaAccessOrder = currentSelected.flatMap { replicas[$0] != nil ? [$0] : nil } ?? []
+        islandReplicaRevision &+= 1
+
+        if let id = currentSelected {
+            let watched: Bool = await {
+                do {
+                    try await host.watchSession(sessionId: id)
+                    return true
+                } catch {
+                    return false
+                }
+            }()
+            guard hostSession === host else { return }
+            if watched {
+                touchWatchedPool(id, host: host)
+            }
             await reloadSnapshot(sessionId: id, force: true)
+        }
+
+        for sid in previousWatched.reversed() where sid != currentSelected {
+            Task { @MainActor [weak self] in
+                guard let self, self.hostSession === host else { return }
+                let watched: Bool = await {
+                    do {
+                        try await host.watchSession(sessionId: sid)
+                        return true
+                    } catch {
+                        return false
+                    }
+                }()
+                guard self.hostSession === host else { return }
+                if watched {
+                    self.touchWatchedPool(sid, host: host)
+                    await self.reloadSnapshot(sessionId: sid, force: true)
+                }
+            }
         }
     }
 
     /// The daemon has a new session with the host in front: its index and the sessions in view are
     /// read again, since nothing of the old session carries over.
-    private func reloadAfterHostLinkReopened() async {
+    internal func reloadAfterHostLinkReopened() async {
         guard let host = hostSession else { return }
+        if let slot = hostPool[activeHostID], slot.agent === host {
+            slot.linkDropped = false
+        }
         if let index = try? await Self.loadSessionIndex(host, current: sessions, cursor: sessionsCursor),
            hostSession === host {
             sessions = index.sessions
@@ -3736,6 +3795,9 @@ public final class SartoState {
         }
         await refreshAgentsFromHost()
         await resyncWatchedSessions()
+        if let slot = hostPool[activeHostID], slot.agent === host {
+            slot.isLoaded = true
+        }
         lastReportedShownSession = nil
         syncReportedShownSessions()
     }
@@ -3785,8 +3847,22 @@ public final class SartoState {
 
         case .sessionPatches(let batch):
             guard let currentSeq = replicas[batch.sessionId]?.seq else { break }
-            // Mirror ThreadReplica.apply's no-op cases up front so a replayed batch does not notify observers.
-            if batch.seq <= currentSeq { break }
+            // Mirror ThreadReplica.apply's no-op cases up front so a replayed batch does not notify
+            // observers, while detecting host restarts that reset in-memory session seq back to 1.
+            if batch.seq <= currentSeq {
+                let seqReset = (batch.from ?? batch.seq) == 1 && currentSeq > 1
+                    || batch.patches.contains(where: {
+                        if case .threadReset = $0 { return true }
+                        return false
+                    })
+                if seqReset {
+                    let sid = batch.sessionId
+                    if activeOpenTasks[sid] == nil {
+                        Task { [weak self] in await self?.reloadSnapshot(sessionId: sid, force: true) }
+                    }
+                }
+                break
+            }
             let applied = (batch.from ?? batch.seq) <= currentSeq + 1
                 && mutateReplica(batch.sessionId, { $0.apply(batch) }) == true
             if applied, let replica = replicas[batch.sessionId] {
@@ -3965,6 +4041,21 @@ public final class SartoState {
 
         case .hostLinkClosed:
             hostLinkDropped = true
+            // The host's session ended so its server-side watch set is gone; drop local watch
+            // tracking and cancel stale opens so reconnect always re-watches cleanly.
+            watchedSessionOrder.removeAll()
+            for (_, task) in activeOpenTasks { task.cancel() }
+            activeOpenTasks.removeAll()
+            inFlightSnapshotSessionIDs.removeAll()
+            snapshotRetryBySession.removeAll()
+            outlineBySession.removeAll()
+            if let slot = hostPool[activeHostID] {
+                slot.linkDropped = true
+                slot.isLoaded = false
+                slot.watchedSessionOrder.removeAll()
+                slot.inFlightSnapshotSessionIDs.removeAll()
+                slot.snapshotRetryBySession.removeAll()
+            }
             if case .remoteHost(let name, _) = connectionMode {
                 statusMessage = l10n.tr("hosts.linkReconnecting", name)
             }
@@ -4573,13 +4664,22 @@ public final class SartoState {
 
         let wasAlreadyWatched = watchedSessionOrder.contains(id)
         let hasCachedReplica = replicas[id] != nil
-        touchWatchedPool(id, host: hostSession)
         if hasCachedReplica {
             touchReplicaCacheOrder(id)
         }
 
+        if !isActiveHostOnline {
+            // Keep cached replica readable while offline without marking the session watched or
+            // stalling on RPCs against an unreachable host.
+            if let existing = replicas[id] {
+                syncConfigFromReplica(existing)
+            }
+            return
+        }
+
         if wasAlreadyWatched && hasCachedReplica {
             // Live-watched replica is already up-to-date in memory: 0-RTT instant switch!
+            touchWatchedPool(id, host: hostSession)
             syncReportedShownSessions()
             if let existing = replicas[id] {
                 syncConfigFromReplica(existing)
@@ -4603,13 +4703,29 @@ public final class SartoState {
         } else {
             syncReportedShownSessions()
         }
-        async let watchCall: Void = { _ = try? await hostSession.watchSession(sessionId: id) }()
+        let targetHost = hostSession
+        async let watchCall: Bool = {
+            do {
+                try await targetHost.watchSession(sessionId: id)
+                return true
+            } catch {
+                return false
+            }
+        }()
         async let showCall: Void = {
             guard shouldReportShown else { return }
-            _ = try? await hostSession.showSessions([id])
+            _ = try? await targetHost.showSessions([id])
         }()
         async let openCall: Void = reloadSnapshot(sessionId: id, force: true)
-        _ = await (watchCall, showCall, openCall)
+        let watched = await watchCall
+        _ = await (showCall, openCall)
+        if self.hostSession === targetHost {
+            if watched {
+                touchWatchedPool(id, host: targetHost)
+            } else {
+                watchedSessionOrder.removeAll { $0 == id }
+            }
+        }
         guard selectionGeneration == gen else { return }
     }
 
@@ -4705,9 +4821,10 @@ public final class SartoState {
                 self.clearSnapshotFailure(sessionId: sessionId)
                 let incoming = ThreadReplica(snapshot: snapshot)
                 if let current = self.replicas[sessionId] {
-                    // Never downgrade a replica that already received newer live patches in-flight,
-                    // and skip redundant writes when the snapshot matches the cached replica identically.
-                    if current.seq > incoming.seq {
+                    // For opportunistic background refreshes, never downgrade a replica that already
+                    // received newer live patches in-flight. Forced reloads (explicit open, resync,
+                    // or reconnect after a remote host restart that reset seq to 0) must replace it.
+                    if !force && current.seq > incoming.seq {
                         return
                     }
                     if current.seq == incoming.seq

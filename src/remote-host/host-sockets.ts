@@ -141,8 +141,13 @@ export class HostSockets {
 
   /** The hosts as HostClient reports them; held requests fail once their host is not trying. */
   setHosts(hosts: readonly HostStatus[]): void {
+    // Keep holding while a host just became online before `openMainPort` attaches its port.
     this.connecting = new Set(
-      hosts.filter((host) => host.connection.state === 'connecting').map((host) => host.id),
+      hosts
+        .filter(
+          (host) => host.connection.state === 'connecting' || host.connection.state === 'online',
+        )
+        .map((host) => host.id),
     )
     for (const hostId of [...this.held.keys()]) {
       if (!this.connecting.has(hostId)) this.failHeld(hostId)

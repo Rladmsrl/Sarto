@@ -629,6 +629,8 @@ final class PrismDynamicIslandCoordinator: IslandActionSink {
             _ = state.agents
             _ = state.agentOptionsById
             _ = state.activeHostID
+            _ = state.otherHosts
+            _ = state.hostLinkDropped
             _ = state.backgroundHostSnapshots
             _ = state.backgroundReplicaRevision
             _ = state.selectedSessionID
@@ -732,7 +734,7 @@ final class PrismDynamicIslandCoordinator: IslandActionSink {
             lastWorkbenchFocusKey = nil
             workbenchSelectedAt = nil
         }
-        let offline = !state.connectionMode.isLive
+        let offline = state.hasMultipleHosts ? state.onlineHostsCount == 0 : !state.isActiveHostOnline
         if model.hostOffline != offline { model.hostOffline = offline }
         if model.motionTier != state.motionTier { model.motionTier = state.motionTier }
 

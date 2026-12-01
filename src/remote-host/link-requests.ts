@@ -114,6 +114,7 @@ export class LinkRequests {
   /** The host's session is gone: nothing more is answered here. */
   lose(): void {
     this.wire = null
+    this.nextWire = 1
     this.outgoing.clear()
     this.byWire.clear()
     this.downloads.clear()

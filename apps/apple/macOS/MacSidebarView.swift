@@ -8,6 +8,7 @@ import SwiftUI
 struct SidebarHoverPreview: Equatable {
     let hostId: String
     let hostName: String?
+    let hostOnline: Bool
     let node: SidebarSessionNode
     let rowMidY: CGFloat
 }
@@ -612,7 +613,7 @@ struct MacSidebarView: View {
             var list: [SidebarScopedSessionItem] = []
             var waiting = 0
             var running = 0
-            for host in hosts {
+            for host in hosts where host.isOnline {
                 let idx = indexCachePool.index(for: host.id, sessions: host.sessions)
                 waiting += idx.activeWaitingCount
                 running += idx.activeRunningCount
@@ -1074,7 +1075,7 @@ struct MacSidebarView: View {
         let isHostActive = host.id == state.activeHostID
         let isSelected = isHostActive && shownSessionID != nil
             && (shownSessionID == summary.id || node.subagents.contains(where: { $0.id == shownSessionID }))
-        let status = node.rowStatus(rolledUp: hasChildren && !isExpanded, nowMs: nowMs)
+        let status = node.rowStatus(rolledUp: hasChildren && !isExpanded, nowMs: nowMs, hostOnline: host.isOnline)
         let canFork = summary.parentId == nil
             && summary.origin != "subagent"
             && host.agents.first(where: { $0.id == summary.agentId })?.capabilities?.forkSession == true
@@ -1085,6 +1086,7 @@ struct MacSidebarView: View {
         return MacSidebarCompactSessionRow(
             hostId: host.id,
             hostName: previewHostName,
+            hostOnline: host.isOnline,
             hostBadgeName: hostBadgeName,
             node: node,
             status: status,
@@ -1288,8 +1290,10 @@ struct MacSidebarView: View {
         let flatRecent: [SidebarSessionNode] = {
             var list: [SidebarSessionNode] = []
             var seen = Set<String>()
-            for node in index.active where seen.insert(node.id).inserted {
-                list.append(node)
+            if host.isOnline {
+                for node in index.active where seen.insert(node.id).inserted {
+                    list.append(node)
+                }
             }
             for node in index.pinned where seen.insert(node.id).inserted {
                 list.append(node)
@@ -1348,8 +1352,8 @@ struct MacSidebarView: View {
 
         ForEach(flatRecent) { node in
             let isSelected = state.activeHostID == host.id && shownSessionID == node.id
-            let status = node.rowStatus(rolledUp: true, nowMs: nowMs)
-            let stillRunning = (!status.running && !status.starting)
+            let status = node.rowStatus(rolledUp: true, nowMs: nowMs, hostOnline: host.isOnline)
+            let stillRunning = (host.isOnline && !status.running && !status.starting)
                 ? SidebarStillRunning.effective(for: node, rolledUp: true)
                 : nil
             Button {
@@ -1776,6 +1780,9 @@ private struct MacSidebarHostFilterBar: View {
 
     var body: some View {
         let chipModels: [HostChipModel] = hosts.map { host in
+            guard host.isOnline else {
+                return HostChipModel(host: host, activeCount: 0, highestPriority: nil)
+            }
             let idx = indexCachePool.index(for: host.id, sessions: host.sessions)
             return HostChipModel(
                 host: host,
@@ -2464,6 +2471,7 @@ private struct MacSidebarCompactSessionRow: View {
 
     let hostId: String
     let hostName: String?
+    let hostOnline: Bool
     let hostBadgeName: String?
     let node: SidebarSessionNode
     let status: SidebarRowStatus
@@ -2506,7 +2514,7 @@ private struct MacSidebarCompactSessionRow: View {
     private var isArchived: Bool { summary.archivedAt != nil }
     private var isTopLevel: Bool { summary.parentId == nil }
     private var isLiveRunning: Bool {
-        summary.status == .running || summary.status == .awaitingPermission
+        hostOnline && (summary.status == .running || summary.status == .awaitingPermission)
     }
 
     private var leadingPad: CGFloat {
@@ -2681,6 +2689,7 @@ private struct MacSidebarCompactSessionRow: View {
                         if !node.subagents.isEmpty {
                             SidebarSubagentBadgeView(
                                 subagents: node.subagents,
+                                hostOnline: hostOnline,
                                 showFinished: $showFinishedSubagents,
                                 onOpenSubagent: onOpenSubagent,
                                 onPopoverOpen: { cancelHoverPreview() }
@@ -2703,7 +2712,7 @@ private struct MacSidebarCompactSessionRow: View {
                         Spacer(minLength: 4)
 
                         // Trailing fixed-width status / hover tool slot (zero layout shift on hover)
-                        let stillRunning = (!status.running && !status.starting)
+                        let stillRunning = (hostOnline && !status.running && !status.starting)
                             ? SidebarStillRunning.effective(for: node, rolledUp: hasChildren && !isExpanded)
                             : nil
                         ZStack(alignment: .trailing) {
@@ -2917,6 +2926,7 @@ private struct MacSidebarCompactSessionRow: View {
                 SidebarHoverPreview(
                     hostId: hostId,
                     hostName: hostName,
+                    hostOnline: hostOnline,
                     node: node,
                     rowMidY: rowGeometry.midY
                 )
@@ -3144,6 +3154,7 @@ private struct SidebarSubagentBadgeView: View {
     @Environment(\.prismL10n) private var l10n
 
     let subagents: [SessionSummary]
+    let hostOnline: Bool
     @Binding var showFinished: Bool
     let onOpenSubagent: (String) -> Void
     let onPopoverOpen: () -> Void
@@ -3151,7 +3162,8 @@ private struct SidebarSubagentBadgeView: View {
     @State private var isPopoverOpen = false
 
     private var runningSubagents: [SessionSummary] {
-        subagents.filter {
+        guard hostOnline else { return [] }
+        return subagents.filter {
             $0.status == .running || $0.status == .starting || $0.status == .awaitingPermission || $0.permissionCount > 0
         }
     }
@@ -3210,8 +3222,8 @@ private struct SidebarSubagentBadgeView: View {
                 ScrollView {
                     VStack(spacing: 3) {
                         ForEach(displayedSubagents) { child in
-                            let isWaiting = child.permissionCount > 0 || child.status == .awaitingPermission
-                            let isRunning = !isWaiting && (child.status == .running || child.status == .starting)
+                            let isWaiting = hostOnline && (child.permissionCount > 0 || child.status == .awaitingPermission)
+                            let isRunning = hostOnline && !isWaiting && (child.status == .running || child.status == .starting)
                             let isFailed = child.status == .failed || child.attention == "error"
 
                             Button {
@@ -3337,7 +3349,7 @@ struct SidebarSessionHoverCardView: View {
 
     var body: some View {
         let nowMs = Date().timeIntervalSince1970 * 1000.0
-        let status = preview.node.rowStatus(rolledUp: true, nowMs: nowMs)
+        let status = preview.node.rowStatus(rolledUp: true, nowMs: nowMs, hostOnline: preview.hostOnline)
 
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 5) {
@@ -3413,7 +3425,7 @@ struct SidebarSessionHoverCardView: View {
                     Spacer(minLength: 6)
                     cacheFooter(nowMs: nowMs)
                 }
-                if status.waiting == 0, !status.running, !status.starting,
+                if preview.hostOnline, status.waiting == 0, !status.running, !status.starting,
                    let still = SidebarStillRunning.effective(for: preview.node, rolledUp: true)
                 {
                     HStack(spacing: 5) {
