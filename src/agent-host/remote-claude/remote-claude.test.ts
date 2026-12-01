@@ -485,8 +485,13 @@ describe('LocalExecMcp permissions and output bounds', () => {
 
     // A shell read after it ended, before the wake went, wakes nothing.
     await callTool('Bash', { command: 'true', run_in_background: true })
-    await new Promise((r) => setTimeout(r, 200))
-    await callTool('BashOutput', { bash_id: 'sh-4' })
+    let readCompleted = false
+    for (let i = 0; i < 100 && !readCompleted; i++) {
+      const out = await callTool('BashOutput', { bash_id: 'sh-4' })
+      if (out.content[0]!.text.startsWith('[completed')) readCompleted = true
+      else await new Promise((r) => setTimeout(r, 50))
+    }
+    expect(readCompleted).toBe(true)
     await new Promise((r) => setTimeout(r, 2_000))
     expect(wakes).toHaveLength(1)
     exec.close()
