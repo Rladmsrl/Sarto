@@ -211,6 +211,45 @@ enum PrismNebulaLobes {
     }
 }
 
+/// Low-overhead rolling frame rate telemetry updated at most twice per second (zero per-frame SwiftUI churn).
+@MainActor
+@Observable
+public final class PrismFrameRateMonitor {
+    public static let shared = PrismFrameRateMonitor()
+
+    public private(set) var measuredFPS: Int = 0
+    public private(set) var targetFPS: Int = PrismDisplayRefresh.maxFPS(for: nil)
+
+    private var frameCount: Int = 0
+    private var windowStart: CFTimeInterval = 0
+
+    private init() {}
+
+    public func updateTargetFPS(_ fps: Int) {
+        if targetFPS != fps {
+            targetFPS = fps
+        }
+    }
+
+    public func recordFrame(at now: CFTimeInterval) {
+        if windowStart == 0 {
+            windowStart = now
+            frameCount = 1
+            return
+        }
+        frameCount += 1
+        let elapsed = now - windowStart
+        if elapsed >= 0.6 {
+            let fps = Int(round(Double(frameCount) / elapsed))
+            if abs(fps - measuredFPS) >= 1 {
+                measuredFPS = fps
+            }
+            windowStart = now
+            frameCount = 0
+        }
+    }
+}
+
 /// Strictly 16-byte-aligned uniform struct matching `PrismUniforms` in PrismMetalSource.
 public struct PrismUniforms: Sendable, Equatable {
     public var resTimeDark: SIMD4<Float>
@@ -659,6 +698,7 @@ public final class PrismMetalCoordinator: NSObject, MTKViewDelegate {
     var onDrawTick: ((_ dt: Double, _ coordinator: PrismMetalCoordinator, _ view: MTKView) -> Void)?
     var tracksWindowPointer: Bool
     var basePointerAlpha: Float
+    var reportToFPSMonitor: Bool
 
     weak var attachedView: MTKView?
     nonisolated(unsafe) private var notificationObservers: [NSObjectProtocol] = []
@@ -677,6 +717,7 @@ public final class PrismMetalCoordinator: NSObject, MTKViewDelegate {
         requestedFPS: Int,
         activity: PrismRenderActivity? = nil,
         tracksWindowPointer: Bool = false,
+        reportToFPSMonitor: Bool = false,
         onDrawTick: ((_ dt: Double, _ coordinator: PrismMetalCoordinator, _ view: MTKView) -> Void)? = nil
     ) {
         self.kind = kind
@@ -690,6 +731,7 @@ public final class PrismMetalCoordinator: NSObject, MTKViewDelegate {
         self.activity = activity
         self.tracksWindowPointer = tracksWindowPointer
         self.basePointerAlpha = uniforms.pointerAccent.z
+        self.reportToFPSMonitor = reportToFPSMonitor
         self.onDrawTick = onDrawTick
         super.init()
     }
@@ -750,6 +792,9 @@ public final class PrismMetalCoordinator: NSObject, MTKViewDelegate {
             view.preferredFramesPerSecond = fps
         }
         let runs = isAnimating && fps > 0
+        if reportToFPSMonitor {
+            PrismFrameRateMonitor.shared.updateTargetFPS(runs ? fps : 0)
+        }
         if runs {
             if view.isPaused {
                 lastDrawTime = CACurrentMediaTime()
@@ -1037,6 +1082,10 @@ public final class PrismMetalCoordinator: NSObject, MTKViewDelegate {
             lastRenderedTime += dt
         }
 
+        if reportToFPSMonitor {
+            PrismFrameRateMonitor.shared.recordFrame(at: now)
+        }
+
         if let onDrawTick {
             onDrawTick(min(0.05, dt), self, view)
         }
@@ -1142,6 +1191,7 @@ public struct PrismMetalView: NSViewRepresentable {
     public let preferredFPS: Int
     public let clearColor: MTLClearColor
     public let tracksWindowPointer: Bool
+    public let reportToFPSMonitor: Bool
     /// What the view animates, for the energy policy; nil counts as `.interactive`.
     public let activity: PrismRenderActivity?
     public let onDrawTick: ((_ dt: Double, _ coordinator: PrismMetalCoordinator, _ view: MTKView) -> Void)?
@@ -1153,6 +1203,7 @@ public struct PrismMetalView: NSViewRepresentable {
         preferredFPS: Int = 0,
         clearColor: MTLClearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0),
         tracksWindowPointer: Bool = false,
+        reportToFPSMonitor: Bool = false,
         activity: PrismRenderActivity? = nil,
         onDrawTick: ((_ dt: Double, _ coordinator: PrismMetalCoordinator, _ view: MTKView) -> Void)? = nil
     ) {
@@ -1162,6 +1213,7 @@ public struct PrismMetalView: NSViewRepresentable {
         self.preferredFPS = preferredFPS
         self.clearColor = clearColor
         self.tracksWindowPointer = tracksWindowPointer
+        self.reportToFPSMonitor = reportToFPSMonitor
         self.activity = activity
         self.onDrawTick = onDrawTick
     }
@@ -1174,6 +1226,7 @@ public struct PrismMetalView: NSViewRepresentable {
             requestedFPS: preferredFPS,
             activity: activity,
             tracksWindowPointer: tracksWindowPointer,
+            reportToFPSMonitor: reportToFPSMonitor,
             onDrawTick: onDrawTick
         )
     }
@@ -1238,10 +1291,17 @@ public struct PrismMetalView: NSViewRepresentable {
 #elseif os(iOS)
 final class NonInteractiveIOSMTKView: MTKView {
     var onWindowAttached: ((MTKView) -> Void)?
+    /// Same cap macOS applies (`maxBackingScale = 1.5`): these shaders are soft gradients and glows,
+    /// so rendering them at a 3x screen's full scale costs 4x the fill for no visible gain.
+    static let maxBackingScale: CGFloat = 1.5
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        if window != nil {
+        if let window {
+            let capped = min(window.screen.scale, Self.maxBackingScale)
+            if contentScaleFactor != capped {
+                contentScaleFactor = capped
+            }
             onWindowAttached?(self)
         } else {
             isPaused = true
@@ -1256,6 +1316,7 @@ public struct PrismMetalView: UIViewRepresentable {
     public let preferredFPS: Int
     public let clearColor: MTLClearColor
     public let tracksWindowPointer: Bool
+    public let reportToFPSMonitor: Bool
     public let activity: PrismRenderActivity?
     public let onDrawTick: ((_ dt: Double, _ coordinator: PrismMetalCoordinator, _ view: MTKView) -> Void)?
 
@@ -1266,6 +1327,7 @@ public struct PrismMetalView: UIViewRepresentable {
         preferredFPS: Int = 0,
         clearColor: MTLClearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0),
         tracksWindowPointer: Bool = false,
+        reportToFPSMonitor: Bool = false,
         activity: PrismRenderActivity? = nil,
         onDrawTick: ((_ dt: Double, _ coordinator: PrismMetalCoordinator, _ view: MTKView) -> Void)? = nil
     ) {
@@ -1275,6 +1337,7 @@ public struct PrismMetalView: UIViewRepresentable {
         self.preferredFPS = preferredFPS
         self.clearColor = clearColor
         self.tracksWindowPointer = tracksWindowPointer
+        self.reportToFPSMonitor = reportToFPSMonitor
         self.activity = activity
         self.onDrawTick = onDrawTick
     }
@@ -1287,6 +1350,7 @@ public struct PrismMetalView: UIViewRepresentable {
             requestedFPS: preferredFPS,
             activity: activity,
             tracksWindowPointer: tracksWindowPointer,
+            reportToFPSMonitor: reportToFPSMonitor,
             onDrawTick: onDrawTick
         )
     }

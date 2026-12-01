@@ -854,6 +854,16 @@ public actor EncryptedChannelTransport: SartoBinaryPortTransport {
         return UInt64(nextSleepSeconds * 1_000_000_000)
     }
 
+    /// Sends a protocol v2+ `pace` control frame (`ms > 0` signals background throttling so the
+    /// remote host hands Live Activity updates and push alerts over to APNs immediately; `0`
+    /// resumes foreground delivery).
+    public func setPace(ms: Int) async {
+        guard !closed, welcome.`protocol` >= 2 else { return }
+        let clamped = max(0, ms)
+        let payload = Data("{\"type\":\"pace\",\"ms\":\(clamped)}".utf8)
+        try? await sendSealedMessage(.json(payload), priority: true)
+    }
+
     /// Checks now that the host still answers, rather than waiting for the keepalive to notice: sends a
     /// ping and waits up to `timeout` for anything inbound. A link that stays silent is torn down, the
     /// same way a keepalive timeout ends it (its streams finish, so the owner reconnects), and false is

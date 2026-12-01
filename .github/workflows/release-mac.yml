@@ -238,8 +238,8 @@ jobs:
       - name: Test Swift packages
         if: needs.meta.outputs.wants_app == 'true'
         run: |
-          (cd apps/apple/Packages/SartoProtocol && swift test)
-          (cd apps/apple/Packages/PrismDesign && swift test)
+          swift test
+          (cd apps/apple/Packages/UsageIslandKit && swift test)
           (cd apps/apple/Packages/SartoUpdate && swift test)
 
       - name: Import Apple Developer ID signing certificate (if configured)

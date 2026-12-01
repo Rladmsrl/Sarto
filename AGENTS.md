@@ -106,7 +106,12 @@ tools/
 
 ### Cross-repository boundaries
 
-- **`sarto-ios`** is a separate companion repository for the iOS client. When changing shared protocol or design-token cores in `apps/apple/Packages/SartoProtocol` or `apps/apple/Packages/PrismDesign`, keep the corresponding cores in `sarto-ios` in sync.
+- **`sarto-ios`** is a separate companion repository (`../sarto-ios`) for the iOS client:
+  - **Shared Swift packages (`SartoProtocol` & `PrismDesign`)**: the root [`Package.swift`](./Package.swift) is the single source of truth exporting multi-platform `.macOS(.v15)` and `.iOS(.v18)` products `SartoProtocol` and `PrismDesign` (never re-add nested `Package.swift` files inside `apps/apple/Packages/SartoProtocol` or `apps/apple/Packages/PrismDesign`, and never duplicate them back into `sarto-ios/Packages/`). `sarto-ios` consumes them directly via remote SPM (`https://github.com/Rladmsrl/Sarto.git`, `branch: main`, pinned in `SartoIOS.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved`).
+  - **iOS compatibility gate**: whenever changing `SartoProtocol` or `PrismDesign`, keep both macOS and iOS building cleanly (`swift test` and `xcodebuild -scheme Sarto-Package -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build`). When modifying public APIs or adding enum cases (such as `HostEvent`), also verify `../sarto-ios` locally before pushing via `xcodegen generate --spec ../sarto-ios/project.local.yml` and `xcodebuild -project ../sarto-ios/SartoIOSLocal.xcodeproj -scheme SartoIOS -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build`.
+  - **Localization split**: keep `PrismL10n`'s `Bundle.main` lookup ahead of `Bundle.module` in `PrismLocalization.swift`. Shared UI copy belongs in `PrismDesign`'s `Resources/{en,zh-Hans}.lproj/Localizable.strings`; iOS-only copy stays in `sarto-ios/iOS/{en,zh-Hans}.lproj/Localizable.strings`.
+  - **Push & lockfile order**: always commit and push `SartoProtocol` / `PrismDesign` changes to `sarto-public` `main` **first**. Then, when `sarto-ios` should adopt those changes, run `xcodebuild -project SartoIOS.xcodeproj -scheme SartoIOS -resolvePackageDependencies` in `../sarto-ios`, verify `SartoIOS.xcodeproj` builds, and commit the updated `Package.resolved` in `sarto-ios`.
+  - **`Shared/` directory**: `apps/apple/Shared/` is not yet packaged via SPM; behavioral fixes in shared state/thread files (`SartoState`, `ThreadTimelineModel`, `SidebarTreeModel`, `SessionThreadView`, etc.) still need to be ported to `../sarto-ios/Shared/` when applicable to iOS.
 - **`sarto-cloud`** is a separate closed-source repository for Sarto Cloud. `packages/sarto-wire` in this repository is the authoritative public protocol source; whenever `packages/sarto-wire` changes, sync the entire `packages/sarto-wire/` directory into `sarto-cloud`.
 
 ### Security rules
@@ -138,7 +143,8 @@ Sarto drives agents that run shell commands, and its daemon takes connections fr
 | `pnpm fetch:cua-driver`                                                 | Fetch Cua Driver's `cua-driver` into `resources/cua-driver/`                 |
 | `xcodegen generate --spec apps/apple/project.yml`                       | Regenerate `Sarto.xcodeproj`                                                 |
 | `xcodebuild -project apps/apple/Sarto.xcodeproj -scheme SartoMac build` | Build the Mac app                                                            |
-| `swift test`, in a package's folder under `apps/apple/Packages`         | Run that Swift package's tests                                               |
+| `swift test` (repo root)                                                | Run `SartoProtocol` and `PrismDesign` tests (root `Package.swift`)           |
+| `swift test`, in `apps/apple/Packages/UsageIslandKit` or `SartoUpdate`  | Run the macOS-only Swift package tests                                       |
 
 A development build of SartoMac runs the checkout's `out/daemon/main.cjs` on the user's Node.js. It shares the installed app's data folder, `~/Library/Application Support/Sarto Daemon`, unless `SARTO_DAEMON_DATA` names another, and one copy of the app runs per data folder; [CONTRIBUTING.md](./CONTRIBUTING.md) has the rest. A daemon run from the command line takes a folder of its own the same way: `SARTO_DAEMON_DATA=/tmp/sarto-daemon node out/daemon/main.cjs run`.
 
@@ -173,7 +179,7 @@ The Mac app, the daemon and Sarto Cloud carry independent semantic versions; see
 ## Definition of done
 
 - `pnpm format:check`, `pnpm lint`, `pnpm typecheck` and `pnpm test` pass. Also run `pnpm build` when you touch config or anything the daemon's build reads.
-- For Swift changes, `swift test` passes in each package you touched and the SartoMac scheme builds. After changing `project.yml`, or adding, moving or removing a Swift file, regenerate the project with XcodeGen and commit it.
+- For Swift changes, run `swift test` at the repo root (and in `apps/apple/Packages/UsageIslandKit` or `SartoUpdate` when touched), verify `xcodebuild -scheme Sarto-Package -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build` when changing `SartoProtocol` or `PrismDesign`, and build the `SartoMac` scheme. After changing `project.yml`, or adding, moving or removing a Swift file, regenerate the project with XcodeGen and commit it.
 - Tests cover only the core: the security boundaries (request validation, the device allow-list, command safety, the encrypted channel, pairing, the relay and push, update and manifest signatures, where secrets and sign-ins may go, and what the logs and reports mask), the stored data (the thread database, the settings and the host files), the agent protocols (the Claude Code, Codex and ACP mapping and the thread model) and the wire protocols. The wire protocols' test vectors in `src/shared/remote/*-vectors.json` are checked by the daemon's tests and, byte for byte, by `apps/apple/Packages/SartoProtocol/Tests`; `src/shared/remote/sarto-wire-parity.test.ts` holds `packages/sarto-wire` to the remote host's own implementation. Add or change tests only there, where a bug fix starts with a test that fails. UI, styling, copy, wiring, tooling and feature behavior a user would notice in use get none.
 - Releases are built on a Mac with Apple silicon by `tools/sarto/release.mjs`.
 - For UI changes, run the app and look at the result in a dark and a light palette before reporting the work as done.

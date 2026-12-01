@@ -41,9 +41,17 @@ jobs:
 
       - name: Test Swift packages
         run: |
-          (cd apps/apple/Packages/SartoProtocol && swift test)
-          (cd apps/apple/Packages/PrismDesign && swift test)
+          swift test
+          (cd apps/apple/Packages/UsageIslandKit && swift test)
           (cd apps/apple/Packages/SartoUpdate && swift test)
+
+      - name: Build shared Swift packages for iOS Simulator
+        run: |
+          xcodebuild \
+            -scheme Sarto-Package \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO \
+            build
 
       - name: Build SartoMac
         run: |

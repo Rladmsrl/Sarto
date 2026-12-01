@@ -121,8 +121,8 @@
 		280873BED15C2F663AD6E371 /* game-sprites.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = "game-sprites.json"; sourceTree = "<group>"; };
 		286F49D38195DD675CA2CAF4 /* QuitCountdown.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuitCountdown.swift; sourceTree = "<group>"; };
 		28E3331BD2B52035AE3A98E6 /* GameStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GameStore.swift; sourceTree = "<group>"; };
+		2AB4C34A3FB8C4FEC842D140 /* sarto-public-main-push */ = {isa = PBXFileReference; lastKnownFileType = folder; name = "sarto-public-main-push"; path = ../..; sourceTree = SOURCE_ROOT; };
 		34CDC75E31D5D926F3249B53 /* GitFlowViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GitFlowViews.swift; sourceTree = "<group>"; };
-		367E46E7B5838C63A26610B7 /* SartoProtocol */ = {isa = PBXFileReference; lastKnownFileType = folder; name = SartoProtocol; path = Packages/SartoProtocol; sourceTree = SOURCE_ROOT; };
 		38942CAD0CE394A2CDE7A56D /* MacSidebarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacSidebarView.swift; sourceTree = "<group>"; };
 		3AA27F13F2FB69F1DEEEC2C3 /* IdleVaultHarvestSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IdleVaultHarvestSheet.swift; sourceTree = "<group>"; };
 		3B185F253E10317EBB1B7944 /* SettingsHostSectionsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsHostSectionsView.swift; sourceTree = "<group>"; };
@@ -177,7 +177,6 @@
 		B0FD0F2F974B0E3011A95A00 /* HostRoute.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostRoute.swift; sourceTree = "<group>"; };
 		BA8F345C445D1DF70DCBEE63 /* SystemAlertNotifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemAlertNotifier.swift; sourceTree = "<group>"; };
 		BC8B1C288F030BC639CB1CFB /* SettingsExtensionsSectionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsExtensionsSectionView.swift; sourceTree = "<group>"; };
-		BFC492F881F8815831132C89 /* PrismDesign */ = {isa = PBXFileReference; lastKnownFileType = folder; name = PrismDesign; path = Packages/PrismDesign; sourceTree = SOURCE_ROOT; };
 		C22F2123D08D4044AD5B3BA0 /* AgentInstallSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentInstallSheet.swift; sourceTree = "<group>"; };
 		C261AF6E10B392AD5305E9FF /* BalatroScoringAnimator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BalatroScoringAnimator.swift; sourceTree = "<group>"; };
 		C6A5916E183DA224F2D8574F /* ThreadRichContentViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThreadRichContentViews.swift; sourceTree = "<group>"; };
@@ -375,8 +374,7 @@
 		B5FA05E75C9696A4FA274D5A /* Packages */ = {
 			isa = PBXGroup;
 			children = (
-				BFC492F881F8815831132C89 /* PrismDesign */,
-				367E46E7B5838C63A26610B7 /* SartoProtocol */,
+				2AB4C34A3FB8C4FEC842D140 /* sarto-public-main-push */,
 				A40F6543BEE473C6459F373E /* SartoUpdate */,
 				18CC02915CA661B045A3D897 /* UsageIslandKit */,
 			);
@@ -487,8 +485,7 @@
 			mainGroup = B65EDF02E6BF72AC5380FDBC;
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
-				377F848C2BF8E54DBC9C51B3 /* XCLocalSwiftPackageReference "Packages/PrismDesign" */,
-				4495704E7959D12E1C635CC9 /* XCLocalSwiftPackageReference "Packages/SartoProtocol" */,
+				C7B9FCB0926836AFE38521A5 /* XCLocalSwiftPackageReference "../.." */,
 				67F57F45075F34A0E099E3C6 /* XCLocalSwiftPackageReference "Packages/SartoUpdate" */,
 				786640BFC414411DF766469F /* XCLocalSwiftPackageReference "Packages/UsageIslandKit" */,
 			);
@@ -845,14 +842,6 @@
 /* End XCConfigurationList section */
 
 /* Begin XCLocalSwiftPackageReference section */
-		377F848C2BF8E54DBC9C51B3 /* XCLocalSwiftPackageReference "Packages/PrismDesign" */ = {
-			isa = XCLocalSwiftPackageReference;
-			relativePath = Packages/PrismDesign;
-		};
-		4495704E7959D12E1C635CC9 /* XCLocalSwiftPackageReference "Packages/SartoProtocol" */ = {
-			isa = XCLocalSwiftPackageReference;
-			relativePath = Packages/SartoProtocol;
-		};
 		67F57F45075F34A0E099E3C6 /* XCLocalSwiftPackageReference "Packages/SartoUpdate" */ = {
 			isa = XCLocalSwiftPackageReference;
 			relativePath = Packages/SartoUpdate;
@@ -860,6 +849,10 @@
 		786640BFC414411DF766469F /* XCLocalSwiftPackageReference "Packages/UsageIslandKit" */ = {
 			isa = XCLocalSwiftPackageReference;
 			relativePath = Packages/UsageIslandKit;
+		};
+		C7B9FCB0926836AFE38521A5 /* XCLocalSwiftPackageReference "../.." */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../..;
 		};
 /* End XCLocalSwiftPackageReference section */
 

@@ -543,6 +543,7 @@ final class StageBackdropCoordinator: NSObject, MTKViewDelegate {
             displayMaxFPS: PrismDisplayRefresh.maxFPS(for: view.window),
             conditions: PrismEnergyMonitor.shared.conditions
         )
+        PrismFrameRateMonitor.shared.updateTargetFPS(fps)
         if fps > 0 {
             if view.preferredFramesPerSecond != fps {
                 view.preferredFramesPerSecond = fps
@@ -637,6 +638,8 @@ final class StageBackdropCoordinator: NSObject, MTKViewDelegate {
             dt = raw.isFinite ? min(PrismMetalCoordinator.maxClockStep, max(0.0, raw)) : 0.0
         }
         lastDrawTime = now
+
+        PrismFrameRateMonitor.shared.recordFrame(at: now)
 
         // On-demand redraws of a paused backdrop keep the clock and the sea still.
         if running && motionActive {

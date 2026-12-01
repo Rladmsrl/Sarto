@@ -25,7 +25,7 @@ A development build uses the installed app's data folder, `~/Library/Application
 
 `apps/apple/project.yml` is the source of the Xcode project. `Sarto.xcodeproj` is generated from it with XcodeGen and committed: after changing `project.yml`, or adding, moving or removing a Swift file, run `xcodegen generate --spec apps/apple/project.yml` and commit the regenerated project. `xcodebuild -project apps/apple/Sarto.xcodeproj -scheme SartoMac build` builds the Mac app from the command line.
 
-Each Swift package in `apps/apple/Packages` has its own tests, which `swift test` runs in the package's folder. SartoProtocol's check the Swift client byte for byte against the protocol test vectors in `src/shared/remote` (`noise-vectors.json`, `relay-vectors.json`, `push-vectors.json`), which the daemon's tests check too.
+The root `Package.swift` exports the shared `SartoProtocol` and `PrismDesign` Swift packages (tested via `swift test` at the repository root), while macOS-only packages (`UsageIslandKit`, `SartoUpdate`) live under `apps/apple/Packages` and run `swift test` in their own folders. SartoProtocol's tests check the Swift client byte for byte against the protocol test vectors in `src/shared/remote` (`noise-vectors.json`, `relay-vectors.json`, `push-vectors.json`), which the daemon's tests check too.
 
 ### The daemon on its own
 
@@ -71,7 +71,7 @@ pnpm typecheck
 pnpm test
 ```
 
-For a Swift change, also run `swift test` in each package it touches and build the SartoMac scheme.
+For a Swift change, also run `swift test` at the repository root (plus in `apps/apple/Packages/UsageIslandKit` or `SartoUpdate` when touched) and build the SartoMac scheme.
 
 ## The app's interface
 

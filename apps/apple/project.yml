@@ -6,10 +6,8 @@ options:
   xcodeVersion: "16.0"
 
 packages:
-  SartoProtocol:
-    path: Packages/SartoProtocol
-  PrismDesign:
-    path: Packages/PrismDesign
+  Sarto:
+    path: ../..
   UsageIslandKit:
     path: Packages/UsageIslandKit
   SartoUpdate:
@@ -52,8 +50,10 @@ targets:
             CFBundleURLSchemes:
               - sarto
     dependencies:
-      - package: SartoProtocol
-      - package: PrismDesign
+      - package: Sarto
+        product: SartoProtocol
+      - package: Sarto
+        product: PrismDesign
       - package: UsageIslandKit
         product: UsageCore
       - package: UsageIslandKit

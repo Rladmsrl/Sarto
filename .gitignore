@@ -14,6 +14,8 @@ dist
 resources/cua-driver/
 
 # Sarto native Apple build outputs and generated Xcode project artifacts
+.build
+.swiftpm
 apps/apple/.build
 apps/apple/Packages/*/.build
 apps/apple/Packages/*/.swiftpm
