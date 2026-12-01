@@ -171,10 +171,14 @@ public struct GameTodoCrateEmpowerPreview: Sendable, Equatable {
 public struct GameTodoCrateChoice: Sendable, Equatable, Identifiable {
     public var id: Int { index }
     public var index: Int
-    /// `card`, `empower`, or `jackpot`.
+    /// `card`, `empower`, `jackpot`, or `perk`.
     public var kind: String
     public var card: GameCardInfo?
     public var empower: GameTodoCrateEmpowerPreview?
+    /// The mechanic upgrade a `perk` choice grants for good.
+    public var perk: GamePerkInfo?
+    /// Effective power the pick adds now, as the server computes it.
+    public var powerGain: Int
     public var coins: Int
     public var freeRerolls: Int
 
@@ -184,6 +188,8 @@ public struct GameTodoCrateChoice: Sendable, Equatable, Identifiable {
         self.kind = kind
         card = obj["card"]?.objectValue.flatMap(GameCardInfo.init)
         empower = obj["empower"]?.objectValue.flatMap(GameTodoCrateEmpowerPreview.init)
+        perk = obj["perk"]?.objectValue.flatMap(GamePerkInfo.init)
+        powerGain = safeGameInt(obj["powerGain"]?.doubleValue, min: 0, rounded: true)
         coins = safeGameInt(obj["coins"]?.doubleValue, min: 0)
         freeRerolls = safeGameInt(obj["freeRerolls"]?.doubleValue, min: 0)
     }
@@ -192,11 +198,14 @@ public struct GameTodoCrateChoice: Sendable, Equatable, Identifiable {
 public struct GameTodoCrateOffer: Sendable, Equatable, Identifiable {
     public var id: String
     public var choices: [GameTodoCrateChoice]
+    /// Compute every pick of this crate grants on top of the chosen reward.
+    public var baseCoins: Int
 
     init?(_ obj: [String: JSONValue]) {
         guard let id = obj["id"]?.stringValue else { return nil }
         self.id = id
         choices = obj["choices"]?.arrayValue?.compactMap { $0.objectValue.flatMap(GameTodoCrateChoice.init) } ?? []
+        baseCoins = safeGameInt(obj["baseCoins"]?.doubleValue, min: 0)
         if choices.isEmpty { return nil }
     }
 }
@@ -321,6 +330,7 @@ public struct GameTodoCrateOpenResult: Sendable, Equatable, Identifiable {
     public var openedAt: Double
     public var compute: Int
     public var card: GameCardInfo?
+    public var perk: GamePerkInfo?
     public var editionUpgrade: GameTodoCrateEditionUpgrade?
 
     init?(_ obj: [String: JSONValue]) {
@@ -329,6 +339,7 @@ public struct GameTodoCrateOpenResult: Sendable, Equatable, Identifiable {
         openedAt = obj["openedAt"]?.doubleValue ?? 0
         compute = safeGameInt(obj["compute"]?.doubleValue, min: 0)
         card = obj["card"]?.objectValue.flatMap(GameCardInfo.init)
+        perk = obj["perk"]?.objectValue.flatMap(GamePerkInfo.init)
         editionUpgrade = obj["editionUpgrade"]?.objectValue.flatMap(GameTodoCrateEditionUpgrade.init)
     }
 }

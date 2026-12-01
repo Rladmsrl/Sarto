@@ -918,7 +918,21 @@ struct ProtocolReviewFixTests {
                             "savedCoins": .number(216),
                         ]),
                     ]),
+                    .object([
+                        "index": .number(2),
+                        "kind": .string("perk"),
+                        "perk": .object([
+                            "id": .string("hot-reload"),
+                            "name": .string("Hot Reload"),
+                            "desc": .string("+15% attack speed"),
+                            "school": .string("rewrite"),
+                            "family": .string("package"),
+                            "rarity": .string("rare"),
+                        ]),
+                        "powerGain": .number(7_500.4),
+                    ]),
                 ]),
+                "baseCoins": .number(100),
             ]),
         ])
         let stateObj: JSONValue = .object([
@@ -1002,6 +1016,9 @@ struct ProtocolReviewFixTests {
         #expect(s.shop.freeRerolls == 2)
         #expect(s.bounties.first?.ready == true)
         #expect(s.todoCrate.offer?.choices.first?.empower?.toTier == 5)
+        #expect(s.todoCrate.offer?.choices.last?.perk?.id == "hot-reload")
+        #expect(s.todoCrate.offer?.choices.last?.powerGain == 7_500)
+        #expect(s.todoCrate.offer?.baseCoins == 100)
         #expect(s.mergeComputePerTier == 0)
         #expect(s.mergeMaxTier == 8)
         #expect(s.pendingReport.leveledUpFrom == 18)

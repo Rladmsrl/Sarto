@@ -2,8 +2,8 @@ import PrismDesign
 import SartoProtocol
 import SwiftUI
 
-/// Option B — 3-Pick-1 Ace Supply Drop for every 3 completed Todos:
-/// All 3 strategic choices open face-up immediately with zero redundant flip clicks.
+/// Option B — 3-Pick-1 Ace Supply Drop for every 3 completed Todos (a chip, an empower and a
+/// mechanic upgrade), all face-up at once; every pick also pays the crate's base coins.
 /// One click grants the chosen reward (and chains seamlessly into the next crate if more remain).
 struct TodoAirdropChoiceSheet: View {
     @Environment(\.prismTokens) private var tokens
@@ -55,9 +55,19 @@ struct TodoAirdropChoiceSheet: View {
                                     .background(Capsule().fill(tokens.prismAmber))
                             }
                         }
-                        Text(l10n.tr("game.supply.subtitle"))
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(tokens.secondaryForeground)
+                        HStack(spacing: 7) {
+                            Text(l10n.tr("game.supply.subtitle"))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(tokens.secondaryForeground)
+                            if let baseCoins = offer?.baseCoins, baseCoins > 0 {
+                                Text(l10n.tr("game.supply.baseCoins", GameFormatting.formatCompact(baseCoins)))
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(tokens.prismAmberInk)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(Capsule().fill(tokens.prismAmber.opacity(0.14)))
+                            }
+                        }
                     }
                 }
                 Spacer()
@@ -147,9 +157,14 @@ struct TodoAirdropChoiceSheet: View {
         }
     }
 
-    private func showGrantStamp(power: Int, coins: Int) {
+    private func showGrantStamp(power: Int, coins: Int, perk: GamePerkInfo?) {
         let text: String
-        if power > 0 {
+        if let perk {
+            let name = GameFormatting.perkName(perk, l10n: l10n)
+            text = power > 0
+                ? l10n.tr("game.supply.stampPerkPower", name, GameFormatting.formatCompact(power))
+                : l10n.tr("game.supply.stampPerk", name)
+        } else if power > 0 {
             text = l10n.tr("game.supply.stampPower", GameFormatting.formatCompact(power))
         } else if coins > 0 {
             text = l10n.tr("game.supply.stampCoins", GameFormatting.formatCompact(coins))
@@ -168,7 +183,7 @@ struct TodoAirdropChoiceSheet: View {
         }
     }
 
-    private func select(option: Int, autoEquip: Bool = false) {
+    private func select(option: Int, autoEquip: Bool = false, perk: GamePerkInfo? = nil) {
         guard pickedOption == nil, !closingAfterGrant, !store.busy else { return }
         lastOffer = state.todoCrate.offer ?? lastOffer
         pickedOption = option
@@ -196,7 +211,8 @@ struct TodoAirdropChoiceSheet: View {
                 }
                 showGrantStamp(
                     power: (store.state?.power ?? 0) - powerBefore,
-                    coins: (store.state?.compute ?? 0) - coinsBefore
+                    coins: (store.state?.compute ?? 0) - coinsBefore,
+                    perk: perk
                 )
                 if closingFinal {
                     // Hold the sheet a moment so the stamp is seen before it closes.
@@ -233,9 +249,127 @@ struct TodoAirdropChoiceSheet: View {
             } else if choice.coins > 0 || choice.freeRerolls > 0 {
                 jackpotChoiceView(choice: choice, isPicked: isPicked)
             }
+        case "perk":
+            if let perk = choice.perk {
+                perkChoiceView(choice: choice, perk: perk, isPicked: isPicked)
+            }
         default:
             jackpotChoiceView(choice: choice, isPicked: isPicked)
         }
+    }
+
+    private func perkAccent(_ perk: GamePerkInfo) -> (fill: Color, ink: Color) {
+        switch perk.rarity {
+        case "legendary":
+            return (tokens.prismAmber, tokens.prismAmberInk)
+        case "rare":
+            return (tokens.prismIris, tokens.prismIris)
+        default:
+            return (
+                GameFormatting.schoolColor(perk.school, tokens: tokens),
+                GameFormatting.schoolTextColor(perk.school, tokens: tokens)
+            )
+        }
+    }
+
+    private func perkFamilyIcon(_ family: String) -> String {
+        switch family {
+        case "prompt": return "text.bubble.fill"
+        case "tool": return "wrench.and.screwdriver.fill"
+        default: return "shippingbox.fill"
+        }
+    }
+
+    private func perkChoiceView(choice: GameTodoCrateChoice, perk: GamePerkInfo, isPicked: Bool) -> some View {
+        let accent = perkAccent(perk)
+        let ownedCount = state.perks.filter { $0.id == perk.id }.count
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(l10n.tr("game.supply.tagPerk"))
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(accent.ink)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(Capsule().fill(accent.fill.opacity(0.14)))
+                Spacer()
+                Text(l10n.lookup("game.rarity.\(perk.rarity)") ?? perk.rarity)
+                    .font(.system(size: 10, weight: .black))
+                    .foregroundStyle(perk.rarity == "common" ? tokens.secondaryForeground : accent.ink)
+            }
+
+            Spacer(minLength: 4)
+
+            VStack(alignment: .leading, spacing: 5) {
+                Image(systemName: perkFamilyIcon(perk.family))
+                    .font(.system(size: 20))
+                    .foregroundStyle(accent.ink)
+                Text(GameFormatting.perkName(perk, l10n: l10n))
+                    .font(.system(size: 15, weight: .black))
+                    .foregroundStyle(tokens.foreground)
+                    .lineLimit(1)
+                Text(GameFormatting.schoolName(perk.school, l10n: l10n))
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(GameFormatting.schoolTextColor(perk.school, tokens: tokens))
+                Text(GameFormatting.perkDesc(perk, l10n: l10n))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(tokens.secondaryForeground)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if choice.powerGain > 0 {
+                Text("+\(GameFormatting.formatCompact(choice.powerGain)) \(l10n.tr("game.stat.power"))")
+                    .font(.system(size: 11.5, weight: .bold))
+                    .foregroundStyle(tokens.success)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(tokens.successSoft))
+            } else {
+                Text(l10n.tr("game.supply.perkBattleOnly"))
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(tokens.mutedForeground)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(tokens.surface2))
+            }
+
+            Text(ownedCount > 0
+                ? l10n.tr("game.supply.perkOwned", "\(ownedCount)")
+                : l10n.tr("game.supply.perkPermanent"))
+                .font(.system(size: 10))
+                .foregroundStyle(tokens.mutedForeground)
+
+            Spacer(minLength: 6)
+
+            Button {
+                select(option: choice.index, perk: perk)
+            } label: {
+                Text(l10n.tr("game.supply.pickPerk"))
+                    .font(.system(size: 11.5, weight: .bold))
+                    .foregroundStyle(perk.rarity == "legendary" ? GameInk.onAmber(tokens) : GameInk.onSolid(tokens))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(accent.fill))
+            }
+            .buttonStyle(GamePressableButtonStyle())
+            .disabled(store.busy || pickedOption != nil || closingAfterGrant)
+            .keyboardShortcut(KeyEquivalent(Character("\(choice.index + 1)")), modifiers: [])
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, minHeight: 236, alignment: .topLeading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(LinearGradient(
+                    colors: [accent.fill.opacity(perk.rarity == "legendary" ? 0.22 : 0.14), tokens.surface1],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(isPicked ? tokens.prismAmber : accent.fill.opacity(0.55), lineWidth: isPicked ? 2.2 : 1.1)
+        )
     }
 
     private func cardChoiceView(choice: GameTodoCrateChoice, card: GameCardInfo, isPicked: Bool) -> some View {

@@ -2547,7 +2547,7 @@
 "game.vault.doneBtn" = "爽快收下";
 
 "game.supply.title" = "王牌空投 · 三选一";
-"game.supply.subtitle" = "每完成 3 个 Todo 获得 1 次策略补给，挑 1 项最配当前构筑的强化";
+"game.supply.subtitle" = "每完成 3 个 Todo 掉落 1 份补给：芯片、强化、机制卡三选一";
 "game.supply.remaining" = "待选 %@ 份";
 "game.supply.tagCard" = "稀有镀层芯片";
 "game.supply.tagEmpower" = "免费主力强化";
@@ -2563,6 +2563,14 @@
 "game.supply.pickEmpower" = "立即免费强化";
 "game.supply.pickJackpot" = "收下军火补给";
 "game.supply.later" = "稍后再选";
+"game.supply.tagPerk" = "机制卡";
+"game.supply.pickPerk" = "习得机制";
+"game.supply.perkPermanent" = "永久生效，计入套装加成";
+"game.supply.perkOwned" = "已拥有 ×%@，可叠加";
+"game.supply.perkBattleOnly" = "精英与 Boss 战中生效";
+"game.supply.baseCoins" = "任选一项都送 +%@ 金币";
+"game.supply.stampPerk" = "已习得 %@";
+"game.supply.stampPerkPower" = "已习得 %@ · 战力 +%@";
 
 "game.shop.title" = "芯片商店";
 "game.shop.rerollFree" = "免费刷新 (%@)";

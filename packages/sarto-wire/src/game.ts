@@ -225,9 +225,13 @@ export interface TodoCrateEmpowerPreview {
 
 export interface TodoCrateChoice {
   index: number
-  kind: 'card' | 'empower' | 'jackpot'
+  kind: 'card' | 'empower' | 'jackpot' | 'perk'
   card?: Card | null
   empower?: TodoCrateEmpowerPreview | null
+  /** A mechanic upgrade (the same pool as the midboss picks), kept for good once picked. */
+  perk?: PerkView | null
+  /** Effective power the pick adds right now; 0 when its effect only shows in boss fights. */
+  powerGain?: number
   coins?: number
   freeRerolls?: number
 }
@@ -235,6 +239,8 @@ export interface TodoCrateChoice {
 export interface TodoCrateOfferView {
   id: string
   choices: TodoCrateChoice[]
+  /** Compute every pick of this crate grants on top of the chosen reward. */
+  baseCoins?: number
 }
 
 export interface TodoCrateOpenResult {
@@ -242,6 +248,7 @@ export interface TodoCrateOpenResult {
   openedAt: number
   compute: number
   card: Card | null
+  perk?: PerkView | null
   editionUpgrade?: {
     cardId: string
     cardDef?: string

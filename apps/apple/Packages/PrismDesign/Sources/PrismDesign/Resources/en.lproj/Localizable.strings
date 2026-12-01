@@ -2547,7 +2547,7 @@
 "game.vault.doneBtn" = "Awesome!";
 
 "game.supply.title" = "Ace Supply · Pick 1 of 3";
-"game.supply.subtitle" = "Every 3 Todos drops a high-impact supply — pick the best fit for your build";
+"game.supply.subtitle" = "Every 3 Todos drops a supply: a chip, an empower or a mechanic card";
 "game.supply.remaining" = "%@ left";
 "game.supply.tagCard" = "Coated Rare Chip";
 "game.supply.tagEmpower" = "Free Slot Empower";
@@ -2563,6 +2563,14 @@
 "game.supply.pickEmpower" = "Empower Free";
 "game.supply.pickJackpot" = "Take Supply";
 "game.supply.later" = "Later";
+"game.supply.tagPerk" = "Mechanic Card";
+"game.supply.pickPerk" = "Learn Mechanic";
+"game.supply.perkPermanent" = "Kept for good; counts toward set bonuses";
+"game.supply.perkOwned" = "Owned ×%@; copies stack";
+"game.supply.perkBattleOnly" = "Shows in elite and boss fights";
+"game.supply.baseCoins" = "+%@ coins with any pick";
+"game.supply.stampPerk" = "Learned %@";
+"game.supply.stampPerkPower" = "Learned %@ · Power +%@";
 
 "game.shop.title" = "Chip Shop";
 "game.shop.rerollFree" = "Free Reroll (%@)";
