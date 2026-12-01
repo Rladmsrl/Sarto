@@ -121,7 +121,6 @@
 		280873BED15C2F663AD6E371 /* game-sprites.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = "game-sprites.json"; sourceTree = "<group>"; };
 		286F49D38195DD675CA2CAF4 /* QuitCountdown.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuitCountdown.swift; sourceTree = "<group>"; };
 		28E3331BD2B52035AE3A98E6 /* GameStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GameStore.swift; sourceTree = "<group>"; };
-		2AB4C34A3FB8C4FEC842D140 /* sarto-public-main-push */ = {isa = PBXFileReference; lastKnownFileType = folder; name = "sarto-public-main-push"; path = ../..; sourceTree = SOURCE_ROOT; };
 		34CDC75E31D5D926F3249B53 /* GitFlowViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GitFlowViews.swift; sourceTree = "<group>"; };
 		38942CAD0CE394A2CDE7A56D /* MacSidebarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacSidebarView.swift; sourceTree = "<group>"; };
 		3AA27F13F2FB69F1DEEEC2C3 /* IdleVaultHarvestSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IdleVaultHarvestSheet.swift; sourceTree = "<group>"; };
@@ -151,6 +150,7 @@
 		81194B59C502792B63D0BC0D /* GameArenaCanvasView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GameArenaCanvasView.swift; sourceTree = "<group>"; };
 		81E1A3C0B06A944F8CABC182 /* UpdatesSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdatesSettingsView.swift; sourceTree = "<group>"; };
 		81F831BD832F94935EF8197A /* GameArenaTypes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GameArenaTypes.swift; sourceTree = "<group>"; };
+		822EF2294C94F785ED11D2B0 /* sarto-public */ = {isa = PBXFileReference; lastKnownFileType = folder; name = "sarto-public"; path = ../..; sourceTree = SOURCE_ROOT; };
 		85B7FDC05E4823D967460825 /* IslandProjection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IslandProjection.swift; sourceTree = "<group>"; };
 		85C2A422633CB24769BDDF5C /* SartoState+AgentAvailability.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SartoState+AgentAvailability.swift"; sourceTree = "<group>"; };
 		864B0ABCDEF80FA4C194331B /* GameSettingsSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GameSettingsSection.swift; sourceTree = "<group>"; };
@@ -374,7 +374,7 @@
 		B5FA05E75C9696A4FA274D5A /* Packages */ = {
 			isa = PBXGroup;
 			children = (
-				2AB4C34A3FB8C4FEC842D140 /* sarto-public-main-push */,
+				822EF2294C94F785ED11D2B0 /* sarto-public */,
 				A40F6543BEE473C6459F373E /* SartoUpdate */,
 				18CC02915CA661B045A3D897 /* UsageIslandKit */,
 			);
@@ -691,7 +691,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
-				MARKETING_VERSION = 0.3.6;
+				MARKETING_VERSION = 0.3.7;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
@@ -802,7 +802,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
-				MARKETING_VERSION = 0.3.6;
+				MARKETING_VERSION = 0.3.7;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
