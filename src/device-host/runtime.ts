@@ -9,15 +9,21 @@ import { t } from '@shared/hosts-text'
 import { isExecutableFile } from '../agent-host/find-command'
 
 const require = createRequire(__filename)
+const packageRoots = new Map<string, string>()
 
 /**
  * The root folder of an installed npm package, found where Node.js would look for it, since a
  * package's `exports` may give `require` nothing to resolve.
  */
 export function packageRoot(name: string): string {
+  const cached = packageRoots.get(name)
+  if (cached !== undefined) return cached
   for (const dir of require.resolve.paths(name) ?? []) {
     const root = path.join(dir, name)
-    if (existsSync(path.join(root, 'package.json'))) return root
+    if (existsSync(path.join(root, 'package.json'))) {
+      packageRoots.set(name, root)
+      return root
+    }
   }
   throw new Error(t('devices.notInstalled', { name }))
 }

@@ -237,6 +237,10 @@ describe('sarto-wire push matches the remote host', () => {
       MAX_CLOCK_SKEW_MS: wirePush.pushLimit.clockSkewMs,
       MAX_SEALED: wirePush.pushLimit.sealedLength,
       MAX_PUSH_BODY: wirePush.pushLimit.bodyBytes,
+      MIN_ALERT_TTL_S: wirePush.pushLimit.alertTtlSec.min,
+      MAX_ALERT_TTL_S: wirePush.pushLimit.alertTtlSec.max,
+      MIN_ACTIVITY_STALE_S: wirePush.pushLimit.activityStaleSec.min,
+      MAX_ACTIVITY_STALE_S: wirePush.pushLimit.activityStaleSec.max,
     }).toEqual({
       PUSH_PATH: hostPush.PUSH_PATH,
       HOST_KEY_HEADER: hostPush.HOST_KEY_HEADER,
@@ -245,6 +249,10 @@ describe('sarto-wire push matches the remote host', () => {
       MAX_CLOCK_SKEW_MS: hostPush.MAX_CLOCK_SKEW_MS,
       MAX_SEALED: hostPush.MAX_SEALED,
       MAX_PUSH_BODY: hostPush.MAX_PUSH_BODY,
+      MIN_ALERT_TTL_S: hostPush.MIN_ALERT_TTL_S,
+      MAX_ALERT_TTL_S: hostPush.MAX_ALERT_TTL_S,
+      MIN_ACTIVITY_STALE_S: hostPush.MIN_ACTIVITY_STALE_S,
+      MAX_ACTIVITY_STALE_S: hostPush.MAX_ACTIVITY_STALE_S,
     })
     expect(
       wirePush.pushSigningBytes({ origin: 'https://p', hostId: 'id', body: '{"a":1}' }),
@@ -264,31 +272,62 @@ describe('sarto-wire push matches the remote host', () => {
   it('parses requests the same way', () => {
     const token = 'ab'.repeat(32)
     const base = { time: 1, token, environment: 'production' }
+    const validAlert = { type: 'alert', sealed: 'abc', collapse: 'tag-1' }
+    const validBackground = { type: 'background', sealed: 'abc' }
     const pushes: unknown[] = [
-      { type: 'alert', sealed: 'abc', collapse: 'tag-1' },
+      validAlert,
+      { type: 'alert', sealed: 'abc', collapse: 'tag-1', ttl: 59 },
+      { type: 'alert', sealed: 'abc', collapse: 'tag-1', ttl: 60 },
+      { type: 'alert', sealed: 'abc', collapse: 'tag-1', ttl: 600 },
+      { type: 'alert', sealed: 'abc', collapse: 'tag-1', ttl: 86_400 },
+      { type: 'alert', sealed: 'abc', collapse: 'tag-1', ttl: 86_401 },
+      { type: 'alert', sealed: 'abc', collapse: 'tag-1', ttl: 120.5 },
+      { type: 'alert', sealed: 'abc', collapse: 'tag-1', ttl: '600' },
+      { type: 'alert', sealed: 'abc', collapse: 'tag-1', ttl: null },
+      { type: 'alert', sealed: 'abc', collapse: 'tag-1', ttl: -60 },
       { type: 'alert', sealed: 'abc', collapse: '' },
       { type: 'alert', sealed: 'abc' },
       { type: 'alert', sealed: 'a'.repeat(3001), collapse: 'x' },
       { type: 'alert', sealed: 'a=b', collapse: 'x' },
-      { type: 'background', sealed: 'abc' },
+      validBackground,
       { type: 'background', sealed: '' },
       { type: 'liveactivity', event: 'start', sealed: 'a', attributes: 'b' },
+      { type: 'liveactivity', event: 'start', sealed: 'a', attributes: 'b', staleAfter: 59 },
+      { type: 'liveactivity', event: 'start', sealed: 'a', attributes: 'b', staleAfter: 60 },
+      { type: 'liveactivity', event: 'start', sealed: 'a', attributes: 'b', staleAfter: 600 },
+      { type: 'liveactivity', event: 'start', sealed: 'a', attributes: 'b', staleAfter: 28_800 },
+      { type: 'liveactivity', event: 'start', sealed: 'a', attributes: 'b', staleAfter: 28_801 },
+      { type: 'liveactivity', event: 'start', sealed: 'a', attributes: 'b', staleAfter: 120.5 },
+      { type: 'liveactivity', event: 'start', sealed: 'a', attributes: 'b', staleAfter: '600' },
+      { type: 'liveactivity', event: 'start', sealed: 'a', attributes: 'b', staleAfter: null },
+      { type: 'liveactivity', event: 'start', sealed: 'a', attributes: 'b', staleAfter: -1 },
       { type: 'liveactivity', event: 'start', sealed: 'a' },
       { type: 'liveactivity', event: 'update', sealed: 'a' },
+      { type: 'liveactivity', event: 'update', sealed: 'a', staleAfter: 59 },
+      { type: 'liveactivity', event: 'update', sealed: 'a', staleAfter: 60 },
+      { type: 'liveactivity', event: 'update', sealed: 'a', staleAfter: 1800 },
+      { type: 'liveactivity', event: 'update', sealed: 'a', staleAfter: 28_800 },
+      { type: 'liveactivity', event: 'update', sealed: 'a', staleAfter: 28_801 },
+      { type: 'liveactivity', event: 'update', sealed: 'a', staleAfter: 90.5 },
+      { type: 'liveactivity', event: 'update', sealed: 'a', staleAfter: '600' },
+      { type: 'liveactivity', event: 'update', sealed: 'a', staleAfter: null },
+      { type: 'liveactivity', event: 'update', sealed: 'a', staleAfter: -60 },
       { type: 'liveactivity', event: 'end', sealed: 'a' },
+      { type: 'liveactivity', event: 'end', sealed: 'a', staleAfter: 600 },
+      { type: 'liveactivity', event: 'end', sealed: 'a', staleAfter: 0 },
       { type: 'liveactivity', event: 'pause', sealed: 'a' },
       { type: 'other', sealed: 'a' },
       null,
     ]
     const bodies: unknown[] = [
       ...pushes.map((push) => JSON.stringify({ ...base, push })),
-      JSON.stringify({ ...base, time: -1, push: pushes[0] }),
-      JSON.stringify({ ...base, time: 1.5, push: pushes[0] }),
-      JSON.stringify({ ...base, token: 'AB'.repeat(32), push: pushes[0] }),
-      JSON.stringify({ ...base, token: 'ab'.repeat(15), push: pushes[0] }),
-      JSON.stringify({ ...base, environment: 'dev', push: pushes[0] }),
-      JSON.stringify({ ...base, environment: 'sandbox', push: pushes[5] }),
-      JSON.stringify({ ...base, push: pushes[0], pad: 'x'.repeat(9000) }),
+      JSON.stringify({ ...base, time: -1, push: validAlert }),
+      JSON.stringify({ ...base, time: 1.5, push: validAlert }),
+      JSON.stringify({ ...base, token: 'AB'.repeat(32), push: validAlert }),
+      JSON.stringify({ ...base, token: 'ab'.repeat(15), push: validAlert }),
+      JSON.stringify({ ...base, environment: 'dev', push: validAlert }),
+      JSON.stringify({ ...base, environment: 'sandbox', push: validBackground }),
+      JSON.stringify({ ...base, push: validAlert, pad: 'x'.repeat(9000) }),
       '[]',
       'nope',
       3,
@@ -297,6 +336,84 @@ describe('sarto-wire push matches the remote host', () => {
       expect(wirePush.readPushSubmission(body), String(body).slice(0, 80)).toEqual(
         hostPush.parsePushRequest(body),
       )
+    }
+
+    // Explicitly verify representative accepted and rejected boundary payloads on both sides.
+    const accepted = [
+      JSON.stringify({ ...base, environment: 'sandbox', push: validBackground }),
+      JSON.stringify({ ...base, push: { ...validAlert, ttl: 60 } }),
+      JSON.stringify({ ...base, push: { ...validAlert, ttl: 86_400 } }),
+      JSON.stringify({
+        ...base,
+        push: {
+          type: 'liveactivity',
+          event: 'start',
+          sealed: 'a',
+          attributes: 'b',
+          staleAfter: 60,
+        },
+      }),
+      JSON.stringify({
+        ...base,
+        push: {
+          type: 'liveactivity',
+          event: 'update',
+          sealed: 'a',
+          staleAfter: 28_800,
+        },
+      }),
+      JSON.stringify({
+        ...base,
+        push: { type: 'liveactivity', event: 'end', sealed: 'a', staleAfter: 600 },
+      }),
+    ]
+    for (const body of accepted) {
+      expect(wirePush.readPushSubmission(body), body).not.toBeNull()
+      expect(hostPush.parsePushRequest(body), body).not.toBeNull()
+    }
+    expect(wirePush.readPushSubmission(accepted[5]!)).toEqual({
+      ...base,
+      push: { type: 'liveactivity', event: 'end', sealed: 'a' },
+    })
+
+    const rejected = [
+      JSON.stringify({ ...base, push: { ...validAlert, ttl: 59 } }),
+      JSON.stringify({ ...base, push: { ...validAlert, ttl: 86_401 } }),
+      JSON.stringify({ ...base, push: { ...validAlert, ttl: 120.5 } }),
+      JSON.stringify({ ...base, push: { ...validAlert, ttl: '600' } }),
+      JSON.stringify({ ...base, push: { ...validAlert, ttl: null } }),
+      JSON.stringify({ ...base, push: { ...validAlert, ttl: -60 } }),
+      JSON.stringify({
+        ...base,
+        push: {
+          type: 'liveactivity',
+          event: 'start',
+          sealed: 'a',
+          attributes: 'b',
+          staleAfter: 59,
+        },
+      }),
+      JSON.stringify({
+        ...base,
+        push: {
+          type: 'liveactivity',
+          event: 'update',
+          sealed: 'a',
+          staleAfter: 28_801,
+        },
+      }),
+      JSON.stringify({
+        ...base,
+        push: { type: 'liveactivity', event: 'update', sealed: 'a', staleAfter: 90.5 },
+      }),
+      JSON.stringify({
+        ...base,
+        push: { type: 'liveactivity', event: 'update', sealed: 'a', staleAfter: null },
+      }),
+    ]
+    for (const body of rejected) {
+      expect(wirePush.readPushSubmission(body), body).toBeNull()
+      expect(hostPush.parsePushRequest(body), body).toBeNull()
     }
   })
 })

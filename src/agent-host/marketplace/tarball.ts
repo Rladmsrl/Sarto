@@ -195,7 +195,7 @@ export function entryPath(name: string): string | null {
   if (parts.length < 2 || parts[0] === '' || name.includes('\\') || name.includes('\0')) return null
   const inner = parts.slice(1)
   for (const part of inner) {
-    if (part === '' || part === '.' || part === '..') return null
+    if (part === '' || part === '.' || part === '..' || part.toLowerCase() === '.git') return null
     if (/[<>:"|?*\p{Cc}]/u.test(part) || /[. ]$/.test(part)) return null
   }
   return inner.join('/')

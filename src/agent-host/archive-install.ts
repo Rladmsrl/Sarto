@@ -110,10 +110,7 @@ function formatSize(bytes: number): string {
   return `${bytes} B`
 }
 
-/**
- * decompress picks a format handler by name at run time, so it stays outside the bundle; a
- * bundled build cannot follow that.
- */
+/** Loaded on demand so normal turns do not load the archive unpacker until an install runs. */
 async function loadDecompress(): Promise<Decompress> {
   const module = (await import('decompress')) as unknown as { default?: Decompress }
   const decompress = module.default ?? (module as unknown as Decompress)

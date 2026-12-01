@@ -469,12 +469,15 @@ describe('the usage', () => {
       cost: { amount: 0.0123, currency: 'USD' },
       tokens: null,
     })
-    // Right after a compaction pi has no count yet, and the last one stays.
+    // Right after a compaction pi has no count yet; clear stale used tokens and mark pending.
     const after = mapper.stats(
       { contextUsage: { tokens: null, contextWindow: 512_000, percent: null } },
       ctx(),
     )
-    expect(applyPatches(thread, after!.patches).session.usage).toMatchObject({ used: 6291 })
+    expect(applyPatches(thread, after!.patches).session.usage).toMatchObject({
+      used: 0,
+      pending: true,
+    })
     expect(mapper.stats({}, ctx())).toBeNull()
   })
 })

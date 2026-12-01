@@ -422,6 +422,14 @@ export function mcpServers(servers: readonly McpServer[] | undefined): AcpMcpSer
   })
 }
 
+const AGY_SERVER_RESTART_NOTICE =
+  /All your subagents and background tasks have been stopped due to server restart\./i
+
+/** Matches Antigravity's server-restart notice emitted when a fresh process resumes a session. */
+export function isAgyServerRestartNotice(text: string): boolean {
+  return AGY_SERVER_RESTART_NOTICE.test(text)
+}
+
 export class AcpConnection implements AgentConnection {
   private readonly connection: ClientConnection
   private readonly targets = new Map<string, SessionTarget>()
@@ -468,6 +476,10 @@ export class AcpConnection implements AgentConnection {
   private readonly configQueues = new Map<string, Promise<void>>()
   /** The prompts of each agy turn running, for an agy that takes a message into one. */
   private readonly chains = new Map<string, PromptChain>()
+  /** agy sessions resumed right after Sarto's own clean idle release, cleared after the first prompt. */
+  private readonly agyCleanResumes = new Set<string>()
+  /** Suppressed restart message ids per session for the active clean-resume window. */
+  private readonly agySuppressedMessages = new Map<string, Set<string>>()
   /** agy's commands, by session: the turn's, and those that outlived theirs. */
   private readonly agyCommands = new Map<string, AgyCommands>()
   /** agy's sub-agents, once `initialize` named a version they were measured on. */
@@ -733,8 +745,117 @@ export class AcpConnection implements AgentConnection {
     return call ? mapSessionUpdate(call, ctx) : { patches: [], effects: [] }
   }
 
+  private clearAgyCleanResume(sessionId: string): void {
+    this.agyCleanResumes.delete(sessionId)
+    this.agySuppressedMessages.delete(sessionId)
+  }
+
+  /**
+   * Suppresses Antigravity's spurious server-restart notice only when the session was resumed
+   * directly after Sarto's own clean idle release (where no local tasks or subagents were active).
+   * Closes the window as soon as the first restart notice is suppressed or live prompt output begins.
+   */
+  private shouldSuppressAgyRestartUpdate(
+    sessionId: string,
+    update: SessionUpdate,
+    fromEarlyBuffer = false,
+  ): boolean {
+    if (!this.agy) return false
+    const raw = update as unknown as Record<string, unknown>
+    const kind = raw.sessionUpdate
+    const ids = this.agySuppressedMessages.get(sessionId)
+    if (
+      kind === 'session_message_chunk' &&
+      typeof raw.messageId === 'string' &&
+      ids?.has(raw.messageId)
+    ) {
+      return true
+    }
+    if (!this.agyCleanResumes.has(sessionId)) {
+      if (ids) this.agySuppressedMessages.delete(sessionId)
+      return false
+    }
+    const inPrompt = !fromEarlyBuffer && this.prompting.has(sessionId)
+    switch (kind) {
+      case 'notice': {
+        const matched =
+          (typeof raw.title === 'string' && isAgyServerRestartNotice(raw.title)) ||
+          (typeof raw.description === 'string' && isAgyServerRestartNotice(raw.description))
+        if (matched) this.agyCleanResumes.delete(sessionId)
+        return matched
+      }
+      case 'session_message': {
+        const blocks = Array.isArray(raw.content) ? raw.content : []
+        const text = blocks
+          .map((block: unknown) =>
+            typeof block === 'object' &&
+            block !== null &&
+            (block as { type?: unknown }).type === 'text' &&
+            typeof (block as { text?: unknown }).text === 'string'
+              ? (block as { text: string }).text
+              : '',
+          )
+          .join('')
+        if (!isAgyServerRestartNotice(text)) return false
+        if (typeof raw.messageId === 'string') {
+          let set = this.agySuppressedMessages.get(sessionId)
+          if (!set) {
+            set = new Set()
+            this.agySuppressedMessages.set(sessionId, set)
+          }
+          set.add(raw.messageId)
+        }
+        this.agyCleanResumes.delete(sessionId)
+        return true
+      }
+      case 'session_message_chunk': {
+        const content = raw.content as { type?: unknown; text?: unknown } | undefined
+        if (
+          content?.type === 'text' &&
+          typeof content.text === 'string' &&
+          isAgyServerRestartNotice(content.text)
+        ) {
+          if (typeof raw.messageId === 'string') {
+            if (ids) ids.add(raw.messageId)
+            else this.agySuppressedMessages.set(sessionId, new Set([raw.messageId]))
+          }
+          this.agyCleanResumes.delete(sessionId)
+          return true
+        }
+        return false
+      }
+      case 'user_message_chunk':
+      case 'agent_message_chunk': {
+        // Never swallow live user or agent messages during a prompt; only suppress replayed
+        // restart chunks before the prompt starts, closing the window on the first match or output.
+        if (inPrompt) {
+          this.clearAgyCleanResume(sessionId)
+          return false
+        }
+        const content = raw.content as { type?: unknown; text?: unknown } | undefined
+        if (
+          content?.type === 'text' &&
+          typeof content.text === 'string' &&
+          isAgyServerRestartNotice(content.text)
+        ) {
+          this.agyCleanResumes.delete(sessionId)
+          return true
+        }
+        return false
+      }
+      case 'agent_thought_chunk':
+      case 'tool_call': {
+        if (inPrompt) this.clearAgyCleanResume(sessionId)
+        return false
+      }
+      default:
+        return false
+    }
+  }
+
   private deliver(sessionId: string, update: SessionUpdate): void {
     if (this.muted.has(sessionId)) return
+    if (this.shouldSuppressAgyRestartUpdate(sessionId, update)) return
     this.learnChild(sessionId, update)
     const target = this.targets.get(sessionId)
     if (target) {
@@ -813,6 +934,7 @@ export class AcpConnection implements AgentConnection {
     if (!early) return
     this.pending.delete(sessionId)
     for (const update of early.updates) {
+      if (this.shouldSuppressAgyRestartUpdate(sessionId, update, true)) continue
       target.apply(this.withAccess(sessionId, this.map(update, target.context())))
     }
   }
@@ -824,6 +946,7 @@ export class AcpConnection implements AgentConnection {
     this.agyPlans.delete(sessionId)
     this.agyBuildModes.delete(sessionId)
     this.agyCommands.delete(sessionId)
+    this.clearAgyCleanResume(sessionId)
     this.unregistered.add(sessionId)
     if (this.unregistered.size > CLOSED_SESSIONS) {
       this.unregistered.delete(this.unregistered.values().next().value!)
@@ -855,6 +978,8 @@ export class AcpConnection implements AgentConnection {
 
   close(): void {
     this.configQueues.clear()
+    this.agyCleanResumes.clear()
+    this.agySuppressedMessages.clear()
     this.connection.close()
     this.transport.close()
   }
@@ -1088,15 +1213,27 @@ export class AcpConnection implements AgentConnection {
     const meta = this.meta(options)
     // The replay shows its sub-agents again, below.
     this.subagents?.forget(sessionId)
-    const response = await this.call(() =>
-      this.connection.agent.request(methods.agent.session.load, {
-        sessionId,
-        cwd,
-        mcpServers: mcpServers(options.mcpServers),
-        ...this.additionalDirs(options),
-        ...(meta ? { _meta: meta } : {}),
-      }),
-    )
+    if (this.agy && options.afterCleanIdleRelease === true) {
+      this.agyCleanResumes.add(sessionId)
+      this.agySuppressedMessages.delete(sessionId)
+    } else {
+      this.clearAgyCleanResume(sessionId)
+    }
+    let response
+    try {
+      response = await this.call(() =>
+        this.connection.agent.request(methods.agent.session.load, {
+          sessionId,
+          cwd,
+          mcpServers: mcpServers(options.mcpServers),
+          ...this.additionalDirs(options),
+          ...(meta ? { _meta: meta } : {}),
+        }),
+      )
+    } catch (error) {
+      this.clearAgyCleanResume(sessionId)
+      throw error
+    }
     this.readPlan(response._meta)
     this.allowWithoutAsking(sessionId, options)
     this.openedAgy(sessionId, cwd, options)
@@ -1132,15 +1269,29 @@ export class AcpConnection implements AgentConnection {
       )
     }
     let full = this.fullAccess && options.fullAccess === true && !options.hidden
+    if (this.agy && options.afterCleanIdleRelease === true) {
+      this.agyCleanResumes.add(sessionId)
+      this.agySuppressedMessages.delete(sessionId)
+    } else {
+      this.clearAgyCleanResume(sessionId)
+    }
     let response: Awaited<ReturnType<typeof open>>
     try {
       response = await open(full)
     } catch (error) {
-      if (!full) throw error
+      if (!full) {
+        this.clearAgyCleanResume(sessionId)
+        throw error
+      }
       // Fallback to a plain resume when full-access resume fails; mode switch handles it later.
       this.hooks.log('warn', `agy did not resume with full access: ${(error as Error).message}`)
       full = false
-      response = await open(false)
+      try {
+        response = await open(false)
+      } catch (fallbackError) {
+        this.clearAgyCleanResume(sessionId)
+        throw fallbackError
+      }
     }
     this.readPlan(response._meta)
     this.allowWithoutAsking(sessionId, options)
@@ -1257,6 +1408,7 @@ export class AcpConnection implements AgentConnection {
     this.configQueues.delete(sessionId)
     this.agyCommands.delete(sessionId)
     this.agyOpened.delete(sessionId)
+    this.clearAgyCleanResume(sessionId)
     this.subagentParents.delete(sessionId)
     this.subagents?.forget(sessionId)
     this.telemetry?.forget(sessionId)
@@ -1332,6 +1484,7 @@ export class AcpConnection implements AgentConnection {
       this.chunkUsage.delete(sessionId)
       called = this.gooseCalls.get(sessionId)?.tokens ?? null
       this.gooseCalls.delete(sessionId)
+      this.clearAgyCleanResume(sessionId)
       this.prompting.delete(sessionId)
       const aborted = failed || answer?.response.stopReason === 'cancelled'
       this.carryCommands(sessionId, aborted)
@@ -1890,13 +2043,25 @@ export class AcpConnection implements AgentConnection {
     values: readonly ConfigOption[],
   ): Promise<ConfigOption[]> {
     const meta = { ...this.meta(access.options), ...(full ? { [SESSION_FLAG_META]: true } : {}) }
-    const response = await this.connection.agent.request(methods.agent.session.resume, {
-      sessionId,
-      cwd: access.cwd,
-      mcpServers: mcpServers(access.options.mcpServers),
-      ...this.additionalDirs(access.options),
-      ...(Object.keys(meta).length > 0 ? { _meta: meta } : {}),
-    })
+    if (!this.runsCommands(sessionId)) {
+      this.agyCleanResumes.add(sessionId)
+      this.agySuppressedMessages.delete(sessionId)
+    } else {
+      this.clearAgyCleanResume(sessionId)
+    }
+    let response
+    try {
+      response = await this.connection.agent.request(methods.agent.session.resume, {
+        sessionId,
+        cwd: access.cwd,
+        mcpServers: mcpServers(access.options.mcpServers),
+        ...this.additionalDirs(access.options),
+        ...(Object.keys(meta).length > 0 ? { _meta: meta } : {}),
+      })
+    } catch (error) {
+      this.clearAgyCleanResume(sessionId)
+      throw error
+    }
     access.full = full
     this.subagents?.restarted(sessionId)
     this.readPlan(response._meta)

@@ -378,4 +378,62 @@ describe('agy-telemetry', () => {
     expect(thread().session.speed?.last.tokens).toBe(1_200)
     expect(thread().session.lastRequest?.output).toBe(1_200)
   })
+
+  it('recovers lastRequest on the next generation after compaction resets it to null', async () => {
+    const sessionId = 'compacted-session'
+    const dbFile = path.join(dir, `${sessionId}.db`)
+    const db = new DatabaseSync(dbFile)
+    db.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER)')
+    const row0 = encodeGenMetadata({
+      input: 1_500,
+      output: 400,
+      cacheRead: 12_000,
+      ttft: [1, 0],
+      gen: [4, 0],
+    })
+    db.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)').run(
+      0,
+      row0,
+      row0.length,
+    )
+    db.close()
+
+    const { target, thread } = makeTarget(4_000_000)
+    const telemetry = new AgyTelemetry(agyGenerationReader(dir), () => 4_010_000)
+    telemetry.initNew(sessionId)
+
+    await telemetry.sync(sessionId, target)
+    expect(thread().session.lastRequest?.output).toBe(400)
+
+    // Compaction clears lastRequest to null on the session.
+    target.apply({
+      patches: [{ op: 'session.update', changes: { lastRequest: null } }],
+      effects: [],
+    })
+    expect(thread().session.lastRequest).toBeNull()
+
+    // The next model generation must populate lastRequest again instead of staying frozen at null.
+    const db2 = new DatabaseSync(dbFile)
+    const row1 = encodeGenMetadata({
+      input: 900,
+      output: 750,
+      cacheRead: 2_000,
+      ttft: [1, 0],
+      gen: [5, 0],
+    })
+    db2
+      .prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)')
+      .run(1, row1, row1.length)
+    db2.close()
+
+    await telemetry.sync(sessionId, target)
+    expect(thread().session.lastRequest).toEqual({
+      at: 4_010_000,
+      input: 900,
+      cacheRead: 2_000,
+      cacheWrite: 0,
+      output: 750,
+      ms: 6_000,
+    })
+  })
 })

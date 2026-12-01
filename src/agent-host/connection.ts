@@ -409,6 +409,11 @@ export interface SessionOptions {
    * resume finds the history the run started in the same folder.
    */
   modelHostKey?: string
+  /**
+   * Set when attaching after Sarto's own clean idle release (with no local turns, commands, or
+   * subagents running) so adapters can distinguish an expected idle recycle from a crash.
+   */
+  afterCleanIdleRelease?: boolean
 }
 
 /** Overrides applied when Claude Code runs on a remote host for another computer of the account. */

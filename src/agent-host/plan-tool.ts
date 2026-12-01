@@ -117,8 +117,8 @@ export function isClaudeRowlessCall(name: string): boolean {
 }
 
 /** A call of one of those tools, by its server and tool, as Codex and ACP agents' calls are read. */
-export function isRowlessCall(server: string, tool: string): boolean {
-  return server === SERVICE_NAME && ROWLESS_TOOLS.has(tool)
+export function isRowlessCall(server: string, tool: string, serviceName = SERVICE_NAME): boolean {
+  return (server === SERVICE_NAME || server === serviceName) && ROWLESS_TOOLS.has(tool)
 }
 
 /** Of those calls, by Claude Code's name, one that shows as a failed row when it fails. */
@@ -127,8 +127,8 @@ export function isClaudeRowWhenFailed(name: string): boolean {
 }
 
 /** Of those calls, by its server and tool, one that shows as a failed row when it fails. */
-export function isRowWhenFailed(server: string, tool: string): boolean {
-  return server === SERVICE_NAME && MEMORY_WRITE_TOOLS.has(tool)
+export function isRowWhenFailed(server: string, tool: string, serviceName = SERVICE_NAME): boolean {
+  return (server === SERVICE_NAME || server === serviceName) && MEMORY_WRITE_TOOLS.has(tool)
 }
 
 export interface PlanToolsDeps {

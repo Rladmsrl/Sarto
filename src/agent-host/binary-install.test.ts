@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { ANTIGRAVITY } from './agents/antigravity'
 import {
   globalInstallOf,
   installMethodOf,
@@ -326,5 +327,67 @@ describe('updating and removing a global package', () => {
     ).toBe('yarn global remove --global-folder /Users/ann/.config/yarn/global @vendor/cli')
     // npm's PATH prefix may hold another copy than the one found, so none is removed blind.
     expect(uninstallPlan('npm', '@vendor/cli', null, 'darwin')).toBeNull()
+  })
+})
+
+describe('script install detection for Antigravity', () => {
+  const installs = ANTIGRAVITY.installs!
+
+  it('recognizes .local/bin, .gemini/bin, and Windows AppData/LOCALAPPDATA script folders', () => {
+    expect(
+      installMethodOf(installs, '/Users/ann/.local/bin/agy', {
+        platform: 'darwin',
+        home: '/Users/ann',
+      }),
+    ).toBe('script')
+    expect(
+      installMethodOf(installs, '/Users/ann/.gemini/bin/agy', {
+        platform: 'linux',
+        home: '/Users/ann',
+      }),
+    ).toBe('script')
+    expect(
+      installMethodOf(installs, 'C:\\Users\\Ann\\AppData\\Local\\agy\\bin\\agy.exe', {
+        platform: 'win32',
+        home: 'C:\\Users\\Ann',
+      }),
+    ).toBe('script')
+    expect(
+      installMethodOf(installs, 'D:\\CustomLocal\\agy\\bin\\agy.exe', {
+        platform: 'win32',
+        home: 'C:\\Users\\Ann',
+        env: { LOCALAPPDATA: 'D:\\CustomLocal' },
+      }),
+    ).toBe('script')
+    expect(
+      installMethodOf(installs, 'C:\\Users\\Ann\\.gemini\\bin\\agy.exe', {
+        platform: 'win32',
+        home: 'C:\\Users\\Ann',
+      }),
+    ).toBe('script')
+  })
+
+  it('does not classify Homebrew, Nix, or system binaries as script installs', () => {
+    expect(
+      installMethodOf(installs, '/opt/homebrew/bin/agy', {
+        platform: 'darwin',
+        home: '/Users/ann',
+      }),
+    ).toBeNull()
+    expect(
+      installMethodOf(installs, '/usr/local/bin/agy', { platform: 'linux', home: '/Users/ann' }),
+    ).toBeNull()
+    expect(
+      installMethodOf(installs, '/nix/store/abc-agy/bin/agy', {
+        platform: 'linux',
+        home: '/Users/ann',
+      }),
+    ).toBeNull()
+    expect(
+      installMethodOf(installs, 'C:\\Program Files\\agy\\agy.exe', {
+        platform: 'win32',
+        home: 'C:\\Users\\Ann',
+      }),
+    ).toBeNull()
   })
 })

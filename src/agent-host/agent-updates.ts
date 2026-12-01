@@ -16,7 +16,10 @@ import {
 } from './adapter-install'
 import type { Env } from './find-command'
 import { t } from './i18n'
-import { compareVersions, highestVersion, isVersion } from './versions'
+import { parseSafeHttpsUrl } from './manifest-binary-update'
+import type { Fetch } from './proxy-fetch'
+import { readLimited } from './registry'
+import { compareVersions, highestVersion, isVersion, normalizeVersion } from './versions'
 
 /**
  * An npm version range, as a dependency names it. It reaches npm's command line, through cmd.exe
@@ -197,6 +200,125 @@ export function brewVersion(text: string, cask: boolean): string | null {
   const raw = cask ? entry.version : isObject(entry.versions) ? entry.versions.stable : undefined
   const version = typeof raw === 'string' ? raw.split(',')[0] : undefined
   return isVersion(version) ? version : null
+}
+
+/** Max response size accepted from a vendor's release version endpoint. */
+const MAX_VERSION_BYTES = 256 * 1024
+const MAX_VERSION_REDIRECTS = 5
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
+
+/** Reads a semver string from a JSON response body along a nested path of object keys. */
+export function parseJsonVersion(body: string, keyPath: readonly string[]): string | null {
+  let value: unknown = parseJson(body)
+  for (const key of keyPath) {
+    if (!isObject(value) || !Object.hasOwn(value, key)) return null
+    value = value[key]
+  }
+  return normalizeVersion(value)
+}
+
+async function fetchHttpsWithRedirects(
+  initialUrl: string,
+  fetcher: Fetch,
+  signal: AbortSignal,
+): Promise<Response | null> {
+  let current = parseSafeHttpsUrl(initialUrl)
+  if (!current) return null
+  for (let hop = 0; hop <= MAX_VERSION_REDIRECTS; hop++) {
+    const response = await fetcher(current.href, { signal, redirect: 'manual' })
+    if (response.url && !parseSafeHttpsUrl(response.url)) {
+      void response.body?.cancel()
+      return null
+    }
+    if (!REDIRECT_STATUSES.has(response.status)) return response
+    void response.body?.cancel()
+    if (hop === MAX_VERSION_REDIRECTS) return null
+    const location = response.headers.get('location')
+    if (!location) return null
+    let resolved: string
+    try {
+      resolved = new URL(location, current).href
+    } catch {
+      return null
+    }
+    const next = parseSafeHttpsUrl(resolved)
+    if (!next) return null
+    current = next
+  }
+  return null
+}
+
+export interface ProgramLatestOptions {
+  /** Display name of the harness or package, used in error messages. */
+  name: string
+  /** HTTPS endpoints tried in order; falls back to the next URL if one fails. */
+  urls: readonly string[]
+  /** Extracts the newest semver version from the response body, or null when unreadable. */
+  parse(body: string): string | null
+  timeoutMs: number
+  signal?: AbortSignal
+  /** The host's fetch, through the agents' proxy; the platform's by default. */
+  fetch?: Fetch
+}
+
+/**
+ * Reads a vendor's official release version endpoint over HTTPS, trying fallback URLs in order.
+ * Rejects with a user-readable reason when none returns a valid semantic version.
+ */
+export async function fetchProgramLatest(options: ProgramLatestOptions): Promise<string> {
+  const urls = options.urls
+    .map((url) => parseSafeHttpsUrl(url))
+    .filter((url): url is URL => url !== null)
+  if (urls.length === 0) throw new Error(t('agent.update.noVersion', { package: options.name }))
+  const timeout = AbortSignal.timeout(options.timeoutMs)
+  const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout
+  let lastError: Error | null = null
+  for (const url of urls) {
+    if (options.signal?.aborted) throw new Error(t('agent.update.stopped'))
+    if (timeout.aborted) {
+      throw new Error(t('agent.update.timeout', { seconds: String(options.timeoutMs / 1000) }))
+    }
+    let response: Response | null
+    try {
+      response = await fetchHttpsWithRedirects(url.href, options.fetch ?? fetch, signal)
+    } catch {
+      if (options.signal?.aborted) throw new Error(t('agent.update.stopped'))
+      if (timeout.aborted) {
+        throw new Error(t('agent.update.timeout', { seconds: String(options.timeoutMs / 1000) }))
+      }
+      lastError = new Error(t('agent.update.offline'))
+      continue
+    }
+    if (!response) {
+      lastError = new Error(t('agent.update.noVersion', { package: options.name }))
+      continue
+    }
+    if (!response.ok) {
+      void response.body?.cancel()
+      lastError = new Error(
+        t('agent.binaryInstall.downloadFailed', {
+          url: url.href,
+          status: String(response.status),
+        }),
+      )
+      continue
+    }
+    let body: string | null
+    try {
+      body = await readLimited(response, MAX_VERSION_BYTES)
+    } catch {
+      if (options.signal?.aborted) throw new Error(t('agent.update.stopped'))
+      if (timeout.aborted) {
+        throw new Error(t('agent.update.timeout', { seconds: String(options.timeoutMs / 1000) }))
+      }
+      lastError = new Error(t('agent.update.offline'))
+      continue
+    }
+    const version = body === null ? null : normalizeVersion(options.parse(body))
+    if (version) return version
+    lastError = new Error(t('agent.update.noVersion', { package: options.name }))
+  }
+  throw lastError ?? new Error(t('agent.update.noVersion', { package: options.name }))
 }
 
 /**

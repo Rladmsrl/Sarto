@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "The wire protocols a Sarto server and its clients share: relay, push gateway, price snapshot and sync.",
+  "description": "The wire protocols a Sarto server and its clients share: relay, push gateway, price snapshot, sync, problem reports and the idle game.",
   "license": "Apache-2.0",
   "exports": {
     "./codec": "./src/codec.ts",

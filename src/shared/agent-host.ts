@@ -393,7 +393,7 @@ export type InstallNeed =
   // `minimum` is the harness's own, such as 22.19.0; `found` the version on PATH.
   | { kind: 'node'; minimum: string | null; found: string | null; ok: boolean }
   | { kind: 'npm'; ok: boolean }
-  | { kind: 'uv'; ok: boolean }
+  | { kind: 'uv'; minimum?: string | null; found?: string | null; ok: boolean }
 
 /** What one way of installing a harness brings, which the install window shows before it runs. */
 export interface InstallDetails {
@@ -883,6 +883,14 @@ export interface LastTurn {
   reason: StopReason | 'failed' | 'limit'
   /** When it ended, in ms since the epoch. */
   endedAt: number
+  /** How long the turn worked, in ms, when known. */
+  workedMs?: number
+  /** Count of files modified during the turn, when known. */
+  changedFiles?: number
+  /** Plain one-line reply summary for completed turns, when available. */
+  summary?: string
+  /** Process exit code extracted from a failed turn, when known. */
+  exitCode?: number
   /** The error's first line, for `failed` and `limit`. */
   error?: string
   /** The window that stopped it, for `limit`. */
@@ -944,6 +952,8 @@ export interface PlanProgress {
   total: number
   /** The step in progress, by its index from 0, and the first line of its text; null for none. */
   current: { index: number; text: string } | null
+  /** Most recently completed step, when any step is completed. */
+  lastCompleted?: { index: number; text: string }
   /** The plan entry this counts, and each step's status; absent from older hosts. */
   ref?: string
   steps?: ('pending' | 'in_progress' | 'completed')[]

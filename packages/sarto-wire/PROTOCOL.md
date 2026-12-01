@@ -1,8 +1,8 @@
 # Sarto wire protocols
 
 What a Sarto server and its clients say to each other: the relay that joins devices to hosts, the
-push gateway, the daily price snapshot and end-to-end encrypted sync. Each section states the
-messages, limits and checks a conforming side follows.
+push gateway, the daily price snapshot, end-to-end encrypted sync, problem reports and the idle
+game. Each section states the messages, limits and checks a conforming side follows.
 
 All text is UTF-8. "base64url" is RFC 4648 section 5 without padding; a decoder refuses any other
 character and any length whose remainder by 4 is 1.
@@ -45,12 +45,15 @@ Tokens and nonces the relay hands out are 32 random bytes in base64url; a receiv
 
 ### 1.3 Sockets and paths
 
-| Path                               | Opened by | Purpose                                 |
-| ---------------------------------- | --------- | --------------------------------------- |
-| `WS /v1/hosts/<id>`                | host      | control socket                          |
-| `WS /v1/hosts/<id>/connect`        | device    | asks to be joined to the host           |
-| `WS /v1/hosts/<id>/accept/<token>` | host      | the host's end of one device's tunnel   |
-| `GET /v1/hosts`                    | device    | lists the account's hosts (bearer auth) |
+| Path                               | Opened by | Purpose                                                         |
+| ---------------------------------- | --------- | --------------------------------------------------------------- |
+| `GET /v1`                          | any       | discovery document (`relay`, `protocol`, `regions`, `features`) |
+| `GET /v1/regions`                  | any       | region list with WebSocket URLs (`{"regions":[{"id","url"}]}`)  |
+| `GET /v1/ping`                     | any       | reachability / RTT probe (`204 No Content`)                     |
+| `WS /v1/hosts/<id>`                | host      | control socket                                                  |
+| `WS /v1/hosts/<id>/connect`        | device    | asks to be joined to the host                                   |
+| `WS /v1/hosts/<id>/accept/<token>` | host      | the host's end of one device's tunnel                           |
+| `GET /v1/hosts`                    | device    | lists the account's hosts (bearer auth)                         |
 
 Every text message is one JSON object of at most 65536 bytes. Any socket may send the text `ping`,
 which the relay answers with `pong`. Binary messages on a joined tunnel pass unchanged in both
@@ -110,7 +113,7 @@ A relay with `drain` may send `{"type":"drain"}` to a ready host or to a joined 
 
 ## 2. Push gateway
 
-A host posts `POST /v1/push` with:
+A host posts `POST /v1/push` (or its compatibility alias `POST /v1/push/notify`) with:
 
 - `Authorization: Bearer <access token>`
 - `Content-Type: application/json`
@@ -128,16 +131,23 @@ The body is at most 8192 bytes of JSON:
 - `token` is an APNs device or Live Activity token: 16 to 200 bytes as lowercase hex.
 - `environment` is `production` or `sandbox`.
 - `push` is one of the following. `sealed` and `attributes` are base64url of at most 3000 characters.
-  `collapse` matches `^[A-Za-z0-9_-]{1,64}$`.
-  - `{"type":"alert","sealed","collapse"}`
+  `collapse` matches `^[A-Za-z0-9_-]{1,64}$`. Optional `ttl` is an integer in `[60, 86400]` seconds
+  and maps to APNs `apns-expiration` (gateway epoch seconds + `ttl`). Optional `staleAfter` is an
+  integer in `[60, 28800]` seconds and maps to `aps["stale-date"]` (gateway epoch seconds +
+  `staleAfter`) on `start` and `update`. On `event: "end"`, the gateway sets `aps["dismissal-date"]`
+  to dismiss the Live Activity immediately and ignores any `staleAfter` field.
+  - `{"type":"alert","sealed","collapse","ttl"?}`
   - `{"type":"background","sealed"}`
-  - `{"type":"liveactivity","event":"start","sealed","attributes"}`
-  - `{"type":"liveactivity","event":"update"|"end","sealed"}`
+  - `{"type":"liveactivity","event":"start","sealed","attributes","staleAfter"?}`
+  - `{"type":"liveactivity","event":"update","sealed","staleAfter"?}`
+  - `{"type":"liveactivity","event":"end","sealed"}`
 
 A refusal answers `{"error":<reason>}`: 400 `malformed`, 401 `unauthorized`, 403 `signed_out`,
 410 `unregistered`, 413 `too_big`, 429 `too_many`, 502 `apns`, 503 `unavailable`.
 
-The gateway never opens `sealed`: it is sealed by the host to the device's key.
+The gateway never opens `sealed` or `attributes`: they are sealed by the host to the device's
+X25519 key, or for Live Activity envelopes to a dedicated Live Activity X25519 key (`activity.key`)
+advertised by the device when present.
 
 ## 3. Price snapshot
 
@@ -254,7 +264,9 @@ Types, limits and helpers live in [`src/reports.ts`](./src/reports.ts).
 
 - Report IDs match `^SR-[A-Z0-9]{6}$` (excluding `0/O/1/I/L`).
 - ZIP bundles are at most 50 MiB, with at most 500 entries and entry names of at most 260 characters;
-  the server inspects the Central Directory without decompressing any member and rejects `..` steps.
+  the server inspects the Central Directory without decompressing any member and rejects empty
+  entry names, entry names over 260 characters, control characters (C0, DEL and C1), backslashes
+  (`\`), absolute paths (leading `/`, `\`, or drive prefixes such as `C:`), and `..` path steps.
 - An invalid or expired `Authorization` header on `POST /api/v1/reports` always answers `401`
   `{"error":"unauthorized"}` so signed-in clients refresh and retry; only requests with no
   `Authorization` header and no web session are accepted as anonymous (`accountId = "anonymous"`),
@@ -287,6 +299,26 @@ The idle game runs on its own service and origin. `game.ts` holds every type and
   `{ ticket, name, avatar }`. Names are 2 to 20 characters (`parseHeroNickname`), unique without
   regard to case together with a tag the service assigns; `avatar` is a `HeroAvatar` or omitted. A
   ticket lasts 15 minutes and is used up by a completed registration.
+- **Leaderboard.** Authenticated with a game token (`Authorization: Bearer <game token>`):
+  - `GET /v1/leaderboard?period=<day|week|month>&metric=<tokens|cache|thought|active|fleet>&limit=<1..100>`
+    (`parseLeaderboardPeriod`, `parseLeaderboardMetric`, `parseLeaderboardLimit`; defaults `week`,
+    `tokens`, `50`, clamped to `1..100`) answers `LeaderboardResponse`:
+    `{ period, metric, generatedAt, cacheMinTokens, summary, entries, me }`.
+    - `entries` contains ranked public rows for registered, unflagged, non-hidden players with at
+      least one turn in the rolling window (`24h`, `7d` or `30d`). Each row carries an opaque
+      12-character hex `id` (never the raw account id), `rank`, `isMe`, `hero`, `tokens`,
+      `cacheHitRate`, `cacheQualified`, `activeMinutes`, `turns`, `okRate`, `sessions`,
+      `mainHarness`, `fleet`, `workMix`, `topModels` and `plansCompleted`.
+    - `me` reports `{ registered, flagged, hidden, rank, entry }` for the caller; when the player is
+      hidden and has turns in the period, `rank` is `null` and `entry` carries `hidden: true` so
+      private self-telemetry remains visible without appearing in `entries`.
+  - `POST /v1/leaderboard/visibility` with `{ hidden: boolean }` (`parseLeaderboardVisibility`, body
+    at most 1024 bytes) toggles whether the caller appears on public leaderboards and answers
+    `200` `{ ok: true, hidden }`. Errors: `400` (`bad body` or `hidden boolean required`), `401`
+    unauthorized, `404` (`registration required`), `413` (`body too large`), `429` (`slow down`).
+  - On the official cloud console, `GET /api/v1/console/game/leaderboard` and
+    `POST /api/v1/console/game/visibility` proxy these endpoints using a short-lived `web` game
+    token.
 - **Facts.** Only a daemon sends them. There are two kinds:
   - `turn`: work and waiting intervals, seconds per work kind, success, and token counts per model.
     The model name is `custom` unless it is in the public price snapshot.

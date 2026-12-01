@@ -5,25 +5,33 @@
 // which device and why, never the content, the tokens or the target.
 
 import {
+  LIVE_ACTIVITY_V1,
+  LIVE_ACTIVITY_V2,
   MAX_PUSH_BODY_TEXT,
   MAX_PUSH_TITLE,
   MAX_SEALED,
+  MIN_ACTIVITY_STALE_S,
   PUSH_PATH,
+  decodeActivityKey,
   encodeSealed,
   pushRequestHeaders,
   pushTag,
   sealPush,
+  supportsRichLiveActivity,
   type ApnsEnvironment,
   type GatewayPush,
   type DevicePush,
+  type LiveQuickOptions,
+  type PushActions,
   type PushContent,
   type PushEvent,
   type PushRefusal,
 } from '@shared/remote/push'
+import { logDevicePush } from '@shared/log/requests'
 import type { RelayKey } from '@shared/remote/relay'
 import type { LogFn } from '../agent-host/storage'
 import { publicKeyBytes } from './devices'
-import type { PushJob } from './notifier'
+import { ACTIVITY_SUBJECT, type LiveActivityPayload, type PushJob } from './notifier'
 
 export interface PushRetry {
   /** The first wait after a failure, doubling up to `maxMs`. */
@@ -37,8 +45,65 @@ const RETRY: PushRetry = { firstMs: 1000, maxMs: 60_000, attempts: 6 }
 
 /** How long one request to the gateway may take. */
 const REQUEST_TIMEOUT_MS = 15_000
-/** A Live Activity's start or update older than this is given up, not shown late. */
+/** Transient Live Activity pushes (`start`/`update`) older than this are dropped instead of retried. */
 const MAX_TRANSIENT_ACTIVITY_AGE_MS = 45_000
+/** APNs expiration TTL (seconds) for transient turn/routine completion alerts. */
+export const TURN_ALERT_TTL_S = 10 * 60
+/** APNs expiration TTL (seconds) for high-priority alerts (approvals, errors, limits). */
+export const IMPORTANT_ALERT_TTL_S = 60 * 60
+/** Default Live Activity stale-date horizon (seconds) for waiting/running updates. */
+export const ACTIVE_ACTIVITY_STALE_S = 30 * 60
+/** Shorter stale-date horizon (seconds) for remote push-to-start without an update token yet. */
+export const START_ACTIVITY_STALE_S = 10 * 60
+/** Live Activity stale-date horizon (seconds) for error states (matches host 15m window). */
+export const ERROR_ACTIVITY_STALE_S = 15 * 60
+/** Live Activity stale-date horizon (seconds) for turn-ended states (matches host 2m window). */
+export const ENDED_ACTIVITY_STALE_S = 2 * 60
+/** Maximum Live Activity stale-date horizon (seconds) for session-blocking plan limits. */
+export const LIMIT_ACTIVITY_STALE_S = 30 * 60
+
+/** Chooses the APNs expiration window in seconds for an alert event. */
+export function alertTtlSeconds(event: PushEvent): number {
+  switch (event.kind) {
+    case 'turn-ended':
+    case 'routine-ended':
+      return TURN_ALERT_TTL_S
+    default:
+      return IMPORTANT_ALERT_TTL_S
+  }
+}
+
+/** Chooses the APNs Live Activity `stale-date` offset in seconds so stale cards never linger indefinitely. */
+export function activityStaleSeconds(
+  payload: LiveActivityPayload | undefined,
+  nowMs: number,
+  action: 'start' | 'update' = 'update',
+): number {
+  if (!payload) return action === 'start' ? START_ACTIVITY_STALE_S : ACTIVE_ACTIVITY_STALE_S
+  switch (payload.kind) {
+    case 'turn-ended':
+      return ENDED_ACTIVITY_STALE_S
+    case 'error':
+      return ERROR_ACTIVITY_STALE_S
+    case 'limit': {
+      if (!Number.isFinite(nowMs)) return LIMIT_ACTIVITY_STALE_S
+      const rawCap =
+        payload.pausedAt !== undefined && Number.isFinite(payload.pausedAt)
+          ? Math.ceil((payload.pausedAt + LIMIT_ACTIVITY_STALE_S * 1000 - nowMs) / 1000)
+          : LIMIT_ACTIVITY_STALE_S
+      const cap = Number.isFinite(rawCap) ? rawCap : LIMIT_ACTIVITY_STALE_S
+      const boundedCap = Math.min(LIMIT_ACTIVITY_STALE_S, Math.max(MIN_ACTIVITY_STALE_S, cap))
+      if (payload.resetsAt === undefined || !Number.isFinite(payload.resetsAt)) return boundedCap
+      const rawRemaining = Math.ceil((payload.resetsAt - nowMs) / 1000)
+      if (!Number.isFinite(rawRemaining)) return boundedCap
+      return Math.min(boundedCap, Math.max(MIN_ACTIVITY_STALE_S, rawRemaining))
+    }
+    case 'waiting':
+      return action === 'start' ? START_ACTIVITY_STALE_S : ACTIVE_ACTIVITY_STALE_S
+    case 'running':
+      return ACTIVE_ACTIVITY_STALE_S
+  }
+}
 
 /** Which of a device's tokens a push went to, which Apple may say is gone. */
 export type PushTokenKind = 'device' | 'activity-start' | 'activity-update'
@@ -55,9 +120,11 @@ export interface PushSenderOptions {
   /** A device's key and notifications, or null when it is gone. */
   device(id: string): { publicKey: string; push: DevicePush } | null
   /** Apple no longer takes one of the device's tokens. */
-  unregistered(deviceId: string, token: PushTokenKind): void
-  /** Whether the push still applies, asked before each try; `ageMs` is how long it has queued. */
+  unregistered(deviceId: string, token: PushTokenKind, tokenValue?: string): void
+  /** Re-validates a job right before sending or retrying; returning false drops it. */
   shouldSend?(job: PushJob, ageMs: number): boolean
+  /** Called when a Live Activity `start` job is dropped or cancelled before reaching APNs. */
+  activityStartNotSent?(job: PushJob): void
   log: LogFn
   fetch?: typeof fetch
   now?: () => number
@@ -66,21 +133,60 @@ export interface PushSenderOptions {
 
 interface Entry {
   job: PushJob
-  /** What a newer push replaces: the subject's notification, or the Live Activity. */
+  /**
+   * Cancellation key: notification subject tag, transient Live Activity (`activity`), or a
+   * token-scoped Live Activity end (`activity-end:<token>`), which is never cancelled by newer
+   * starts/updates.
+   */
   key: string
   token: { kind: PushTokenKind; token: string; environment: ApnsEnvironment }
-  /** When it was queued, which the content says unless an alert says when it happened. */
+  /** Enqueue timestamp in ms, kept as the sealed content's `at` and latency baseline. */
   queuedAt: number
   cancelled: boolean
-  /** Ends its request or its wait at once when a newer push replaces it. */
+  /** True once the gateway accepted this entry with a 2xx response. */
+  delivered: boolean
+  /** True while a gateway fetch is in flight or terminated without a definitive HTTP refusal. */
+  uncertainDelivery: boolean
+  /** Ensures `activityStartNotSent` is invoked at most once for an entry. */
+  notifiedNotSent: boolean
+  /** Aborts an in-flight request or retry backoff when superseded or explicitly cancelled. */
   abort: AbortController
+}
+
+const activityEndKey = (token: string): string => `activity-end:${token}`
+
+function isUnsupportedRichActivity(job: PushJob, push: DevicePush): boolean {
+  if (job.type !== 'activity' || job.action === 'end' || !job.payload) return false
+  if (job.payload.kind === 'waiting') return false
+  const version = push.target?.activity?.version ?? LIVE_ACTIVITY_V1
+  if (version < LIVE_ACTIVITY_V2) return true
+  // v2 devices in needs-you-only mode (`liveActivityProgress === false`) still receive `error`
+  // alongside `waiting`, while suppressing `running`, `turn-ended`, and `limit`.
+  if (job.payload.kind === 'error') return false
+  return !supportsRichLiveActivity(push)
+}
+
+function clipActions(actions: PushActions, maxLabel: number): PushActions {
+  return {
+    allow: { optionId: actions.allow.optionId, label: clip(actions.allow.label, maxLabel) },
+    ...(actions.deny
+      ? { deny: { optionId: actions.deny.optionId, label: clip(actions.deny.label, maxLabel) } }
+      : {}),
+  }
+}
+
+function clipQuickOptions(quick: LiveQuickOptions, maxLabel: number): LiveQuickOptions {
+  return {
+    ...quick,
+    items: quick.items.map((item) => ({ ...item, label: clip(item.label, maxLabel) })),
+  }
 }
 
 /** Why a try failed: to try again, maybe after a wait the gateway asked for, or to give up. */
 type Failure = { retry: true; afterMs: number | null; reason: string } | { retry: false }
 
-function clip(text: string, max: number): string {
-  return text.length > max ? `${text.slice(0, max - 1)}…` : text
+export function clip(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max - 1)}\u2026` : text
 }
 
 const REFUSALS: readonly string[] = [
@@ -96,7 +202,7 @@ const REFUSALS: readonly string[] = [
 
 export class PushSender {
   private readonly queues = new Map<string, Entry[]>()
-  /** Per device, the push being sent or waiting to try again. */
+  /** Per device, the push currently being sent or waiting to retry, abortable by a newer key. */
   private readonly active = new Map<string, Entry>()
   private readonly running = new Set<string>()
   private readonly retry: PushRetry
@@ -118,14 +224,22 @@ export class PushSender {
     this.url = url
   }
 
-  /** Queues a push for its device; the token it goes to is the one the device has now. */
-  send(job: PushJob): void {
-    if (this.stopped) return
+  /** Queues a push for its device; returns true when accepted into the queue. */
+  send(job: PushJob): boolean {
+    const notifyStartNotSent = (): void => {
+      if (job.type === 'activity' && job.action === 'start') {
+        this.options.activityStartNotSent?.(job)
+      }
+    }
+    if (this.stopped) {
+      notifyStartNotSent()
+      return false
+    }
     const device = this.options.device(job.deviceId)
     const token = device && tokenOf(device.push, job)
-    if (!token) {
-      if (job.type === 'activity' && job.action === 'start') job.onDrop?.()
-      return
+    if (!device || !token || isUnsupportedRichActivity(job, device.push)) {
+      notifyStartNotSent()
+      return false
     }
     if (!this.options.token()) {
       if (!this.signedOutLogged) {
@@ -135,12 +249,28 @@ export class PushSender {
         )
         this.signedOutLogged = true
       }
-      if (job.type === 'activity' && job.action === 'start') job.onDrop?.()
-      return
+      notifyStartNotSent()
+      return false
     }
     this.signedOutLogged = false
-    const key = job.type === 'activity' ? 'activity' : `tag:${job.subject}`
-    this.cancel(job.deviceId, key)
+    let key: string
+    if (job.type === 'activity') {
+      if (job.action === 'end') {
+        // An end supersedes pending transient activity pushes, but never aborts an earlier end.
+        this.cancel(job.deviceId, ACTIVITY_SUBJECT)
+        key = activityEndKey(token.token)
+        if (this.hasPendingKey(job.deviceId, key)) return false
+      } else {
+        // Newer start/update replaces older transient activity pushes without touching in-flight ends,
+        // and cancels any pending orphan-activity withdraw so it cannot dismiss the new activity.
+        key = ACTIVITY_SUBJECT
+        this.cancel(job.deviceId, ACTIVITY_SUBJECT)
+        this.cancel(job.deviceId, `tag:${ACTIVITY_SUBJECT}`)
+      }
+    } else {
+      key = `tag:${job.subject}`
+      this.cancel(job.deviceId, key)
+    }
     const queue = this.queues.get(job.deviceId) ?? []
     queue.push({
       job,
@@ -148,20 +278,48 @@ export class PushSender {
       token,
       queuedAt: this.now(),
       cancelled: false,
+      delivered: false,
+      uncertainDelivery: false,
+      notifiedNotSent: false,
       abort: new AbortController(),
     })
     this.queues.set(job.deviceId, queue)
     void this.run(job.deviceId)
+    return true
   }
 
-  /** Drops a device's pushes of `key`, queued, being sent or waiting to try again. */
+  /** Immediately cancels queued and in-flight entries matching `key` for a device. */
   cancel(deviceId: string, key: string): void {
-    const current = this.active.get(deviceId)
-    for (const entry of [...(this.queues.get(deviceId) ?? []), ...(current ? [current] : [])]) {
-      if (entry.key !== key) continue
-      entry.cancelled = true
-      entry.abort.abort()
+    const queue = this.queues.get(deviceId)
+    if (queue) {
+      for (const entry of queue) {
+        if (entry.key === key && !entry.cancelled) {
+          entry.cancelled = true
+          entry.abort.abort()
+          // Queued entries have never started a gateway request, so unsent starts can be cleared now.
+          if (
+            entry.job.type === 'activity' &&
+            entry.job.action === 'start' &&
+            !entry.notifiedNotSent
+          ) {
+            entry.notifiedNotSent = true
+            this.options.activityStartNotSent?.(entry.job)
+          }
+        }
+      }
     }
+    const current = this.active.get(deviceId)
+    if (current?.key === key && !current.cancelled) {
+      current.cancelled = true
+      current.abort.abort()
+    }
+  }
+
+  private hasPendingKey(deviceId: string, key: string): boolean {
+    const current = this.active.get(deviceId)
+    if (current && !current.cancelled && current.key === key) return true
+    const queue = this.queues.get(deviceId)
+    return Boolean(queue?.some((entry) => !entry.cancelled && entry.key === key))
   }
 
   /** Ends every wait; what is queued is dropped. */
@@ -199,40 +357,34 @@ export class PushSender {
       for (let attempt = 1; ; attempt++) {
         if (entry.cancelled || this.stopped) return
         const ageMs = Math.max(0, this.now() - entry.queuedAt)
-        // A start or update shown late would bring back a state that has moved on since.
-        const { job } = entry
+        // Drop stale transient Live Activity pushes so retries never revive an outdated card.
         if (
-          job.type === 'activity' &&
-          job.action !== 'end' &&
+          entry.job.type === 'activity' &&
+          entry.job.action !== 'end' &&
           ageMs > MAX_TRANSIENT_ACTIVITY_AGE_MS
         ) {
-          if (job.action === 'start') job.onDrop?.()
           return
         }
-        if (this.options.shouldSend && !this.options.shouldSend(job, ageMs)) {
-          if (job.type === 'activity' && job.action === 'start') job.onDrop?.()
-          return
-        }
-        const failure = await this.attempt(deviceId, entry).catch((error: unknown): Failure => {
-          if (entry.cancelled || this.stopped) return { retry: false }
-          return {
-            retry: true,
-            afterMs: null,
-            reason: (error as Error)?.name === 'TimeoutError' ? 'no answer' : 'unreachable',
-          }
-        })
+        if (this.options.shouldSend && !this.options.shouldSend(entry.job, ageMs)) return
+        const failure = await this.attempt(deviceId, entry, attempt).catch(
+          (error: unknown): Failure => {
+            if (entry.cancelled || this.stopped || entry.abort.signal.aborted) {
+              return { retry: false }
+            }
+            return {
+              retry: true,
+              afterMs: null,
+              reason: (error as Error)?.name === 'TimeoutError' ? 'no answer' : 'unreachable',
+            }
+          },
+        )
         if (!failure) return
-        if (entry.cancelled || this.stopped) return
-        if (!failure.retry) {
-          if (job.type === 'activity' && job.action === 'start') job.onDrop?.()
-          return
-        }
+        if (!failure.retry || entry.cancelled || this.stopped) return
         if (attempt >= this.retry.attempts) {
           this.options.log(
             'warn',
             `Gave up a notification for device ${deviceId} after ${attempt} tries: ${failure.reason}`,
           )
-          if (job.type === 'activity' && job.action === 'start') job.onDrop?.()
           return
         }
         const backoff = Math.min(this.retry.maxMs, this.retry.firstMs * 2 ** (attempt - 1))
@@ -240,10 +392,20 @@ export class PushSender {
       }
     } finally {
       if (this.active.get(deviceId) === entry) this.active.delete(deviceId)
+      if (
+        !this.stopped &&
+        entry.job.type === 'activity' &&
+        entry.job.action === 'start' &&
+        !entry.delivered &&
+        !entry.uncertainDelivery &&
+        !entry.notifiedNotSent
+      ) {
+        entry.notifiedNotSent = true
+        this.options.activityStartNotSent?.(entry.job)
+      }
     }
   }
 
-  /** Waits `ms`, or less when `signal` aborts. */
   private wait(ms: number, signal: AbortSignal): Promise<void> {
     if (signal.aborted) return Promise.resolve()
     return new Promise((resolve) => {
@@ -261,10 +423,16 @@ export class PushSender {
   }
 
   /** One try: null once the gateway took it, or why not. */
-  private async attempt(deviceId: string, entry: Entry): Promise<Failure | null> {
+  private async attempt(
+    deviceId: string,
+    entry: Entry,
+    attemptNumber: number,
+  ): Promise<Failure | null> {
     const device = this.options.device(deviceId)
     const accessToken = this.options.token()
-    if (!device || !accessToken) return { retry: false }
+    if (!device || !accessToken || isUnsupportedRichActivity(entry.job, device.push)) {
+      return { retry: false }
+    }
     const devicePublicKey = publicKeyBytes(device.publicKey)
     if (!devicePublicKey) return { retry: false }
     const push = await this.gatewayPush(entry.job, device.push, devicePublicKey, entry.queuedAt)
@@ -283,17 +451,32 @@ export class PushSender {
     })
     const headers = await pushRequestHeaders(key, url, hostId, body, accessToken)
     if (entry.cancelled || this.stopped) return { retry: false }
+    const sentAt = this.now()
+    entry.uncertainDelivery = true
     const response = await this.fetch(`${url}${PUSH_PATH}`, {
       method: 'POST',
       headers,
       body,
       signal: AbortSignal.any([AbortSignal.timeout(REQUEST_TIMEOUT_MS), entry.abort.signal]),
     })
-    if (response.ok) return null
+    if (response.ok) {
+      entry.delivered = true
+      entry.uncertainDelivery = false
+      const acceptedAt = this.now()
+      logDevicePush({
+        device: deviceId,
+        kind: entry.job.type,
+        ms: Math.max(0, Math.round(acceptedAt - entry.queuedAt)),
+        gatewayMs: Math.max(0, Math.round(acceptedAt - sentAt)),
+        attempts: attemptNumber,
+      })
+      return null
+    }
+    entry.uncertainDelivery = false
     const refusal = await refusalOf(response)
     if (response.status === 410 || refusal === 'unregistered') {
       this.options.log('info', `Apple no longer takes a push token of device ${deviceId}`)
-      this.options.unregistered(deviceId, entry.token.kind)
+      this.options.unregistered(deviceId, entry.token.kind, entry.token.token)
       return { retry: false }
     }
     const reason = refusal ?? `status ${response.status}`
@@ -312,61 +495,238 @@ export class PushSender {
     job: PushJob,
     push: DevicePush,
     devicePublicKey: Uint8Array,
-    queuedAt: number,
+    at: number,
   ): Promise<GatewayPush | null> {
     const { hostId, key } = this.options
     const details = push.choices.details
-    const tag = await pushTag(devicePublicKey, hostId, job.subject)
+    // Seal Live Activity envelopes to the device's dedicated Live Activity X25519 key when
+    // advertised, falling back to the primary device key for older iOS builds.
+    const recipientKey =
+      job.type === 'activity'
+        ? (decodeActivityKey(push.target?.activity?.key) ?? devicePublicKey)
+        : devicePublicKey
+    const tag = await pushTag(recipientKey, hostId, job.subject)
+    const contentAt = job.type === 'alert' ? (job.occurredAt ?? at) : at
     const base = {
       v: 1 as const,
       host: hostId,
       hostName: this.options.hostName(),
-      // When it happened, which a notice merged or told late still says.
-      at: job.type === 'alert' ? (job.occurredAt ?? queuedAt) : queuedAt,
+      at: contentAt,
       tag,
     }
     const seal = async (content: PushContent): Promise<string | null> => {
-      const sealed = encodeSealed(await sealPush(content, devicePublicKey, key))
+      const sealed = encodeSealed(await sealPush(content, recipientKey, key))
       return sealed.length <= MAX_SEALED ? sealed : null
     }
     switch (job.type) {
       case 'alert': {
         // Answering from a notification asks to see what it answers.
-        const event = details ? job.event : withoutActions(job.event)
+        const strippedEvent = withoutActions(job.event)
+        const event = details ? job.event : strippedEvent
         const text = details
           ? { title: clip(job.title, MAX_PUSH_TITLE), body: clip(job.body, MAX_PUSH_BODY_TEXT) }
           : {}
-        // A text too long once sealed goes without it, as with details off.
-        const sealed =
-          (await seal({ ...base, ...text, ...event })) ?? (await seal({ ...base, ...event }))
-        return sealed ? { type: 'alert', sealed, collapse: tag } : null
+        let sealed = await seal({ ...base, ...text, ...event })
+        if (!sealed && details) {
+          // Never drop title/body while keeping interactive approval buttons clickable: first drop
+          // quickOptions and trim actions, then drop actions while preserving context text, and
+          // only fall back to a textless privacy payload without actions as a last resort.
+          if (event.kind === 'permission' && (event.quickOptions || event.actions)) {
+            const withoutQuick = { ...event }
+            delete withoutQuick.quickOptions
+            const clippedEvent: PushEvent = withoutQuick.actions
+              ? { ...withoutQuick, actions: clipActions(withoutQuick.actions, 32) }
+              : withoutQuick
+            sealed = await seal({ ...base, ...text, ...clippedEvent })
+          }
+          sealed ??= await seal({ ...base, ...text, ...strippedEvent })
+          if (!sealed) {
+            const shortText = { title: clip(job.title, 60), body: clip(job.body, 140) }
+            sealed = await seal({ ...base, ...shortText, ...strippedEvent })
+          }
+          sealed ??= await seal({ ...base, ...strippedEvent })
+        }
+        return sealed
+          ? { type: 'alert', sealed, collapse: tag, ttl: alertTtlSeconds(job.event) }
+          : null
       }
       case 'background': {
         const sealed = await seal({ ...base, ...job.event })
         return sealed ? { type: 'background', sealed } : null
       }
       case 'activity': {
-        const state: PushContent = {
-          ...base,
-          ...(details && job.title ? { title: clip(job.title, MAX_PUSH_TITLE) } : {}),
-          kind: 'waiting',
-          count: job.count,
-          ...(job.sessionId ? { sessionId: job.sessionId } : {}),
+        if (job.action === 'end') {
+          // APNs requires a content-state on `event: 'end'` alongside `dismissal-date`.
+          // `{ kind: 'waiting', count: 0 }` is decoded as having no content by both older and
+          // newer clients without falling back to an undecodable waiting state, and strips any
+          // stale fields from the job.
+          const sealed = await seal({ ...base, kind: 'waiting', count: 0 })
+          return sealed ? { type: 'liveactivity', event: 'end', sealed } : null
         }
-        const sealed = await seal(state)
+        // Graduated compression tiers (0 = full, 1 = trim text, 2 = trim option labels + drop
+        // secondary metadata, 3 = drop body while preserving interactive buttons, 4 = drop quick
+        // options while keeping requestId/actions, 5 = minimal fallback). Interactive buttons are
+        // never silently stripped just because body/title text pushed the envelope past MAX_SEALED.
+        const buildState = (tier: 0 | 1 | 2 | 3 | 4 | 5): PushContent => {
+          const p = job.payload
+          if (!p) {
+            return {
+              ...base,
+              ...(details && job.title ? { title: clip(job.title, MAX_PUSH_TITLE) } : {}),
+              kind: 'waiting',
+              count: job.count,
+              ...(job.sessionId ? { sessionId: job.sessionId } : {}),
+            }
+          }
+          const titleLimit = tier === 0 ? MAX_PUSH_TITLE : tier === 1 ? 80 : tier === 2 ? 50 : 40
+          const bodyLimit = tier === 0 ? MAX_PUSH_BODY_TEXT : tier === 1 ? 140 : 80
+          switch (p.kind) {
+            case 'waiting': {
+              const includeBody = details && tier <= 2 && Boolean(p.body)
+              const includeSecondary = details && tier <= 1
+              const includeRequest = details && tier <= 4 && Boolean(p.requestId)
+              const includeActions = details && tier <= 4 && Boolean(p.actions)
+              const includeQuick = details && tier <= 3 && Boolean(p.quickOptions)
+              const labelLimit = tier <= 1 ? 64 : tier === 2 ? 24 : 16
+              return {
+                ...base,
+                kind: 'waiting',
+                count: p.count,
+                ...(p.sessionId ? { sessionId: p.sessionId } : {}),
+                ...(details && p.title ? { title: clip(p.title, titleLimit) } : {}),
+                ...(includeBody && p.body ? { body: clip(p.body, bodyLimit) } : {}),
+                ...(details && p.agentId ? { agentId: p.agentId } : {}),
+                ...(includeRequest && p.requestId ? { requestId: p.requestId } : {}),
+                ...(includeActions && p.actions
+                  ? { actions: tier <= 1 ? p.actions : clipActions(p.actions, labelLimit) }
+                  : {}),
+                ...(includeSecondary && p.since !== undefined ? { since: p.since } : {}),
+                ...(details && p.actionKind ? { actionKind: p.actionKind } : {}),
+                ...(includeSecondary && p.diffAdded !== undefined
+                  ? { diffAdded: p.diffAdded }
+                  : {}),
+                ...(includeSecondary && p.diffRemoved !== undefined
+                  ? { diffRemoved: p.diffRemoved }
+                  : {}),
+                ...(includeQuick && p.quickOptions
+                  ? {
+                      quickOptions:
+                        tier <= 1 ? p.quickOptions : clipQuickOptions(p.quickOptions, labelLimit),
+                    }
+                  : {}),
+              }
+            }
+            case 'running': {
+              const planTextLimit = tier === 0 ? 120 : 64
+              return {
+                ...base,
+                kind: 'running',
+                sessionId: p.sessionId,
+                ...(details && p.title ? { title: clip(p.title, titleLimit) } : {}),
+                ...(details && tier <= 2 && p.body ? { body: clip(p.body, bodyLimit) } : {}),
+                ...(details && p.agentId ? { agentId: p.agentId } : {}),
+                ...(p.turnStartedAt !== undefined ? { turnStartedAt: p.turnStartedAt } : {}),
+                ...(p.runningCount !== undefined ? { runningCount: p.runningCount } : {}),
+                ...(details && p.phase ? { phase: p.phase } : {}),
+                ...(details && tier <= 2 && p.activityKind ? { activityKind: p.activityKind } : {}),
+                ...(details && p.plan
+                  ? {
+                      plan:
+                        tier >= 3
+                          ? { done: p.plan.done, total: p.plan.total }
+                          : {
+                              done: p.plan.done,
+                              total: p.plan.total,
+                              ...(p.plan.current
+                                ? { current: clip(p.plan.current, planTextLimit) }
+                                : {}),
+                              ...(tier <= 1 && p.plan.lastCompleted
+                                ? { lastCompleted: clip(p.plan.lastCompleted, planTextLimit) }
+                                : {}),
+                            },
+                    }
+                  : {}),
+                ...(details && tier <= 1 && p.project ? { project: clip(p.project, 80) } : {}),
+              }
+            }
+            case 'error':
+              return {
+                ...base,
+                kind: 'error',
+                sessionId: p.sessionId,
+                ...(details && p.title ? { title: clip(p.title, titleLimit) } : {}),
+                ...(details && tier <= 2 && p.body ? { body: clip(p.body, bodyLimit) } : {}),
+                ...(details && p.agentId ? { agentId: p.agentId } : {}),
+                ...(details && p.exitCode !== undefined ? { exitCode: p.exitCode } : {}),
+                ...(details && tier <= 1 && p.project ? { project: clip(p.project, 80) } : {}),
+              }
+            case 'turn-ended':
+              return {
+                ...base,
+                kind: 'turn-ended',
+                sessionId: p.sessionId,
+                ...(details && p.title ? { title: clip(p.title, titleLimit) } : {}),
+                ...(details && tier <= 2 && p.body ? { body: clip(p.body, bodyLimit) } : {}),
+                ...(details && p.agentId ? { agentId: p.agentId } : {}),
+                ...(details && p.workedMs !== undefined ? { workedMs: p.workedMs } : {}),
+                ...(details && p.changedFiles !== undefined
+                  ? { changedFiles: p.changedFiles }
+                  : {}),
+                ...(details && tier <= 1 && p.project ? { project: clip(p.project, 80) } : {}),
+              }
+            case 'limit':
+              return {
+                ...base,
+                kind: 'limit',
+                agentId: p.agentId,
+                ...(p.label ? { label: clip(p.label, 40) } : {}),
+                ...(details && p.planLabel ? { planLabel: clip(p.planLabel, 60) } : {}),
+                ...(p.resetsAt !== undefined ? { resetsAt: p.resetsAt } : {}),
+                ...(p.pausedSessions ? { pausedSessions: p.pausedSessions } : {}),
+              }
+          }
+        }
+        let sealed: string | null = null
+        for (const tier of [0, 1, 2, 3, 4, 5] as const) {
+          sealed = await seal(buildState(tier))
+          if (sealed) break
+        }
         if (!sealed) return null
-        if (job.action !== 'start') return { type: 'liveactivity', event: job.action, sealed }
+        const staleAfter = activityStaleSeconds(job.payload, at, job.action)
+        if (job.action !== 'start') {
+          return { type: 'liveactivity', event: job.action, sealed, staleAfter }
+        }
         const attributes = await seal({ ...base, kind: 'activity' })
-        return attributes ? { type: 'liveactivity', event: 'start', sealed, attributes } : null
+        return attributes
+          ? { type: 'liveactivity', event: 'start', sealed, attributes, staleAfter }
+          : null
       }
     }
   }
 }
 
-function withoutActions(event: PushEvent): PushEvent {
-  if (event.kind !== 'permission' || !event.actions) return event
-  const { kind, sessionId, requestId } = event
-  return { kind, sessionId, ...(requestId === undefined ? {} : { requestId }) }
+/** The event without details/answers that require showing content on the Lock Screen. */
+export function withoutActions(event: PushEvent): PushEvent {
+  switch (event.kind) {
+    case 'permission': {
+      const { kind, sessionId, requestId, actionKind } = event
+      return {
+        kind,
+        sessionId,
+        ...(requestId === undefined ? {} : { requestId }),
+        // Keep only the question marker so privacy mode still distinguishes approvals from questions.
+        ...(actionKind === 'question' ? { actionKind } : {}),
+      }
+    }
+    case 'turn-ended':
+      return { kind: 'turn-ended', sessionId: event.sessionId }
+    case 'error':
+      return { kind: 'error', sessionId: event.sessionId }
+    case 'routine-ended':
+      return { kind: 'routine-ended', sessionId: event.sessionId }
+    default:
+      return event
+  }
 }
 
 /** The token a push goes to: the device's, or its Live Activity's; null when it has none. */
@@ -390,7 +750,7 @@ async function refusalOf(response: Response): Promise<PushRefusal | null> {
 }
 
 /** The wait a 429 or 503 asks for in seconds, as milliseconds; null when it asks none. */
-function retryAfter(response: Response): number | null {
+export function retryAfter(response: Response): number | null {
   const value = Number(response.headers.get('Retry-After'))
   return Number.isFinite(value) && value > 0 ? value * 1000 : null
 }

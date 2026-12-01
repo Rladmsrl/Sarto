@@ -273,26 +273,30 @@ describe('a harness installed from a release archive or by its vendor', () => {
 })
 
 describe('a uvx harness', () => {
-  it('installs nothing now: uv fetches it from PyPI on the first start, and needs uv', () => {
+  it('offers an explicit install via uvx and checks required uv version', () => {
     const offer = installOffer(
       input({
-        def: { ...GEMINI, launch: { kind: 'uvx', package: 'test-agent', args: [] } },
+        def: {
+          ...GEMINI,
+          launch: { kind: 'uvx', package: 'test-agent', args: [] },
+          requiresUv: '0.10.0',
+        },
         copy: { version: '0.1.45', bytes: null },
+        uv: { found: true, version: '0.8.0' },
       }),
     )
     expect(offer.routes).toEqual([
       {
         id: 'copy',
         command: null,
-        available: false,
-        firstStart: true,
+        available: true,
         details: {
           what: { kind: 'uvx', name: 'test-agent' },
           version: '0.1.45',
           source: { kind: 'pypi' },
           folder: null,
           size: null,
-          needs: [{ kind: 'uv', ok: false }],
+          needs: [{ kind: 'uv', minimum: '0.10.0', found: '0.8.0', ok: false }],
         },
       },
     ])

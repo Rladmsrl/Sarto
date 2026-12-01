@@ -1708,4 +1708,99 @@ describe("agy's commands that outlive their turn", () => {
     ])
     connection.close()
   })
+
+  it('scopes clean-resume restart suppression to replay/first hit and never swallows live prompt text', async () => {
+    const restartText =
+      'All your subagents and background tasks have been stopped due to server restart.'
+    let loadMode: 'replay-two' | 'replay-one' = 'replay-two'
+    const app = agent({ name: 'agy-clean-resume' })
+      .onRequest(methods.agent.initialize, () => ({
+        protocolVersion: 1,
+        agentCapabilities: {
+          loadSession: true,
+          sessionCapabilities: { resume: {}, load: {} },
+        },
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.17' },
+        authMethods: [],
+      }))
+      .onRequest(methods.agent.session.load, async (ctx) => {
+        const sid = ctx.params.sessionId
+        await ctx.client.notify(methods.client.session.update, {
+          sessionId: sid,
+          update: {
+            sessionUpdate: 'notice',
+            severity: 'info',
+            title: restartText,
+          } as unknown as SessionUpdate,
+        })
+        if (loadMode === 'replay-two') {
+          await ctx.client.notify(methods.client.session.update, {
+            sessionId: sid,
+            update: {
+              sessionUpdate: 'notice',
+              severity: 'info',
+              title: restartText,
+            } as unknown as SessionUpdate,
+          })
+        }
+        return {}
+      })
+      .onRequest(methods.agent.session.resume, () => ({}))
+      .onRequest(methods.agent.session.prompt, async (ctx) => {
+        const sid = ctx.params.sessionId
+        // Live user/agent chunks quoting the exact restart text must never be swallowed.
+        await ctx.client.notify(methods.client.session.update, {
+          sessionId: sid,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: restartText },
+          },
+        })
+        return { stopReason: 'end_turn' as const }
+      })
+
+    const connection = AcpConnection.connect(inProcessTransport(app), {
+      traffic: () => {},
+      account: () => {},
+      ignored: () => {},
+      log: () => {},
+      agentId: 'antigravity',
+      name: 'Google Antigravity',
+    })
+    await connection.initialize('1.0.0')
+
+    // Clean load suppresses only the first replayed restart notice, then closes the window.
+    const t1 = threadTarget()
+    connection.register('s-clean', t1.target)
+    await connection.loadSession('s-clean', '/repo', { afterCleanIdleRelease: true })
+    await vi.waitFor(() => expect(t1.entries().filter((e) => e.kind === 'notice')).toHaveLength(1))
+
+    // Non-clean load explicitly clears any stale clean-resume state and does NOT suppress.
+    loadMode = 'replay-one'
+    const t2 = threadTarget()
+    connection.register('s-dirty', t2.target)
+    await connection.resumeSession('s-dirty', '/repo', { afterCleanIdleRelease: true })
+    await connection.loadSession('s-dirty', '/repo', { afterCleanIdleRelease: false })
+    await vi.waitFor(() => expect(t2.entries().filter((e) => e.kind === 'notice')).toHaveLength(1))
+
+    // Clean resume followed by a live prompt never swallows agent_message_chunk quoting the notice.
+    const t3 = threadTarget()
+    connection.register('s-prompt', t3.target)
+    await connection.resumeSession('s-prompt', '/repo', { afterCleanIdleRelease: true })
+    await connection.prompt('s-prompt', text('Explain the message'))
+    expect(t3.entries().some((e) => e.kind === 'agent' && e.markdown.includes(restartText))).toBe(
+      true,
+    )
+
+    // Unregister clears clean-resume state cleanly.
+    await connection.resumeSession('s-unreg', '/repo', { afterCleanIdleRelease: true })
+    connection.unregister('s-unreg')
+    connection.reopen('s-unreg')
+    const t4 = threadTarget()
+    connection.register('s-unreg', t4.target)
+    await connection.loadSession('s-unreg', '/repo')
+    await vi.waitFor(() => expect(t4.entries().filter((e) => e.kind === 'notice')).toHaveLength(1))
+
+    connection.close()
+  })
 })

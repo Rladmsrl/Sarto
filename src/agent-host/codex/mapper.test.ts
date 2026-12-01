@@ -9,7 +9,7 @@ import { commandFacts, diffHunks, fenced, stripShellPrefix, ThreadMapper } from 
 
 function run(
   notifications: [string, unknown, number?][],
-  options: { replaying?: boolean; title?: string } = {},
+  options: { replaying?: boolean; title?: string; builtinServerName?: string } = {},
 ) {
   let thread: ThreadState = threadFromSnapshot({
     session: {
@@ -36,7 +36,7 @@ function run(
     entries: [],
     seq: 0,
   })
-  const mapper = new ThreadMapper()
+  const mapper = new ThreadMapper(options.builtinServerName)
   const scope = newTurnScope()
   const effects: MapperEffect[] = []
   let n = 0
@@ -628,5 +628,56 @@ describe('inter-session notifications', () => {
       { replaying: true },
     )
     expect(renamed.thread.session.title).toBe('Sarto: worker finished')
+  })
+
+  it('hides rowless built-in MCP calls under a renamed server while still showing failed memory writes', () => {
+    const { entries } = run(
+      [
+        completed({
+          type: 'mcpToolCall',
+          id: 'p1',
+          server: 'sarto-sarto',
+          tool: 'set_plan',
+          status: 'completed',
+          arguments: { steps: [{ content: 'Build', status: 'in_progress' }] },
+          result: { content: [{ type: 'text', text: 'ok' }] },
+          error: null,
+        }),
+        completed({
+          type: 'mcpToolCall',
+          id: 'm1',
+          server: 'sarto-sarto',
+          tool: 'remember',
+          status: 'completed',
+          arguments: { title: 'Fact' },
+          result: { content: [{ type: 'text', text: 'saved' }] },
+          error: null,
+        }),
+        completed({
+          type: 'mcpToolCall',
+          id: 'm2',
+          server: 'sarto-sarto',
+          tool: 'remember',
+          status: 'failed',
+          arguments: { title: 'Fact' },
+          result: null,
+          error: { message: 'Memory is full' },
+        }),
+        completed({
+          type: 'mcpToolCall',
+          id: 'other',
+          server: 'other-server',
+          tool: 'set_plan',
+          status: 'completed',
+          arguments: {},
+          result: { content: [{ type: 'text', text: 'ok' }] },
+          error: null,
+        }),
+      ],
+      { builtinServerName: 'sarto-sarto' },
+    )
+    expect(entries).toHaveLength(2)
+    expect(entries[0]).toMatchObject({ kind: 'tool', status: 'failed' })
+    expect(entries[1]).toMatchObject({ kind: 'tool', status: 'completed' })
   })
 })

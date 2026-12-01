@@ -86,14 +86,24 @@ export const MAX_PUSH_BODY_TEXT = 400
 
 export type ApnsEnvironment = 'production' | 'sandbox'
 
+/** Legacy Live Activity payload version: waiting-only (`kind: 'waiting'` with `count`) and `end`. */
+export const LIVE_ACTIVITY_V1 = 1
+/** Multi-state Live Activity payload version (`waiting`, `error`, `running`, `limit`, `turn-ended`). */
+export const LIVE_ACTIVITY_V2 = 2
+
+const MAX_ACTIVITY_VERSION = 100
+
 /** Where the host sends a device's notifications. */
 export interface PushTarget {
   apns: { token: string; environment: ApnsEnvironment }
   /**
    * The Live Activity tokens: `start` starts one by push, `update` reaches the one running now,
-   * which the device sends once the activity has it.
+   * which the device sends once the activity has it. `version` declares the highest Live Activity
+   * payload version the device supports (omitted or 1 = legacy waiting-only; 2 = multi-state v2).
+   * `key` is an optional dedicated X25519 public key (32 bytes, base64url) used solely for sealing
+   * Live Activity envelopes so widget extensions can decrypt without hitting iOS Keychain/securityd.
    */
-  activity?: { start?: string; update?: string }
+  activity?: { start?: string; update?: string; version?: number; key?: string }
 }
 
 /** What a device wants to hear of this host. */
@@ -106,6 +116,14 @@ export interface NotificationChoices {
   errors: boolean
   /** A routine's run ended, or the routines paused near a plan limit. */
   routines: boolean
+  /** Plan limit alerts (90% warning, reached, or reset); optional, off by default for older devices. */
+  planLimits?: boolean
+  /**
+   * Opt in to non-waiting Live Activity updates (running progress, turn-ended, plan limits) on
+   * devices advertising Live Activity v2 (`target.activity.version >= 2`). Defaults to enabled for
+   * v2 devices unless explicitly set to false.
+   */
+  liveActivityProgress?: boolean
   /** Only while the user is not at the host, when the host can tell: the desktop app can. */
   onlyAway: boolean
   /** Titles and text; without them a notification says only which host needs the user. */
@@ -142,8 +160,14 @@ export interface NotificationsUpdate {
 /** What `notifications.get` and `notifications.set` answer. */
 export interface NotificationsState {
   choices: NotificationChoices
-  /** Whether a target is set, and which Live Activity tokens. */
-  target: { apns: boolean; activityStart: boolean; activityUpdate: boolean }
+  /** Whether a target is set, and which Live Activity tokens, version, and dedicated key. */
+  target: {
+    apns: boolean
+    activityStart: boolean
+    activityUpdate: boolean
+    activityVersion?: number
+    activityKey?: boolean
+  }
   /** Whether the host is signed in to a Sarto account, which it needs to send any. */
   signedIn: boolean
   /** The host's id and its Ed25519 public key in base64url, which signs what it sends. */
@@ -160,6 +184,31 @@ const isId = (value: unknown): value is string =>
 const isApnsToken = (value: unknown): value is string =>
   typeof value === 'string' && APNS_TOKEN.test(value)
 
+const isActivityVersion = (value: unknown): value is number =>
+  typeof value === 'number' &&
+  Number.isSafeInteger(value) &&
+  value >= LIVE_ACTIVITY_V1 &&
+  value <= MAX_ACTIVITY_VERSION
+
+/**
+ * Whether a device advertises Live Activity v2 support and accepts non-waiting updates
+ * (`running`, `error`, `turn-ended`, `limit`). Legacy devices (omitted or v1 `activity.version`)
+ * only receive legacy-compatible `waiting` payloads (with `count`) and `end`.
+ */
+export function supportsRichLiveActivity(push: DevicePush): boolean {
+  const version = push.target?.activity?.version ?? LIVE_ACTIVITY_V1
+  if (version < LIVE_ACTIVITY_V2) return false
+  return push.choices.liveActivityProgress !== false
+}
+
+/** Decodes a canonical base64url 32-byte X25519 Live Activity public key, or null if invalid. */
+export function decodeActivityKey(value: unknown): Uint8Array | null {
+  if (typeof value !== 'string') return null
+  const bytes = decodeRelayBytes(value)
+  if (!bytes || bytes.length !== KEY_BYTES || encodeRelayBytes(bytes) !== value) return null
+  return bytes
+}
+
 /** A target as a device sends it, or null when it is not one. */
 export function parsePushTarget(value: unknown): PushTarget | null {
   if (typeof value !== 'object' || value === null) return null
@@ -171,13 +220,19 @@ export function parsePushTarget(value: unknown): PushTarget | null {
   const target: PushTarget = { apns: { token, environment } }
   if (activity === undefined) return target
   if (typeof activity !== 'object' || activity === null) return null
-  const { start, update } = activity as Record<string, unknown>
+  const { start, update, version, key } = activity as Record<string, unknown>
   if (start !== undefined && !isApnsToken(start)) return null
   if (update !== undefined && !isApnsToken(update)) return null
-  if (start === undefined && update === undefined) return target
+  if (version !== undefined && !isActivityVersion(version)) return null
+  if (key !== undefined && decodeActivityKey(key) === null) return null
+  if (start === undefined && update === undefined && version === undefined && key === undefined) {
+    return target
+  }
   target.activity = {
     ...(start === undefined ? {} : { start }),
     ...(update === undefined ? {} : { update }),
+    ...(version === undefined ? {} : { version }),
+    ...(key === undefined ? {} : { key: key as string }),
   }
   return target
 }
@@ -187,6 +242,8 @@ const SWITCHES = [
   'turnEnded',
   'errors',
   'routines',
+  'planLimits',
+  'liveActivityProgress',
   'onlyAway',
   'details',
 ] as const satisfies readonly (keyof NotificationChoices)[]
@@ -245,22 +302,107 @@ export interface PushActions {
   deny?: { optionId: string; label: string }
 }
 
+/** Visual style semantics for quick options on mobile Live Activity cards. */
+export type LiveQuickOptionStyle = 'normal' | 'recommended' | 'allow' | 'deny'
+
+export interface LiveQuickOption {
+  id: string
+  label: string
+  style: LiveQuickOptionStyle
+}
+
+/** Quick-answer options carried by Live Activity cards (up to 3 direct taps; otherwise open app). */
+export interface LiveQuickOptions {
+  target: 'question' | 'permission'
+  total: number
+  questionCount: number
+  multiSelect: boolean
+  items: LiveQuickOption[]
+}
+
+/** Plan step progress summary carried by a running Live Activity state. */
+export interface LiveActivityPlan {
+  done: number
+  total: number
+  current?: string
+  /** Most recently completed step title for progress step traces. */
+  lastCompleted?: string
+}
+
 /** What the host notifies about, as the sealed content says it. */
 export type PushEvent =
   /** A request waits: `requestId` answers it with `permissions.respond`, `actions` when they fit. */
   | {
       kind: 'permission'
       sessionId: string
+      agentId?: string
       requestId?: string
       actions?: PushActions
+      actionKind?: 'execute' | 'edit' | 'review' | 'question'
+      quickOptions?: LiveQuickOptions
     }
-  | { kind: 'turn-ended' | 'error' | 'routine-ended'; sessionId: string }
+  | {
+      kind: 'turn-ended'
+      sessionId: string
+      agentId?: string
+      workedMs?: number
+      changedFiles?: number
+      project?: string
+    }
+  | {
+      kind: 'error'
+      sessionId: string
+      agentId?: string
+      exitCode?: number
+      project?: string
+    }
+  | { kind: 'routine-ended'; sessionId: string; agentId?: string }
   /** An agent's routines paused near a plan limit; it opens the Routines page. */
   | { kind: 'routine-paused'; agentId: string }
+  /** Plan limit warning (90%), reached, or reset alert; opens the Usage view. */
+  | {
+      kind: 'plan-limit'
+      agentId: string
+      limitLevel?: 'warning' | 'reached' | 'reset'
+      label?: string
+    }
   /** Removes the notification of the same tag, which no longer applies. */
   | { kind: 'withdraw'; sessionId?: string }
   /** A Live Activity's state: how many requests wait, and the session of the latest. */
-  | { kind: 'waiting'; count: number; sessionId?: string }
+  | {
+      kind: 'waiting'
+      count: number
+      sessionId?: string
+      agentId?: string
+      requestId?: string
+      actions?: PushActions
+      since?: number
+      actionKind?: 'execute' | 'edit' | 'review' | 'question'
+      diffAdded?: number
+      diffRemoved?: number
+      quickOptions?: LiveQuickOptions
+    }
+  /** Running Live Activity state: focused session, turn start, current phase, and optional plan. */
+  | {
+      kind: 'running'
+      sessionId: string
+      agentId?: string
+      turnStartedAt?: number
+      phase?: string
+      activityKind?: string
+      runningCount?: number
+      plan?: LiveActivityPlan
+      project?: string
+    }
+  /** Plan-limit Live Activity state: reached agent window and reset timestamp. */
+  | {
+      kind: 'limit'
+      agentId: string
+      label?: string
+      planLabel?: string
+      resetsAt?: number
+      pausedSessions?: number
+    }
   /** A Live Activity's attributes, fixed while it runs. */
   | { kind: 'activity' }
 
@@ -395,14 +537,28 @@ export type PushRequest = {
   push: GatewayPush
 }
 
+/** Allowed APNs alert expiration TTL bounds (seconds) accepted by the push gateway. */
+export const MIN_ALERT_TTL_S = 60
+export const MAX_ALERT_TTL_S = 24 * 60 * 60
+/** Allowed Live Activity stale-date offset bounds (seconds) accepted by the push gateway. */
+export const MIN_ACTIVITY_STALE_S = 60
+export const MAX_ACTIVITY_STALE_S = 8 * 60 * 60
+
 export type GatewayPush =
   /** A notification the device shows; `collapse` replaces an earlier one of the same tag. */
-  | { type: 'alert'; sealed: string; collapse: string }
+  | { type: 'alert'; sealed: string; collapse: string; ttl?: number }
   /** A silent update for the app, as to withdraw a notification. */
   | { type: 'background'; sealed: string }
   /** Starts a Live Activity, its state and its fixed attributes each sealed. */
-  | { type: 'liveactivity'; event: 'start'; sealed: string; attributes: string }
-  | { type: 'liveactivity'; event: 'update' | 'end'; sealed: string }
+  | {
+      type: 'liveactivity'
+      event: 'start'
+      sealed: string
+      attributes: string
+      staleAfter?: number
+    }
+  | { type: 'liveactivity'; event: 'update'; sealed: string; staleAfter?: number }
+  | { type: 'liveactivity'; event: 'end'; sealed: string }
 
 /** Why the gateway refused a push, in the body of its answer: `{ "error": <reason> }`. */
 export type PushRefusal =
@@ -430,21 +586,47 @@ const isSealed = (value: unknown): value is string =>
 
 const COLLAPSE = /^[A-Za-z0-9_-]{1,64}$/
 
+const isAlertTtl = (value: unknown): value is number =>
+  typeof value === 'number' &&
+  Number.isSafeInteger(value) &&
+  value >= MIN_ALERT_TTL_S &&
+  value <= MAX_ALERT_TTL_S
+
+const isActivityStaleAfter = (value: unknown): value is number =>
+  typeof value === 'number' &&
+  Number.isSafeInteger(value) &&
+  value >= MIN_ACTIVITY_STALE_S &&
+  value <= MAX_ACTIVITY_STALE_S
+
 function parseGatewayPush(value: unknown): GatewayPush | null {
   if (typeof value !== 'object' || value === null) return null
-  const { type, sealed, collapse, event, attributes } = value as Record<string, unknown>
+  const { type, sealed, collapse, ttl, event, attributes, staleAfter } = value as Record<
+    string,
+    unknown
+  >
   if (!isSealed(sealed)) return null
   switch (type) {
     case 'alert':
-      return typeof collapse === 'string' && COLLAPSE.test(collapse)
-        ? { type, sealed, collapse }
-        : null
+      if (typeof collapse !== 'string' || !COLLAPSE.test(collapse)) return null
+      if (ttl !== undefined && !isAlertTtl(ttl)) return null
+      return ttl === undefined ? { type, sealed, collapse } : { type, sealed, collapse, ttl }
     case 'background':
       return { type, sealed }
     case 'liveactivity':
-      if (event === 'start')
-        return isSealed(attributes) ? { type, event, sealed, attributes } : null
-      return event === 'update' || event === 'end' ? { type, event, sealed } : null
+      if (event === 'start') {
+        if (!isSealed(attributes)) return null
+        if (staleAfter !== undefined && !isActivityStaleAfter(staleAfter)) return null
+        return staleAfter === undefined
+          ? { type, event, sealed, attributes }
+          : { type, event, sealed, attributes, staleAfter }
+      }
+      if (event === 'update') {
+        if (staleAfter !== undefined && !isActivityStaleAfter(staleAfter)) return null
+        return staleAfter === undefined
+          ? { type, event, sealed }
+          : { type, event, sealed, staleAfter }
+      }
+      return event === 'end' ? { type, event, sealed } : null
     default:
       return null
   }

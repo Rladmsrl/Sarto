@@ -116,8 +116,10 @@ import {
   decideUpdate,
   fetchBrewLatest,
   fetchLatest,
+  fetchProgramLatest,
   type LatestFound,
   type LatestOptions,
+  type ProgramLatestOptions,
 } from './agent-updates'
 import {
   installArchive,
@@ -160,8 +162,11 @@ import {
   type ArchiveEntry,
   type GlobalInstall,
   type InstallPlan,
+  type ProgramVersionCheck,
+  type UpdatePlan,
 } from './binary-install'
 import {
+  binaryProgramOf,
   carriesAgents,
   detectAgent,
   displayCommand,
@@ -228,6 +233,13 @@ import {
   type CliProbe,
   type CliVersion,
 } from './installed-cli'
+import {
+  installManifestBinary,
+  manifestUpdateCommand,
+  probeMuslLinux,
+  type InstalledManifestBinary,
+  type ManifestBinaryInstallOptions,
+} from './manifest-binary-update'
 import { OpenCodeClient } from './opencode/client'
 import { OpenCodeFolders } from './opencode/folders'
 import type { OpenCodeSessions } from './model-requests/opencode'
@@ -404,8 +416,12 @@ export interface AgentManagerDeps extends DriverOverrides {
   install?(options: InstallOptions): Promise<InstalledAdapter>
   /** Downloads and extracts a binary agent's release archive. */
   installArchive?(options: ArchiveInstallOptions): Promise<InstalledArchive>
+  /** Downloads and atomically replaces a single-binary CLI from its official release manifest. */
+  installManifestBinary?(options: ManifestBinaryInstallOptions): Promise<InstalledManifestBinary>
   /** Asks npm for an adapter's newest version and the CLI it carries. */
   fetchLatest?(options: LatestOptions): Promise<LatestFound>
+  /** Reads a vendor's official HTTP release version endpoint for standalone/script installs. */
+  fetchProgramLatest?(options: ProgramLatestOptions): Promise<string>
   /** Reads the ACP Registry's listing, whose versions the harnesses Sarto installs follow. */
   fetchRegistry?(options: RegistryFetchOptions): Promise<RegistryAgents>
   /** Reads the body of Sarto's harness compatibility manifest from its download service. */
@@ -961,6 +977,8 @@ export class AgentManager {
   private readonly npmConfigs = new Map<string, Promise<NpmConfig | null>>()
   /** The host's requests to the internet, through the agents' proxy as it is at each one. */
   private readonly net: Fetch
+  /** Cached async Linux musl probe result; populated on Linux hosts during detection. */
+  private muslLinux: boolean | undefined = undefined
   hooks: AgentSessionHooks = {
     liveSessions: () => 0,
     agentExited: () => {},
@@ -1087,6 +1105,9 @@ export class AgentManager {
   detectAll(): Promise<void> {
     this.detected ??= (async () => {
       await this.deps.env.ready()
+      if (this.deps.platform === 'linux' && process.platform === 'linux') {
+        this.muslLinux = await probeMuslLinux()
+      }
       await Promise.all([...this.harnesses.values()].map((h) => this.detect(h)))
       this.noteStartMoves()
     })()
@@ -1147,7 +1168,7 @@ export class AgentManager {
     // A routed program's launch command is the runtime the router runs on, not the program.
     const program =
       h.def.launch.kind === 'binary' && effective.state === 'available'
-        ? (effective.cli?.path ?? effective.spec?.command ?? null)
+        ? binaryProgramOf(h.def, effective)
         : null
     if (program !== h.binaryProgram) {
       h.binaryProgram = program
@@ -1155,6 +1176,10 @@ export class AgentManager {
       h.binaryVersionFailure = null
       h.binaryVersionAsked = null
       h.binaryVersionToken++
+    }
+    if (program && effective.cli?.version) {
+      h.binaryVersion = effective.cli.version
+      h.binaryVersionFailure = null
     }
     for (const slot of this.agentsOf(h)) {
       // A running, installing, failed or recovering agent keeps its lifecycle state.
@@ -1186,11 +1211,12 @@ export class AgentManager {
     const found =
       detection.cli?.path ??
       (h.def.launch.kind === 'binary' && detection.state === 'available'
-        ? detection.spec?.command
+        ? (binaryProgramOf(h.def, detection) ?? undefined)
         : undefined)
     if (!found) return none
+    const env = this.deps.env.agentEnv(h.def.id)
     const routeOf = (file: string) => {
-      const method = installMethodOf(installs, file, { platform, home: os.homedir() })
+      const method = installMethodOf(installs, file, { platform, home: os.homedir(), env })
       if (!method) return null
       const global = installs.npm ? globalInstallOf(file, installs.npm, platform) : null
       return { method, global: global?.manager === method ? global : null }
@@ -2505,11 +2531,14 @@ export class AgentManager {
    */
   private userProgram(h: Harness): { path: string; version: string | null } | null {
     const detection = h.detection
-    if (detection?.cli) return { path: detection.cli.path, version: detection.cli.version }
+    if (detection?.cli) {
+      return { path: detection.cli.path, version: detection.cli.version ?? h.binaryVersion }
+    }
     if (h.def.launch.kind !== 'binary' || detection?.state !== 'available' || !detection.spec) {
       return null
     }
-    return { path: detection.spec.command, version: h.binaryVersion }
+    const program = binaryProgramOf(h.def, detection)
+    return program ? { path: program, version: h.binaryVersion } : null
   }
 
   /**
@@ -2526,7 +2555,8 @@ export class AgentManager {
   ): { command: string; installed: InstalledCli } | null {
     const { launch, installs, cli } = h.def
     if (launch.kind !== 'binary' || this.release(h)) return null
-    const checked = !!installs?.npm || this.programSource(h)?.kind === 'brew'
+    const sourceKind = this.programSource(h)?.kind
+    const checked = !!installs?.npm || sourceKind === 'brew' || sourceKind === 'http'
     if (cli ? h.detection?.cli : !checked) return null
     const mine = this.userProgram(h)
     if (!mine) return null
@@ -2727,7 +2757,7 @@ export class AgentManager {
       const own = h.def.launch.kind === 'package' && !this.targeted(h)
       if (own && detection?.state === 'available' && detection.adapter?.npm) return true
       const source = this.programSource(h)
-      return source?.kind === 'brew' || (source?.kind === 'npm' && !!npm)
+      return source?.kind === 'brew' || source?.kind === 'http' || (source?.kind === 'npm' && !!npm)
     })
   }
 
@@ -2735,14 +2765,14 @@ export class AgentManager {
    * Where the user's own program's newer versions are read, by how it was installed: Homebrew for
    * a formula or cask; npm for a global install of npm, pnpm, bun or yarn, and for any other
    * program its vendor also publishes on npm, as an install script's is, at the vendor's dist-tag
-   * when its install names one. Null for one whose install route tells none, such as WinGet's,
-   * which gets new versions after npm does.
+   * when its install names one; or an HTTPS version endpoint when the vendor provides one.
    */
   private programSource(
     h: Harness,
   ):
     | { kind: 'npm'; package: string; tag?: string }
     | { kind: 'brew'; name: string; cask: boolean }
+    | { kind: 'http'; urls: readonly string[]; check: ProgramVersionCheck }
     | null {
     if (!this.userProgram(h)) return null
     const installs = h.def.installs
@@ -2750,13 +2780,22 @@ export class AgentManager {
       const name = installs?.brewCask ?? installs?.brew
       return name ? { kind: 'brew', name, cask: !!installs?.brewCask } : null
     }
+    const httpUrls =
+      installs?.versionCheck?.urls(this.deps.platform, process.arch, this.muslLinux) ?? []
+    const httpSource =
+      installs?.versionCheck && httpUrls.length > 0
+        ? { kind: 'http' as const, urls: httpUrls, check: installs.versionCheck }
+        : null
     const npmPackage = h.cliGlobal ? this.programPackage(h) : (installs?.npm ?? null)
-    if (!npmPackage) return null
-    return {
-      kind: 'npm',
-      package: npmPackage,
-      ...(installs?.npm === npmPackage && installs.npmTag ? { tag: installs.npmTag } : {}),
+    const hasNpm = !!this.deps.env.nodeProbe().npmPath
+    if (npmPackage && (h.cliGlobal || hasNpm || !httpSource)) {
+      return {
+        kind: 'npm',
+        package: npmPackage,
+        ...(installs?.npm === npmPackage && installs.npmTag ? { tag: installs.npmTag } : {}),
+      }
     }
+    return httpSource
   }
 
   private checkDue(h: Harness): number {
@@ -3082,7 +3121,9 @@ export class AgentManager {
           })
         : null
     const ownPackage = launch.kind === 'package' && !this.targeted(h) && !!npm
-    if (!ownPackage && !(source?.kind === 'npm' && npm) && !brew) return null
+    if (!ownPackage && !(source?.kind === 'npm' && npm) && !brew && source?.kind !== 'http') {
+      return null
+    }
     const shared = {
       env,
       platform,
@@ -3112,6 +3153,16 @@ export class AgentManager {
           ...(this.deps.runProgram ? { run: this.deps.runProgram } : {}),
         })
       }
+      if (source?.kind === 'http') {
+        return (this.deps.fetchProgramLatest ?? fetchProgramLatest)({
+          name: h.def.name,
+          urls: source.urls,
+          parse: source.check.parse,
+          timeoutMs: this.timings.updateViewMs,
+          signal,
+          fetch: this.net,
+        })
+      }
       return null
     }
     try {
@@ -3139,7 +3190,9 @@ export class AgentManager {
         latest
           ? `${latest.adapterVersion}${latest.cliVersion ? `, CLI ${latest.cliVersion}` : ''}`
           : '',
-        cli && source ? `${source.kind === 'brew' ? source.name : source.package} ${cli}` : '',
+        cli && source
+          ? `${source.kind === 'brew' ? source.name : source.kind === 'npm' ? source.package : h.def.name} ${cli}`
+          : '',
       ]
       this.deps.diagnostics.event(h.def.id, 'update check', found.filter(Boolean).join('; '))
       this.emit(this.home(h))
@@ -3415,7 +3468,7 @@ export class AgentManager {
     const { h } = this.slot(agentId)
     await this.detectAll()
     const plan = await this.cliUpdatePlan(h)
-    if (!plan?.run) {
+    if (!plan || (!plan.run && !plan.manifest)) {
       throw invalidParams(
         plan
           ? t('agent.binaryInstall.unavailable', { command: plan.command })
@@ -3423,9 +3476,37 @@ export class AgentManager {
       )
     }
     this.assertNoInstall(h)
-    const run = plan.run
     const { platform, diagnostics } = this.deps
     const timeoutMs = this.timings.installMs
+    if (plan.manifest) {
+      const { spec, targetPath } = plan.manifest
+      await this.runTask(
+        h,
+        'update',
+        plan.command,
+        async (signal, onOutput) => {
+          diagnostics.event(h.def.id, 'update', plan.command)
+          await (this.deps.installManifestBinary ?? installManifestBinary)({
+            name: h.def.name,
+            spec,
+            targetPath,
+            platform,
+            env: this.deps.env.agentEnv(h.def.id),
+            timeoutMs,
+            signal,
+            fetch: this.net,
+            ...(this.muslLinux !== undefined ? { musl: this.muslLinux } : {}),
+            onOutput,
+          })
+          await this.refreshHarnesses([h])
+          h.cliSkipped = null
+        },
+        (message) => t('agent.updateFailed', { agent: h.def.name, message }),
+        h.cliMethod,
+      )
+      return
+    }
+    const run = plan.run!
     await this.runTask(
       h,
       'update',
@@ -3460,19 +3541,32 @@ export class AgentManager {
   }
 
   /** The update the user's program takes, the way it was installed; null when that is unknown. */
-  private async cliUpdatePlan(
-    h: Harness,
-  ): Promise<{ command: string; run: { program: string; args: string[] } | null } | null> {
+  private async cliUpdatePlan(h: Harness): Promise<UpdatePlan | null> {
     const mine = this.userProgram(h)
-    const method = h.cliMethod
-    if (!mine || !method) return null
+    if (!mine) return null
     const installs = { ...h.def.installs }
     installs.npm ??= this.programPackage(h) ?? undefined
+    const platform = this.deps.platform
+    const manifestSpec = installs.manifestUpdate
+    if (manifestSpec && h.cliMethod === 'script') {
+      if (platform === 'linux' && process.platform === 'linux' && this.muslLinux === undefined) {
+        this.muslLinux = await probeMuslLinux()
+      }
+      const manifestUrl = manifestSpec.urls(platform, process.arch, this.muslLinux)[0]
+      if (manifestUrl) {
+        return {
+          command: manifestUpdateCommand(manifestUrl, mine.path),
+          run: null,
+          manifest: { spec: manifestSpec, targetPath: mine.path },
+        }
+      }
+    }
+    const method = h.cliMethod
+    if (!method) return null
     const global = h.cliGlobal
     // A copy npm installed outside a global prefix, such as into a project, is not what
     // `npm install -g` updates.
     if (method === 'npm' && !global?.dir) return null
-    const platform = this.deps.platform
     // Within a range, the version on offer, since the package's newest may lie outside it.
     const version = this.ownRange(h) ? this.cliUpdateVersion(h) : null
     return updatePlan(installs, method, {
@@ -3533,6 +3627,7 @@ export class AgentManager {
       case 'binary':
         return this.installProgram(h, method)
       case 'uvx':
+        return this.installUvx(h)
       case 'node-script':
         throw invalidParams(t('detect.notInstalledBySarto', { agent: h.def.name }))
     }
@@ -3569,6 +3664,11 @@ export class AgentManager {
           })
         : null,
     ])
+    let uvVersion: string | null = null
+    if (uvx && def.requiresUv) {
+      const asked = await this.askVersion(h, uvx, env)
+      if ('version' in asked) uvVersion = asked.version
+    }
     return installOffer({
       def,
       platform,
@@ -3577,7 +3677,7 @@ export class AgentManager {
       plans: h.installPlans,
       copy,
       node,
-      uv: !!uvx,
+      uv: { found: !!uvx, version: uvVersion },
       npm,
     })
   }
@@ -3613,6 +3713,80 @@ export class AgentManager {
     })()
     this.npmConfigs.set(key, read)
     return read
+  }
+
+  /** Fetches Sarto's copy of a uvx harness into uv's cache and records its version on disk. */
+  private async installUvx(h: Harness): Promise<void> {
+    const { launch } = h.def
+    const agent = h.def.name
+    const harnessId = h.def.id
+    if (launch.kind !== 'uvx') throw invalidParams(t('detect.notInstalledBySarto', { agent }))
+    if (h.detection?.state === 'available') return
+    const choice = this.versionChoice(h)
+    if (!choice) {
+      throw new HostError('agent_unavailable', t('detect.noVersion', { agent }), {
+        agentId: harnessId,
+        state: 'not-installed',
+      })
+    }
+    const { platform, diagnostics } = this.deps
+    const env = this.deps.env.agentEnv(harnessId)
+    const uvx = await findCommand('uvx', {
+      platform,
+      env,
+      isExecutable: (file) => isExecutableFile(file, platform),
+    })
+    if (!uvx) {
+      throw new HostError(
+        'agent_unavailable',
+        t('detect.commandMissing', { command: 'uvx', hint: t(h.def.install.hint) }),
+        { agentId: harnessId, state: 'not-installed' },
+      )
+    }
+    if (h.def.requiresUv) {
+      const asked = await this.askVersion(h, uvx, env)
+      if ('version' in asked && compareVersions(asked.version, h.def.requiresUv) < 0) {
+        throw new HostError(
+          'agent_unavailable',
+          t('detect.uvOutdated', {
+            agent,
+            required: h.def.requiresUv,
+            installed: asked.version,
+          }),
+          { agentId: harnessId, state: 'not-installed' },
+        )
+      }
+    }
+    this.assertNoInstall(h)
+    const version = choice.wanted
+    const args = uvxFetchArgs(launch.package, version)
+    const command = formatCommand({ command: 'uvx', args }, platform)
+    const timeoutMs = this.timings.installMs
+    await this.runTask(
+      h,
+      'install',
+      command,
+      async (signal, onOutput) => {
+        diagnostics.event(harnessId, 'install', command)
+        const result = await (this.deps.runProgram ?? runProgram)({
+          program: uvx,
+          args,
+          cwd: os.homedir(),
+          env,
+          platform,
+          timeoutMs,
+          signal,
+          onOutput,
+        })
+        const problem = programFailure('uvx', result, timeoutMs)
+        if (problem) throw new Error(problem)
+        await writeUvxVersion(this.deps.adaptersDir, harnessId, version)
+        await this.detect(h)
+        if (h.detection?.state === 'available') return
+        throw new Error(h.detection?.detail ?? t('agent.cannotInstall', { agent }))
+      },
+      (message) => t('agent.installFailed', { agent, message }),
+    )
   }
 
   /** Installs Sarto's copy of a package harness when the user asks, which a start waits for. */
@@ -6343,6 +6517,7 @@ export class AgentManager {
       // own install names its release when the program reports no version of its own.
       version:
         (this.running(slot) ? init?.version : null) ??
+        detection?.cli?.version ??
         h.binaryVersion ??
         init?.version ??
         installed?.version ??
@@ -6415,7 +6590,7 @@ export class AgentManager {
           : null,
       binaryPath:
         launch.kind === 'binary' && detection?.state === 'available'
-          ? (detection.spec?.command ?? null)
+          ? binaryProgramOf(slot.def, detection)
           : null,
       update,
       updateCheckedAt: this.checkedAt(h),

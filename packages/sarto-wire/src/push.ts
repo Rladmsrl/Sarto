@@ -17,6 +17,8 @@ export const pushLimit = {
   bodyBytes: 8192,
   sealedLength: 3000,
   clockSkewMs: 5 * 60_000,
+  alertTtlSec: { min: 60, max: 24 * 60 * 60 },
+  activityStaleSec: { min: 60, max: 8 * 60 * 60 },
 } as const
 
 /** The status each refusal answers with. */
@@ -44,6 +46,8 @@ interface Sealed {
 export interface AlertPush extends Sealed {
   type: 'alert'
   collapse: string
+  /** Optional APNs expiration TTL in seconds, bounded by `pushLimit.alertTtlSec`. */
+  ttl?: number
 }
 
 export interface BackgroundPush extends Sealed {
@@ -54,12 +58,23 @@ export interface ActivityStart extends Sealed {
   type: 'liveactivity'
   event: 'start'
   attributes: string
+  /** Optional Live Activity stale-date offset in seconds, bounded by `pushLimit.activityStaleSec`. */
+  staleAfter?: number
 }
 
-export interface ActivityChange extends Sealed {
+export interface ActivityUpdate extends Sealed {
   type: 'liveactivity'
-  event: 'update' | 'end'
+  event: 'update'
+  /** Optional Live Activity stale-date offset in seconds, bounded by `pushLimit.activityStaleSec`. */
+  staleAfter?: number
 }
+
+export interface ActivityEnd extends Sealed {
+  type: 'liveactivity'
+  event: 'end'
+}
+
+export type ActivityChange = ActivityUpdate | ActivityEnd
 
 export type PushPayload = AlertPush | BackgroundPush | ActivityStart | ActivityChange
 
@@ -87,21 +102,47 @@ const matches = (value: unknown, pattern: RegExp): value is string =>
 const isEnvelopeText = (value: unknown): value is string =>
   matches(value, ENVELOPE_TEXT) && value.length <= pushLimit.sealedLength
 
+const isBoundedInt = (value: unknown, bounds: { min: number; max: number }): value is number =>
+  typeof value === 'number' &&
+  Number.isSafeInteger(value) &&
+  value >= bounds.min &&
+  value <= bounds.max
+
 type PayloadCheck = (fields: Record<string, unknown>, sealed: string) => PushPayload | null
 
 const payloadChecks = new Map<unknown, PayloadCheck>([
   [
     'alert',
-    ({ collapse }, sealed) =>
-      matches(collapse, COLLAPSE_ID) ? { type: 'alert', sealed, collapse } : null,
+    ({ collapse, ttl }, sealed) => {
+      if (!matches(collapse, COLLAPSE_ID)) return null
+      if (ttl !== undefined && !isBoundedInt(ttl, pushLimit.alertTtlSec)) return null
+      return ttl === undefined
+        ? { type: 'alert', sealed, collapse }
+        : { type: 'alert', sealed, collapse, ttl }
+    },
   ],
   ['background', (_fields, sealed) => ({ type: 'background', sealed })],
   [
     'liveactivity',
-    ({ event, attributes }, sealed) => {
-      if (event === 'update' || event === 'end') return { type: 'liveactivity', event, sealed }
-      const starts = event === 'start' && isEnvelopeText(attributes)
-      return starts ? { type: 'liveactivity', event: 'start', sealed, attributes } : null
+    ({ event, attributes, staleAfter }, sealed) => {
+      if (event === 'end') return { type: 'liveactivity', event: 'end', sealed }
+      if (event === 'update') {
+        if (staleAfter !== undefined && !isBoundedInt(staleAfter, pushLimit.activityStaleSec)) {
+          return null
+        }
+        return staleAfter === undefined
+          ? { type: 'liveactivity', event: 'update', sealed }
+          : { type: 'liveactivity', event: 'update', sealed, staleAfter }
+      }
+      if (event === 'start' && isEnvelopeText(attributes)) {
+        if (staleAfter !== undefined && !isBoundedInt(staleAfter, pushLimit.activityStaleSec)) {
+          return null
+        }
+        return staleAfter === undefined
+          ? { type: 'liveactivity', event: 'start', sealed, attributes }
+          : { type: 'liveactivity', event: 'start', sealed, attributes, staleAfter }
+      }
+      return null
     },
   ],
 ])

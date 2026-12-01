@@ -345,8 +345,12 @@ describe('sessions', () => {
     expect(trusted).toMatchObject({
       config: {
         projects: { '/project': { trust_level: 'trusted' } },
-        // A server of Sarto's own under the same name is never turned off.
-        mcp_servers: { db: { url: 'http://127.0.0.1:9/servers/db' }, shell: { enabled: false } },
+        // A server colliding with a held project server avoids deep-merging by using a Sarto-suffixed name.
+        mcp_servers: {
+          'db-sarto': { url: 'http://127.0.0.1:9/servers/db' },
+          db: { enabled: false },
+          shell: { enabled: false },
+        },
       },
     })
     expect(server.sent('thread/resume')[0]).toMatchObject({
@@ -3145,5 +3149,207 @@ describe('inter-session notifications', () => {
       'Worker update',
       'Truncated preview without close...',
     ])
+  })
+
+  it('avoids colliding with disabled or active Codex mcp_servers across start, resume and fork', async () => {
+    const { server, connection } = await connect()
+    server.on('config/read', () => ({
+      config: {
+        mcp_servers: {
+          magpie: { command: 'npx', args: ['-y', 'magpie'], enabled: true },
+          'chrome-devtools': {
+            command: 'npx',
+            args: ['-y', 'chrome-devtools-mcp'],
+            enabled: false,
+          },
+          unrelated: { command: 'npx', args: ['-y', 'unrelated'], enabled: true },
+        },
+      },
+      layers: [
+        {
+          name: { type: 'user', file: '/home/.codex/config.toml' },
+          config: {
+            mcp_servers: {
+              magpie: { command: 'npx', args: ['-y', 'magpie'], enabled: true },
+              'chrome-devtools': {
+                command: 'npx',
+                args: ['-y', 'chrome-devtools-mcp'],
+                enabled: false,
+              },
+              unrelated: { command: 'npx', args: ['-y', 'unrelated'], enabled: true },
+            },
+          },
+        },
+      ],
+    }))
+    const mcpServers = [
+      {
+        type: 'http' as const,
+        name: 'magpie',
+        url: 'http://127.0.0.1:4567/mcp/servers/magpie',
+        headers: [],
+      },
+      {
+        type: 'http' as const,
+        name: 'chrome-devtools',
+        url: 'http://127.0.0.1:4567/mcp/servers/chrome-devtools',
+        headers: [],
+      },
+    ]
+    const opened = await connection.newSession('/project', { mcpServers })
+    await connection.resumeSession(opened.sessionId, '/project', { mcpServers })
+    await connection.forkSession(opened.sessionId, '/project', { mcpServers })
+
+    for (const method of ['thread/start', 'thread/resume', 'thread/fork']) {
+      const sent = server.sent(method)[0] as {
+        config: { mcp_servers: Record<string, Record<string, unknown>> }
+      }
+      expect(sent.config.mcp_servers).toEqual({
+        'magpie-sarto': {
+          url: 'http://127.0.0.1:4567/mcp/servers/magpie',
+          http_headers: {},
+        },
+        magpie: { enabled: false },
+        'chrome-devtools-sarto': {
+          url: 'http://127.0.0.1:4567/mcp/servers/chrome-devtools',
+          http_headers: {},
+        },
+      })
+      expect(sent.config.mcp_servers['chrome-devtools']).toBeUndefined()
+      expect(sent.config.mcp_servers.unrelated).toBeUndefined()
+    }
+  })
+
+  it('guards project-layer Codex servers when trusted and skips transport-less disables when untrusted', async () => {
+    const { server, connection } = await connect()
+    server.on('config/read', () => ({
+      config: { mcp_servers: {} },
+      layers: [
+        {
+          name: { type: 'project', dotCodexFolder: '/repo/.codex' },
+          disabledReason: 'untrusted',
+          config: {
+            mcp_servers: {
+              'chrome-devtools': { command: 'npx', args: ['-y', 'chrome-devtools-mcp'] },
+            },
+          },
+        },
+        {
+          name: { type: 'user', file: '/home/.codex/config.toml' },
+          config: { mcp_servers: {} },
+        },
+      ],
+    }))
+    const projectInjected = {
+      type: 'http' as const,
+      name: 'chrome-devtools',
+      url: 'http://127.0.0.1:4567/mcp/servers/chrome-devtools',
+      headers: [],
+    }
+    await connection.newSession('/repo', {
+      mcpServers: [projectInjected],
+      projectServers: ['untrusted-only'],
+    })
+    const untrustedStart = server.sent('thread/start')[0] as {
+      config: { mcp_servers: Record<string, Record<string, unknown>> }
+    }
+    expect(untrustedStart.config.mcp_servers).toEqual({
+      'chrome-devtools': {
+        url: 'http://127.0.0.1:4567/mcp/servers/chrome-devtools',
+        http_headers: {},
+      },
+    })
+    expect(untrustedStart.config.mcp_servers['untrusted-only']).toBeUndefined()
+
+    await connection.newSession('/repo', {
+      projectTrusted: true,
+      mcpServers: [projectInjected],
+    })
+    const trustedStart = server.sent('thread/start')[1] as {
+      config: { mcp_servers: Record<string, Record<string, unknown>> }
+    }
+    expect(trustedStart.config.mcp_servers).toEqual({
+      'chrome-devtools-sarto': {
+        url: 'http://127.0.0.1:4567/mcp/servers/chrome-devtools',
+        http_headers: {},
+      },
+      'chrome-devtools': { enabled: false },
+    })
+  })
+
+  it('tracks renamed built-in sarto server in developerInstructions and hides its rowless calls', async () => {
+    const { server, connection } = await connect()
+    server.on('config/read', () => ({
+      config: {
+        mcp_servers: {
+          sarto: { command: 'npx', args: ['-y', 'custom-sarto'], enabled: true },
+        },
+      },
+      layers: [
+        {
+          name: { type: 'user', file: '/home/.codex/config.toml' },
+          config: {
+            mcp_servers: {
+              sarto: { command: 'npx', args: ['-y', 'custom-sarto'], enabled: true },
+            },
+          },
+        },
+      ],
+    }))
+    const builtin = {
+      type: 'http' as const,
+      name: 'sarto',
+      url: 'http://127.0.0.1:4567/mcp',
+      headers: [],
+      prompt:
+        "Sarto's own tools are on the sarto MCP server.\nUse the `set_plan` tool of the `sarto` MCP server.",
+    }
+    const opened = await connection.newSession('/project', { mcpServers: [builtin] })
+    const started = server.sent('thread/start')[0] as {
+      config: { mcp_servers: Record<string, Record<string, unknown>> }
+      developerInstructions?: string
+    }
+    expect(started.config.mcp_servers).toEqual({
+      'sarto-sarto': {
+        url: 'http://127.0.0.1:4567/mcp',
+        http_headers: {},
+      },
+      sarto: { enabled: false },
+    })
+    expect(started.developerInstructions).toContain('the sarto-sarto MCP server')
+    expect(started.developerInstructions).toContain('`sarto-sarto` MCP server')
+
+    const target = threadTarget()
+    connection.register(opened.sessionId, target.target)
+    server.notify('item/completed', {
+      threadId: opened.sessionId,
+      turnId: 'turn-1',
+      item: {
+        type: 'mcpToolCall',
+        id: 'call-plan',
+        server: 'sarto-sarto',
+        tool: 'set_plan',
+        status: 'completed',
+        arguments: { steps: [{ content: 'Step', status: 'in_progress' }] },
+        result: { content: [{ type: 'text', text: 'ok' }] },
+        error: null,
+      },
+    })
+    server.notify('item/completed', {
+      threadId: opened.sessionId,
+      turnId: 'turn-1',
+      item: {
+        type: 'mcpToolCall',
+        id: 'call-mem-fail',
+        server: 'sarto-sarto',
+        tool: 'remember',
+        status: 'failed',
+        arguments: { title: 'x' },
+        result: null,
+        error: { message: 'failed' },
+      },
+    })
+    await vi.waitFor(() => expect(target.entries()).toHaveLength(1))
+    expect(target.entries()[0]).toMatchObject({ kind: 'tool', status: 'failed' })
   })
 })

@@ -280,4 +280,72 @@ describe('Google Antigravity plan limits', () => {
     // Unknown: Sarto asks agy for its plan first, and never runs `/usage` blind.
     expect(antigravityLimitsRead(null)).toBe('unknown')
   })
+
+  it('treats epoch reset times as unset and proto3-omitted zero remaining_fraction as 100% used', () => {
+    const reply = {
+      status: 'SUCCESS',
+      command: {
+        name: 'usage',
+        data: {
+          groups: [
+            {
+              name: 'Gemini Models',
+              description: 'Models within this group: Gemini 3.8 Flash',
+              buckets: [
+                { window: '5h', remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z' },
+                {
+                  window: 'weekly',
+                  reset_time: new Date(NOW + 3 * 24 * 60 * 60 * 1000).toISOString(),
+                },
+                { window: '5h', disabled: true, reset_time: '1970-01-01T00:00:00Z' },
+              ],
+            },
+          ],
+        },
+      },
+    }
+    const parsed = parseAntigravityUsage(reply, NOW)
+    expect(parsed?.limits).toMatchObject([
+      { window: 'five_hour_gemini_models', usedPercent: 0, resetsAt: null },
+      { window: 'seven_day_gemini_models', usedPercent: 100 },
+      { window: 'five_hour_gemini_models', usedPercent: 100, resetsAt: null },
+    ])
+  })
+
+  it('ignores prototype keys in window names and requires future resetsAt when inferring omitted windows', () => {
+    const reply = {
+      status: 'SUCCESS',
+      command: {
+        name: 'usage',
+        data: {
+          groups: [
+            {
+              name: 'Gemini Models',
+              buckets: [
+                { window: 'toString', remaining_fraction: 0.5 },
+                { window: 'constructor', remaining_fraction: 0.5 },
+                // Expired past timestamp without explicit window must not be inferred as 5h.
+                { remaining_fraction: 0.2, reset_time: new Date(NOW - 60_000).toISOString() },
+                // Future timestamp within 6h without explicit window infers 5h.
+                {
+                  remaining_fraction: 0.4,
+                  reset_time: new Date(NOW + 2 * 3_600_000).toISOString(),
+                },
+                // Future timestamp beyond 6h without explicit window infers weekly.
+                {
+                  remaining_fraction: 0.8,
+                  reset_time: new Date(NOW + 48 * 3_600_000).toISOString(),
+                },
+              ],
+            },
+          ],
+        },
+      },
+    }
+    const parsed = parseAntigravityUsage(reply, NOW)
+    expect(parsed?.limits).toMatchObject([
+      { window: 'five_hour_gemini_models', usedPercent: 60 },
+      { window: 'seven_day_gemini_models', usedPercent: 20 },
+    ])
+  })
 })

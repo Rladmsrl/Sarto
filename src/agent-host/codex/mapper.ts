@@ -18,6 +18,7 @@ import { planMarkdown, planRevision } from '../plan-revision'
 import { isRowlessCall, isRowWhenFailed } from '../plan-tool'
 import { ANSWERS_OPTION } from '../question-answers'
 import { parseReplayedText } from '../replayed-content'
+import { SERVICE_NAME } from '../service-name'
 import {
   addEntry,
   firstUserMessage,
@@ -256,6 +257,20 @@ export class ThreadMapper {
   private sentAt: number | null = null
   /** When the request running now first showed output, if it has. */
   private firstOutputAt: number | null = null
+  /** Effective MCP server name Sarto's built-in service was registered under on this thread. */
+  private builtinServerName: string
+
+  constructor(builtinServerName = SERVICE_NAME) {
+    this.builtinServerName = builtinServerName
+  }
+
+  get serviceName(): string {
+    return this.builtinServerName
+  }
+
+  setBuiltinServerName(name: string): void {
+    this.builtinServerName = name
+  }
 
   /** Maps one notification; null for one this mapper does not take. */
   notification(method: string, params: unknown, ctx: MapperContext): MapperOutput | null {
@@ -384,8 +399,12 @@ export class ThreadMapper {
         // The host wrote the plan, the report or the memory from the call itself, so the call
         // shows no row; a memory write that failed wrote nothing, so it shows as failed.
         if (
-          isRowlessCall(item.server, item.tool) &&
-          !(done && item.status === 'failed' && isRowWhenFailed(item.server, item.tool))
+          isRowlessCall(item.server, item.tool, this.builtinServerName) &&
+          !(
+            done &&
+            item.status === 'failed' &&
+            isRowWhenFailed(item.server, item.tool, this.builtinServerName)
+          )
         ) {
           break
         }
@@ -885,8 +904,12 @@ export class ThreadMapper {
   }
 
   private usage(ctx: MapperContext, out: MapperOutput, usage: ThreadTokenUsage): void {
+    const { last } = usage
+    // A compaction reports a total with no input or output; leave context and cache untouched.
+    if (!last || (last.inputTokens === 0 && last.outputTokens === 0)) return
     const previous = ctx.thread.session.usage
-    const used = usage.last.totalTokens
+    const used = last.totalTokens
+    if (used === 0 && previous?.pending) return
     const request = !ctx.replaying && !ctx.cancelling && used !== previous?.used
     const cache = request
       ? { lastRequestAt: ctx.now, ttl: previous?.cache?.ttl ?? null }

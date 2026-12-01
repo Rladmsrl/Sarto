@@ -24,6 +24,7 @@ import type {
   SshManageResult,
 } from './remote/hosts'
 import type { DirectAddress } from './remote/protocol'
+import type { LiveQuickOptions } from './remote/push'
 import type { ReportBuildResult, ReportRequest } from './report'
 import type { TerminalCall, TerminalCallAnswer } from './terminal-agent'
 import type { HostRelay } from './remote/relay'
@@ -237,6 +238,68 @@ export interface AttentionRequest {
   id: string
   allow?: AttentionAnswer
   deny?: AttentionAnswer
+  /** Semantic action kind and 2-3 quick options for mobile Live Activities. */
+  actionKind?: 'execute' | 'edit' | 'review' | 'question'
+  quickOptions?: LiveQuickOptions
+  /** Added/removed line counts for file-edit approvals. */
+  diffAdded?: number
+  diffRemoved?: number
+}
+
+/** Lightweight snapshot of host activity sent to remote-host to drive mobile Live Activities. */
+export interface HostActivityRunning {
+  sessionId: string
+  agentId: AgentId
+  title: string
+  turnStartedAt: number
+  project?: string
+  body?: string
+  /** Current running phase (e.g. thinking / writing / execute / edit) for Lock Screen fallback. */
+  phase?: string
+  /** Tool kind currently executing, used to pick the Lock Screen status icon. */
+  activityKind?: string
+  plan?: { done: number; total: number; current?: string; lastCompleted?: string }
+  parentId?: string | null
+}
+
+export interface HostActivityRecent {
+  sessionId: string
+  agentId: AgentId
+  title: string
+  endedAt: number
+  body?: string
+  project?: string
+  /** How long the finished turn ran, in ms, when known. */
+  workedMs?: number
+  /** Modified file count for a finished turn, when known. */
+  changedFiles?: number
+  /** Process exit code extracted from a failed turn, when known. */
+  exitCode?: number
+}
+
+export interface HostActivityLimit {
+  agentId: AgentId
+  label: string
+  planLabel?: string
+  resetsAt?: number
+  pausedSessions?: number
+  /** When the most recent session was paused by this limit, in ms since the epoch. */
+  pausedAt?: number
+}
+
+export interface HostActivityWaitingMeta {
+  agentId: AgentId
+  title: string
+  since: number
+  project?: string
+}
+
+export interface HostActivitySnapshot {
+  running: HostActivityRunning[]
+  error: HostActivityRecent[]
+  ended: HostActivityRecent[]
+  limit: HostActivityLimit | null
+  waitingMeta: Record<string, HostActivityWaitingMeta>
 }
 
 /** Who had the session in front when it happened: any window or device, and which devices. */
@@ -262,6 +325,10 @@ export type HostToMain =
       type: 'host:attention'
       sessionId: string
       kind: 'permission' | 'turn-ended' | 'error' | 'routine-ended'
+      /** Agent id for mobile notification subtitles. */
+      agentId?: AgentId
+      /** Modified file count on turn completion for mobile notification subtitles. */
+      changedFiles?: number
       title: string
       body: string
       // A request the notification may allow once itself, without opening the session.
@@ -305,6 +372,8 @@ export type HostToMain =
   | { type: 'host:badge'; count: number } // pending permission requests across sessions
   // What waits for the user, by session: the ids of the requests, new sites, apps and setups.
   | { type: 'host:waiting'; sessions: Record<string, string[]> }
+  // Lightweight snapshot of running, recent error/ended, and paused limit state for Live Activities.
+  | { type: 'host:live-activity'; activity: HostActivitySnapshot }
   // A window or device showed the session, or it was marked read: its turn was seen.
   | { type: 'host:seen'; sessionId: string }
   | ({ type: 'host:busy-changed' } & BusyCounts) // for the tray's state line
@@ -483,6 +552,7 @@ export type MainToRemoteHost =
       push?: string
       /** What waits for the user and whether they are at the computer, as last told. */
       waiting?: Record<string, string[]>
+      liveActivity?: HostActivitySnapshot
       present?: boolean
       /**
        * Devices of the same Sarto account find this host on the relay and ask to be added;
@@ -606,6 +676,7 @@ export type MainToRemoteHost =
   // notifications.
   | { type: 'remote-host:attention'; attention: Extract<HostToMain, { type: 'host:attention' }> }
   | { type: 'remote-host:waiting'; sessions: Record<string, string[]> }
+  | { type: 'remote-host:live-activity'; activity: HostActivitySnapshot }
   | { type: 'remote-host:seen'; sessionId: string }
   // The desktop app's user is at the computer: its screen unlocked and input in the last two
   // minutes. The daemon sends none, since it cannot tell.

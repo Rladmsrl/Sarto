@@ -10,11 +10,8 @@
 // writers (`timeout: 0`). If a future agy version reports native speed or `lastRequest` directly
 // over ACP, Sarto prefers the official stream and skips local derivation.
 
-import { stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
-import { pathToFileURL } from 'node:url'
 import type { LastRequest } from '@shared/model-requests'
 import {
   addSpeedSample,
@@ -166,45 +163,6 @@ export function agyLastRequest(gen: AgyGeneration, at: number): LastRequest {
     output: gen.output,
     ms: totalMs,
   }
-}
-
-async function exists(file: string): Promise<boolean> {
-  try {
-    return (await stat(file)).isFile()
-  } catch {
-    return false
-  }
-}
-
-/**
- * Opens an agy conversation SQLite database strictly read-only without blocking writers.
- * Uses `immutable=1` when no `-wal` file is present so no `-wal`/`-shm` sidecars are created,
- * and re-opens without `immutable=1` if a `-wal` file appears concurrently.
- */
-export async function openAgyConversationReadOnly(file: string): Promise<DatabaseSync | null> {
-  if (!(await exists(file))) return null
-  const walBefore = await exists(`${file}-wal`)
-  const open = (immutable: boolean): DatabaseSync | null => {
-    let target: string | URL = file
-    if (immutable) {
-      const url = pathToFileURL(file)
-      url.searchParams.set('mode', 'ro')
-      url.searchParams.set('immutable', '1')
-      target = url
-    }
-    try {
-      return new DatabaseSync(target, { readOnly: true, timeout: 0 })
-    } catch {
-      return null
-    }
-  }
-  const db = open(!walBefore)
-  if (!db) return null
-  if (!walBefore && (await exists(`${file}-wal`))) {
-    db.close()
-    return open(false)
-  }
-  return db
 }
 
 /** Default read-only SQLite reader backed by agy's conversation folder on a worker thread. */
@@ -371,9 +329,10 @@ export class AgyTelemetry {
     const session = target.context().thread.session
     // Forward compatibility: if a future agy version populates `speed` or `lastRequest` natively
     // over ACP (different object reference from what this tracker last emitted), defer to it.
+    if (session.lastRequest === null) state.lastRequest = null
     const nativeSpeed = session.speed !== undefined && session.speed !== state.lastSpeed
     const nativeLastRequest =
-      session.lastRequest !== undefined && session.lastRequest !== state.lastRequest
+      session.lastRequest != null && session.lastRequest !== state.lastRequest
 
     let speed: OutputSpeed | undefined = session.speed
     let speedChanged = false

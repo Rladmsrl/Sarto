@@ -163,6 +163,7 @@ async function setup(
   return {
     agent,
     server,
+    notifications,
     hostKey,
     devices,
     activity,
@@ -413,11 +414,91 @@ describe("a device's notifications", () => {
     })
     await device.port.open(session.id)
     expect(t.server.showing(t.phone.id, session.id)).toBe(true)
+    expect(t.server.focusedSessions(t.phone.id)).toEqual([session.id])
     await device.send({ type: 'pace', ms: 1000 })
     await expect.poll(() => t.server.showing(t.phone.id, session.id)).toBe(false)
+    // Focused sessions remain remembered across backgrounding so Live Activity keeps following them.
+    expect(t.server.focusedSessions(t.phone.id)).toEqual([session.id])
     await device.send({ type: 'pace', ms: 0 })
     await device.port.request('sessions.show', { sessionIds: [] })
     expect(t.server.showing(t.phone.id, session.id)).toBe(false)
+    expect(t.server.focusedSessions(t.phone.id)).toEqual([])
+
+    // Re-open the session, then disconnect: focus survives background disconnect until a fresh
+    // connection starts without showing a session (such as a cold relaunch on Home) or removal.
+    await device.port.request('sessions.show', { sessionIds: [session.id] })
+    expect(t.server.focusedSessions(t.phone.id)).toEqual([session.id])
+    device.close()
+    await expect.poll(() => t.server.foreground(t.phone.id)).toBe(false)
+    expect(t.server.focusedSessions(t.phone.id)).toEqual([session.id])
+
+    const relaunched = await t.connect(undefined, { protocol: { min: 1, max: PROTOCOL_VERSION } })
+    await relaunched.first
+    expect(t.server.focusedSessions(t.phone.id)).toEqual([])
+    await relaunched.port.request('sessions.show', { sessionIds: [session.id] })
+    expect(t.server.focusedSessions(t.phone.id)).toEqual([session.id])
+    await t.server.removeDevice(t.phone.id)
+    expect(t.server.focusedSessions(t.phone.id)).toEqual([])
+  })
+
+  it('notifies deviceChanged when connecting, toggling foreground pace, or resuming into foreground', async () => {
+    const t = await setup({ push: true, resumeMs: 5_000 })
+    const spy = vi.spyOn(t.notifications!, 'deviceChanged')
+    const protocol = { min: 1, max: PROTOCOL_VERSION }
+
+    // 1. Fresh connection (`start`) notifies deviceChanged.
+    const device = await t.connect(undefined, { protocol })
+    const { resume: token } = (await device.first) as { resume: string }
+    expect(spy).toHaveBeenCalledTimes(1)
+    expect(t.server.foreground(t.phone.id)).toBe(true)
+
+    // 2. Switching to background pace and returning to foreground pace both trigger deviceChanged.
+    await device.send({ type: 'pace', ms: BACKGROUND_PACE_MS })
+    await expect.poll(() => t.server.foreground(t.phone.id)).toBe(false)
+    expect(spy).toHaveBeenCalledTimes(2)
+
+    await device.send({ type: 'pace', ms: 0 })
+    await expect.poll(() => t.server.foreground(t.phone.id)).toBe(true)
+    expect(spy).toHaveBeenCalledTimes(3)
+
+    // 3. Dropping into away state and resuming back into foreground both trigger deviceChanged.
+    device.close()
+    await expect.poll(() => t.server.foreground(t.phone.id)).toBe(false)
+    expect(spy).toHaveBeenCalledTimes(4)
+
+    const resumed = await t.connect(undefined, {
+      protocol,
+      resume: { token, received: device.received() },
+    })
+    expect((await resumed.first) as { resumed?: unknown }).toMatchObject({
+      resumed: { request: 0 },
+    })
+    expect(t.server.foreground(t.phone.id)).toBe(true)
+    expect(spy).toHaveBeenCalledTimes(5)
+  })
+
+  it('bounds focusedSessions to 32 unique non-empty ids of at most 200 characters', async () => {
+    const t = await setup({ push: true })
+    const device = await t.connect(undefined, { protocol: { min: 1, max: PROTOCOL_VERSION } })
+    await device.first
+    const overlong = 'x'.repeat(201)
+    const maxLen = 'y'.repeat(200)
+    const many = Array.from({ length: 40 }, (_, i) => `s-${i}`)
+    await expect(
+      device.port.request('sessions.show', {
+        sessionIds: ['', overlong, maxLen, maxLen, ...many],
+      }),
+    ).rejects.toMatchObject({ code: 'invalid_params' })
+    const focused = t.server.focusedSessions(t.phone.id)
+    expect(focused).toHaveLength(32)
+    expect(focused).not.toContain('')
+    expect(focused).not.toContain(overlong)
+    expect(focused[0]).toBe(maxLen)
+    expect(focused.slice(1)).toEqual(many.slice(0, 31))
+
+    // A subsequent valid sessions.show replaces the focused list cleanly.
+    await device.port.request('sessions.show', { sessionIds: ['s-1', 's-2'] })
+    expect(t.server.focusedSessions(t.phone.id)).toEqual(['s-1', 's-2'])
   })
 })
 

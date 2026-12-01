@@ -43,6 +43,7 @@ import type { Env } from '../find-command'
 import { t } from '../i18n'
 import { planMarkdown } from '../plan-revision'
 import { projectRoots } from '../project-settings'
+import { SERVICE_NAME } from '../service-name'
 import { mergeConfig, type MapperEffect, type MapperOutput } from '../session-updates'
 import { mapAccount, mapRateLimits } from './account'
 import { isAsyncQuestion, type AsyncQuestionItem } from './async-questions'
@@ -95,6 +96,7 @@ import {
 } from './mcp-status'
 import type {
   CollaborationMode,
+  ConfigReadResponse,
   GetAccountRateLimitsResponse,
   GetAccountResponse,
   InitializeResponse,
@@ -293,6 +295,67 @@ function sandboxMode(policy: SandboxPolicy): SandboxMode {
   return 'workspace-write'
 }
 
+interface ConfiguredMcpServers {
+  /** Every `mcp_servers` key present in the layers Codex will load for this thread. */
+  names: ReadonlySet<string>
+  /** Subset of `names` that are enabled (not explicitly `enabled: false`) in those layers. */
+  enabled: ReadonlySet<string>
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function mcpServerTable(value: unknown): Record<string, unknown> {
+  if (!isRecord(value) || !isRecord(value.mcp_servers)) return {}
+  return value.mcp_servers
+}
+
+/**
+ * Extracts the `mcp_servers` keys Codex will load for a thread from `config/read`: all non-project
+ * layers (user, system, MDM, CLI) always apply, while `project` layers apply only when the thread
+ * trusts the folder. Includes disabled entries because Codex still deep-merges overrides into them.
+ */
+function extractConfiguredMcp(
+  response: ConfigReadResponse,
+  projectTrusted: boolean,
+): ConfiguredMcpServers {
+  const names = new Set<string>()
+  const enabledState = new Map<string, boolean>()
+  const effective = mcpServerTable(response.config)
+  if (Array.isArray(response.layers) && response.layers.length > 0) {
+    const allLayerNames = new Set<string>()
+    // Layers are returned highest precedence first; walk lowest-to-highest so overrides win.
+    for (const layer of [...response.layers].reverse()) {
+      const table = mcpServerTable(layer.config)
+      const active = projectTrusted || layer.name?.type !== 'project'
+      for (const [name, raw] of Object.entries(table)) {
+        allLayerNames.add(name)
+        if (!active) continue
+        names.add(name)
+        if (isRecord(raw) && typeof raw.enabled === 'boolean') {
+          enabledState.set(name, raw.enabled)
+        } else if (!enabledState.has(name)) {
+          enabledState.set(name, true)
+        }
+      }
+    }
+    // Include keys from `config.mcp_servers` that did not originate from any reported layer.
+    for (const [name, raw] of Object.entries(effective)) {
+      if (allLayerNames.has(name)) continue
+      names.add(name)
+      enabledState.set(name, !(isRecord(raw) && raw.enabled === false))
+    }
+  } else {
+    for (const [name, raw] of Object.entries(effective)) {
+      names.add(name)
+      enabledState.set(name, !(isRecord(raw) && raw.enabled === false))
+    }
+  }
+  const enabled = new Set([...names].filter((name) => enabledState.get(name) !== false))
+  return { names, enabled }
+}
+
 /**
  * Per-session config Codex takes at start: the folder trusted only once the user let its own
  * `.codex` settings apply, and otherwise untrusted, which loads none of them and keeps app-server
@@ -301,11 +364,17 @@ function sandboxMode(policy: SandboxPolicy): SandboxMode {
  * Codex otherwise asks in plain text; and with Sarto's memory Codex's own off, so it neither reads
  * its memories nor makes them from it.
  */
+interface BuiltSessionConfig {
+  config: Record<string, JsonValue>
+  builtinServerName: string
+}
+
 function sessionConfig(
   cwd: string,
   options: SessionOptions,
   folders: readonly string[] = [cwd],
-): Record<string, JsonValue> {
+  configured: ConfiguredMcpServers | null = null,
+): BuiltSessionConfig {
   const features: Record<string, JsonValue> = { default_mode_request_user_input: true }
   const trust_level = options.projectTrusted ? 'trusted' : 'untrusted'
   const config: Record<string, JsonValue> = {
@@ -318,20 +387,43 @@ function sessionConfig(
     // lets go of it, so the user's own Codex cannot open it for that minute.
     thread_unload_delay_secs: 0,
   }
-  const entries: (readonly [string, JsonValue])[] = (options.mcpServers ?? []).flatMap((server) => {
+  const reserved = new Set<string>([
+    ...(configured?.names ?? []),
+    ...(options.projectServers ?? []),
+  ])
+  const used = new Set<string>()
+  const entries: (readonly [string, JsonValue])[] = []
+  const autoReplaced: string[] = []
+  let builtinServerName = SERVICE_NAME
+  for (const server of options.mcpServers ?? []) {
     const entry = codexServer(server)
-    return entry ? [[server.name.replace(/\s+/g, '_'), entry] as const] : []
-  })
-  const given = new Set(entries.map(([name]) => name))
-  for (const name of new Set(options.projectServers ?? [])) {
-    if (!given.has(name)) entries.push([name, { enabled: false }])
+    if (!entry) continue
+    const base = server.name.replace(/\s+/g, '_')
+    const taken = (candidate: string) => reserved.has(candidate) || used.has(candidate)
+    let name = base
+    if (taken(name)) {
+      if (configured?.enabled.has(base)) autoReplaced.push(base)
+      name = `${base}-sarto`
+      for (let n = 2; taken(name); n++) name = `${base}-sarto-${n}`
+    }
+    used.add(name)
+    if (server.name === SERVICE_NAME) builtinServerName = name
+    entries.push([name, entry])
   }
+  // Codex merges an entry into its own one of the same name, so its own copy is only turned off.
+  // When Codex reported its active layers, omit `{ enabled: false }` for keys absent from those
+  // layers (such as an untrusted `.codex/config.toml`), since Codex rejects a transport-less
+  // `{ enabled: false }` override with no base server definition.
+  const off = [...(options.projectServers ?? []), ...autoReplaced].filter(
+    (name) => !used.has(name) && (configured === null || configured.names.has(name)),
+  )
+  for (const name of new Set(off)) entries.push([name, { enabled: false }])
   if (entries.length > 0) config.mcp_servers = Object.fromEntries(entries)
   if (options.memory) {
     features.memories = false
     config.memories = { use_memories: false, generate_memories: false }
   }
-  return config
+  return { config, builtinServerName }
 }
 
 /** A server as a thread's `mcp_servers` entry; none for SSE, which Codex cannot speak. */
@@ -359,14 +451,27 @@ function codexServer(server: McpServer): JsonValue | null {
   }
 }
 
+function rewriteBuiltinServerPrompt(prompt: string, builtinServerName: string): string {
+  if (builtinServerName === SERVICE_NAME) return prompt
+  return prompt
+    .replaceAll(`\`${SERVICE_NAME}\` MCP server`, `\`${builtinServerName}\` MCP server`)
+    .replaceAll(`the ${SERVICE_NAME} MCP server`, `the ${builtinServerName} MCP server`)
+}
+
 /** The servers' paragraphs and Sarto's memory for the model, as a thread takes them. */
 function developerInstructions(
   options: SessionOptions,
+  builtinServerName = SERVICE_NAME,
 ): { developerInstructions: string } | Record<string, never> {
   const prompts = [
-    ...(options.mcpServers ?? []).flatMap((server) =>
-      server.type === 'stdio' ? [] : (server.prompt ?? []),
-    ),
+    ...(options.mcpServers ?? []).flatMap((server) => {
+      if (server.type === 'stdio' || !server.prompt) return []
+      return [
+        server.name === SERVICE_NAME && builtinServerName !== SERVICE_NAME
+          ? rewriteBuiltinServerPrompt(server.prompt, builtinServerName)
+          : server.prompt,
+      ]
+    }),
     ...(options.memory ? [options.memory.text] : []),
   ]
   return prompts.length > 0 ? { developerInstructions: prompts.join('\n\n') } : {}
@@ -744,6 +849,7 @@ export class CodexConnection implements AgentConnection {
     response: ThreadResponse,
     hidden: boolean,
     base?: Settings,
+    builtinServerName = SERVICE_NAME,
   ): Promise<ThreadRecord> {
     const models = await this.listModels()
     this.rereadModels()
@@ -759,18 +865,53 @@ export class CodexConnection implements AgentConnection {
           serviceTier: initialServiceTier(response.serviceTier, model),
         }
     const seen = this.threads.get(id)
+    const mapper = seen?.mapper ?? new ThreadMapper(builtinServerName)
+    mapper.setBuiltinServerName(builtinServerName)
     const record = threadRecord(id, settings, {
       cwd,
       hidden,
       known: true,
       prompted: false,
-      mapper: seen?.mapper ?? new ThreadMapper(),
+      mapper,
     })
     record.historyMode = response.thread.historyMode ?? seen?.historyMode
     record.usage = seen?.usage ?? null
     this.threads.set(id, record)
     void this.publishCommands(id)
     return record
+  }
+
+  private async configuredMcpServers(
+    cwd: string,
+    options: SessionOptions,
+  ): Promise<ConfiguredMcpServers | null> {
+    if ((options.mcpServers?.length ?? 0) === 0 && (options.projectServers?.length ?? 0) === 0) {
+      return null
+    }
+    try {
+      const response = await this.call<ConfigReadResponse>('config/read', {
+        includeLayers: true,
+        cwd,
+      })
+      return extractConfiguredMcp(response, options.projectTrusted === true)
+    } catch (error) {
+      if (this.isClosed || (error instanceof AgentRequestError && error.kind === 'closed')) {
+        throw error
+      }
+      // Older Codex releases without `config/read` fall back to disk-based collision detection.
+      return null
+    }
+  }
+
+  private async buildSessionConfig(
+    cwd: string,
+    options: SessionOptions,
+  ): Promise<BuiltSessionConfig> {
+    const [folders, configured] = await Promise.all([
+      projectRoots(cwd, this.launch?.platform),
+      this.configuredMcpServers(cwd, options),
+    ])
+    return sessionConfig(cwd, options, folders, configured)
   }
 
   private async config(record: ThreadRecord): Promise<ConfigOption[]> {
@@ -784,17 +925,25 @@ export class CodexConnection implements AgentConnection {
     const mode = modeOf(DEFAULT_MODE)!
     const hidden = options.hidden !== undefined
     await this.setSkillRoots(options.skillRoots)
+    const { config, builtinServerName } = await this.buildSessionConfig(cwd, options)
     const response = await this.call<ThreadResponse>('thread/start', {
       cwd,
       approvalPolicy: mode.approvalPolicy,
       approvalsReviewer: mode.approvalsReviewer,
       sandbox: sandboxMode(mode.sandbox),
-      config: sessionConfig(cwd, options, await projectRoots(cwd, this.launch?.platform)),
-      ...developerInstructions(options),
+      config,
+      ...developerInstructions(options, builtinServerName),
       ephemeral: hidden,
       experimentalRawEvents: false,
     })
-    const record = await this.record(response.thread.id, cwd, response, hidden)
+    const record = await this.record(
+      response.thread.id,
+      cwd,
+      response,
+      hidden,
+      undefined,
+      builtinServerName,
+    )
     record.settings = { ...record.settings, mode: DEFAULT_MODE }
     return { sessionId: record.id, config: await this.config(record) }
   }
@@ -809,6 +958,7 @@ export class CodexConnection implements AgentConnection {
     const known = seen?.known ? seen.settings : undefined
     const mode = known ? modeOf(known.mode) : null
     await this.setSkillRoots(options.skillRoots)
+    const { config, builtinServerName } = await this.buildSessionConfig(cwd, options)
     const response = await this.resumeThread({
       threadId,
       cwd,
@@ -819,11 +969,18 @@ export class CodexConnection implements AgentConnection {
             sandbox: sandboxMode(mode.sandbox),
           }
         : {}),
-      config: sessionConfig(cwd, options, await projectRoots(cwd, this.launch?.platform)),
-      ...developerInstructions(options),
+      config,
+      ...developerInstructions(options, builtinServerName),
       excludeTurns: true,
     })
-    const record = await this.record(threadId, cwd, response, options.hidden !== undefined, known)
+    const record = await this.record(
+      threadId,
+      cwd,
+      response,
+      options.hidden !== undefined,
+      known,
+      builtinServerName,
+    )
     record.prompted = true
     return record
   }
@@ -1024,6 +1181,7 @@ export class CodexConnection implements AgentConnection {
     const hidden = options.hidden !== undefined
     const mode = modeOf(source?.mode ?? DEFAULT_MODE)!
     await this.setSkillRoots(options.skillRoots)
+    const { config, builtinServerName } = await this.buildSessionConfig(cwd, options)
     const response = await this.call<ThreadResponse>('thread/fork', {
       threadId: sessionId,
       ...(lastTurnId ? { lastTurnId } : {}),
@@ -1033,12 +1191,19 @@ export class CodexConnection implements AgentConnection {
       sandbox: sandboxMode(mode.sandbox),
       // A fork takes the model and effort of the configuration, not of its source.
       ...(source ? { model: source.model } : {}),
-      config: sessionConfig(cwd, options, await projectRoots(cwd, this.launch?.platform)),
-      ...developerInstructions(options),
+      config,
+      ...developerInstructions(options, builtinServerName),
       ephemeral: hidden,
       excludeTurns: true,
     })
-    const record = await this.record(response.thread.id, cwd, response, hidden, source)
+    const record = await this.record(
+      response.thread.id,
+      cwd,
+      response,
+      hidden,
+      source,
+      builtinServerName,
+    )
     record.prompted = true
     return { sessionId: record.id, config: await this.config(record) }
   }
@@ -1206,7 +1371,7 @@ export class CodexConnection implements AgentConnection {
       hidden: false,
       known: false,
       prompted: true,
-      mapper: new ThreadMapper(),
+      mapper: new ThreadMapper(from?.mapper.serviceName ?? SERVICE_NAME),
     })
     this.threads.set(id, record)
     return record

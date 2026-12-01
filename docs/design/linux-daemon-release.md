@@ -1,6 +1,6 @@
 # Headless Linux Daemon Install Script and Release Pipeline Design
 
-Status: Implemented (branch `feat/linux-daemon-release`)
+Status: Implemented and merged to `main` (historical design archive)
 
 This document designs the end-to-end packaging, installation, service management, and multi-platform release pipeline for Sarto's standalone headless Linux daemon (`linux-x64` and `linux-arm64`), building on the existing daemon runtime, `tools/daemon/package.mjs`, `tools/sarto/install.sh`, and `docs/versioning-and-releases.md`.
 
@@ -172,7 +172,7 @@ From `package.json`:
 | ---------------------------- | ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
 | `node-pty` (`1.1.0`)         | Yes (`pty.node`)                                | Ships prebuilds only for `darwin-*` and `win32-*`; **must compile on Linux per arch (`x64`, `arm64`)**     |
 | `agent-device` (`0.21.36`)   | No (pure JS/ESM, zero runtime npm dependencies) | Copied verbatim by `tools/daemon/package.mjs`                                                              |
-| `decompress` (`4.2.1`)       | No                                              | Loaded at runtime when unpacking agent archives                                                            |
+| `decompress` (`4.2.1`)       | No (`devDependencies`, pure JS)                 | Bundled into the daemon by Vite at build time (not loaded from `node_modules` at runtime)                  |
 | `@expo/serve-sim` (optional) | macOS arm64 only                                | Excluded on Linux by `tools/daemon/package.mjs`                                                            |
 | `out/helpers/scrcpy-server`  | No (Android-side dex)                           | Downloaded & SHA-256 verified by `tools/install/device-helpers.mjs`; iOS native helpers skipped on Linux   |
 | Bundled Node.js (`24.22.2`)  | Official binary                                 | Downloaded & SHA-256 verified from `nodejs.org` for `linux-x64` / `linux-arm64` (requires `glibc >= 2.28`) |

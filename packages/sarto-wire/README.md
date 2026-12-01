@@ -2,13 +2,15 @@
 
 The wire protocols a Sarto server and its clients share, with no dependencies:
 
-| Module   | What it holds                                                   |
-| -------- | --------------------------------------------------------------- |
-| `relay`  | relay protocol 1: messages, limits, close codes, host sign-in   |
-| `push`   | the push gateway's signed request                               |
-| `prices` | the daily model price snapshot and how a server cuts it         |
-| `sync`   | end-to-end encrypted sync: scopes, envelopes, keybags, approval |
-| `codec`  | the base64url and JSON helpers the modules above share          |
+| Module    | What it holds                                                   |
+| --------- | --------------------------------------------------------------- |
+| `relay`   | relay protocol 1: messages, limits, close codes, host sign-in   |
+| `push`    | the push gateway's signed request                               |
+| `prices`  | the daily model price snapshot and how a server cuts it         |
+| `sync`    | end-to-end encrypted sync: scopes, envelopes, keybags, approval |
+| `reports` | problem reports: ids, limits, response shapes, issue URL helper |
+| `game`    | idle game protocol 1: facts, commands, state, hero, leaderboard |
+| `codec`   | the base64url and JSON helpers the modules above share          |
 
 [PROTOCOL.md](./PROTOCOL.md) is the specification.
 

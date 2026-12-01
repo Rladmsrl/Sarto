@@ -52,6 +52,7 @@
     "untitled": "Untitled session",
     "subagent": {
       "noPrompt": "A subagent session takes its instructions from its parent",
+      "noRetry": "A subagent session cannot be retried on its own; retry from its parent session",
       "noFork": "A subagent session cannot be forked",
       "noCancel": "The agent does not allow cancelling this subagent",
       "noConfig": "A subagent session cannot be configured",
@@ -388,6 +389,7 @@
       "downloadError": "{{name}} could not be downloaded: {{reason}}",
       "downloadTimedOut": "{{name}} did not finish downloading within {{seconds}} s.",
       "hashMismatch": "The downloaded file does not match its SHA-256: expected {{expected}}, got {{actual}}.",
+      "sha512Mismatch": "The downloaded file does not match its SHA-512: expected {{expected}}, got {{actual}}.",
       "extracting": "Extracting the archive…",
       "methodMissing": "{{agent}} has no {{method}} install on this platform",
       "noArchive": "{{agent}} has no archive to download"
@@ -450,6 +452,7 @@
     "nodeToInstall": "Sarto installs {{agent}} with npm, which needs Node.js, and node was not found on PATH.",
     "nodeOutdated": "{{agent}} needs Node.js {{required}} or later; {{installed}} is installed.",
     "uvOutdated": "{{agent}} needs uv {{required}} or later; {{installed}} is installed. Update it with `uv self update`, or with the tool you installed it with.",
+    "uvxNotInstalled": "{{agent}} is not installed. Install it in Settings › Harnesses.",
     "npmMissing": "Sarto installs {{agent}} with npm, and npm was not found on PATH. {{hint}}",
     "programUnusable": "The program chosen for {{agent}} ({{path}}) cannot be run.",
     "commandMissing": "{{command}} was not found on PATH. {{hint}}",

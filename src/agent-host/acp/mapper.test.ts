@@ -1831,4 +1831,70 @@ describe('extensions and helpers', () => {
       { type: 'resource_link', uri: 'file:///a', name: 'a' },
     ])
   })
+
+  it('keeps post-compaction pending usage across _claude/rateLimit usage updates until a real request', () => {
+    const pendingSession = {
+      usage: {
+        used: 0,
+        size: 200_000,
+        cost: null,
+        tokens: null,
+        pending: true as const,
+      },
+    }
+    const afterRateLimit = run(
+      [
+        {
+          sessionUpdate: 'usage_update',
+          used: 150_000,
+          size: 200_000,
+          _meta: {
+            '_claude/rateLimit': {
+              status: 'allowed_warning',
+              rateLimitType: 'five_hour',
+              utilization: 0.8,
+              resetsAt: 1_800_000_000,
+            },
+          },
+        },
+      ],
+      { session: pendingSession },
+    )
+    expect(afterRateLimit.thread.session.usage).toEqual({
+      used: 0,
+      size: 200_000,
+      cost: null,
+      tokens: null,
+      pending: true,
+    })
+
+    const afterRequest = run(
+      [
+        {
+          sessionUpdate: 'usage_update',
+          used: 150_000,
+          size: 200_000,
+          _meta: {
+            '_claude/rateLimit': {
+              status: 'allowed_warning',
+              rateLimitType: 'five_hour',
+              utilization: 0.8,
+              resetsAt: 1_800_000_000,
+            },
+          },
+        },
+        {
+          sessionUpdate: 'usage_update',
+          used: 24_000,
+          size: 200_000,
+        },
+      ],
+      { session: pendingSession },
+    )
+    expect(afterRequest.thread.session.usage).toMatchObject({
+      used: 24_000,
+      size: 200_000,
+    })
+    expect(afterRequest.thread.session.usage?.pending).toBeUndefined()
+  })
 })

@@ -54,6 +54,7 @@ it("carries the latest plan's progress in the session's summary", async () => {
     done: 1,
     total: 4,
     current: { index: 1, text: 'Find the second clock read' },
+    lastCompleted: { index: 0, text: 'Read the failing test' },
     ref: expect.any(String),
     steps: ['completed', 'in_progress', 'pending', 'pending'],
   })
@@ -64,6 +65,7 @@ it("carries the latest plan's progress in the session's summary", async () => {
     done: 4,
     total: 4,
     current: null,
+    lastCompleted: { index: 3, text: expect.any(String) },
     ref: expect.any(String),
     steps: ['completed', 'completed', 'completed', 'completed'],
   })
@@ -146,7 +148,12 @@ it("says in the session's summary how its last turn ended", async () => {
   expect(window.summary(id)?.lastTurn).toBeNull()
   await window.untilStatus(id, 'ready')
   const ended = window.summary(id)?.lastTurn
-  expect(ended).toEqual({ reason: 'end_turn', endedAt: expect.any(Number) })
+  expect(ended).toEqual({
+    reason: 'end_turn',
+    endedAt: expect.any(Number),
+    workedMs: expect.any(Number),
+    summary: 'All four steps are done.',
+  })
   expect(ended?.endedAt).toBeGreaterThanOrEqual(before)
 
   await say('/error --hold 100')
@@ -162,7 +169,11 @@ it("says in the session's summary how its last turn ended", async () => {
   expect(window.summary(id)?.lastTurn).toBeNull()
   await window.request('sessions.cancel', { sessionId: id })
   await window.until(() => window.summary(id)?.lastTurn?.reason === 'cancelled')
-  expect(window.summary(id)?.lastTurn).toEqual({ reason: 'cancelled', endedAt: expect.any(Number) })
+  expect(window.summary(id)?.lastTurn).toEqual({
+    reason: 'cancelled',
+    endedAt: expect.any(Number),
+    workedMs: expect.any(Number),
+  })
 })
 
 it('names the window that stopped a turn at a plan limit, and when it resets', async () => {

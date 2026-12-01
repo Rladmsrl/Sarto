@@ -193,6 +193,19 @@ export interface DeviceLiveUpdate {
   sessionId?: string
 }
 
+/** How long a push waited and took to be accepted by the push gateway. */
+export interface DevicePushTiming {
+  device: string
+  /** Push channel and kind, without content or tokens. */
+  kind: 'alert' | 'background' | 'activity'
+  /** From queued to accepted by the gateway, in ms. */
+  ms: number
+  /** The final request round-trip to the gateway, in ms. */
+  gatewayMs: number
+  /** Attempts made, including retries. */
+  attempts: number
+}
+
 /**
  * Logs how the remote host delivered a device's answer: at `info` when it was slow, large, behind
  * much else or failed, at `debug` otherwise.
@@ -234,6 +247,18 @@ export function logDeviceLiveUpdate(kind: string, update: DeviceLiveUpdate): voi
     bytes,
     ...(merged && merged > 1 ? { merged } : {}),
     ...(sessionId ? { sessionId } : {}),
+  })
+}
+
+/** Logs how long a device push took to be accepted by the push gateway. */
+export function logDevicePush(push: DevicePushTiming): void {
+  const { device, kind, ms, gatewayMs, attempts } = push
+  writeLog('info', 'request', 'push accepted', {
+    device,
+    kind,
+    ms,
+    gatewayMs,
+    attempts,
   })
 }
 

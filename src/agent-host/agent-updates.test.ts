@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { NpmOptions, NpmRun } from './adapter-install'
-import { brewVersion, fetchLatest } from './agent-updates'
+import { brewVersion, fetchLatest, fetchProgramLatest, parseJsonVersion } from './agent-updates'
 import { TextRing } from './ring'
 
 describe("Homebrew's version of a formula or cask", () => {
@@ -90,5 +90,53 @@ describe("npm's answer for the version an install takes", () => {
   it('leaves the size out when npm gives none', async () => {
     const bare = answering('0.66.0')
     expect(await fetchLatest(bare.options)).toEqual({ adapterVersion: '0.66.0', cliVersion: null })
+  })
+})
+
+describe('parseJsonVersion and fetchProgramLatest', () => {
+  it('reads nested semver strings and rejects prototype chain properties', () => {
+    expect(parseJsonVersion('{"release":{"version":"v1.5.17"}}', ['release', 'version'])).toBe(
+      '1.5.17',
+    )
+    expect(parseJsonVersion('{}', ['toString'])).toBeNull()
+    expect(parseJsonVersion('{}', ['constructor', 'name'])).toBeNull()
+    expect(parseJsonVersion('{}', ['__proto__'])).toBeNull()
+  })
+
+  it('rejects HTTP downgrade redirects and shares timeout across fallback URLs', async () => {
+    await expect(
+      fetchProgramLatest({
+        name: 'Test',
+        urls: ['https://vendor.example/latest.json'],
+        parse: (body) => parseJsonVersion(body, ['version']),
+        timeoutMs: 2_000,
+        fetch: (async (_url: string | URL, init?: RequestInit) => {
+          expect(init?.redirect).toBe('manual')
+          return new Response(null, {
+            status: 302,
+            headers: { location: 'http://vendor.example/latest.json' },
+          })
+        }) as typeof fetch,
+      }),
+    ).rejects.toThrow()
+
+    const calls: string[] = []
+    await expect(
+      fetchProgramLatest({
+        name: 'Test',
+        urls: ['https://vendor.example/a.json', 'https://vendor.example/b.json'],
+        parse: (body) => parseJsonVersion(body, ['version']),
+        timeoutMs: 40,
+        fetch: (async (url: string | URL, init?: RequestInit) => {
+          calls.push(String(url))
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), {
+              once: true,
+            })
+          })
+        }) as typeof fetch,
+      }),
+    ).rejects.toThrow(/within/)
+    expect(calls).toHaveLength(1)
   })
 })

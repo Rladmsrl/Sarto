@@ -3,7 +3,7 @@
 
 import { fileURLToPath } from 'node:url'
 import { defineConfig, type Plugin } from 'vite'
-import { standaloneThirdPartyNotices } from './tools/build/third-party-notices'
+import { standaloneThirdPartyNotices } from './tools/build/third-party-notices.ts'
 import {
   formatChannelVersion,
   generateBuildNumber,
@@ -95,7 +95,12 @@ function sartoBuildInfo(stamp: BuildStamp): Plugin {
 
 export default defineConfig({
   root,
-  resolve: { alias: { '@shared': source('src/shared') } },
+  resolve: {
+    alias: {
+      '@shared': source('src/shared'),
+      '@sarto/wire': source('packages/sarto-wire/src'),
+    },
+  },
   ssr: { noExternal: true },
   plugins: [sartoBuildInfo(resolveBuildStamp()), standaloneThirdPartyNotices(root, ['node-pty'])],
   build: {

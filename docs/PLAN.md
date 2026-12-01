@@ -44,9 +44,14 @@ All metrics come strictly from opaque `work-facts` (`src/agent-host/work-facts.t
 
 ---
 
-## 2. Dynamic Island Pixel Worker (Opt-In Companion)
+## 2. Dynamic Island Pixel Worker (Opt-In Standalone Companion)
 
-An optional pixel companion mode for Sarto's macOS Dynamic Island (`apps/apple/macOS/DynamicIsland`) that puts the active agent's pixel sprite inside the notch while Sarto's main window is hidden or in the background.
+> [!NOTE]
+> **Current status vs. Pixel Arcade**: Parts of the collapsed Dynamic Island pixel presentation have already shipped alongside **Pixel Arcade** (see [README.md](../README.md#pixel-arcade-grind-while-you-code)): when **Idle Game** is enabled (`showInIsland` / `showArcadeWhenIdle`), the collapsed island renders the mini Pixel Arcade hero/battle view, kinetic pixel-strike running animations (`IslandSignals.swift`), and Todo crate drop popups (`IslandCoordinator.swift`), all gated by `PrismEnergyPolicy` and `IslandMotionStyle`.
+>
+> What remains unimplemented below is the **game-independent standalone Pixel Worker mode**: an opt-in `pixelWorkerEnabled` setting under **Settings → Dynamic Island** that works without enabling Idle Game, with a dedicated background-window sprite state machine (`working`, `peekingNeedsYou` leaning/waving out of the notch on approvals/questions, `celebrating`, `alert`, `resting`) and non-notch floating pill adaptation.
+
+An optional standalone pixel companion mode for Sarto's macOS Dynamic Island (`apps/apple/macOS/DynamicIsland`) that puts the active agent's pixel sprite inside the notch while Sarto's main window is hidden or in the background, independent of the Idle Game.
 
 ### Goals
 

@@ -27,6 +27,13 @@ export function isVersion(text: unknown): text is string {
   return typeof text === 'string' && text.length <= 256 && parseVersion(text) !== null
 }
 
+/** Strips surrounding whitespace and a leading `v` or `V` prefix, returning a valid semver or null. */
+export function normalizeVersion(text: unknown): string | null {
+  if (typeof text !== 'string') return null
+  const clean = text.trim().replace(/^[vV](?=\d)/, '')
+  return isVersion(clean) ? clean : null
+}
+
 function comparePrerelease(a: (string | number)[], b: (string | number)[]): number {
   // A release sorts above its own prereleases.
   if (a.length === 0 || b.length === 0) return b.length - a.length

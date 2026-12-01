@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { parseFact } from '@sarto/wire/game'
+import {
+  parseFact,
+  parseLeaderboardLimit,
+  parseLeaderboardMetric,
+  parseLeaderboardPeriod,
+  parseLeaderboardVisibility,
+} from '@sarto/wire/game'
 import type { WorkFact } from '@shared/work-facts'
 import { intervalsOf, toGameFacts } from './facts'
 
@@ -115,5 +121,33 @@ describe('game facts', () => {
     const facts = toGameFacts([{ ...turn, agentId: 'claude-code~work-profile' }], context())
     expect(facts[0]?.harness).toBe('claude-code')
     expect(JSON.stringify(facts)).not.toContain('work-profile')
+  })
+})
+
+describe('game wire leaderboard parsers', () => {
+  it('parses and defaults period, metric and limit', () => {
+    expect(parseLeaderboardPeriod('day')).toBe('day')
+    expect(parseLeaderboardPeriod('month')).toBe('month')
+    expect(parseLeaderboardPeriod('decade')).toBe('week')
+    expect(parseLeaderboardPeriod(null)).toBe('week')
+
+    expect(parseLeaderboardMetric('cache')).toBe('cache')
+    expect(parseLeaderboardMetric('fleet')).toBe('fleet')
+    expect(parseLeaderboardMetric('evil')).toBe('tokens')
+    expect(parseLeaderboardMetric(undefined)).toBe('tokens')
+
+    expect(parseLeaderboardLimit('25')).toBe(25)
+    expect(parseLeaderboardLimit('0')).toBe(1)
+    expect(parseLeaderboardLimit('999')).toBe(100)
+    expect(parseLeaderboardLimit('not-a-number')).toBe(50)
+    expect(parseLeaderboardLimit(null)).toBe(50)
+  })
+
+  it('validates leaderboard visibility requests', () => {
+    expect(parseLeaderboardVisibility({ hidden: true })).toEqual({ hidden: true })
+    expect(parseLeaderboardVisibility({ hidden: false })).toEqual({ hidden: false })
+    expect(parseLeaderboardVisibility({ hidden: 'true' })).toBe('hidden boolean required')
+    expect(parseLeaderboardVisibility([])).toBe('hidden boolean required')
+    expect(parseLeaderboardVisibility(null)).toBe('hidden boolean required')
   })
 })

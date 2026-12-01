@@ -5,6 +5,7 @@
 import path from 'node:path'
 import type {
   AdminAnswer,
+  HostActivitySnapshot,
   MainToRemoteHost,
   RemoteHostStatus,
   RemoteHostToMain,
@@ -36,7 +37,12 @@ import { DiscoveryRequests } from './discovery'
 import { HostStore, uniqueAddresses } from './hosts'
 import { LoopbackListener } from './loopback'
 import { installNodeRemoteRuntime } from './node-channel'
-import { DeviceNotifications, parseAttention, parseWaiting } from './notifications'
+import {
+  DeviceNotifications,
+  parseAttention,
+  parseHostActivity,
+  parseWaiting,
+} from './notifications'
 import { jsonOf, openRelaySocket, relayRequest } from './relay-net'
 import { RelaySwitch } from './relay-switch'
 import { RemoteServer } from './server'
@@ -152,6 +158,7 @@ export function startRemoteHost(
   // a server starting later begins with.
   let pushUrl = PUSH_URL
   let waiting: Record<string, string[]> = {}
+  let liveActivity: HostActivitySnapshot | null = null
   let present: boolean | null = null
   // Whether devices of the account find this host on the relay, while it is signed in to it.
   let discoverable = false
@@ -252,10 +259,13 @@ export function startRemoteHost(
             hostName: () => server.options.host.name,
             token: () => relayToken,
             showing: (deviceId, sessionId) => server.showing(deviceId, sessionId),
+            foreground: (deviceId) => server.foreground(deviceId),
+            focusedSessions: (deviceId) => server.focusedSessions(deviceId),
             log,
           })
         : null
     notifications?.setWaiting(waiting)
+    if (liveActivity) notifications?.setActivity(liveActivity)
     if (present !== null) notifications?.setPresent(present)
     const relay = new RelaySwitch(() => {
       if (!relayKey || !relayId || !relayUrl) return null
@@ -374,6 +384,7 @@ export function startRemoteHost(
     terminal = message.terminal === true
     if (typeof message.push === 'string') pushUrl = message.push
     waiting = parseWaiting(message.waiting) ?? {}
+    liveActivity = parseHostActivity(message.liveActivity)
     if (typeof message.present === 'boolean') present = message.present
     discoverable = message.discoverable === true
     directSettings = parseDirectSettings(message.direct)
@@ -665,6 +676,13 @@ export function startRemoteHost(
         if (!sessions) break
         waiting = sessions
         withServing(({ notifications }) => notifications?.setWaiting(sessions))
+        break
+      }
+      case 'remote-host:live-activity': {
+        const parsed = parseHostActivity(message.activity)
+        if (!parsed) break
+        liveActivity = parsed
+        withServing(({ notifications }) => notifications?.setActivity(parsed))
         break
       }
       case 'remote-host:seen':

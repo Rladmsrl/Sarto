@@ -7,7 +7,8 @@ import path from 'node:path'
 import type { AgentInstallMethod, ProgramMethod } from '@shared/agent-host'
 import type { Platform } from '@shared/platform'
 import type { AgentId } from '@shared/thread'
-import { findCommand, type Env } from './find-command'
+import { findCommand, getEnv, type Env } from './find-command'
+import type { ManifestBinarySpec } from './manifest-binary-update'
 import { formatCommand } from './quote'
 
 /** One platform's release archive, as the ACP Registry lists it. */
@@ -35,6 +36,12 @@ export interface ArchiveRoute {
   minimum?: string
 }
 
+/** Official release version endpoint for standalone/script installs. */
+export interface ProgramVersionCheck {
+  urls(platform: Platform, arch: string, musl?: boolean): readonly string[]
+  parse(body: string): string | null
+}
+
 /** A harness's install routes, from its vendor's documentation or the registry. */
 export interface BinaryInstalls {
   /** The Homebrew formula. */
@@ -50,8 +57,16 @@ export interface BinaryInstalls {
   scriptBin?: string[]
   /** Where the script keeps the program it installs, from the home directory, which tells it apart. */
   scriptHome?: string[]
+  /** Additional folders under the home directory where the vendor script may install the program. */
+  scriptHomes?: readonly (readonly string[])[]
+  /** Where the Windows installer keeps the program it installs, from the home directory, when different. */
+  scriptHomeWin?: string[]
   /** The program's own update command, for a script install that has one, such as `claude update`. */
   selfUpdate?: string[]
+  /** Official release version endpoint for standalone/script installs. */
+  versionCheck?: ProgramVersionCheck
+  /** Direct release-manifest download/update spec for standalone single-binary CLIs. */
+  manifestUpdate?: ManifestBinarySpec
   /** The npm package, installed globally. */
   npm?: string
   /**
@@ -292,7 +307,7 @@ export function routeFolder(
 export function installMethodOf(
   installs: BinaryInstalls,
   realPath: string,
-  ctx: { platform: Platform; home: string },
+  ctx: { platform: Platform; home: string; env?: Env },
 ): ProgramMethod | null {
   const p = platformPath(ctx.platform)
   const file = ctx.platform === 'win32' ? realPath.toLowerCase().replaceAll('\\', '/') : realPath
@@ -300,7 +315,25 @@ export function installMethodOf(
     const base = ctx.platform === 'win32' ? folder.toLowerCase().replaceAll('\\', '/') : folder
     return file.startsWith(base.endsWith('/') ? base : `${base}/`)
   }
-  if (installs.scriptHome && under(p.join(ctx.home, ...installs.scriptHome))) return 'script'
+  const scriptFolders: (readonly string[])[] = []
+  if (ctx.platform === 'win32' && installs.scriptHomeWin) {
+    scriptFolders.push(installs.scriptHomeWin)
+  }
+  if (installs.scriptHome) scriptFolders.push(installs.scriptHome)
+  if (installs.scriptHomes) scriptFolders.push(...installs.scriptHomes)
+  for (const folder of scriptFolders) {
+    if (under(p.join(ctx.home, ...folder))) return 'script'
+    if (
+      ctx.platform === 'win32' &&
+      ctx.env &&
+      folder.length >= 2 &&
+      folder[0]?.toLowerCase() === 'appdata' &&
+      folder[1]?.toLowerCase() === 'local'
+    ) {
+      const localAppData = getEnv(ctx.env, 'LOCALAPPDATA', 'win32')
+      if (localAppData && under(p.join(localAppData, ...folder.slice(2)))) return 'script'
+    }
+  }
   const global = installs.npm ? globalInstallOf(realPath, installs.npm, ctx.platform) : null
   if (global) return global.manager
   // A formula's keg is named for it, which tells OpenCode 2's formula from OpenCode 1's.
@@ -389,6 +422,8 @@ export function npmPrefixOf(
 export interface UpdatePlan {
   command: string
   run: { program: string; args: string[] } | null
+  /** Direct release-manifest in-place update for standalone single-binary CLIs. */
+  manifest?: { spec: ManifestBinarySpec; targetPath: string }
 }
 
 /**

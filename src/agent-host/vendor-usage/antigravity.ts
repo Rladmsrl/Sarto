@@ -146,6 +146,8 @@ const WINDOWS: Readonly<Record<string, { window: string; label: string }>> = {
   weekly: { window: 'seven_day', label: 'Weekly' },
 }
 
+const SIX_HOURS_MS = 6 * 60 * 60 * 1000
+
 const slug = (name: string): string =>
   name
     .toLowerCase()
@@ -192,15 +194,42 @@ export function parseAntigravityUsage(reply: unknown, now: number): VendorUsage 
       .filter(Boolean)
     for (const item of Array.isArray(group.buckets) ? group.buckets : []) {
       const bucket = object(item)
-      const kind = typeof bucket?.window === 'string' ? WINDOWS[bucket.window] : undefined
-      const left = number(bucket?.remaining_fraction)
-      if (!kind || left === null || left < 0 || left > 1) continue
+      if (!bucket) continue
+      const parsedReset = typeof bucket.reset_time === 'string' ? time(bucket.reset_time) : null
+      // agy emits Unix epoch (`1970-01-01T00:00:00Z`) for untouched buckets that have no active
+      // reset window yet; treat non-positive timestamps as unset so UI never treats them as expired.
+      const resetsAt = parsedReset !== null && parsedReset > 0 ? parsedReset : null
+      const rawWindow = typeof bucket.window === 'string' ? bucket.window.trim().toLowerCase() : ''
+      const kind =
+        rawWindow !== ''
+          ? Object.hasOwn(WINDOWS, rawWindow)
+            ? WINDOWS[rawWindow]
+            : undefined
+          : resetsAt !== null && resetsAt > now
+            ? resetsAt <= now + SIX_HOURS_MS
+              ? WINDOWS['5h']
+              : WINDOWS.weekly
+            : undefined
+      if (!kind) continue
+
+      const rawLeft = bucket.remaining_fraction
+      let left = number(rawLeft)
+      // Proto3 JSON omits zero-valued defaults; treat an explicitly disabled bucket or an omitted
+      // fraction paired with a future reset timestamp as 0% remaining.
+      if (left === null) {
+        const omitted = rawLeft === undefined || rawLeft === null
+        if (bucket.disabled === true || (omitted && resetsAt !== null && resetsAt > now)) {
+          left = 0
+        }
+      }
+      if (left === null || left < 0 || left > 1) continue
+
       const limit = percentLimit(
         `${kind.window}_${slug(name)}`,
         `${kind.label} · ${name}`,
         100 - left * 100,
         now,
-        typeof bucket?.reset_time === 'string' ? time(bucket.reset_time) : null,
+        resetsAt,
       )
       limits.push(models.length > 0 ? { ...limit, models: [...models] } : limit)
     }

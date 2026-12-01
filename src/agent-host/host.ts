@@ -40,6 +40,11 @@ import type {
   AgentProcess,
   AttentionFront,
   ComputerControlAction,
+  HostActivityLimit,
+  HostActivityRecent,
+  HostActivityRunning,
+  HostActivitySnapshot,
+  HostActivityWaitingMeta,
   HostToMain,
   MainToHost,
   NodeRuntime,
@@ -521,6 +526,8 @@ export class AgentHost {
   readonly settingsTools: SettingsTools
   private lastProcesses = '[]'
   private sentFolders: string | null = null
+  private activityTimer: ReturnType<typeof setTimeout> | null = null
+  private lastActivityJson = ''
   private shadowsCleared: Promise<void> = Promise.resolve()
   private foldersTimer: ReturnType<typeof setTimeout> | null = null
   private appUpdateState: AppUpdateStatus | null = null
@@ -887,6 +894,7 @@ export class AgentHost {
         if (status.limits.length > 0 || (status.balances && status.balances.length > 0)) {
           this.options.send({ type: 'host:usage-changed' })
         }
+        this.scheduleActivity()
       },
       removed: (agentId) => this.hub.broadcast({ type: 'agent.removed', agentId }),
       processes: (processes) => this.reportProcesses(processes),
@@ -1135,6 +1143,7 @@ export class AgentHost {
           // Only the daemon's game link takes these: a port must select them, and no device may.
           const facts = this.workFacts.observe(summary)
           if (facts.length > 0) this.hub.broadcast({ type: 'work.facts', facts })
+          this.scheduleActivity()
         },
         turnUsage: (sessionId, models) => this.workFacts.noteUsage(sessionId, models),
         removed: (sessionId, portIds) => {
@@ -1145,6 +1154,7 @@ export class AgentHost {
           this.hub.broadcast({ type: 'session.removed', sessionId })
           this.workFacts.forget(sessionId)
           this.sendFolders()
+          this.scheduleActivity()
         },
         ended: (sessionIds) => {
           this.htmlPreviews.end(sessionIds)
@@ -1160,12 +1170,17 @@ export class AgentHost {
             this.hub.send([portId], { type: 'session.viewers', sessionId, viewers })
           }
         },
-        attention: (sessionId, kind, title, body, request) => {
+        attention: (sessionId, kind, title, body, request, meta) => {
           if (kind === 'error') this.sessionFailed(sessionId)
+          const agentId = this.sessions.has(sessionId)
+            ? this.sessions.summary(sessionId).agentId
+            : undefined
           options.send({
             type: 'host:attention',
             sessionId,
             kind,
+            ...(agentId ? { agentId } : {}),
+            ...(meta?.changedFiles ? { changedFiles: meta.changedFiles } : {}),
             title,
             body,
             ...(request?.allow
@@ -1176,8 +1191,14 @@ export class AgentHost {
           })
         },
         badge: (count) => options.send({ type: 'host:badge', count }),
-        waiting: (sessions) => options.send({ type: 'host:waiting', sessions }),
-        seen: (sessionId) => options.send({ type: 'host:seen', sessionId }),
+        waiting: (sessions) => {
+          options.send({ type: 'host:waiting', sessions })
+          this.scheduleActivity()
+        },
+        seen: (sessionId) => {
+          options.send({ type: 'host:seen', sessionId })
+          this.scheduleActivity()
+        },
         busy: (counts) => options.send({ type: 'host:busy-changed', ...counts }),
       },
     })
@@ -2562,8 +2583,161 @@ export class AgentHost {
     this.daemonUpdateRequests.clear()
   }
 
+  /** Debounces (250ms) Live Activity snapshot reports and emits only when content changes. */
+  private scheduleActivity(): void {
+    if (this.stopping || this.activityTimer) return
+    this.activityTimer = setTimeout(() => {
+      this.activityTimer = null
+      this.reportActivity()
+    }, 250)
+    this.activityTimer.unref?.()
+  }
+
+  private reportActivity(): void {
+    if (this.stopping) return
+    const now = Date.now()
+    const summaries = this.sessions.activitySummaries(now)
+
+    const running: HostActivityRunning[] = []
+    const error: HostActivityRecent[] = []
+    const ended: HostActivityRecent[] = []
+    const waitingMeta: Record<string, HostActivityWaitingMeta> = {}
+    const limitSessions: (typeof summaries)[number][] = []
+    let latestLimitSession: (typeof summaries)[number] | null = null
+
+    for (const s of summaries) {
+      const title = s.title?.trim() || t('session.untitled')
+      const project = s.scratch ? undefined : path.basename(s.projectPath) || undefined
+      if (s.permissionCount > 0) {
+        waitingMeta[s.id] = {
+          agentId: s.agentId,
+          title,
+          since: s.updatedAt,
+          ...(project ? { project } : {}),
+        }
+      }
+      if (s.status === 'running' || s.status === 'awaiting_permission') {
+        const activityBody = s.activity?.detail ? s.activity.detail : s.activity?.title || undefined
+        running.push({
+          sessionId: s.id,
+          agentId: s.agentId,
+          title,
+          turnStartedAt: s.turnStartedAt ?? s.updatedAt,
+          ...(project ? { project } : {}),
+          ...(activityBody ? { body: activityBody } : {}),
+          ...(s.phase ? { phase: s.phase } : {}),
+          ...(s.activity?.toolKind ? { activityKind: s.activity.toolKind } : {}),
+          ...(s.plan && s.plan.total > 0
+            ? {
+                plan: {
+                  done: s.plan.done,
+                  total: s.plan.total,
+                  ...(s.plan.current?.text ? { current: s.plan.current.text } : {}),
+                  ...(s.plan.lastCompleted?.text
+                    ? { lastCompleted: s.plan.lastCompleted.text }
+                    : {}),
+                },
+              }
+            : {}),
+          parentId: s.parentId,
+        })
+      }
+      if (
+        s.lastTurn?.reason === 'limit' &&
+        s.lastTurn.limit &&
+        now - s.lastTurn.endedAt <= 30 * 60_000 &&
+        (s.lastTurn.limit.resetsAt === null || s.lastTurn.limit.resetsAt > now)
+      ) {
+        limitSessions.push(s)
+        if (
+          !latestLimitSession ||
+          s.lastTurn.endedAt > (latestLimitSession.lastTurn?.endedAt ?? 0)
+        ) {
+          latestLimitSession = s
+        }
+      } else if (
+        s.attention === 'error' &&
+        s.lastTurn?.reason !== 'limit' &&
+        now - (s.lastTurn?.endedAt ?? s.updatedAt) <= 15 * 60_000
+      ) {
+        error.push({
+          sessionId: s.id,
+          agentId: s.agentId,
+          title,
+          endedAt: s.lastTurn?.endedAt ?? s.updatedAt,
+          ...(s.lastTurn?.error ? { body: s.lastTurn.error } : {}),
+          ...(s.lastTurn?.exitCode !== undefined ? { exitCode: s.lastTurn.exitCode } : {}),
+          ...(project ? { project } : {}),
+        })
+      } else if (
+        s.attention === 'unread' &&
+        s.lastTurn &&
+        s.lastTurn.reason !== 'failed' &&
+        s.lastTurn.reason !== 'limit' &&
+        s.lastTurn.reason !== 'cancelled' &&
+        now - s.lastTurn.endedAt <= 2 * 60_000
+      ) {
+        ended.push({
+          sessionId: s.id,
+          agentId: s.agentId,
+          title,
+          endedAt: s.lastTurn.endedAt,
+          ...(s.lastTurn.summary ? { body: s.lastTurn.summary } : {}),
+          ...(s.lastTurn.workedMs !== undefined ? { workedMs: s.lastTurn.workedMs } : {}),
+          ...(s.lastTurn.changedFiles !== undefined
+            ? { changedFiles: s.lastTurn.changedFiles }
+            : {}),
+          ...(project ? { project } : {}),
+        })
+      }
+    }
+
+    running.sort((a, b) => {
+      const aTop = a.parentId ? 1 : 0
+      const bTop = b.parentId ? 1 : 0
+      if (aTop !== bTop) return aTop - bTop
+      return b.turnStartedAt - a.turnStartedAt
+    })
+    error.sort((a, b) => b.endedAt - a.endedAt)
+    ended.sort((a, b) => b.endedAt - a.endedAt)
+
+    // Surface plan limits on the Live Activity only when at least one session was recently paused
+    // by a reached window; idle background accounts with exhausted weekly windows stay in Usage.
+    let limit: HostActivityLimit | null = null
+    if (latestLimitSession?.lastTurn?.limit) {
+      const lim = latestLimitSession.lastTurn.limit
+      const pausedSessions = limitSessions.filter(
+        (s) => s.agentId === latestLimitSession.agentId,
+      ).length
+      limit = {
+        agentId: latestLimitSession.agentId,
+        label: lim.label,
+        ...(lim.account ? { planLabel: lim.account } : {}),
+        ...(lim.resetsAt !== null ? { resetsAt: lim.resetsAt } : {}),
+        pausedSessions,
+        pausedAt: latestLimitSession.lastTurn.endedAt,
+      }
+    }
+
+    const activity: HostActivitySnapshot = {
+      running: running.slice(0, 50),
+      error: error.slice(0, 10),
+      ended: ended.slice(0, 10),
+      limit,
+      waitingMeta,
+    }
+    const json = JSON.stringify(activity)
+    if (json === this.lastActivityJson) return
+    this.lastActivityJson = json
+    this.options.send({ type: 'host:live-activity', activity })
+  }
+
   /** Stops every agent with the documented sequence, flushes the state files, then reports. */
   shutdown(): Promise<void> {
+    if (this.activityTimer) {
+      clearTimeout(this.activityTimer)
+      this.activityTimer = null
+    }
     this.stopping ??= (async () => {
       for (const timer of this.limitNoticeTimers) clearTimeout(timer)
       this.limitNoticeTimers.clear()

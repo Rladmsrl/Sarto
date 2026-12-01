@@ -8,7 +8,7 @@ Sarto is a native SwiftUI app for macOS that runs terminal coding agents. It is 
 
 Sarto is only an interface: it implements no agent. Its Node.js daemon drives Claude Code through the Claude Agent SDK, Codex through `codex app-server`, DeepSeek Harness through its SDK interface, Pi through its RPC mode, OpenCode through its own server and Cline through Cline's SDK, the last two with the Agent Client Protocol (ACP) as their fallback, and every other agent over ACP. The Mac app bundles the daemon, starts it and talks to it over local sockets.
 
-Sarto started as a fork of Kettu (AGPL-3.0) and of Cindy's menu bar and remote control code (Apache-2.0); [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) says what came from where. Sarto Cloud (accounts, the relay, push, sync and release downloads, at `https://sarto.1o.ink`) is a separate, closed-source service, which the daemon and the apps reach only through the public protocols in `packages/sarto-wire`.
+Sarto started as a fork of Kettu (AGPL-3.0) and of Cindy's menu bar and remote control code (Apache-2.0); [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) says what came from where. Sarto Cloud (accounts, the relay, push, sync and release downloads, at `https://sarto.1o.ink`) is a separate, closed-source service, which the daemon and the app reach only through the public protocols in `packages/sarto-wire`. The companion iOS client (`dev.sarto.ios`, plus its `SartoNotificationExtension`) is complete and lives in its own repository (`../sarto-ios`), sharing the `SartoProtocol`/`PrismDesign` packages and talking to the daemon and Sarto Cloud through `packages/sarto-wire` and `src/remote-host`; this repository's `apps/apple/Sarto.xcodeproj` builds only `SartoMac`.
 
 ## Engineering rules
 
@@ -16,20 +16,19 @@ Sarto started as a fork of Kettu (AGPL-3.0) and of Cindy's menu bar and remote c
 
 - Never block the daemon's or a host's event loop: no synchronous file system, child process or network calls there. Heavy work goes to a worker, as the thread database's and the usage's do (`src/agent-host/threads/worker.ts`, `src/agent-host/usage/worker.ts`).
 - Stream agent output to clients as it comes, and page long histories (`sessions.page`) instead of sending them whole.
-- Keep the apps' main actor free: file, process and network work runs off it (`Task.detached` or an actor), as `DaemonManager` resolves Node.js.
+- Keep the app's main actor free: file, process and network work runs off it (`Task.detached` or an actor), as `DaemonManager` resolves Node.js.
 - Values that change many times a second, such as the output speed, live in small leaf views, so a tick re-renders only what shows it. Cache what scrolling would compute again, as `ThreadTimelineModel` caches diffs, and parse streamed terminal output incrementally, as `WorkspaceController` does.
 - Metal and other animated views draw at the rate `PrismEnergyPolicy` allows, which lowers it for still views, Low Power Mode and thermal pressure. Never add a render loop that bypasses it.
-- Measure before and after: Instruments for the apps, the Node.js inspector (`sarto run --debug`) for the daemon. An optimization without a measurement is a guess.
+- Measure before and after: Instruments for the app, the Node.js inspector (`sarto run --debug`) for the daemon. An optimization without a measurement is a guess.
 
 ### Interface
 
 - Design every state: loading, empty, error, and hover, focus, pressed and disabled.
 - Check every screen in a dark and a light palette (Obsidian and Warm are dark, Crystal and Alabaster light), at small and large window sizes.
-- Take colors from `PrismTokens` (`@Environment(\.prismTokens)`) and springs from `PrismSpringSpec`; new code adds no raw colors.
+- Take colors from `PrismTokens` (`@Environment(\.prismTokens)`) and springs from `PrismSpringSpec`; new code adds no raw colors (`pnpm lint` enforces Swift color tokens via `tools/check-swift-colors.mjs`).
 - Motion is purposeful and restrained, and always honors the user's motion tier and Reduce Motion; `PrismSpringSpec.animation(tier:reduceMotion:)` returns none for either.
-- Every word the apps show is localized in English and Simplified Chinese, through `l10n.tr(_:)` (`@Environment(\.prismL10n)`) with the same keys in PrismDesign's `en.lproj` and `zh-Hans.lproj` `Localizable.strings`. The daemon's own text lives in `src/shared/locales/<locale>/`.
+- Every word the app shows is localized in English and Simplified Chinese, through `l10n.tr(_:)` (`@Environment(\.prismL10n)`) with the same keys in PrismDesign's `en.lproj` and `zh-Hans.lproj` `Localizable.strings`. The daemon's own text lives in `src/shared/locales/<locale>/`.
 - Respect macOS conventions: `Cmd` shortcuts, Settings in its own window on `Cmd+,`, and the menu bar item that keeps Sarto running when its windows close.
-- The type viewers in `src/renderer/src/viewers` take their colors from `src/renderer/src/styles/tokens.css`; `pnpm lint` rejects a color literal outside the tokens.
 
 ### Reusing code from other projects
 
@@ -51,13 +50,13 @@ The Mac app registers the `sarto://` scheme, so the sign-in page's link back to 
 | Package          | What it holds                                                                                                                      |
 | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
 | `SartoProtocol`  | The host protocol in Swift: Noise, channel framing, the relay, pairing codes, push envelopes, the RPC clients and the thread model |
-| `PrismDesign`    | Tokens, palettes, motion, the Metal canvases and the apps' localized text                                                          |
+| `PrismDesign`    | Tokens, palettes, motion, the Metal canvases and the app's localized text                                                          |
 | `UsageIslandKit` | `UsageCore`, which picks the agent the Dynamic Island follows, and `MenuBarKit`, the menu bar's status item and usage panel        |
 | `SartoUpdate`    | The updater's parts: the signed source list and update file, signatures, deltas and the bundle swap                                |
 
-The daemon: Node.js 22.13 or later (a package carries Node.js 24), TypeScript 6 in strict mode, pnpm 10, Vite 8, which builds the daemon (`vite.daemon.config.mts`) and the viewers (`vite.viewers.config.mts`), and Vitest. TypeScript stays on 6.0 until typescript-eslint supports 7.
+The daemon: Node.js 22.13 or later (a package carries Node.js 24), TypeScript 6 in strict mode, pnpm 10, Vite 8, which builds the daemon (`vite.daemon.config.mts`), and Vitest. TypeScript stays on 6.0 until typescript-eslint supports 7.
 
-Beyond those: `@agentclientprotocol/sdk` for ACP (protocol v1 through the SDK's `unstable` entrypoint), `@modelcontextprotocol/sdk` for the MCP tools the agent host gives agents, `node-pty` in the terminal host, `ws` for the relay's and the channel's sockets, `@noble/curves`, `@noble/ciphers` and `@noble/hashes` for Noise, `semver` for matching harness versions against the ranges of Sarto's signed harness compatibility manifest, `jsonc-parser` and `@decimalturn/toml-patch` for changing one key of a harness's JSONC or TOML configuration file while keeping the user's comments, `agent-device` and `@expo/serve-sim` in the device host, and i18next for the daemon's text. The viewers are React 19 with Tailwind CSS v4, shadcn/ui on Base UI, Streamdown and Shiki.
+Beyond those: `@agentclientprotocol/sdk` for ACP (protocol v1 through the SDK's `unstable` entrypoint), `@modelcontextprotocol/sdk` for the MCP tools the agent host gives agents, `node-pty` in the terminal host, `ws` for the relay's and the channel's sockets, `@noble/curves`, `@noble/ciphers` and `@noble/hashes` for Noise, `semver` for matching harness versions against the ranges of Sarto's signed harness compatibility manifest, `jsonc-parser`, `@decimalturn/toml-patch` and `yaml` for reading and comment-preserving edits of harness JSONC, TOML and YAML configuration files, `jszip` for problem report ZIP bundles, `tldts` for eTLD+1 domain checks in the marketplace registry, `decompress` for unpacking harness archives and skill tarballs, `agent-device` and `@expo/serve-sim` in the device host, and i18next for the daemon's text.
 
 Claude Code's `@anthropic-ai/claude-agent-sdk` is never a dependency: the daemon installs it into its data folder on first use and loads it at runtime with `loadClaudeSdk` (`src/agent-host/claude/sdk.ts`), because the SDK's license grants no right to redistribute it. Codex's `@openai/codex` is not one either: Sarto runs the user's own `codex`. The repository holds only its own types for the parts of the SDK it uses, and lint rejects an import of the package.
 
@@ -73,13 +72,14 @@ The top of the tree:
 apps/apple/
 ├── project.yml        XcodeGen's spec for Sarto.xcodeproj
 ├── macOS/             The Mac app: window, sidebar, composer, Dynamic Island, menu bar, Settings,
-│                      updater and the daemon manager, which starts the bundled daemon
+│                      Game, ProblemReport, Updates and the daemon manager, which starts the
+│                      bundled daemon
 ├── Shared/            App state, the session thread, and the workbench panes
 ├── Packages/          SartoProtocol, PrismDesign, UsageIslandKit, SartoUpdate
 └── scripts/           package-mac.mjs: packages Sarto.app with the daemon's runtime
 src/
 ├── daemon/            The `sarto` CLI and the daemon: control socket, hosts, pairing, the account,
-│                      sync, updates
+│                      sync, game link, updates
 ├── agent-host/        Utility process: agents, sessions, projects, git, usage
 ├── terminal-host/     Utility process: terminals through node-pty
 ├── remote-host/       Utility process: paired devices' encrypted connections, the relay and the
@@ -87,17 +87,27 @@ src/
 ├── device-host/       Utility process: iOS simulators, Android emulators and devices
 ├── core/              Node.js modules the daemon and hosts share: settings, keys, the account,
 │                      signatures, logs
-├── shared/            Shared across processes and clients: the host contracts, the thread model,
-│                      the encrypted channel and the host link
-└── renderer/src/      The artifact type viewers (viewers/) and the few renderer files they use
-packages/sarto-wire/   The relay, push, price and sync protocols, Apache-2.0 (PROTOCOL.md)
+└── shared/            Shared across processes and clients: the host contracts, the thread model,
+                       the encrypted channel and the host link
+packages/sarto-wire/   The relay, push, price, sync, problem report and game protocols, Apache-2.0
+                       (PROTOCOL.md)
 native/                macOS helpers for iOS devices: sarto-ios-device, sarto-ios-usb-capture
 tools/
-├── fake-agent/        Scripted ACP agent for development and tests
+├── build/             Vite plugin writing third-party-notices.txt
+├── check-swift-colors.mjs  Lint check enforcing PrismTokens in Swift views
 ├── daemon/            Packages the standalone daemon
+├── fake-agent/        Scripted ACP agent for development and tests
+├── harness-checks/    Checks of new harness versions
+├── harnesses/         Refreshes bundled harness version metadata
+├── install/           Postinstall and binary helper fetchers (node-pty, device helpers, cua-driver)
 ├── sarto/             Releases, the install script, signing and the harness manifest
-└── harness-checks/    Checks of new harness versions
+└── usage/             Refreshes the bundled model price snapshot
 ```
+
+### Cross-repository boundaries
+
+- **`sarto-ios`** is a separate companion repository for the iOS client. When changing shared protocol or design-token cores in `apps/apple/Packages/SartoProtocol` or `apps/apple/Packages/PrismDesign`, keep the corresponding cores in `sarto-ios` in sync.
+- **`sarto-cloud`** is a separate closed-source repository for Sarto Cloud. `packages/sarto-wire` in this repository is the authoritative public protocol source; whenever `packages/sarto-wire` changes, sync the entire `packages/sarto-wire/` directory into `sarto-cloud`.
 
 ### Security rules
 
@@ -110,25 +120,25 @@ Sarto drives agents that run shell commands, and its daemon takes connections fr
 - Devices get no terminal until the owner turns it on (`sarto terminal on`, or Settings on that computer).
 - The debug inspectors listen on `127.0.0.1` only, and only for a debug run (`sarto run --debug`, or the run after `sarto restart --debug`).
 - Secrets stay out of logs and settings files: what the user enters for MCP servers and the API keys in agents' environments are encrypted with the macOS Keychain, or kept in a `0600` file where it refuses (`src/core/market-keys.ts`), and sync carries them only end-to-end encrypted.
-- The daemon and the apps reach Sarto Cloud only through the protocols in `packages/sarto-wire`, and never through the server's own code.
+- The daemon and the app reach Sarto Cloud only through the protocols in `packages/sarto-wire`, and never through the server's own code.
 - Updates trust only files signed with the keys in `tools/sarto/update-keys.json`, which `SartoUpdate` compiles in too, and the app checks the new bundle's code signature against its own. The daemon trusts only harness manifests signed with Sarto's harnesses key. Never weaken these checks.
 
 ## Commands
 
-| Command                                                                 | What it does                                                        |
-| ----------------------------------------------------------------------- | ------------------------------------------------------------------- |
-| `pnpm build`                                                            | Type-check, then build the daemon and the viewers into `out/`       |
-| `pnpm build:daemon`                                                     | Build the daemon into `out/daemon/`                                 |
-| `pnpm build:viewers`                                                    | Build the type viewers into `out/viewers/`                          |
-| `pnpm format:check`                                                     | Check formatting (`pnpm format` fixes it)                           |
-| `pnpm lint`                                                             | ESLint, and the color and contrast checks of the viewers' tokens    |
-| `pnpm typecheck`                                                        | Type-check the daemon, hosts, viewers, tools and the shared package |
-| `pnpm test`                                                             | Run the core tests (`pnpm test:watch` keeps watching)               |
-| `pnpm package:mac`                                                      | Package `Sarto.app` with its daemon into `dist/`                    |
-| `pnpm fetch:device-helpers`                                             | Put the device host's helpers in `out/helpers/`                     |
-| `xcodegen generate --spec apps/apple/project.yml`                       | Regenerate `Sarto.xcodeproj`                                        |
-| `xcodebuild -project apps/apple/Sarto.xcodeproj -scheme SartoMac build` | Build the Mac app                                                   |
-| `swift test`, in a package's folder under `apps/apple/Packages`         | Run that Swift package's tests                                      |
+| Command                                                                 | What it does                                                                 |
+| ----------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| `pnpm build`                                                            | Type-check, then build the daemon into `out/daemon/`                         |
+| `pnpm build:daemon`                                                     | Build the daemon into `out/daemon/`                                          |
+| `pnpm format:check`                                                     | Check formatting (`pnpm format` fixes it)                                    |
+| `pnpm lint`                                                             | ESLint and the Swift color token check (`node tools/check-swift-colors.mjs`) |
+| `pnpm typecheck`                                                        | Type-check the daemon, hosts, tools and the shared package                   |
+| `pnpm test`                                                             | Run the core tests (`pnpm test:watch` keeps watching)                        |
+| `pnpm package:mac`                                                      | Package `Sarto.app` with its daemon into `dist/`                             |
+| `pnpm fetch:device-helpers`                                             | Put the device host's helpers in `out/helpers/`                              |
+| `pnpm fetch:cua-driver`                                                 | Fetch Cua Driver's `cua-driver` into `resources/cua-driver/`                 |
+| `xcodegen generate --spec apps/apple/project.yml`                       | Regenerate `Sarto.xcodeproj`                                                 |
+| `xcodebuild -project apps/apple/Sarto.xcodeproj -scheme SartoMac build` | Build the Mac app                                                            |
+| `swift test`, in a package's folder under `apps/apple/Packages`         | Run that Swift package's tests                                               |
 
 A development build of SartoMac runs the checkout's `out/daemon/main.cjs` on the user's Node.js. It shares the installed app's data folder, `~/Library/Application Support/Sarto Daemon`, unless `SARTO_DAEMON_DATA` names another, and one copy of the app runs per data folder; [CONTRIBUTING.md](./CONTRIBUTING.md) has the rest. A daemon run from the command line takes a folder of its own the same way: `SARTO_DAEMON_DATA=/tmp/sarto-daemon node out/daemon/main.cjs run`.
 
@@ -171,20 +181,20 @@ The Mac app, the daemon and Sarto Cloud carry independent semantic versions; see
 ## Conventions
 
 - **Formatting**: Prettier (single quotes, no semicolons, 100 columns) and ESLint own the TypeScript and JavaScript style; do not format against them. Neither reads `apps/apple`. Swift follows the existing files, with four-space indentation.
-- **Imports**: use the `@shared/*` alias, and `@renderer/*` in the viewers, instead of deep relative paths.
-- **Shared code**: `src/shared` is a workspace package that runtimes other than Node.js run too. It uses only the globals `src/shared/runtime.d.ts` declares, and `pnpm typecheck` checks it against them; its Node.js-only and page-only files are listed in its `tsconfig.json`.
-- **Ported code**: the hosts and the daemon run purely under Node.js without Electron. Code ported from Kettu's `src/main` goes into `src/core`, and features from Kettu's interface into the SwiftUI apps.
+- **Imports**: use the `@shared/*` and `@sarto/wire/*` aliases instead of deep relative paths.
+- **Shared code**: `src/shared` is a workspace package that runtimes other than Node.js run too. It uses only the globals `src/shared/runtime.d.ts` declares, and `pnpm typecheck` checks it against them; its Node.js-only files are listed in its `tsconfig.json`.
+- **Ported code**: the hosts and the daemon run purely under Node.js without Electron. Code ported from Kettu's `src/main` goes into `src/core`, and features from Kettu's interface into the SwiftUI app.
 - **Comments**: English and ASCII only, and only when they say what the code cannot, such as the reason for a workaround or an edge case. No commented-out code.
-- **Dependencies**: ask the maintainer before adding any, npm package or Swift package. Libraries Vite bundles go in `devDependencies`; only modules a process loads at runtime instead of from the bundle go in `dependencies`: `node-pty`, `decompress`, which the agent host loads to unpack what it installs, and `agent-device`, which the device host runs as a program, as it runs `@expo/serve-sim` from `optionalDependencies`.
-- **Docs**: `README.md` and `README.zh-CN.md` are kept in sync; change both together. The README is for users; setup and commands live in `CONTRIBUTING.md`.
+- **Dependencies**: ask the maintainer before adding any, npm package or Swift package. Libraries Vite bundles (including `decompress`) go in `devDependencies`; only modules a process loads at runtime instead of from the bundle go in `dependencies`: `node-pty`, which the terminal host loads as a native addon, and `agent-device`, which the device host runs as a program, as it runs `@expo/serve-sim` from `optionalDependencies`.
+- **Docs**: `README.md`/`README.zh-CN.md`, `SECURITY.md`/`SECURITY.zh-CN.md` and `PRIVACY.md`/`PRIVACY.zh-CN.md` are kept in sync; change each pair together. The README is for users; setup and commands live in `CONTRIBUTING.md`.
 - **Git**: Conventional Commits 1.0.0 in English, with an imperative subject of at most 50 characters and a body that explains why. No tool-generated trailers or attribution lines. Branches are `<type>/<issue>-<slug>` in kebab-case, such as `fix/123-model-menu-close`. A pull request's title follows the same subject rules, because the squash merge makes it the commit on `main`; its description is a sentence or two, `Closes #N` and how it was checked, with no headings.
-- **Language**: everything written into the repository is English (code, comments, commits, pull requests), except Chinese product copy and `README.zh-CN.md`.
+- **Language**: everything written into the repository is English (code, comments, commits, pull requests), except Chinese product copy, `README.zh-CN.md`, `PRIVACY.zh-CN.md` and `SECURITY.zh-CN.md`.
 
 ## Gotchas
 
 - Enter-to-send must ignore Return while the text view holds marked text (`hasMarkedText()`, as `isIMEComposing` in `MacWorkbenchView.swift` checks), or Chinese, Japanese and Korean input sends half-typed text.
 - `Sarto.xcodeproj` is generated, yet committed: XcodeGen lists the Swift files of each source folder when it runs, so a new, moved or removed file is missing from the build until the project is regenerated. Change `project.yml`, never `project.pbxproj` by hand; the next generation drops hand edits.
-- Swift 6's complete strict concurrency is on for the app targets, so state that crosses actors must be `Sendable`, and `SartoState` and the views stay on the main actor. `UsageIslandKit` still builds in the Swift 5 language mode.
+- Swift 6's complete strict concurrency is on for the app target and packages, so state that crosses actors must be `Sendable`, and `SartoState` and the views stay on the main actor.
 - A running daemon keeps the build it started with: after `pnpm build:daemon`, the Mac app talks to the old daemon until it stops, as when Sarto quits from its menu bar item.
 - Direct connections listen on every interface at `remote.direct.port` while `remote.direct.enabled` is on (`src/remote-host/direct-listener.ts`); the client races them against the relay and moves to them once one answers. A firewall that drops the port makes devices fall back to the relay silently, so `sarto status` and Settings show where the host listens.
 - The daemon starts its hosts with `SARTO_DISABLE_ARTIFACTS=1` and `SARTO_DISABLE_REPORTS=1` unless the environment says otherwise, and the Mac app sets both. `SARTO_DISABLE_REPORTS` hides only the agents' `report_problem` tool: the problem reports users send themselves (Help → Report a Problem…, `sarto report`) stay on. Artifacts and the agents' report tool are under review; do not turn them on or build on them.

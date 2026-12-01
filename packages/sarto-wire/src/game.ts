@@ -23,7 +23,6 @@ export const FAMILIES: readonly Family[] = ['package', 'prompt', 'tool']
 export type Rarity = 'common' | 'rare' | 'legendary'
 
 export type CardEdition = 'none' | 'foil' | 'holo' | 'poly'
-export const CARD_EDITIONS: readonly CardEdition[] = ['none', 'foil', 'holo', 'poly']
 
 export type CardEffectKind = 'chips' | 'mult' | 'xmult' | 'copyRight' | 'retrigger'
 
@@ -658,6 +657,111 @@ export type CommandResult =
 export type MergePreviewResult =
   { ok: true; before: number; after: number } | { ok: false; error: string }
 
+export type LeaderboardPeriod = 'day' | 'week' | 'month'
+export const LEADERBOARD_PERIODS: readonly LeaderboardPeriod[] = ['day', 'week', 'month']
+
+export type LeaderboardMetric = 'tokens' | 'cache' | 'thought' | 'active' | 'fleet'
+export const LEADERBOARD_METRICS: readonly LeaderboardMetric[] = [
+  'tokens',
+  'cache',
+  'thought',
+  'active',
+  'fleet',
+]
+
+export const LEADERBOARD_DEFAULT_LIMIT = 50
+export const LEADERBOARD_MIN_LIMIT = 1
+export const LEADERBOARD_MAX_LIMIT = 100
+export const LEADERBOARD_VISIBILITY_MAX_BYTES = 1024
+
+export interface LeaderboardFleetItem {
+  harness: string
+  level: number
+  minutes: number
+  periodActive?: boolean
+}
+
+export interface LeaderboardTokens {
+  total: number
+  input: number
+  output: number
+  thought: number
+  cacheRead: number
+  cacheWrite: number
+}
+
+export interface LeaderboardHero {
+  name: string
+  tag: string | null
+  avatar: HeroAvatar | null
+  level: number
+  version: string
+  chapter: number
+  stage: number
+  overdrive: boolean
+  online: boolean
+}
+
+export interface LeaderboardEntry {
+  rank: number
+  /** Opaque per-account leaderboard identifier (never the raw account id). */
+  id: string
+  isMe: boolean
+  hidden?: boolean
+  hero: LeaderboardHero
+  tokens: LeaderboardTokens
+  cacheHitRate: number | null
+  cacheQualified: boolean
+  activeMinutes: number
+  turns: number
+  okRate: number | null
+  sessions: number
+  mainHarness: string | null
+  fleet: LeaderboardFleetItem[]
+  workMix: Record<WorkKind, number>
+  topModels: { model: string; tokens: number }[]
+  plansCompleted: number
+}
+
+export interface LeaderboardSummary {
+  totalPlayers: number
+  activePlayers: number
+  overdrivePlayers: number
+  totalTokens: number
+  avgCacheHitRate: number | null
+  totalActiveMinutes: number
+}
+
+export interface LeaderboardSelf {
+  registered: boolean
+  flagged: boolean
+  hidden: boolean
+  rank: number | null
+  entry: LeaderboardEntry | null
+}
+
+/** `GET /v1/leaderboard` response. */
+export interface LeaderboardResponse {
+  period: LeaderboardPeriod
+  metric: LeaderboardMetric
+  generatedAt: number
+  cacheMinTokens: number
+  summary: LeaderboardSummary
+  entries: LeaderboardEntry[]
+  me: LeaderboardSelf
+}
+
+/** `POST /v1/leaderboard/visibility` request body. */
+export interface LeaderboardVisibilityRequest {
+  hidden: boolean
+}
+
+/** `POST /v1/leaderboard/visibility` success response. */
+export interface LeaderboardVisibilityResult {
+  ok: true
+  hidden: boolean
+}
+
 /** Frames the server sends on the stream. */
 export type ServerFrame =
   | { type: 'hello'; v: number; role: 'daemon' | 'viewer'; state: GameStateView }
@@ -1070,10 +1174,36 @@ function parsePolicy(raw: unknown): PickPolicy | null {
 
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/
 const PRESET_KEY_RE = /^[a-zA-Z0-9_-]{1,24}$/
-const HERO_TAG_RE = /^\d{4}$/
 
-export function isHeroTag(value: unknown): value is string {
-  return typeof value === 'string' && HERO_TAG_RE.test(value)
+export function parseLeaderboardPeriod(raw: unknown): LeaderboardPeriod {
+  if (raw === 'day' || raw === 'week' || raw === 'month') return raw
+  return 'week'
+}
+
+export function parseLeaderboardMetric(raw: unknown): LeaderboardMetric {
+  if (
+    raw === 'tokens' ||
+    raw === 'cache' ||
+    raw === 'thought' ||
+    raw === 'active' ||
+    raw === 'fleet'
+  ) {
+    return raw
+  }
+  return 'tokens'
+}
+
+export function parseLeaderboardLimit(raw: unknown): number {
+  const parsed =
+    typeof raw === 'number' ? raw : typeof raw === 'string' ? Number.parseInt(raw, 10) : Number.NaN
+  if (!Number.isFinite(parsed)) return LEADERBOARD_DEFAULT_LIMIT
+  return Math.max(LEADERBOARD_MIN_LIMIT, Math.min(LEADERBOARD_MAX_LIMIT, Math.floor(parsed)))
+}
+
+/** Validates the body of `POST /v1/leaderboard/visibility`. */
+export function parseLeaderboardVisibility(raw: unknown): LeaderboardVisibilityRequest | string {
+  if (!isObj(raw) || typeof raw.hidden !== 'boolean') return 'hidden boolean required'
+  return { hidden: raw.hidden }
 }
 
 /**

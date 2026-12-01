@@ -1,6 +1,6 @@
 # Harness checks
 
-`.github/workflows/harness-checks.yml` runs once a day, and by hand, apart from pull request CI. It checks the new versions of the harnesses whose versions the ACP Registry does not check: the Claude Agent SDK, Codex, DeepSeek Harness, Qoder CN, Autohand Code and Muse Code. The run holds no credentials for them, so each check goes as far as a harness goes without a sign-in. Its results are the run's `harness-checks` artifact, which `tools/sarto/harnesses.mjs` builds the published compatibility manifest from.
+`tools/harness-checks/check.mjs` checks new versions of the harnesses whose versions the ACP Registry does not check: the Claude Agent SDK, Codex, DeepSeek Harness, Qoder CN, Autohand Code and Muse Code. These checks are currently run manually on demand (there is no scheduled GitHub Actions workflow in `.github/workflows/` yet). Each run holds no credentials for the harnesses, so each check goes as far as a harness goes without a sign-in. Its output is `harness-checks.json`, which `tools/sarto/harnesses.mjs` builds the published compatibility manifest from.
 
 The checks load Sarto's own catalog, installers and version order from the source through Vite's module runner, so a harness is installed as the app installs it (npm without install scripts, the vendor's download checked by its SHA-256) and its range is the one the catalog gives.
 
@@ -11,7 +11,7 @@ The checks load Sarto's own catalog, installers and version order from the sourc
 - **New:** newer than every version checked before, at most 3 of a harness in a run, the newest first. A harness checked for the first time gets only its newest version.
 - **Again:** a version whose one check so far failed is checked again in the next run, so a passing retry clears it and a second failure in a row marks it broken.
 
-What was checked before comes from the last successful run's artifact on the same branch. Without one, or once it has expired after 90 days, a run starts afresh.
+What was checked before comes from the previous `harness-checks.json` passed via `--previous` (if any). Without one, a run starts afresh.
 
 ## The checks
 
@@ -77,7 +77,7 @@ When a version has failed twice in a row, `report.mjs` opens one issue for it in
 After `pnpm install`:
 
 ```sh
-# Every harness, as the workflow does; --previous takes an earlier harness-checks.json
+# Every harness; --previous takes an earlier harness-checks.json
 node tools/harness-checks/check.mjs --out harness-checks.json
 
 # One harness at one version, whatever its state

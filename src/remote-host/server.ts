@@ -137,6 +137,12 @@ type NotedKind = (typeof NOTED)[keyof typeof NOTED]
 type Summary = { id?: unknown; title?: unknown }
 
 const MAX_HOST_NAME = 256
+/** Maximum focused session ids remembered per device for Live Activity prioritization. */
+const MAX_FOCUSED_SESSIONS = 32
+const MAX_SESSION_ID_LENGTH = 200
+
+const isSessionId = (value: unknown): value is string =>
+  typeof value === 'string' && value.length > 0 && value.length <= MAX_SESSION_ID_LENGTH
 
 /** Methods only the remote host calls on a device's port, whose answers the device never sees. */
 const REMOTE_HOST_ONLY: ReadonlySet<string> = new Set<HostMethod>(['media.authorize'])
@@ -199,6 +205,8 @@ export class RemoteServer {
   private readonly sessions = new Set<DeviceSession>()
   /** Each session's token for its device's next hello to resume it, used once. */
   private readonly tokens = new Map<string, DeviceSession>()
+  /** Most recent `sessions.show` ids per device, retained across backgrounding and disconnects. */
+  private readonly focusedByDevice = new Map<string, string[]>()
   private refusedCount = 0
   private refusedTimer: ReturnType<typeof setTimeout> | null = null
   private refusedUnreported = false
@@ -267,6 +275,43 @@ export class RemoteServer {
     return false
   }
 
+  /** Whether the device is connected and in the foreground now. */
+  foreground(deviceId: string): boolean {
+    for (const session of this.sessions) {
+      if (session.device.id === deviceId && session.foreground) return true
+    }
+    return false
+  }
+
+  /** Sessions the device last showed in front, retained while backgrounded or disconnected. */
+  focusedSessions(deviceId: string): readonly string[] {
+    return this.focusedByDevice.get(deviceId) ?? []
+  }
+
+  /** Records the device's latest `sessions.show` list so Live Activity updates follow it. */
+  setFocusedSessions(deviceId: string, sessionIds: string[]): void {
+    const bounded = [...new Set(sessionIds.filter(isSessionId))].slice(0, MAX_FOCUSED_SESSIONS)
+    if (bounded.length === 0) {
+      this.focusedByDevice.delete(deviceId)
+    } else {
+      this.focusedByDevice.set(deviceId, bounded)
+    }
+  }
+
+  /**
+   * Clears remembered focus when a device starts a fresh session (for example after a cold app
+   * relaunch on Home), unless another connected session for the same device currently shows one.
+   */
+  clearStaleFocusedSessions(deviceId: string): void {
+    const active = new Set<string>()
+    for (const session of this.sessions) {
+      if (session.device.id === deviceId && session.connected) {
+        for (const id of session.shownSessions) active.add(id)
+      }
+    }
+    this.setFocusedSessions(deviceId, [...active])
+  }
+
   /** The ids of the devices connected to a session now. */
   online(): string[] {
     const ids = new Set<string>()
@@ -301,6 +346,7 @@ export class RemoteServer {
     const removed = await removing
     await Promise.all(closing)
     if (removed) {
+      this.focusedByDevice.delete(id)
       this.options.notifications?.()?.forget(id)
       this.options.activity.record(id, { kind: 'removed', by })
       this.options.changed()
@@ -998,9 +1044,19 @@ class DeviceSession {
     return this.state === 'open'
   }
 
+  /** Whether the device is connected and in the foreground, not asking for the background pace. */
+  get foreground(): boolean {
+    return this.connected && this.paceMs < BACKGROUND_PACE_MS
+  }
+
   /** Whether the device shows the session in front: connected, in the foreground and showing it. */
   showing(sessionId: string): boolean {
-    return this.connected && this.paceMs < BACKGROUND_PACE_MS && this.shown.has(sessionId)
+    return this.foreground && this.shown.has(sessionId)
+  }
+
+  /** Sessions currently reported on screen by this session. */
+  get shownSessions(): ReadonlySet<string> {
+    return this.shown
   }
 
   /** Whether the session goes on, connected or waiting for its device. */
@@ -1011,6 +1067,8 @@ class DeviceSession {
   /** Runs on the connection whose hello opened it. */
   start(connection: DeviceConnection): void {
     this.connection = connection
+    this.server.clearStaleFocusedSessions(this.device.id)
+    this.server.options.notifications?.()?.deviceChanged()
     const port = this.port!
     // Sent before the port's listener is set, so nothing from the agent host comes before it.
     this.welcome(connection, null)
@@ -1038,6 +1096,7 @@ class DeviceSession {
    */
   resume(connection: DeviceConnection, received: number, keep = false): boolean {
     if (!this.live || !this.resumable || !this.outbox.canResume(received)) return false
+    const wasForeground = this.foreground
     if (this.awayTimer) clearTimeout(this.awayTimer)
     this.awayTimer = null
     const previous = this.connection
@@ -1057,6 +1116,9 @@ class DeviceSession {
     this.welcome(connection, { request: this.lastRequest })
     this.outbox.attach({ channel: connection.channel!, transport: connection.transport }, received)
     if (this.readingPaused) connection.setSessionPaused(true)
+    if (wasForeground !== this.foreground) {
+      this.server.options.notifications?.()?.deviceChanged()
+    }
     return true
   }
 
@@ -1092,11 +1154,15 @@ class DeviceSession {
       return
     }
     if (connection !== this.connection) return
+    const wasForeground = this.foreground
     this.connection = null
     this.outbox.detach()
     if (this.state !== 'open') return
     if (!this.resumable) return this.end()
     this.state = 'away'
+    if (wasForeground && !this.foreground) {
+      this.server.options.notifications?.()?.deviceChanged()
+    }
     // Their bytes on the way are lost; the device sends them again in uploads of their own.
     this.uploads.dropUnfinished()
     this.forwards.dropConnections()
@@ -1114,7 +1180,11 @@ class DeviceSession {
     if (this.state === 'closing' || this.state === 'closed') {
       return this.closing ?? Promise.resolve()
     }
+    const wasForeground = this.foreground
     this.state = 'closing'
+    if (wasForeground && !this.foreground) {
+      this.server.options.notifications?.()?.deviceChanged()
+    }
     const port = this.port
     this.port = null
     port?.close()
@@ -1130,7 +1200,11 @@ class DeviceSession {
   /** Ends the session at once: its device's next hello finds no session to resume. */
   end(): void {
     if (this.state === 'closed') return
+    const wasForeground = this.foreground
     this.state = 'closed'
+    if (wasForeground && !this.foreground) {
+      this.server.options.notifications?.()?.deviceChanged()
+    }
     if (this.awayTimer) clearTimeout(this.awayTimer)
     this.awayTimer = null
     this.server.forgetToken(this.token)
@@ -1255,9 +1329,15 @@ class DeviceSession {
     switch (type) {
       case 'ack':
         return this.outbox.ack(received)
-      case 'pace':
+      case 'pace': {
+        const wasForeground = this.foreground
         if (typeof ms === 'number' && Number.isFinite(ms)) this.paceMs = ms
-        return this.outbox.pace(ms)
+        const paced = this.outbox.pace(ms)
+        if (wasForeground !== this.foreground) {
+          this.server.options.notifications?.()?.deviceChanged()
+        }
+        return paced
+      }
       case 'rename':
         void this.server.renameDevice(this.device.id, name, 'device').then((renamed) => {
           if (!renamed) {
@@ -1435,10 +1515,15 @@ class DeviceSession {
     this.titles.request(id, method)
     if (method === 'sessions.show') {
       const ids = (params as { sessionIds?: unknown } | null)?.sessionIds
+      const list = Array.isArray(ids)
+        ? [...new Set(ids.filter(isSessionId))].slice(0, MAX_FOCUSED_SESSIONS)
+        : []
       // The agent host refuses a list that is not one, and the device then shows nothing.
-      this.shown = new Set(
-        Array.isArray(ids) ? ids.filter((value): value is string => typeof value === 'string') : [],
-      )
+      this.shown = new Set(list)
+      this.server.setFocusedSessions(this.device.id, list)
+      if (!this.foreground) {
+        this.server.options.notifications?.()?.deviceChanged()
+      }
     }
     if (typeof id === 'number' && Object.hasOwn(NOTED, method as string)) {
       const kind = NOTED[method as keyof typeof NOTED]

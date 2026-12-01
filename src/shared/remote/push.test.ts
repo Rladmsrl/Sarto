@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { currentPrimitives } from './primitives'
 import {
   DEFAULT_CHOICES,
+  LIVE_ACTIVITY_V2,
   encodeSealed,
   openPush,
   parseChoices,
@@ -14,6 +15,7 @@ import {
   pushTag,
   pushUrlFrom,
   sealPush,
+  supportsRichLiveActivity,
   type PushContent,
 } from './push'
 import vectors from './push-vectors.json'
@@ -163,5 +165,24 @@ describe("a device's notifications", () => {
       choices: DEFAULT_CHOICES,
     })
     expect(parseDevicePush({ target: { apns: {} }, choices: {} })).toBeNull()
+  })
+
+  it('validates optional dedicated Live Activity X25519 key, version, and rich activity flag', async () => {
+    const dedicated = await currentPrimitives().generateKeyPair(false)
+    const key = encodeSealed(dedicated.publicKey)
+    const apns = { token: 'a1'.repeat(32), environment: 'production' as const }
+    const parsed = parsePushTarget({ apns, activity: { version: LIVE_ACTIVITY_V2, key } })
+    expect(parsed).toEqual({ apns, activity: { version: LIVE_ACTIVITY_V2, key } })
+    for (const bad of ['', 'not-32-bytes', `${key}=`, 123, null]) {
+      expect(parsePushTarget({ apns, activity: { key: bad } })).toBeNull()
+    }
+    expect(supportsRichLiveActivity({ target: parsed, choices: DEFAULT_CHOICES })).toBe(true)
+    expect(
+      supportsRichLiveActivity({
+        target: parsed,
+        choices: { ...DEFAULT_CHOICES, liveActivityProgress: false },
+      }),
+    ).toBe(false)
+    expect(supportsRichLiveActivity({ target: { apns }, choices: DEFAULT_CHOICES })).toBe(false)
   })
 })

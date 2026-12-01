@@ -84,8 +84,8 @@ export interface SessionView {
   background?: BackgroundTaskView[]
   /** Ephemeral: how fast the model writes, for an agent whose stream times its requests. */
   speed?: OutputSpeed
-  /** Ephemeral: the main thread's latest request, for an agent whose stream counts its tokens. */
-  lastRequest?: LastRequest
+  /** Latest main-thread request, used for real cache hit rate and usage details. */
+  lastRequest?: LastRequest | null
   /**
    * Ephemeral: the agent's guess at the user's next message after a turn, which the empty
    * composer offers; null once the next turn starts.
@@ -279,6 +279,8 @@ export interface SessionUsage {
   cost: { amount: number; currency: string } | null
   tokens: TokenTotals | null // session totals, when the agent reports them
   cache?: PromptCache // the main thread's prompt cache, from its first request on
+  /** True right after compaction while waiting for the next model request's fresh count. */
+  pending?: boolean
 }
 
 export interface PromptCache {
@@ -1172,6 +1174,8 @@ function turnEndedOn(
   return null
 }
 
+const RETRYABLE_CAUSES = ['out_of_credit', 'turn_failed'] as const
+
 /** The latest turn, when its model provider refused it for want of credit: its notice and prompt. */
 export function outOfCreditTurn(state: Pick<ThreadState, 'order' | 'byId'>): EndedTurn | null {
   return turnEndedOn(state, ['out_of_credit'])
@@ -1179,7 +1183,31 @@ export function outOfCreditTurn(state: Pick<ThreadState, 'order' | 'byId'>): End
 
 /** The latest turn, when it failed so that Retry sends its message again: its notice and prompt. */
 export function retryableTurn(state: Pick<ThreadState, 'order' | 'byId'>): EndedTurn | null {
-  return turnEndedOn(state, ['out_of_credit', 'turn_failed'])
+  return turnEndedOn(state, RETRYABLE_CAUSES)
+}
+
+/**
+ * Whether a stored thread page ends on a retryable failure notice without containing the turn's
+ * opening user prompt (for example, when PAGE_LIMIT cut a long failed turn mid-turn).
+ */
+export function hasTrailingRetryableNotice(state: Pick<ThreadState, 'order' | 'byId'>): boolean {
+  let found = false
+  for (let i = state.order.length - 1; i >= 0; i--) {
+    const entry = state.byId[state.order[i]!]
+    if (!entry) continue
+    if (entry.kind === 'user' && !entry.steered) return false
+    if (found) continue
+    if (
+      entry.kind === 'notice' &&
+      entry.cause &&
+      (RETRYABLE_CAUSES as readonly string[]).includes(entry.cause)
+    ) {
+      found = true
+    } else if (entry.kind !== 'notice' && entry.kind !== 'git') {
+      return false
+    }
+  }
+  return found
 }
 
 /** The id the agent gave a message, from its entry id (`m:<messageId>`); null when it gave none. */

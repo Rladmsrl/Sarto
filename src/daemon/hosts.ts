@@ -342,6 +342,9 @@ export class Hosts {
   private readonly usageChangedListeners = new Set<() => void>()
   /** What waits for the user by session, which each remote host process starts with. */
   private waiting: Record<string, string[]> = {}
+  /** Latest Live Activity snapshot from the agent host, replayed on remote-host restart. */
+  private liveActivity: Extract<HostToMain, { type: 'host:live-activity' }>['activity'] | null =
+    null
   /** Whether a desktop app reported the user is at this computer; null until any does. */
   private present: boolean | null = null
   private readonly reportRequests = new Map<number, (result: ReportBuildResult) => void>()
@@ -534,6 +537,7 @@ export class Hosts {
         ...(this.relayTarget.discoverable ? { discoverable: true } : {}),
         direct: this.initDirect(),
         waiting: this.waiting,
+        ...(this.liveActivity ? { liveActivity: this.liveActivity } : {}),
         ...(this.present !== null ? { present: this.present } : {}),
       }),
       startMessages: () => [
@@ -1409,6 +1413,12 @@ export class Hosts {
         if (typeof message.sessions === 'object' && message.sessions !== null) {
           this.waiting = message.sessions
           this.remote.post({ type: 'remote-host:waiting', sessions: message.sessions })
+        }
+        break
+      case 'host:live-activity':
+        if (typeof message.activity === 'object' && message.activity !== null) {
+          this.liveActivity = message.activity
+          this.remote.post({ type: 'remote-host:live-activity', activity: message.activity })
         }
         break
       case 'host:seen':

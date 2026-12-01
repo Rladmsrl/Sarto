@@ -2,7 +2,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { currentPrimitives } from '@shared/remote/primitives'
 import { DEFAULT_CHOICES, type DevicePush, type NotificationChoices } from '@shared/remote/push'
 import { importRelayKey, newRelaySeed, relayHostId } from '@shared/remote/relay'
-import { Notifier, STALE_TURN_ALERT_MS, type NotifierDevice, type PushJob } from './notifier'
+import {
+  ACTIVITY_SUBJECT,
+  Notifier,
+  STALE_TURN_ALERT_MS,
+  type NotifierDevice,
+  type PushJob,
+} from './notifier'
 import { PushSender } from './push-sender'
 
 const TARGET = { apns: { token: 'a1'.repeat(32), environment: 'sandbox' as const } }
@@ -151,6 +157,50 @@ describe('Notifier.isJobValid', () => {
     t.advance(1)
     expect(t.notifier.isJobValid(errorJob)).toBe(false)
   })
+
+  it('rejects a stale orphan-activity background withdraw once a Live Activity is running again', () => {
+    vi.useFakeTimers()
+    const push: DevicePush = {
+      target: {
+        apns: { token: 'a1'.repeat(32), environment: 'sandbox' },
+        activity: { start: 'b2'.repeat(32) },
+      },
+      choices: { ...DEFAULT_CHOICES, onlyAway: false },
+    }
+    const sent: PushJob[] = []
+    const notifier = new Notifier({
+      devices: () => [{ id: 'phone', push }],
+      showing: () => false,
+      send: (job) => sent.push(job),
+      mergeMs: 10,
+    })
+
+    notifier.setWaiting({ s1: ['r1'] })
+    vi.advanceTimersByTime(10)
+    // Clearing before an update token arrives emits a background withdraw for `activity`.
+    notifier.setWaiting({})
+    vi.advanceTimersByTime(10)
+    const activityWithdraw = sent.find(
+      (job) => job.type === 'background' && job.subject === ACTIVITY_SUBJECT,
+    )!
+    expect(activityWithdraw).toBeDefined()
+    expect(notifier.isJobValid(activityWithdraw)).toBe(true)
+
+    // A new permission starts a fresh Live Activity -> the old orphan withdraw is now invalid,
+    // while unrelated session notification withdrawals remain valid.
+    notifier.setWaiting({ s2: ['r2'] })
+    vi.advanceTimersByTime(10)
+    expect(notifier.isJobValid(activityWithdraw)).toBe(false)
+    expect(
+      notifier.isJobValid({
+        deviceId: 'phone',
+        subject: 's1',
+        type: 'background',
+        event: { kind: 'withdraw', sessionId: 's1' },
+      }),
+    ).toBe(true)
+    notifier.stop()
+  })
 })
 
 describe('Live Activity start drop recovery', () => {
@@ -173,6 +223,7 @@ describe('Live Activity start drop recovery', () => {
     const answers = [502, 200]
     let fetchCount = 0
     const jobs: PushJob[] = []
+    let startNotSent = 0
     const sender = new PushSender({
       url: 'https://push.example.test',
       key,
@@ -185,6 +236,10 @@ describe('Live Activity start drop recovery', () => {
           : null,
       unregistered: () => {},
       shouldSend: (job) => notifier.isJobValid(job),
+      activityStartNotSent: (job) => {
+        startNotSent++
+        notifier.activityStartNotSent(job)
+      },
       log: () => {},
       now: () => (clock += step),
       retry: { firstMs: 1, maxMs: 5, attempts: 3 },
@@ -220,9 +275,7 @@ describe('Live Activity start drop recovery', () => {
       .toBe(1)
     // Wait for first attempt (502) and stale retry drop (>45s).
     await expect.poll(() => fetchCount).toBe(1)
-    await new Promise((resolve) => setTimeout(resolve, 30))
-    const firstStart = jobs.find((job) => job.type === 'activity' && job.action === 'start')!
-    expect(notifier.isJobValid(firstStart)).toBe(false)
+    await expect.poll(() => startNotSent).toBe(1)
 
     // With activity start dropped, a subsequent approval must trigger a fresh start push.
     step = 100
@@ -281,11 +334,9 @@ describe('Live Activity start drop recovery', () => {
     )!
     expect(notifier.isJobValid(start1)).toBe(true)
 
-    // Activity ends and a second activity starts.
-    notifier.setWaiting({})
-    now += 10
-    vi.advanceTimersByTime(10)
-    notifier.setWaiting({ s2: ['r2'] })
+    // While start1 is still awaiting a token for an active waiting request, adding a second
+    // waiting request must not burst a duplicate start.
+    notifier.setWaiting({ s1: ['r1'], s2: ['r2'] })
     notifier.attention({
       kind: 'permission',
       sessionId: 's2',
@@ -301,11 +352,37 @@ describe('Live Activity start drop recovery', () => {
       (job): job is Extract<PushJob, { type: 'activity' }> =>
         job.type === 'activity' && job.action === 'start',
     )
-    expect(starts).toHaveLength(2)
+    expect(starts).toHaveLength(1)
 
-    // Firing the stale callback from start1 must NOT clear the active start2 state.
-    start1.onDrop?.()
-    expect(notifier.isJobValid(starts[1]!)).toBe(true)
+    // After the original start is confirmed unsent, a new permission issues a fresh start, and a
+    // stale activityStartNotSent for start1 must NOT clear the active start2 state.
+    notifier.activityStartNotSent(start1)
+    notifier.setWaiting({ s2: ['r2'] })
+    notifier.attention({
+      kind: 'permission',
+      sessionId: 's2',
+      requestId: 'r2',
+      title: 'Session 2',
+      body: 'Approve 2',
+      inFront: false,
+      devices: [],
+    })
+    now += 10
+    vi.advanceTimersByTime(10)
+    const afterRetry = sent.filter(
+      (job): job is Extract<PushJob, { type: 'activity' }> =>
+        job.type === 'activity' && job.action === 'start',
+    )
+    expect(afterRetry).toHaveLength(2)
+
+    notifier.activityStartNotSent(start1)
+    // Calling setWaiting again within the awaitingToken window must still suppress duplicates,
+    // proving start2's awaitingToken state was not wiped by the stale start1 callback.
+    notifier.setWaiting({ s2: ['r2'], s3: ['r3'] })
+    now += 10
+    vi.advanceTimersByTime(10)
+    expect(sent.filter((job) => job.type === 'activity' && job.action === 'start')).toHaveLength(2)
+    expect(notifier.isJobValid(afterRetry[1]!)).toBe(true)
     notifier.stop()
   })
 })
