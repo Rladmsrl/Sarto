@@ -1376,6 +1376,91 @@ describe('RemoteClaudeHost <-> RemoteClaudeConnection end-to-end hosted flow', (
     conn.close()
   })
 
+  it('closes the newly reopened remote run if closeSession runs during reopen', async () => {
+    const localProject = await makeTempDir('sarto-proj-close-reopen-')
+    const [clientPort, hostPort] = portPair()
+    const closedRunIds: string[] = []
+    let opens = 0
+    let secondRunId = ''
+    let releaseReopen!: () => void
+    const reopenHeld = new Promise<void>((resolve) => {
+      releaseReopen = resolve
+    })
+    hostPort.onMessage((raw) => {
+      const msg = raw as { type?: string; id?: number; method?: string; params?: unknown }
+      if (msg.type !== 'request' || typeof msg.id !== 'number') return
+      const id = msg.id
+      void (async () => {
+        let result: unknown = {}
+        if (msg.method === 'remoteClaude.open') {
+          const params = msg.params as { runId: string }
+          if (++opens > 1) {
+            secondRunId = params.runId
+            await reopenHeld
+          }
+          result = {
+            runId: params.runId,
+            acpSessionId: 'cc-close-reopen',
+            virtualRoot: '/remote/shadow/fs',
+            remotePlatform: 'darwin',
+            config: [],
+          }
+        } else if (msg.method === 'remoteClaude.close') {
+          closedRunIds.push((msg.params as { runId: string }).runId)
+        }
+        hostPort.send({ type: 'response', id, result })
+      })()
+    })
+
+    const peer = new RemoteHostPeer('f'.repeat(32), clientPort, () => {}, true)
+    const conn = new RemoteClaudeConnection(peer, 'MacBook Pro', 'claude-code', 'darwin', () => {})
+    const opened = await conn.newSession(localProject)
+    const firstRunId = (
+      conn as unknown as { runsBySession: Map<string, { runId: string }> }
+    ).runsBySession.get(opened.sessionId)!.runId
+    hostPort.send({
+      type: 'event',
+      event: {
+        type: 'remoteClaude.closed',
+        event: { runId: firstRunId, reason: 'idle_reclaimed' },
+      },
+    })
+    await new Promise((r) => setTimeout(r, 10))
+
+    const turn = conn.prompt(opened.sessionId, [{ type: 'text', text: 'Go' }])
+    await new Promise((r) => setTimeout(r, 10))
+    expect(opens).toBe(2)
+
+    await conn.closeSession(opened.sessionId)
+    await expect(turn).rejects.toThrow()
+
+    releaseReopen()
+    await new Promise((r) => setTimeout(r, 20))
+    expect(closedRunIds).toContain(secondRunId)
+    expect((conn as unknown as { runsByRunId: Map<string, unknown> }).runsByRunId.size).toBe(0)
+    conn.close()
+  })
+
+  it('rejects foreign drive-relative, triple-backslash, and double-slash POSIX paths', () => {
+    const posixLocal = createWorkspaceMapper({
+      localRoot: '/tmp/proj',
+      remoteRoot: 'C:\\shadow',
+      localPlatform: 'darwin',
+      remotePlatform: 'win32',
+    })
+    expect(() => posixLocal.toLocalPath('C:secret.txt')).toThrow(/outside/)
+    expect(() => posixLocal.toLocalPath('\\\\\\server\\share')).toThrow(/outside/)
+
+    const winLocal = createWorkspaceMapper({
+      localRoot: 'C:\\proj',
+      remoteRoot: '/shadow',
+      localPlatform: 'win32',
+      remotePlatform: 'darwin',
+    })
+    expect(() => winLocal.toLocalPath('//10.0.0.1/share')).toThrow(/outside/)
+    expect(() => winLocal.toLocalPath('/etc/passwd')).toThrow(/outside/)
+  })
+
   it('skips ~/Library, .Trash and macOS bundle directories in Remote Claude Glob and Grep', async () => {
     const home = await makeTempDir('sarto-rc-home-')
     await mkdir(path.join(home, 'Library', 'Group Containers', 'app'), { recursive: true })

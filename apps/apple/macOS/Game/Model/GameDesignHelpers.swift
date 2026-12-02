@@ -637,7 +637,7 @@ enum GameFormatting {
     }
 
     static func cardRarityBadgeInk(_ rarity: String, tokens: PrismTokens) -> Color {
-        rarity == "legendary" ? GameInk.onSolid(tokens) : cardRarityTextColor(rarity, tokens: tokens)
+        rarity == "legendary" ? GameInk.onAmber(tokens) : cardRarityTextColor(rarity, tokens: tokens)
     }
 
     static func packName(_ packId: String, l10n: PrismL10n) -> String {
@@ -722,13 +722,15 @@ enum GameFormatting {
         // Respect server-sent effectKind/effectValue for unknown future cards before school fallback.
         if let kind = card.effectKind {
             return MainCardSpec(
+                rarity: card.rarity,
                 kind: kind,
                 baseVal: card.effectValue ?? (kind == "xmult" ? 1.1 : 1.0),
                 rightmostBonus: card.rightmostBonus ?? 0,
                 leftmostBonus: card.leftmostBonus ?? 0,
                 bountyCoins: card.bountyCoins ?? 0,
                 hasteBonus: card.hasteBonus ?? 0,
-                bossBonus: card.bossBonus ?? 0
+                bossBonus: card.bossBonus ?? 0,
+                packRebate: card.packRebate ?? 0
             )
         }
         if let fallbackDef = defaultDefBySchool[card.school], let spec = mainCardSpecs[fallbackDef] {
@@ -955,6 +957,7 @@ enum GameFormatting {
             var perkSchools = SchoolQuad()
             var familyCounts: [String: Int] = [:]
             for perk in state.perks {
+                familyCounts[perk.family, default: 0] += 1
                 if perk.id == "monorepo" {
                     perkSchools.review += 1
                     perkSchools.search += 1
@@ -962,7 +965,6 @@ enum GameFormatting {
                     perkSchools.orchestrate += 1
                 } else {
                     perkSchools.add(GameFormatting.schoolIndex(perk.school))
-                    familyCounts[perk.family, default: 0] += 1
                 }
             }
             self.perkSchools = perkSchools

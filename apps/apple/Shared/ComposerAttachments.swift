@@ -410,13 +410,15 @@ public final class ComposerDraftStore {
         guard fd >= 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
+        var firstErrno: Int32 = 0
         var ok = data.withUnsafeBytes { raw -> Bool in
             guard var base = raw.baseAddress else { return true }
             var remaining = raw.count
             while remaining > 0 {
                 let written = write(fd, base, remaining)
-                if written < 0 {
-                    if errno == EINTR { continue }
+                if written <= 0 {
+                    if written < 0 && errno == EINTR { continue }
+                    firstErrno = written < 0 ? errno : EIO
                     return false
                 }
                 remaining -= written
@@ -424,12 +426,20 @@ public final class ComposerDraftStore {
             }
             return true
         }
-        if ok && fsync(fd) != 0 { ok = false }
-        let savedErrno = errno
-        if close(fd) != 0 { ok = false }
-        if ok && rename(tempPath, url.path) != 0 { ok = false }
+        if ok && fsync(fd) != 0 {
+            ok = false
+            firstErrno = errno
+        }
+        if close(fd) != 0 {
+            if ok { firstErrno = errno }
+            ok = false
+        }
+        if ok && rename(tempPath, url.path) != 0 {
+            ok = false
+            firstErrno = errno
+        }
         if !ok {
-            let finalErrno = errno != 0 ? errno : savedErrno
+            let finalErrno = firstErrno != 0 ? firstErrno : EIO
             unlink(tempPath)
             throw POSIXError(POSIXErrorCode(rawValue: finalErrno) ?? .EIO)
         }

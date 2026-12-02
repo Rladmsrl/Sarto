@@ -110,6 +110,42 @@ interface DecompressEntry {
 
 type DecompressBuffer = (input: Buffer) => Promise<DecompressEntry[]>
 
+/**
+ * Verifies that a gunzipped buffer is a plain USTAR tar archive and not a nested compressed
+ * archive (gzip, bzip2, zip) that `decompress`'s default plugins would unpack without size limits.
+ */
+function isPlainTarBuffer(buf: Buffer): boolean {
+  if (buf.length < 512) return false
+  if (buf[0] === 0x1f && buf[1] === 0x8b && buf[2] === 0x08) return false // nested gzip
+  if (buf[0] === 0x42 && buf[1] === 0x5a && buf[2] === 0x68 && buf[3]! >= 0x31 && buf[3]! <= 0x39) {
+    return false // nested bzip2
+  }
+  if (
+    buf[0] === 0x50 &&
+    buf[1] === 0x4b &&
+    (buf[2] === 0x03 || buf[2] === 0x05 || buf[2] === 0x07) &&
+    (buf[3] === 0x04 || buf[3] === 0x06 || buf[3] === 0x08)
+  ) {
+    return false // nested zip
+  }
+  return buf.subarray(257, 262).toString('ascii') === 'ustar'
+}
+
+/** Reads and gunzips a file under a strict byte ceiling, letting the compressed buffer be GC'd. */
+async function gunzipFile(filePath: string, maxBytes: number): Promise<Buffer> {
+  const gzBuffer = await readFile(filePath)
+  try {
+    return await gunzip(gzBuffer, { maxOutputLength: maxBytes })
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ERR_BUFFER_TOO_LARGE') {
+      throw new Error(`Unpacked archive exceeds limit of ${formatSize(maxBytes)}`, {
+        cause: error,
+      })
+    }
+    throw new Error(`Could not unpack archive: ${(error as Error).message}`, { cause: error })
+  }
+}
+
 class PolicyError extends Error {}
 
 let cachedMusl: boolean | null = null
@@ -567,17 +603,9 @@ export async function installManifestBinary(
 
     if (tarGz) {
       options.onOutput?.(`${t('agent.binaryInstall.extracting')}\n`)
-      const gzBuffer = await readFile(downloadFile)
-      let tarBuffer: Buffer
-      try {
-        tarBuffer = await gunzip(gzBuffer, { maxOutputLength: maxBytes })
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ERR_BUFFER_TOO_LARGE') {
-          throw new Error(`Unpacked archive exceeds limit of ${formatSize(maxBytes)}`, {
-            cause: error,
-          })
-        }
-        throw new Error(`Could not unpack archive: ${(error as Error).message}`, { cause: error })
+      const tarBuffer = await gunzipFile(downloadFile, maxBytes)
+      if (!isPlainTarBuffer(tarBuffer)) {
+        throw new Error('Could not unpack archive: expected a plain tar archive')
       }
       const decompress = await loadDecompress()
       const entries = await decompress(tarBuffer)

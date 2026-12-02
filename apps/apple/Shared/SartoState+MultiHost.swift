@@ -105,7 +105,17 @@ final class HostPoolSlot {
     var mode: ConnectionMode
     var eventTask: Task<Void, Never>?
     var linkDropped: Bool = false
+    var linkGeneration: UInt64 = 0
+    var reloadTask: Task<Void, Never>?
+    var reloadGeneration: UInt64 = 0
+    var reloadLinkGeneration: UInt64 = 0
     var lastKnownOnline: Bool = true
+
+    func cancelReload() {
+        reloadGeneration &+= 1
+        reloadTask?.cancel()
+        reloadTask = nil
+    }
 
     var sessions: [SessionSummary] = []
     /// Where `sessions` stands in the host's index, for reading only its changes again.
@@ -269,6 +279,7 @@ public extension SartoState {
         dirtyBackgroundSnapshotHostIDs.remove(hostId)
         remoteHostErrors.removeValue(forKey: hostId)
         if let removedSlot = hostPool.removeValue(forKey: hostId) {
+            removedSlot.cancelReload()
             removedSlot.eventTask?.cancel()
             await removedSlot.agent.close()
             if let term = removedSlot.terminal {
@@ -471,6 +482,8 @@ public extension SartoState {
                 if activeHostID == hid {
                     // Detach foreground references before switching so `saveActiveHostToPool`
                     // never resurrects the closing slot back into `hostPool`.
+                    cancelActiveHostReopenReload()
+                    hostLinkDropped = false
                     hostSession = nil
                     terminalSession = nil
                     eventLoopTask = nil
@@ -479,6 +492,7 @@ public extension SartoState {
                     }
                 }
                 if let removedSlot {
+                    removedSlot.cancelReload()
                     removedSlot.eventTask?.cancel()
                     let a = removedSlot.agent
                     let t = removedSlot.terminal
@@ -500,6 +514,8 @@ public extension SartoState {
             remoteHostErrors.removeValue(forKey: hid)
             remoteAppUpdateStatusByHost.removeValue(forKey: hid)
             if activeHostID == hid {
+                cancelActiveHostReopenReload()
+                hostLinkDropped = false
                 hostSession = nil
                 terminalSession = nil
                 eventLoopTask = nil
@@ -508,6 +524,7 @@ public extension SartoState {
                 }
             }
             if let removedSlot {
+                removedSlot.cancelReload()
                 removedSlot.eventTask?.cancel()
                 let a = removedSlot.agent
                 let t = removedSlot.terminal
@@ -522,6 +539,7 @@ public extension SartoState {
         for host in hosts {
             if hiddenHostIDs.contains(host.id) && host.id != activeHostID {
                 if let removedSlot = hostPool.removeValue(forKey: host.id) {
+                    removedSlot.cancelReload()
                     removedSlot.eventTask?.cancel()
                     let a = removedSlot.agent
                     let t = removedSlot.terminal
@@ -539,21 +557,19 @@ public extension SartoState {
                 existing.lastKnownOnline = host.connection.isOnline
                 let nextMode = ConnectionMode.remoteHost(name: host.name, viaRelay: host.connection.viaRelay)
                 existing.mode = nextMode
-                if host.id != activeHostID {
+                let isLiveActiveSlot = activeHostID == host.id && hostSession === existing.agent
+                if !isLiveActiveSlot {
                     publishBackgroundSnapshot(for: host.id)
                 }
                 if host.connection.isOnline && (!existing.isLoaded || !wasOnline) {
-                    if !wasOnline && host.id != activeHostID {
+                    if !wasOnline && !isLiveActiveSlot {
                         existing.invalidateLiveSessionCaches()
                         backgroundReplicaRevision &+= 1
                     }
-                    Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        if self.activeHostID == host.id {
-                            await self.reloadAfterHostLinkReopened()
-                        } else {
-                            await self.reloadBackgroundSlot(hostId: host.id)
-                        }
+                    if isLiveActiveSlot {
+                        startReloadAfterHostLinkReopened(force: !wasOnline)
+                    } else {
+                        startReloadBackgroundSlot(hostId: host.id, force: !wasOnline)
                     }
                 }
                 continue
@@ -606,6 +622,7 @@ public extension SartoState {
                 self.remoteHostErrors.removeValue(forKey: host.id)
                 self.startPooledEventLoop(for: host.id, session: opened.agent)
                 await self.reloadBackgroundSlot(hostId: host.id)
+                guard self.hostPool[host.id] === slot else { return nil }
                 return slot
             } catch {
                 guard !Self.isCancellationError(error), !Task.isCancelled else { return nil }
@@ -618,84 +635,146 @@ public extension SartoState {
         return await task.value
     }
 
-    /// Reloads the initial index (`sessions`, `projects`, `noProject`, `agents`, `agentOptions`)
-    /// into a background slot and publishes its observable snapshot.
-    internal func reloadBackgroundSlot(hostId: String) async {
-        guard let slot = hostPool[hostId] else { return }
+    /// Starts (or joins) reloading a pooled slot's index synchronously before returning so a
+    /// subsequent `.hostLinkClosed` can immediately cancel the tracked task and invalidate its epoch.
+    @discardableResult
+    internal func startReloadBackgroundSlot(hostId: String, force: Bool = false) -> Task<Void, Never>? {
+        guard let slot = hostPool[hostId] else { return nil }
         let session = slot.agent
-        let isActive = activeHostID == hostId
+        let linkEpoch = slot.linkGeneration
+        if !force, let existingTask = slot.reloadTask, slot.reloadLinkGeneration == linkEpoch {
+            return existingTask
+        }
+        slot.cancelReload()
+        slot.reloadLinkGeneration = linkEpoch
+        let reloadGen = slot.reloadGeneration
+        let isActive = activeHostID == hostId && hostSession === session
         let current = isActive ? sessions : slot.sessions
         let cursor = isActive ? sessionsCursor : slot.sessionsCursor
-        do {
-            async let sessionsReq = Self.loadSessionIndex(session, current: current, cursor: cursor)
-            async let projectsReq = session.listProjects()
-            async let noProjectReq = session.noProjectState()
-            async let agentsReq = session.listAgents()
-            async let optionsReq = session.listAgentOptions()
-            async let updateReq = session.appUpdateStatus()
-
-            let index = try await sessionsReq
-            let loadedSessions = index.sessions
-            let loadedProjects = (try? await projectsReq) ?? slot.projects
-            let loadedNoProject = (try? await noProjectReq) ?? slot.noProjectInfo
-            let loadedAgents = (try? await agentsReq) ?? slot.agents
-            let loadedOptions = try? await optionsReq
-            let loadedUpdate = try? await updateReq
-
-            guard hostPool[hostId]?.agent === session else { return }
-
-            let bootChanged = cursor?.boot != nil && index.cursor?.boot != cursor?.boot
-
-            if let loadedUpdate {
-                remoteAppUpdateStatusByHost[hostId] = loadedUpdate
-            }
-
-            if activeHostID == hostId {
-                self.sessions = loadedSessions
-                self.sessionsCursor = index.cursor
-                self.projects = loadedProjects
-                self.noProjectInfo = loadedNoProject
-                self.agents = loadedAgents
-                if let loadedOptions {
-                    var map: [String: AgentOptionsInfo] = [:]
-                    for item in loadedOptions { map[item.agentId] = item }
-                    self.agentOptionsById = map
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if let currentSlot = self.hostPool[hostId],
+                   currentSlot.agent === session,
+                   currentSlot.reloadGeneration == reloadGen {
+                    currentSlot.reloadTask = nil
                 }
-                slot.isLoaded = true
-                slot.error = nil
-                if bootChanged {
-                    await resyncWatchedSessions()
-                }
-            } else {
-                slot.sessions = loadedSessions
-                slot.sessionsCursor = index.cursor
-                slot.projects = loadedProjects
-                slot.noProjectInfo = loadedNoProject
-                slot.agents = loadedAgents
-                if let loadedOptions {
-                    var map: [String: AgentOptionsInfo] = [:]
-                    for item in loadedOptions { map[item.agentId] = item }
-                    slot.agentOptionsById = map
-                }
-                if bootChanged {
-                    slot.invalidateLiveSessionCaches()
-                    backgroundReplicaRevision &+= 1
-                }
-                slot.isLoaded = true
-                slot.error = nil
-                remoteHostErrors.removeValue(forKey: hostId)
-                publishBackgroundSnapshot(for: hostId)
             }
-        } catch {
-            guard !Self.isCancellationError(error), !Task.isCancelled else { return }
-            guard hostPool[hostId]?.agent === session else { return }
-            slot.error = error.localizedDescription
-            if hostId != Self.localHostID {
-                remoteHostErrors[hostId] = error.localizedDescription
+            do {
+                async let sessionsReq = Self.loadSessionIndex(session, current: current, cursor: cursor)
+                async let projectsReq = session.listProjects()
+                async let noProjectReq = session.noProjectState()
+                async let agentsReq = session.listAgents()
+                async let optionsReq = session.listAgentOptions()
+                async let updateReq = session.appUpdateStatus()
+
+                let index = try await sessionsReq
+                let loadedSessions = index.sessions
+                let loadedProjects = try? await projectsReq
+                let loadedNoProject = try? await noProjectReq
+                let loadedAgents = try? await agentsReq
+                let loadedOptions = try? await optionsReq
+                let loadedUpdate = try? await updateReq
+
+                guard !Task.isCancelled,
+                      let currentSlot = self.hostPool[hostId],
+                      currentSlot.agent === session,
+                      currentSlot.linkGeneration == linkEpoch,
+                      currentSlot.reloadGeneration == reloadGen else { return }
+
+                let bootChanged = cursor?.boot != nil && index.cursor?.boot != cursor?.boot
+
+                if let loadedUpdate {
+                    self.remoteAppUpdateStatusByHost[hostId] = loadedUpdate
+                }
+
+                if self.activeHostID == hostId && self.hostSession === session {
+                    let wasLinkDropped = self.hostLinkDropped || currentSlot.linkDropped
+                    self.sessions = loadedSessions
+                    self.sessionsCursor = index.cursor
+                    if let loadedProjects { self.projects = loadedProjects }
+                    if let loadedNoProject { self.noProjectInfo = loadedNoProject }
+                    if let loadedAgents { self.agents = loadedAgents }
+                    if let loadedOptions {
+                        var map: [String: AgentOptionsInfo] = [:]
+                        for item in loadedOptions { map[item.agentId] = item }
+                        self.agentOptionsById = map
+                    }
+                    self.hostLinkDropped = false
+                    self.connectionError = nil
+                    self.statusMessage = nil
+                    self.remoteHostErrors.removeValue(forKey: hostId)
+                    currentSlot.linkDropped = false
+                    currentSlot.error = nil
+                    if bootChanged || wasLinkDropped {
+                        await self.awaitResyncWatchedSessions()
+                    }
+                    guard !Task.isCancelled,
+                          !self.hostLinkDropped,
+                          self.activeHostID == hostId,
+                          self.hostSession === session,
+                          currentSlot.linkGeneration == linkEpoch,
+                          currentSlot.reloadGeneration == reloadGen else { return }
+                    currentSlot.isLoaded = true
+                    if wasLinkDropped {
+                        self.lastReportedShownSession = nil
+                        self.syncReportedShownSessions()
+                    }
+                } else {
+                    currentSlot.sessions = loadedSessions
+                    currentSlot.sessionsCursor = index.cursor
+                    if let loadedProjects { currentSlot.projects = loadedProjects }
+                    if let loadedNoProject { currentSlot.noProjectInfo = loadedNoProject }
+                    if let loadedAgents { currentSlot.agents = loadedAgents }
+                    if let loadedOptions {
+                        var map: [String: AgentOptionsInfo] = [:]
+                        for item in loadedOptions { map[item.agentId] = item }
+                        currentSlot.agentOptionsById = map
+                    }
+                    if bootChanged || currentSlot.linkDropped {
+                        currentSlot.invalidateLiveSessionCaches()
+                        self.backgroundReplicaRevision &+= 1
+                    }
+                    currentSlot.linkDropped = false
+                    currentSlot.isLoaded = true
+                    currentSlot.error = nil
+                    self.remoteHostErrors.removeValue(forKey: hostId)
+                    self.publishBackgroundSnapshot(for: hostId)
+                }
+            } catch {
+                guard !Self.isCancellationError(error), !Task.isCancelled else { return }
+                guard let currentSlot = self.hostPool[hostId],
+                      currentSlot.agent === session,
+                      currentSlot.linkGeneration == linkEpoch,
+                      currentSlot.reloadGeneration == reloadGen else { return }
+                currentSlot.error = error.localizedDescription
+                if hostId != Self.localHostID {
+                    self.remoteHostErrors[hostId] = error.localizedDescription
+                }
+                if self.activeHostID != hostId || self.hostSession !== session {
+                    self.publishBackgroundSnapshot(for: hostId)
+                }
             }
-            if activeHostID != hostId {
-                publishBackgroundSnapshot(for: hostId)
+        }
+        slot.reloadTask = task
+        return task
+    }
+
+    /// Reloads the initial index (`sessions`, `projects`, `noProject`, `agents`, `agentOptions`)
+    /// into a background slot and publishes its observable snapshot.
+    internal func reloadBackgroundSlot(hostId: String, force: Bool = false) async {
+        guard let initialSlot = hostPool[hostId] else { return }
+        var task = startReloadBackgroundSlot(hostId: hostId, force: force)
+        while let currentTask = task {
+            await currentTask.value
+            guard !Task.isCancelled,
+                  let slot = hostPool[hostId],
+                  slot === initialSlot,
+                  let nextTask = slot.reloadTask,
+                  nextTask != currentTask else {
+                break
             }
+            task = nextTask
         }
     }
 
@@ -819,6 +898,8 @@ public extension SartoState {
 
         case .hostLinkClosed:
             slot.linkDropped = true
+            slot.linkGeneration &+= 1
+            slot.cancelReload()
             slot.isLoaded = false
             slot.watchedSessionOrder.removeAll()
             slot.inFlightSnapshotSessionIDs.removeAll()
@@ -826,18 +907,20 @@ public extension SartoState {
             publishBackgroundSnapshot(for: hostId)
 
         case .hostLinkOpen:
-            let shouldReload = slot.linkDropped || !slot.isLoaded
-            slot.linkDropped = false
+            let wasLinkDropped = slot.linkDropped
+            let shouldReload = wasLinkDropped || !slot.isLoaded
             if shouldReload {
                 slot.invalidateLiveSessionCaches()
                 backgroundReplicaRevision &+= 1
-                await reloadBackgroundSlot(hostId: hostId)
+                // Force-replace any reload started while dropped, while still joining an initial
+                // openRemoteHostIntoPool reload when the initial `hosts:open` arrives.
+                startReloadBackgroundSlot(hostId: hostId, force: wasLinkDropped)
             }
 
         case .resync:
             slot.invalidateLiveSessionCaches()
             backgroundReplicaRevision &+= 1
-            await reloadBackgroundSlot(hostId: hostId)
+            startReloadBackgroundSlot(hostId: hostId, force: true)
 
         case .appUpdateState(let status):
             remoteAppUpdateStatusByHost[hostId] = status
@@ -938,6 +1021,12 @@ public extension SartoState {
         hiddenHostIDs.remove(targetHostID)
 
         if targetHostID == activeHostID && hostSession != nil {
+            let targetReachable = targetHostID == Self.localHostID
+                || otherHosts.contains(where: { $0.id == targetHostID && $0.connection.isOnline })
+            if targetReachable && (hostLinkDropped || !(hostPool[targetHostID]?.isLoaded ?? true)) {
+                await reloadAfterHostLinkReopened(force: true)
+                guard switchGen == hostSwitchGeneration else { return false }
+            }
             if let sid = targetSessionID {
                 await selectSession(sid)
             } else if let np = newProject {
@@ -952,9 +1041,9 @@ public extension SartoState {
             incoming = existing
             let targetReachable = targetHostID == Self.localHostID
                 || otherHosts.contains(where: { $0.id == targetHostID && $0.connection.isOnline })
-            if !incoming.isLoaded && targetReachable {
+            if (!incoming.isLoaded || incoming.linkDropped) && targetReachable {
                 await reloadBackgroundSlot(hostId: targetHostID)
-                guard switchGen == hostSwitchGeneration else { return false }
+                guard switchGen == hostSwitchGeneration, hostPool[targetHostID] === incoming else { return false }
             }
         } else if targetHostID == Self.localHostID {
             guard let reconnector = onReconnectLocalDaemon else {
@@ -1005,7 +1094,7 @@ public extension SartoState {
                 }
                 return false
             }
-            guard switchGen == hostSwitchGeneration else { return false }
+            guard switchGen == hostSwitchGeneration, hostPool[targetHostID] === opened else { return false }
             incoming = opened
         }
 
@@ -1019,7 +1108,25 @@ public extension SartoState {
             Task { try? await outgoing.showSessions([]) }
             lastReportedShownSession = nil
         }
-        saveActiveHostToPool()
+        let outgoingHostId = activeHostID
+        let hasOutgoingSlotReload = hostPool[outgoingHostId].map {
+            $0.agent === hostSession && $0.reloadTask != nil
+        } ?? false
+        let handoffReopenReloadToBackground = (
+            (activeHostReopenReloadTask != nil && activeHostReopenReloadHost === hostSession)
+            || (activeHostResyncTask != nil && activeHostResyncHost === hostSession)
+            || hasOutgoingSlotReload
+        ) && outgoingHostId != targetHostID
+        cancelActiveHostReopenReload()
+        if handoffReopenReloadToBackground {
+            hostPool[outgoingHostId]?.cancelReload()
+        }
+        saveActiveHostToPool(forceUnloaded: handoffReopenReloadToBackground)
+        if handoffReopenReloadToBackground {
+            hostPool[outgoingHostId]?.invalidateLiveSessionCaches()
+            backgroundReplicaRevision &+= 1
+            publishBackgroundSnapshot(for: outgoingHostId)
+        }
 
         // 2. Swap incoming host into the foreground synchronously (zero teardown, zero re-dial!).
         connectionGeneration &+= 1
@@ -1037,6 +1144,9 @@ public extension SartoState {
         hostSession = incoming.agent
         terminalSession = incoming.terminal
         eventLoopTask = incoming.eventTask
+        if handoffReopenReloadToBackground {
+            startReloadBackgroundSlot(hostId: outgoingHostId, force: true)
+        }
         connectionMode = incoming.mode
         lastAttachedMode = incoming.mode
         lastOtherHostID = incoming.isLocal ? nil : targetHostID
@@ -1137,11 +1247,13 @@ public extension SartoState {
     }
 
     /// Saves the currently active host's foreground arrays/caches back into its persistent `HostPoolSlot`.
-    internal func saveActiveHostToPool() {
+    internal func saveActiveHostToPool(forceUnloaded: Bool = false) {
         guard let currentAgent = hostSession else { return }
         let slot: HostPoolSlot
+        let existingWasLoaded: Bool
         if let existing = hostPool[activeHostID], existing.agent === currentAgent {
             slot = existing
+            existingWasLoaded = existing.isLoaded
         } else {
             slot = HostPoolSlot(
                 hostId: activeHostID,
@@ -1152,6 +1264,7 @@ public extension SartoState {
             )
             slot.eventTask = eventLoopTask
             hostPool[activeHostID] = slot
+            existingWasLoaded = true
         }
 
         slot.terminal = terminalSession
@@ -1175,8 +1288,10 @@ public extension SartoState {
         slot.lastSelectedSessionID = selectedSessionID
         slot.lastNewSessionProjectPath = newSessionProjectPath
         slot.lastNewSessionIsScratch = newSessionIsScratch
-        slot.isLoaded = true
-        slot.error = nil
+        slot.isLoaded = forceUnloaded ? false : (existingWasLoaded && !hostLinkDropped)
+        if slot.isLoaded {
+            slot.error = nil
+        }
 
         publishBackgroundSnapshot(for: activeHostID)
     }
@@ -1196,6 +1311,7 @@ public extension SartoState {
         openingRemoteHostTasks.removeAll()
         activeHostID = Self.localHostID
         for slot in slots {
+            slot.cancelReload()
             slot.eventTask?.cancel()
             await slot.agent.close()
             if let term = slot.terminal {

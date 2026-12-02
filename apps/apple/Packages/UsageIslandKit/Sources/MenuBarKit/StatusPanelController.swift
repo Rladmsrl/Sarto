@@ -125,13 +125,30 @@ public final class StatusPanelController: NSObject, NSWindowDelegate {
   /// What the status button last showed: rewriting the same image or title still makes AppKit
   /// redraw the button, and usage updates arrive many times a minute.
   private var shownStatus: ShownStatus?
-  private var tintedImage: (source: ObjectIdentifier, tint: NSColor, image: NSImage)?
+  private var tintedImage: TintedImageCache?
 
-  private struct ShownStatus: Equatable {
-    let image: ObjectIdentifier?
+  private struct ShownStatus {
+    weak var image: NSImage?
+    let hasImage: Bool
     let title: String
     let tint: NSColor?
     let label: String
+
+    func matches(image: NSImage?, title: String, tint: NSColor?, label: String) -> Bool {
+      let sameImage: Bool
+      if let image {
+        sameImage = hasImage && self.image === image
+      } else {
+        sameImage = !hasImage
+      }
+      return sameImage && self.title == title && self.tint == tint && self.label == label
+    }
+  }
+
+  private struct TintedImageCache {
+    weak var source: NSImage?
+    let tint: NSColor
+    let image: NSImage
   }
 
   deinit {
@@ -145,13 +162,19 @@ public final class StatusPanelController: NSObject, NSWindowDelegate {
     }
   }
 
-  public init<Root: View>(state: MenuBarPanelState? = nil, @ViewBuilder root: @escaping () -> Root) {
+  public init<Root: View>(
+    state: MenuBarPanelState? = nil,
+    autosaveName: String? = "SartoStatusItem",
+    @ViewBuilder root: @escaping () -> Root
+  ) {
     let state = state ?? MenuBarPanelState()
     self.state = state
     self.makeRoot = { AnyView(root()) }
     statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     // Keeps the place the user Cmd-dragged the item to across launches.
-    statusItem.autosaveName = "SartoStatusItem"
+    if let autosaveName {
+      statusItem.autosaveName = autosaveName
+    }
     super.init()
     if let button = statusItem.button {
       button.imagePosition = .imageLeading
@@ -198,25 +221,27 @@ public final class StatusPanelController: NSObject, NSWindowDelegate {
   /// `NSStatusBarButton` renders both icon and text solid black on newer macOS releases.
   public func setStatus(image: NSImage?, title: String, tint: NSColor? = nil, accessibilityLabel: String? = nil) {
     guard let button = statusItem.button else { return }
-    let shown = ShownStatus(
-      image: image.map(ObjectIdentifier.init),
+    let label = accessibilityLabel ?? title
+    if let shownStatus, shownStatus.matches(image: image, title: title, tint: tint, label: label) {
+      return
+    }
+    shownStatus = ShownStatus(
+      image: image,
+      hasImage: image != nil,
       title: title,
       tint: tint,
-      label: accessibilityLabel ?? title
+      label: label
     )
-    guard shown != shownStatus else { return }
-    shownStatus = shown
     let font = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular)
     button.contentTintColor = nil
     button.font = font
     let displayImage: NSImage?
     if let image, let tint {
-      let source = ObjectIdentifier(image)
-      if let cached = tintedImage, cached.source == source, cached.tint == tint {
+      if let cached = tintedImage, cached.source === image, cached.tint == tint {
         displayImage = cached.image
       } else {
         let tinted = Self.tintedStatusImage(image, color: tint)
-        tintedImage = (source, tint, tinted)
+        tintedImage = TintedImageCache(source: image, tint: tint, image: tinted)
         displayImage = tinted
       }
     } else {

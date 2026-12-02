@@ -104,6 +104,18 @@ describe('readTarball', () => {
     await expect(readTarball(Buffer.from('not gzip'), { unpackedBytes: 1024 })).rejects.toThrow(
       /not a tarball/,
     )
+    const innerTar = tarball([{ name: 'r/a.txt', data: 'hi' }])
+    await expect(
+      readTarball(gzipSync(gzipSync(innerTar)), { unpackedBytes: 1024 * 1024 }),
+    ).rejects.toThrow(/plain tar/)
+    const fakeZip = Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.alloc(600)])
+    await expect(readTarball(gzipSync(fakeZip), { unpackedBytes: 1024 * 1024 })).rejects.toThrow(
+      /plain tar/,
+    )
+    // A legitimate tar whose first entry name starts with "PK" must not be misidentified as a zip.
+    const pkTar = tarball([{ name: 'PK-skill/SKILL.md', data: 'ok' }])
+    const pkRead = await readTarball(gzipSync(pkTar), { unpackedBytes: 1024 * 1024 })
+    expect(pkRead.files.map((f) => f.path)).toEqual(['SKILL.md'])
   })
 })
 

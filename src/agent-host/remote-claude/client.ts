@@ -291,6 +291,8 @@ interface ActiveLocalRun {
   openTemplate: Omit<RemoteClaudeOpenParams, 'runId' | 'resumeSessionId'>
   /** The host ended the run, idle or otherwise; the next prompt opens it again. */
   reclaimed: boolean
+  /** True once this local run has been closed or replaced; blocks any in-flight reopen. */
+  closed: boolean
   reopening: Promise<ActiveLocalRun> | null
   /** Prompts waiting on `reopening`, which Stop ends before the reopened run gets them. */
   readonly stopWaits: Set<() => void>
@@ -364,9 +366,14 @@ export class RemoteClaudeConnection implements AgentConnection {
   close(): void {
     this.unsubEvent()
     this.unsubClose()
-    for (const run of this.runsByRunId.values()) run.exec.close()
+    const runs = new Set([...this.runsBySession.values(), ...this.runsByRunId.values()])
     this.runsByRunId.clear()
     this.runsBySession.clear()
+    for (const run of runs) {
+      run.closed = true
+      for (const stop of [...run.stopWaits]) stop()
+      run.exec.close()
+    }
     this.peer.close()
     this.resolveClosed()
   }
@@ -438,8 +445,10 @@ export class RemoteClaudeConnection implements AgentConnection {
   async closeSession(sessionId: string): Promise<void> {
     const run = this.runsBySession.get(sessionId)
     if (!run) return
+    run.closed = true
     this.runsBySession.delete(sessionId)
     this.runsByRunId.delete(run.runId)
+    for (const stop of [...run.stopWaits]) stop()
     run.exec.close()
     if (!run.reclaimed && !this.peer.isClosed) {
       await this.peer.request('remoteClaude.close', { runId: run.runId }).catch(() => {})
@@ -498,9 +507,14 @@ export class RemoteClaudeConnection implements AgentConnection {
     sent?: (ref: string) => void,
   ): Promise<PromptResult> {
     if (run.reclaimed) {
-      run.reopening ??= this.reopenReclaimed(run).finally(() => {
-        run.reopening = null
-      })
+      if (!run.reopening) {
+        const reopening = this.reopenReclaimed(run).finally(() => {
+          if (run.reopening === reopening) run.reopening = null
+        })
+        // Prevent unhandled rejections if Stop wins the race and the background reopen later fails.
+        void reopening.catch(() => {})
+        run.reopening = reopening
+      }
       // Stop ends the turn at once; the run still opens and takes the next prompt.
       let stop!: () => void
       const stopped = new Promise<'stopped'>((resolve) => {
@@ -509,11 +523,13 @@ export class RemoteClaudeConnection implements AgentConnection {
       run.stopWaits.add(stop)
       try {
         const outcome = await Promise.race([run.reopening.then(() => 'opened' as const), stopped])
+        if (run.closed) throw new AgentRequestError('closed', t('remoteClaude.notOpen'))
         if (outcome === 'stopped') return { stopReason: 'cancelled', tokens: null, models: [] }
       } finally {
         run.stopWaits.delete(stop)
       }
     }
+    if (run.closed) throw new AgentRequestError('closed', t('remoteClaude.notOpen'))
     const projected = blocks.map((block): PromptBlock => {
       if (block.type === 'text') return { ...block, text: run.mapper.toRemoteText(block.text) }
       return block
@@ -709,7 +725,9 @@ export class RemoteClaudeConnection implements AgentConnection {
 
     const existing = this.runsBySession.get(opened.acpSessionId)
     if (existing) {
+      existing.closed = true
       this.runsByRunId.delete(existing.runId)
+      for (const stop of [...existing.stopWaits]) stop()
       existing.exec.close()
     }
 
@@ -726,8 +744,9 @@ export class RemoteClaudeConnection implements AgentConnection {
       config: opened.config,
       openTemplate,
       reclaimed: false,
+      closed: false,
       reopening: null,
-      stopWaits: existing?.stopWaits ?? new Set(),
+      stopWaits: new Set(),
       collector: null,
     }
     currentRun = run
@@ -762,11 +781,18 @@ export class RemoteClaudeConnection implements AgentConnection {
 
   /** Transparently re-opens a hosted run that the remote host reclaimed or ended. */
   private async reopenReclaimed(run: ActiveLocalRun): Promise<ActiveLocalRun> {
+    if (run.closed || this.peer.isClosed) {
+      throw new AgentRequestError('closed', t('remoteClaude.notOpen'))
+    }
     const newRunId = `rc-${randomUUID()}`
     const timing = startupTiming(this.log, 'controller', newRunId, true)
     const snapshotFiles = await timing.measure('snapshot', () =>
       collectProjectSnapshot(run.localCwd),
     )
+    if (run.closed || this.peer.isClosed) {
+      timing.finish(false)
+      throw new AgentRequestError('closed', t('remoteClaude.notOpen'))
+    }
     timing.note('snapshotFiles', snapshotFiles.length)
     timing.note('snapshotBytes', snapshotBytes(snapshotFiles))
     // The model and effort chosen meanwhile go with it; the mode stays on this computer.
@@ -776,6 +802,10 @@ export class RemoteClaudeConnection implements AgentConnection {
         .map((option) => [option.id, option.value]),
     )
     const env = (await timing.measure('env', () => this.env?.())) ?? run.env
+    if (run.closed || this.peer.isClosed) {
+      timing.finish(false)
+      throw new AgentRequestError('closed', t('remoteClaude.notOpen'))
+    }
     let opened: RemoteClaudeOpenResult
     try {
       opened = await timing.measure('open', () =>
@@ -793,6 +823,13 @@ export class RemoteClaudeConnection implements AgentConnection {
     } catch (error) {
       timing.finish(false)
       throw error
+    }
+    if (run.closed || this.peer.isClosed) {
+      timing.finish(false)
+      if (!this.peer.isClosed) {
+        void this.peer.request('remoteClaude.close', { runId: newRunId }).catch(() => {})
+      }
+      throw new AgentRequestError('closed', t('remoteClaude.notOpen'))
     }
     timing.finish(true)
     this.runsByRunId.delete(run.runId)
@@ -906,9 +943,14 @@ export class RemoteClaudeConnection implements AgentConnection {
   }
 
   private handlePeerClosed(): void {
-    for (const run of this.runsByRunId.values()) run.exec.close()
+    const runs = new Set([...this.runsBySession.values(), ...this.runsByRunId.values()])
     this.runsByRunId.clear()
     this.runsBySession.clear()
+    for (const run of runs) {
+      run.closed = true
+      for (const stop of [...run.stopWaits]) stop()
+      run.exec.close()
+    }
     this.resolveClosed()
   }
 }

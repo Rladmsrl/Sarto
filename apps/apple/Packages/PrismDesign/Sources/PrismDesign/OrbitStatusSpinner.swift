@@ -185,7 +185,9 @@ private final class ConicOrbNSView: NSView {
     private var currentSize: CGFloat = 0
     private var currentLineWidth: CGFloat = 2.0
     private var currentFilled: Bool = false
+    private var wantsAnimation: Bool = false
     private var isAnimating: Bool = false
+    nonisolated(unsafe) private var energyObserver: NSObjectProtocol?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -201,11 +203,32 @@ private final class ConicOrbNSView: NSView {
         ringMaskLayer.fillColor = nil
         ringMaskLayer.strokeColor = CGColor(gray: 1.0, alpha: 1.0)
         layer?.addSublayer(gradientLayer)
+
+        energyObserver = NotificationCenter.default.addObserver(
+            forName: PrismEnergyMonitor.conditionsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.syncAnimationState()
+            }
+        }
+    }
+
+    deinit {
+        if let energyObserver {
+            NotificationCenter.default.removeObserver(energyObserver)
+        }
     }
 
     required init?(coder: NSCoder) { nil }
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        syncAnimationState()
+    }
 
     override func layout() {
         super.layout()
@@ -220,7 +243,8 @@ private final class ConicOrbNSView: NSView {
         if geometryChanged {
             updateGeometry()
         }
-        setAnimating(animate)
+        wantsAnimation = animate
+        syncAnimationState()
     }
 
     private func updateGeometry() {
@@ -243,7 +267,10 @@ private final class ConicOrbNSView: NSView {
         CATransaction.commit()
     }
 
-    private func setAnimating(_ active: Bool) {
+    private func syncAnimationState() {
+        let active = wantsAnimation
+            && window != nil
+            && !PrismEnergyMonitor.shared.conditions.isConstrained
         if active {
             if !isAnimating || gradientLayer.animation(forKey: "pk.orbit") == nil {
                 let anim = CABasicAnimation(keyPath: "transform.rotation.z")
@@ -255,7 +282,7 @@ private final class ConicOrbNSView: NSView {
                 gradientLayer.add(anim, forKey: "pk.orbit")
             }
             isAnimating = true
-        } else if isAnimating {
+        } else if isAnimating || gradientLayer.animation(forKey: "pk.orbit") != nil {
             gradientLayer.removeAnimation(forKey: "pk.orbit")
             isAnimating = false
         }
@@ -279,7 +306,9 @@ private struct CoreAnimationRainbowBarView: NSViewRepresentable {
 @MainActor
 private final class RainbowBarNSView: NSView {
     private let barLayer = CAGradientLayer()
+    private var wantsAnimation: Bool = false
     private var isAnimating: Bool = false
+    nonisolated(unsafe) private var energyObserver: NSObjectProtocol?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -290,11 +319,32 @@ private final class RainbowBarNSView: NSView {
         barLayer.cornerRadius = 1.25
         barLayer.opacity = 0.85
         layer?.addSublayer(barLayer)
+
+        energyObserver = NotificationCenter.default.addObserver(
+            forName: PrismEnergyMonitor.conditionsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.syncAnimationState()
+            }
+        }
+    }
+
+    deinit {
+        if let energyObserver {
+            NotificationCenter.default.removeObserver(energyObserver)
+        }
     }
 
     required init?(coder: NSCoder) { nil }
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        syncAnimationState()
+    }
 
     override func layout() {
         super.layout()
@@ -305,6 +355,14 @@ private final class RainbowBarNSView: NSView {
     }
 
     func setAnimating(_ active: Bool) {
+        wantsAnimation = active
+        syncAnimationState()
+    }
+
+    private func syncAnimationState() {
+        let active = wantsAnimation
+            && window != nil
+            && !PrismEnergyMonitor.shared.conditions.isConstrained
         if active {
             if !isAnimating || barLayer.animation(forKey: "pk.pulse") == nil {
                 let anim = CABasicAnimation(keyPath: "opacity")
@@ -318,7 +376,7 @@ private final class RainbowBarNSView: NSView {
                 barLayer.add(anim, forKey: "pk.pulse")
             }
             isAnimating = true
-        } else if isAnimating {
+        } else if isAnimating || barLayer.animation(forKey: "pk.pulse") != nil {
             barLayer.removeAnimation(forKey: "pk.pulse")
             barLayer.opacity = 0.85
             isAnimating = false

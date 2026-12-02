@@ -33,8 +33,8 @@ function stripTrailingSep(value: string): string {
 }
 
 function isForeignAbsolute(value: string, local: Platform, remote: Platform): boolean {
-  if (local !== 'win32') return /^[A-Za-z]:[\\/]/.test(value) || /^\\\\[^\\]/.test(value)
-  return remote !== 'win32' && /^[\\/](?![\\/])/.test(value)
+  if (local !== 'win32') return /^[A-Za-z]:/.test(value) || value.startsWith('\\\\')
+  return remote !== 'win32' && value.startsWith('/')
 }
 
 function escapeRegExp(value: string): string {

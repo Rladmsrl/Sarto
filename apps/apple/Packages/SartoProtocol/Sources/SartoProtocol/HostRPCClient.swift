@@ -710,7 +710,7 @@ public actor EncryptedChannelTransport: SartoBinaryPortTransport {
             return
         }
         if !urgentSendWaiters.isEmpty {
-            urgentSendWaiters.removeAll(keepingCapacity: true)
+            urgentSendWaiters.removeAll(keepingCapacity: urgentSendWaiters.capacity <= 64)
             urgentSendHead = 0
         }
         if normalSendHead < normalSendWaiters.count {
@@ -724,7 +724,7 @@ public actor EncryptedChannelTransport: SartoBinaryPortTransport {
             return
         }
         if !normalSendWaiters.isEmpty {
-            normalSendWaiters.removeAll(keepingCapacity: normalSendWaiters.count <= 32)
+            normalSendWaiters.removeAll(keepingCapacity: normalSendWaiters.capacity <= 64)
             normalSendHead = 0
         }
         isSending = false

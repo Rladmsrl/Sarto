@@ -345,9 +345,10 @@ struct TodoAirdropChoiceSheet: View {
             Button {
                 select(option: choice.index, perk: perk)
             } label: {
+                let usesAmberFill = perk.rarity == "legendary" || (perk.rarity == "common" && perk.school == "review")
                 Text(l10n.tr("game.supply.pickPerk"))
                     .font(.system(size: 11.5, weight: .bold))
-                    .foregroundStyle(perk.rarity == "legendary" ? GameInk.onAmber(tokens) : GameInk.onSolid(tokens))
+                    .foregroundStyle(usesAmberFill ? GameInk.onAmber(tokens) : GameInk.onSolid(tokens))
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 8)
                     .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(accent.fill))

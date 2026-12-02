@@ -90,9 +90,26 @@ enum SystemIsland {
         return capabilities.uintValue & 1 != 0
     }
 
-    /// The center of our island on such a display: clear of the system island, the panel on screen.
-    static func islandCenterX(in frame: CGRect, panelWidth: CGFloat) -> CGFloat {
-        let clear = frame.midX + expandedHalfWidth + gap + IslandMetrics.collapsedWidth / 2
+    static func systemHalfWidth(on screen: NSScreen) -> CGFloat {
+        let hudKey = "_centerHUDDefaultFrame"
+        if screen.responds(to: NSSelectorFromString(hudKey)),
+           let value = screen.value(forKey: hudKey) as? NSValue,
+           !value.rectValue.isEmpty
+        {
+            return max(expandedHalfWidth, value.rectValue.width / 2)
+        }
+        return expandedHalfWidth
+    }
+
+    /// The center of our island on such a display: clear of the system island in both collapsed
+    /// and expanded states, while staying within the screen's right edge.
+    static func islandCenterX(
+        in frame: CGRect,
+        panelWidth: CGFloat,
+        systemHalfWidth: CGFloat = expandedHalfWidth
+    ) -> CGFloat {
+        let contentHalfWidth = max(IslandMetrics.collapsedWidth, panelWidth - 2 * IslandMetrics.margin) / 2
+        let clear = frame.midX + systemHalfWidth + gap + contentHalfWidth
         return max(frame.midX, min(clear, frame.maxX - panelWidth / 2))
     }
 }
@@ -255,7 +272,11 @@ final class PrismIslandPanelController {
         ) + 2 * IslandMetrics.margin
         let height = g.maxHeight + IslandMetrics.margin
         if systemIsland {
-            topAnchor.x = SystemIsland.islandCenterX(in: frame, panelWidth: width)
+            topAnchor.x = SystemIsland.islandCenterX(
+                in: frame,
+                panelWidth: width,
+                systemHalfWidth: SystemIsland.systemHalfWidth(on: screen)
+            )
         }
         panel.setFrame(
             NSRect(

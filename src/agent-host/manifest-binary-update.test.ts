@@ -568,4 +568,44 @@ describe('installManifestBinary', () => {
       }),
     ).rejects.toThrow(/directory/)
   })
+
+  it('refuses nested compressed payloads inside a .tar.gz download', async () => {
+    const dir = await tempFolder('sarto-manifest-nested-')
+    const targetPath = path.join(dir, 'agy')
+    const doubleGz = gzipSync(makeTarGz([{ name: 'antigravity', data: 'bin' }]))
+    const net = async (input: string | URL): Promise<Response> => {
+      if (String(input) === MANIFEST_URL) return new Response(manifestBody(DOWNLOAD_URL, doubleGz))
+      return new Response(new Uint8Array(doubleGz), { status: 200 })
+    }
+    await expect(
+      installManifestBinary({
+        name: 'Google Antigravity',
+        spec: customSpec(),
+        targetPath,
+        platform: 'darwin',
+        arch: 'arm64',
+        env: {},
+        timeoutMs: 10_000,
+        fetch: net as typeof fetch,
+      }),
+    ).rejects.toThrow(/plain tar/)
+
+    // A legitimate tar whose first entry path starts with "PK" must still unpack cleanly.
+    const pkTarGz = makeTarGz([{ name: 'PK/antigravity', data: 'pk-bin' }])
+    const pkNet = async (input: string | URL): Promise<Response> => {
+      if (String(input) === MANIFEST_URL) return new Response(manifestBody(DOWNLOAD_URL, pkTarGz))
+      return new Response(new Uint8Array(pkTarGz), { status: 200 })
+    }
+    await installManifestBinary({
+      name: 'Google Antigravity',
+      spec: customSpec(),
+      targetPath,
+      platform: 'darwin',
+      arch: 'arm64',
+      env: {},
+      timeoutMs: 10_000,
+      fetch: pkNet as typeof fetch,
+    })
+    expect(await readFile(targetPath, 'utf8')).toBe('pk-bin')
+  })
 })

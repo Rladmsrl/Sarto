@@ -277,30 +277,46 @@ private struct RarityDistributionBar: View {
     let epic: Int
     let legendary: Int
 
+    private func segmentWidths(totalWidth: CGFloat) -> [(id: String, width: CGFloat, color: Color)] {
+        let raw: [(id: String, rate: Int, minW: CGFloat, color: Color)] = [
+            ("common", common, 2, tokens.mutedForeground.opacity(0.36)),
+            ("rare", rare, 2, tokens.prismCobalt),
+            ("epic", epic, 2, tokens.prismIris),
+            ("legendary", legendary, 3, tokens.prismAmber),
+        ].filter { $0.rate > 0 }
+        guard !raw.isEmpty else { return [] }
+        let totalRate = max(1, raw.reduce(0) { $0 + $1.rate })
+        let spacing = CGFloat(max(0, raw.count - 1))
+        let usable = max(0, totalWidth - spacing)
+        var widths = raw.map { usable * CGFloat($0.rate) / CGFloat(totalRate) }
+        var deficit: CGFloat = 0
+        for idx in raw.indices {
+            if widths[idx] < raw[idx].minW {
+                deficit += raw[idx].minW - widths[idx]
+                widths[idx] = raw[idx].minW
+            }
+        }
+        while deficit > 0.01 {
+            let candidates = raw.indices.filter { widths[$0] - raw[$0].minW > 0.01 }
+            guard let donor = candidates.max(by: { widths[$0] < widths[$1] }) else { break }
+            let spare = widths[donor] - raw[donor].minW
+            let take = min(spare, deficit)
+            widths[donor] -= take
+            deficit -= take
+        }
+        return raw.indices.map { idx in
+            (id: raw[idx].id, width: max(0, widths[idx]), color: raw[idx].color)
+        }
+    }
+
     var body: some View {
         GeometryReader { proxy in
-            let total = max(1, common + rare + epic + legendary)
-            let w = proxy.size.width
+            let segments = segmentWidths(totalWidth: proxy.size.width)
             HStack(spacing: 1) {
-                if common > 0 {
+                ForEach(segments, id: \.id) { seg in
                     Rectangle()
-                        .fill(tokens.mutedForeground.opacity(0.36))
-                        .frame(width: max(2, w * CGFloat(common) / CGFloat(total)))
-                }
-                if rare > 0 {
-                    Rectangle()
-                        .fill(tokens.prismCobalt)
-                        .frame(width: max(2, w * CGFloat(rare) / CGFloat(total)))
-                }
-                if epic > 0 {
-                    Rectangle()
-                        .fill(tokens.prismIris)
-                        .frame(width: max(2, w * CGFloat(epic) / CGFloat(total)))
-                }
-                if legendary > 0 {
-                    Rectangle()
-                        .fill(tokens.prismAmber)
-                        .frame(width: max(3, w * CGFloat(legendary) / CGFloat(total)))
+                        .fill(seg.color)
+                        .frame(width: seg.width)
                 }
             }
         }
@@ -406,7 +422,8 @@ private struct PendingPackRevealStage: View {
                             slot: slot,
                             card: card,
                             hasEmptySlot: hasEmptySlot,
-                            canPick: pending.allRevealed && !store.busy
+                            allRevealed: pending.allRevealed,
+                            busy: store.busy
                         ) {
                             Task {
                                 await store.send("pickPackCard", args: [
@@ -541,7 +558,8 @@ private struct RevealedPackCardView: View {
     let slot: GamePendingPackSlotInfo
     let card: GameCardInfo
     let hasEmptySlot: Bool
-    let canPick: Bool
+    let allRevealed: Bool
+    let busy: Bool
     let onPick: () -> Void
 
     private var rarityAccent: Color {
@@ -580,6 +598,9 @@ private struct RevealedPackCardView: View {
             }
             return l10n.tr("game.packReveal.starUpLine", "\(slot.newStars)", pct)
         }
+        if slot.newStars >= 5 {
+            return "★\(slot.newStars) · \(l10n.tr("game.codex.maxStar"))"
+        }
         if slot.wasNew {
             return l10n.tr(
                 "game.packReveal.newShardLine",
@@ -597,7 +618,7 @@ private struct RevealedPackCardView: View {
     }
 
     private var pickButtonTitle: String {
-        if !canPick { return l10n.tr("game.packReveal.flipRemainingFirst") }
+        if !allRevealed { return l10n.tr("game.packReveal.flipRemainingFirst") }
         if mergePositive { return l10n.tr("game.packReveal.pickMerge") }
         if willAutoEquip { return l10n.tr("game.packReveal.pickEquip") }
         return l10n.tr("game.packReveal.pickBench")
@@ -725,7 +746,7 @@ private struct RevealedPackCardView: View {
                 Text(pickButtonTitle)
                     .font(.system(size: 10.5, weight: .bold))
                     .foregroundStyle(
-                        !canPick
+                        !allRevealed
                             ? tokens.mutedForeground
                             : (mergePositive
                                 ? GameInk.onAmber(tokens)
@@ -738,7 +759,7 @@ private struct RevealedPackCardView: View {
                     .background(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
                             .fill(
-                                !canPick
+                                !allRevealed
                                     ? Color.clear
                                     : (mergePositive
                                         ? tokens.prismAmber
@@ -746,7 +767,7 @@ private struct RevealedPackCardView: View {
                             )
                     )
                     .overlay {
-                        if !canPick {
+                        if !allRevealed {
                             RoundedRectangle(cornerRadius: 6, style: .continuous)
                                 .strokeBorder(tokens.border, style: StrokeStyle(lineWidth: 0.8, dash: [3, 3]))
                         } else if !mergePositive && !positive {
@@ -756,7 +777,7 @@ private struct RevealedPackCardView: View {
                     }
             }
             .buttonStyle(GamePressableButtonStyle())
-            .disabled(!canPick)
+            .disabled(!allRevealed || busy)
         }
         .padding(9)
         .frame(maxWidth: .infinity, minHeight: 184, maxHeight: .infinity, alignment: .topLeading)
@@ -827,9 +848,13 @@ private struct PackPoolModalSheet: View {
     let pack: GamePackOfferInfo
     let onClose: () -> Void
 
+    private var livePack: GamePackOfferInfo {
+        state.packShop.packs.first(where: { $0.id == pack.id }) ?? pack
+    }
+
     private var entriesForPack: [GameCodexEntryInfo] {
         state.codex.entries
-            .filter { $0.packId == pack.id }
+            .filter { $0.packId == livePack.id }
             .sorted { a, b in
                 let ra = GameFormatting.cardRarityRank(a.rarity)
                 let rb = GameFormatting.cardRarityRank(b.rarity)
@@ -839,17 +864,9 @@ private struct PackPoolModalSheet: View {
             }
     }
 
-    private func rate(for rarity: String) -> Int {
-        switch rarity {
-        case "legendary": pack.legendaryRate
-        case "epic": pack.epicRate
-        case "rare": pack.rareRate
-        default: pack.commonRate
-        }
-    }
-
     var body: some View {
-        let packName = GameFormatting.packName(pack.id, l10n: l10n)
+        let currentPack = livePack
+        let packName = GameFormatting.packName(currentPack.id, l10n: l10n)
         let columns = [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
 
         VStack(alignment: .leading, spacing: 12) {
@@ -861,9 +878,9 @@ private struct PackPoolModalSheet: View {
                     Text(l10n.tr(
                         "game.packModal.sub",
                         "\(state.chapter)",
-                        GameFormatting.formatCompact(pack.price),
-                        "\(pack.themeUpPercent)",
-                        "\(max(0, 100 - pack.themeUpPercent))"
+                        GameFormatting.formatCompact(currentPack.price),
+                        "\(currentPack.themeUpPercent)",
+                        "\(max(0, 100 - currentPack.themeUpPercent))"
                     ))
                     .font(.system(size: 11))
                     .foregroundStyle(tokens.secondaryForeground)
@@ -874,7 +891,7 @@ private struct PackPoolModalSheet: View {
 
             HStack(spacing: 8) {
                 ForEach(GameFormatting.cardRarityDisplayOrder, id: \.self) { rarity in
-                    let pct = rate(for: rarity)
+                    let pct = currentPack.rate(for: rarity)
                     let accent = GameFormatting.cardRarityColor(rarity, tokens: tokens)
                     let textInk = GameFormatting.cardRarityTextColor(rarity, tokens: tokens)
                     VStack(alignment: .leading, spacing: 2.5) {
@@ -899,7 +916,7 @@ private struct PackPoolModalSheet: View {
                 }
             }
 
-            Text(l10n.tr("game.packModal.progressLine", "\(pack.discoveredUpCount)", "\(pack.totalUpCount)"))
+            Text(l10n.tr("game.packModal.progressLine", "\(currentPack.discoveredUpCount)", "\(currentPack.totalUpCount)"))
                 .font(.system(size: 10.5, weight: .medium))
                 .foregroundStyle(tokens.secondaryForeground)
 

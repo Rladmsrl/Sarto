@@ -626,6 +626,8 @@ final class ComposerNSTextView: NSTextView {
     private var activeTypingRange: Range<Int>? = nil
     private var isSyncingStorage = false
     private var isHandlingDirectEdit = false
+    private var isInAppKitEdit = false
+    private var appKitEditGeneration: UInt64 = 0
     private var isUpdatingFromSwiftUI = false
     private var isDiscardingMarkedText = false
     private var pendingAppearanceRebuild = false
@@ -1257,6 +1259,10 @@ final class ComposerNSTextView: NSTextView {
                 needsDisplay = true
                 return
             }
+            let sel = selectedPlainRange()
+            if activeTypingRange != nil {
+                activeTypingRange = sel.length == 0 ? ComposerChipsParser.typingRange(in: text, caretUTF16: sel.location) : nil
+            }
             handlePostEdit(isUserDelete: !hadMarked, candidateDeletedIDs: deletedAttachmentIDs, candidateDeletedSessionIDs: deletedSessionIDs)
         }
     }
@@ -1282,6 +1288,7 @@ final class ComposerNSTextView: NSTextView {
             }
         }
         if !hasMarkedText() {
+            activeTypingRange = nil
             handlePostEdit(isUserDelete: true, candidateDeletedIDs: deletedAttachmentIDs, candidateDeletedSessionIDs: deletedSessionIDs)
         }
     }
@@ -1326,7 +1333,24 @@ final class ComposerNSTextView: NSTextView {
         return ids
     }
 
+    override func shouldChangeText(inRanges affectedRanges: [NSValue], replacementStrings: [String]?) -> Bool {
+        let allowed = super.shouldChangeText(inRanges: affectedRanges, replacementStrings: replacementStrings)
+        if allowed && !isSyncingStorage {
+            isInAppKitEdit = true
+            appKitEditGeneration &+= 1
+            let gen = appKitEditGeneration
+            // Safety fallback so `isInAppKitEdit` can never stay stuck if an AppKit caller
+            // checks `shouldChangeText` without completing with `didChangeText`.
+            Task { @MainActor [weak self] in
+                guard let self, self.appKitEditGeneration == gen else { return }
+                self.isInAppKitEdit = false
+            }
+        }
+        return allowed
+    }
+
     override func didChangeText() {
+        isInAppKitEdit = false
         super.didChangeText()
         guard !isSyncingStorage, !isHandlingDirectEdit, !hasMarkedText() else { return }
         let beforeMentionIDs = controller?.mentionedAttachmentIDs ?? []
@@ -1336,6 +1360,11 @@ final class ComposerNSTextView: NSTextView {
             previousCaret: lastCommittedSnapshot.caretUTF16,
             force: false
         )
+        if activeTypingRange != nil {
+            let text = plainText()
+            let sel = selectedPlainRange()
+            activeTypingRange = sel.length == 0 ? ComposerChipsParser.typingRange(in: text, caretUTF16: sel.location) : nil
+        }
         handlePostEdit(
             isUserDelete: !beforeMentionIDs.isEmpty || !beforeSessionIDs.isEmpty,
             candidateDeletedIDs: beforeMentionIDs,
@@ -1347,8 +1376,8 @@ final class ComposerNSTextView: NSTextView {
         super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelectingFlag)
         // AppKit moves the selection from inside its own `endEditing` while it inserts or deletes;
         // rebuilding storage there leaves the layout manager with stale ranges. The editing
-        // overrides re-sync through `handlePostEdit` once AppKit returns.
-        guard !isSyncingStorage, !isHandlingDirectEdit, !hasMarkedText() else { return }
+        // overrides and `didChangeText` re-sync through `handlePostEdit` once AppKit returns.
+        guard !isSyncingStorage, !isHandlingDirectEdit, !isInAppKitEdit, !hasMarkedText() else { return }
         let sel = selectedPlainRange()
         if let typing = activeTypingRange {
             if sel.length > 0 || sel.location < typing.lowerBound || sel.location > typing.upperBound {

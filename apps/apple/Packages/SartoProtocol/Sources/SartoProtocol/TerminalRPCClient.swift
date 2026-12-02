@@ -36,7 +36,7 @@ public actor SartoTerminalSession {
     private let transport: any SartoPortTransport
     private var nextRequestID = 1
     private var pending: [Int: CheckedContinuation<JSONValue, Error>] = [:]
-    private var outboundQueue: [QueuedSend] = []
+    private var outboundQueue: [QueuedSend?] = []
     private var outboundHead = 0
     private var isSendingOutbound = false
     private var isClosed = false
@@ -283,11 +283,13 @@ public actor SartoTerminalSession {
     private func drainOutboundQueue() async {
         while outboundHead < outboundQueue.count {
             let item = outboundQueue[outboundHead]
+            outboundQueue[outboundHead] = nil
             outboundHead += 1
             if outboundHead >= 64 && outboundHead * 2 >= outboundQueue.count {
                 outboundQueue.removeFirst(outboundHead)
                 outboundHead = 0
             }
+            guard let item else { continue }
             guard !isClosed else {
                 failRequest(id: item.id, error: closeError)
                 continue
@@ -301,7 +303,7 @@ public actor SartoTerminalSession {
                 failRequest(id: item.id, error: error)
             }
         }
-        outboundQueue.removeAll(keepingCapacity: outboundQueue.count <= 32)
+        outboundQueue.removeAll(keepingCapacity: outboundQueue.capacity <= 64)
         outboundHead = 0
         isSendingOutbound = false
     }

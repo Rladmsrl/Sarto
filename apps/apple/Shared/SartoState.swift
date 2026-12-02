@@ -587,7 +587,14 @@ public final class SartoState {
     @ObservationIgnored var inFlightSnapshotSessionIDs: Set<String> = []
     @ObservationIgnored var snapshotRetryBySession: [String: SnapshotRetryState] = [:]
     @ObservationIgnored var inFlightEntryHydrations: Set<String> = []
-    @ObservationIgnored var activeOpenTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored var activeOpenTasks: [String: Task<Bool, Never>] = [:]
+    @ObservationIgnored var activeHostReopenReloadTask: Task<Void, Never>?
+    @ObservationIgnored weak var activeHostReopenReloadHost: SartoHostSession?
+    @ObservationIgnored var activeHostReopenReloadGeneration: UInt64 = 0
+    @ObservationIgnored var activeHostResyncTask: Task<Void, Never>?
+    @ObservationIgnored weak var activeHostResyncHost: SartoHostSession?
+    @ObservationIgnored var activeHostResyncGeneration: UInt64 = 0
+    @ObservationIgnored var pendingResyncWatchedIDs: [String] = []
     @ObservationIgnored var prefetchTask: Task<Void, Never>? = nil
     @ObservationIgnored private var selectionGeneration: UInt64 = 0
     /// Recently viewed sessions kept actively `watched` (MRU last),
@@ -1109,11 +1116,14 @@ public final class SartoState {
     }
 
     public func refreshAgentsFromHost() async {
-        guard let hostSession else { return }
-        if let list = try? await hostSession.listAgents() {
+        guard let host = hostSession else { return }
+        if let list = try? await host.listAgents() {
+            guard !Task.isCancelled, self.hostSession === host else { return }
             self.agents = list
         }
-        if let opts = try? await hostSession.listAgentOptions() {
+        guard !Task.isCancelled, self.hostSession === host else { return }
+        if let opts = try? await host.listAgentOptions() {
+            guard !Task.isCancelled, self.hostSession === host else { return }
             var map: [String: AgentOptionsInfo] = [:]
             for item in opts { map[item.agentId] = item }
             self.agentOptionsById = map
@@ -3256,11 +3266,26 @@ public final class SartoState {
 
         if daemonOtherHosts != nil && targetHostID != activeHostID && hostSession != nil {
             // Preserve the outgoing host's persistent connection in the multi-host pool.
-            saveActiveHostToPool()
-            if let oldTarget = hostPool.removeValue(forKey: targetHostID) {
-                oldTarget.eventTask?.cancel()
-                await Self.close(oldTarget.agent, oldTarget.terminal)
+            let outgoingHostId = activeHostID
+            let hasOutgoingSlotReload = hostPool[outgoingHostId].map {
+                $0.agent === hostSession && $0.reloadTask != nil
+            } ?? false
+            let handoffReopenReloadToBackground =
+                (activeHostReopenReloadTask != nil && activeHostReopenReloadHost === hostSession)
+                || (activeHostResyncTask != nil && activeHostResyncHost === hostSession)
+                || hasOutgoingSlotReload
+            cancelActiveHostReopenReload()
+            if handoffReopenReloadToBackground {
+                hostPool[outgoingHostId]?.cancelReload()
             }
+            saveActiveHostToPool(forceUnloaded: handoffReopenReloadToBackground)
+            if handoffReopenReloadToBackground {
+                hostPool[outgoingHostId]?.invalidateLiveSessionCaches()
+                backgroundReplicaRevision &+= 1
+                publishBackgroundSnapshot(for: outgoingHostId)
+            }
+            // Detach foreground references before starting any background handoff reload or awaiting close
+            // so the background reload never misclassifies the outgoing host as foreground.
             prefetchTask?.cancel()
             prefetchTask = nil
             for (_, task) in activeOpenTasks { task.cancel() }
@@ -3268,8 +3293,20 @@ public final class SartoState {
             hostSession = nil
             terminalSession = nil
             eventLoopTask = nil
+            hostLinkDropped = false
+            if handoffReopenReloadToBackground {
+                startReloadBackgroundSlot(hostId: outgoingHostId, force: true)
+            }
+            if let oldTarget = hostPool.removeValue(forKey: targetHostID) {
+                oldTarget.cancelReload()
+                oldTarget.eventTask?.cancel()
+                await Self.close(oldTarget.agent, oldTarget.terminal)
+            }
         } else {
-            hostPool.removeValue(forKey: targetHostID)?.eventTask?.cancel()
+            if let oldTarget = hostPool.removeValue(forKey: targetHostID) {
+                oldTarget.cancelReload()
+                oldTarget.eventTask?.cancel()
+            }
             await tearDownActiveConnection()
         }
         guard generation == connectionGeneration else {
@@ -3322,6 +3359,7 @@ public final class SartoState {
         hostSession = session
         terminalSession = terminal
         connectionMode = mode
+        hostLinkDropped = false
         connectionError = nil
         statusMessage = nil
 
@@ -3482,6 +3520,8 @@ public final class SartoState {
             try? await Task.sleep(for: .milliseconds(320))
             for sid in candidates {
                 guard let self, !Task.isCancelled, self.isActiveHostOnline, let host = self.hostSession else { return }
+                let startLinkGen = self.hostPool[self.activeHostID]?.linkGeneration
+                let startResyncGen = self.activeHostResyncGeneration
                 if self.replicas[sid] == nil {
                     async let watchOK: Bool = {
                         do {
@@ -3491,10 +3531,15 @@ public final class SartoState {
                             return false
                         }
                     }()
-                    async let snapReq: Void = self.reloadSnapshot(sessionId: sid)
+                    async let snapReq: Bool = self.reloadSnapshot(sessionId: sid)
                     let watched = await watchOK
-                    await snapReq
-                    if watched && self.hostSession === host {
+                    let reloaded = await snapReq
+                    if !Task.isCancelled,
+                       !self.hostLinkDropped,
+                       self.hostSession === host,
+                       self.hostPool[self.activeHostID]?.linkGeneration == startLinkGen,
+                       self.activeHostResyncGeneration == startResyncGen,
+                       watched && reloaded {
                         self.touchWatchedPool(sid, host: host)
                     }
                 }
@@ -3507,7 +3552,8 @@ public final class SartoState {
         watchedSessionOrder.removeAll { $0 == sessionId }
         watchedSessionOrder.append(sessionId)
         while watchedSessionOrder.count > Self.maxKeptWatchedSessions {
-            let evicted = watchedSessionOrder.removeFirst()
+            let evictIdx = watchedSessionOrder.firstIndex(where: { $0 != selectedSessionID }) ?? 0
+            let evicted = watchedSessionOrder.remove(at: evictIdx)
             Task { try? await host.unwatchSession(sessionId: evicted) }
         }
     }
@@ -3535,6 +3581,8 @@ public final class SartoState {
     }
 
     private func tearDownActiveConnection() async {
+        cancelActiveHostReopenReload()
+        hostLinkDropped = false
         eventLoopTask?.cancel()
         eventLoopTask = nil
         prefetchTask?.cancel()
@@ -3560,6 +3608,7 @@ public final class SartoState {
 
     public func disconnectLive() async {
         isManualDisconnect = true
+        hostLinkDropped = false
         reconnectTask?.cancel()
         reconnectTask = nil
         connectionGeneration &+= 1
@@ -3652,6 +3701,8 @@ public final class SartoState {
 
     internal func handleUnexpectedDisconnect(from session: SartoHostSession) async {
         guard hostSession === session, !isManualDisconnect else { return }
+        cancelActiveHostReopenReload()
+        hostLinkDropped = false
         let lostMode = connectionMode
         let oldTerm = terminalSession
         hostSession = nil
@@ -3725,8 +3776,16 @@ public final class SartoState {
 
     /// Watches the sessions in view again and reads them anew, after the host dropped what it kept.
     internal func resyncWatchedSessions() async {
-        guard let host = hostSession else { return }
-        let previousWatched = watchedSessionOrder
+        guard !Task.isCancelled, !hostLinkDropped, let host = hostSession else { return }
+        let startLinkGen = hostPool[activeHostID]?.linkGeneration
+        // Preserve watched session IDs across back-to-back `.resync` cancellations until a resync
+        // completes cleanly (or the link drops / switches host).
+        var mergedWatched: [String] = []
+        for sid in pendingResyncWatchedIDs + watchedSessionOrder where !mergedWatched.contains(sid) {
+            mergedWatched.append(sid)
+        }
+        pendingResyncWatchedIDs = mergedWatched
+        let previousWatched = mergedWatched
         let currentSelected = selectedSessionID
         // The host's watch set may have been wiped (new session or restart): clear local watch
         // state and non-selected stale replicas first so no session stays silently unwatched.
@@ -3751,55 +3810,240 @@ public final class SartoState {
                     return false
                 }
             }()
-            guard hostSession === host else { return }
-            if watched {
+            guard !Task.isCancelled,
+                  !hostLinkDropped,
+                  hostSession === host,
+                  hostPool[activeHostID]?.linkGeneration == startLinkGen else { return }
+            let reloaded = await reloadSnapshot(sessionId: id, force: true)
+            guard !Task.isCancelled,
+                  !hostLinkDropped,
+                  hostSession === host,
+                  hostPool[activeHostID]?.linkGeneration == startLinkGen else { return }
+            if watched && reloaded {
                 touchWatchedPool(id, host: host)
             }
-            await reloadSnapshot(sessionId: id, force: true)
         }
 
-        for sid in previousWatched.reversed() where sid != currentSelected {
-            Task { @MainActor [weak self] in
-                guard let self, self.hostSession === host else { return }
-                let watched: Bool = await {
-                    do {
-                        try await host.watchSession(sessionId: sid)
-                        return true
-                    } catch {
-                        return false
+        let maxSecondary = max(0, Self.maxKeptWatchedSessions - (currentSelected == nil ? 0 : 1))
+        let secondaryIDs = Array(previousWatched.filter { $0 != currentSelected }.suffix(maxSecondary).reversed())
+        if !secondaryIDs.isEmpty {
+            // Structured concurrency ensures parent cancellation (`.hostLinkClosed`, host switch, or
+            // newer resync) propagates immediately to every secondary watch/snapshot task.
+            await withTaskGroup(of: Void.self) { group in
+                for sid in secondaryIDs {
+                    group.addTask {
+                        await self.resyncSecondaryWatchedSession(sid, on: host, startLinkGen: startLinkGen)
                     }
-                }()
-                guard self.hostSession === host else { return }
-                if watched {
-                    self.touchWatchedPool(sid, host: host)
-                    await self.reloadSnapshot(sessionId: sid, force: true)
                 }
+            }
+        }
+        guard !Task.isCancelled,
+              !hostLinkDropped,
+              hostSession === host,
+              hostPool[activeHostID]?.linkGeneration == startLinkGen else { return }
+        if let id = currentSelected,
+           selectedSessionID == id,
+           watchedSessionOrder.contains(id) {
+            touchWatchedPool(id, host: host)
+        }
+        pendingResyncWatchedIDs.removeAll()
+    }
+
+    private func resyncSecondaryWatchedSession(
+        _ sid: String,
+        on host: SartoHostSession,
+        startLinkGen: UInt64?
+    ) async {
+        guard !Task.isCancelled,
+              !hostLinkDropped,
+              hostSession === host,
+              hostPool[activeHostID]?.linkGeneration == startLinkGen else { return }
+        let watched: Bool = await {
+            do {
+                try await host.watchSession(sessionId: sid)
+                return true
+            } catch {
+                return false
+            }
+        }()
+        guard !Task.isCancelled,
+              !hostLinkDropped,
+              hostSession === host,
+              hostPool[activeHostID]?.linkGeneration == startLinkGen else { return }
+        if watched {
+            let reloaded = await reloadSnapshot(sessionId: sid, force: true)
+            guard !Task.isCancelled,
+                  !hostLinkDropped,
+                  hostSession === host,
+                  hostPool[activeHostID]?.linkGeneration == startLinkGen else { return }
+            if reloaded {
+                touchWatchedPool(sid, host: host)
             }
         }
     }
 
+    internal func cancelActiveHostResync() {
+        activeHostResyncGeneration &+= 1
+        activeHostResyncTask?.cancel()
+        activeHostResyncTask = nil
+        activeHostResyncHost = nil
+    }
+
+    @discardableResult
+    internal func startResyncWatchedSessions() -> Task<Void, Never>? {
+        guard !hostLinkDropped, let host = hostSession else { return nil }
+        cancelActiveHostResync()
+        let generation = activeHostResyncGeneration
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.activeHostResyncGeneration == generation {
+                    self.activeHostResyncTask = nil
+                    self.activeHostResyncHost = nil
+                }
+            }
+            await self.resyncWatchedSessions()
+        }
+        activeHostResyncTask = task
+        activeHostResyncHost = host
+        return task
+    }
+
+    internal func awaitResyncWatchedSessions() async {
+        guard !Task.isCancelled, !hostLinkDropped, let initialHost = hostSession else { return }
+        var task = startResyncWatchedSessions()
+        while let currentTask = task {
+            await currentTask.value
+            guard !Task.isCancelled,
+                  !hostLinkDropped,
+                  hostSession === initialHost,
+                  activeHostResyncHost === initialHost,
+                  let nextTask = activeHostResyncTask,
+                  nextTask != currentTask else {
+                break
+            }
+            task = nextTask
+        }
+    }
+
+    internal func cancelActiveHostReopenReload(clearPendingResync: Bool = true) {
+        cancelActiveHostResync()
+        if clearPendingResync {
+            pendingResyncWatchedIDs.removeAll()
+        }
+        activeHostReopenReloadGeneration &+= 1
+        activeHostReopenReloadTask?.cancel()
+        activeHostReopenReloadTask = nil
+        activeHostReopenReloadHost = nil
+    }
+
+    /// Starts (or joins) the foreground host reopen reload without blocking the serial event loop.
+    @discardableResult
+    internal func startReloadAfterHostLinkReopened(force: Bool = false) -> Task<Void, Never>? {
+        guard let host = hostSession else { return nil }
+        if !force, let existingTask = activeHostReopenReloadTask, activeHostReopenReloadHost === host {
+            return existingTask
+        }
+        cancelActiveHostReopenReload(clearPendingResync: false)
+        if let slot = hostPool[activeHostID], slot.agent === host {
+            slot.cancelReload()
+        }
+        let generation = activeHostReopenReloadGeneration
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.activeHostReopenReloadGeneration == generation {
+                    self.activeHostReopenReloadTask = nil
+                    self.activeHostReopenReloadHost = nil
+                }
+            }
+            let retryDelaysMs = [500, 1500, 3000]
+            var loadedIndex: (sessions: [SessionSummary], cursor: SessionsCursorInfo?)?
+            var lastError: Error?
+            for attempt in 0...retryDelaysMs.count {
+                if attempt > 0 {
+                    try? await Task.sleep(for: .milliseconds(retryDelaysMs[attempt - 1]))
+                }
+                guard !Task.isCancelled,
+                      self.activeHostReopenReloadGeneration == generation,
+                      self.hostSession === host else {
+                    return
+                }
+                do {
+                    loadedIndex = try await Self.loadSessionIndex(host, current: self.sessions, cursor: self.sessionsCursor)
+                    lastError = nil
+                    break
+                } catch {
+                    if Self.isCancellationError(error) || Task.isCancelled { return }
+                    lastError = error
+                }
+            }
+            guard !Task.isCancelled,
+                  self.activeHostReopenReloadGeneration == generation,
+                  self.hostSession === host else {
+                return
+            }
+            guard let index = loadedIndex else {
+                if let lastError {
+                    self.reportConnectionError(lastError)
+                }
+                return
+            }
+            self.sessions = index.sessions
+            self.sessionsCursor = index.cursor
+            self.hostLinkDropped = false
+            self.connectionError = nil
+            self.statusMessage = nil
+            self.remoteHostErrors.removeValue(forKey: self.activeHostID)
+            if let slot = self.hostPool[self.activeHostID], slot.agent === host {
+                slot.linkDropped = false
+                slot.error = nil
+            }
+            if let list = try? await host.listProjects(),
+               !Task.isCancelled,
+               self.activeHostReopenReloadGeneration == generation,
+               self.hostSession === host {
+                self.projects = list
+            }
+            guard !Task.isCancelled,
+                  self.activeHostReopenReloadGeneration == generation,
+                  self.hostSession === host else { return }
+            await self.refreshAgentsFromHost()
+            guard !Task.isCancelled,
+                  self.activeHostReopenReloadGeneration == generation,
+                  self.hostSession === host else { return }
+            await self.awaitResyncWatchedSessions()
+            guard !Task.isCancelled,
+                  !self.hostLinkDropped,
+                  self.activeHostReopenReloadGeneration == generation,
+                  self.hostSession === host else { return }
+            if let slot = self.hostPool[self.activeHostID], slot.agent === host {
+                slot.isLoaded = true
+            }
+            self.lastReportedShownSession = nil
+            self.syncReportedShownSessions()
+        }
+        activeHostReopenReloadTask = task
+        activeHostReopenReloadHost = host
+        return task
+    }
+
     /// The daemon has a new session with the host in front: its index and the sessions in view are
     /// read again, since nothing of the old session carries over.
-    internal func reloadAfterHostLinkReopened() async {
-        guard let host = hostSession else { return }
-        if let slot = hostPool[activeHostID], slot.agent === host {
-            slot.linkDropped = false
+    internal func reloadAfterHostLinkReopened(force: Bool = false) async {
+        guard let initialHost = hostSession else { return }
+        var task = startReloadAfterHostLinkReopened(force: force)
+        while let currentTask = task {
+            await currentTask.value
+            guard !Task.isCancelled,
+                  hostSession === initialHost,
+                  activeHostReopenReloadHost === initialHost,
+                  let nextTask = activeHostReopenReloadTask,
+                  nextTask != currentTask else {
+                break
+            }
+            task = nextTask
         }
-        if let index = try? await Self.loadSessionIndex(host, current: sessions, cursor: sessionsCursor),
-           hostSession === host {
-            sessions = index.sessions
-            sessionsCursor = index.cursor
-        }
-        if let list = try? await host.listProjects(), hostSession === host {
-            projects = list
-        }
-        await refreshAgentsFromHost()
-        await resyncWatchedSessions()
-        if let slot = hostPool[activeHostID], slot.agent === host {
-            slot.isLoaded = true
-        }
-        lastReportedShownSession = nil
-        syncReportedShownSessions()
     }
 
     internal func handleHostEvent(_ event: HostEvent) async {
@@ -3951,6 +4195,7 @@ public final class SartoState {
             sessions.removeAll { $0.id == sid }
             replicas.removeValue(forKey: sid)
             watchedSessionOrder.removeAll { $0 == sid }
+            pendingResyncWatchedIDs.removeAll { $0 == sid }
             replicaAccessOrder.removeAll { $0 == sid }
             activeOpenTasks.removeValue(forKey: sid)?.cancel()
             snapshotRetryBySession.removeValue(forKey: sid)
@@ -4037,10 +4282,11 @@ public final class SartoState {
             devices.handleEvent(evt)
 
         case .resync:
-            await resyncWatchedSessions()
+            startResyncWatchedSessions()
 
         case .hostLinkClosed:
             hostLinkDropped = true
+            cancelActiveHostReopenReload()
             // The host's session ended so its server-side watch set is gone; drop local watch
             // tracking and cancel stale opens so reconnect always re-watches cleanly.
             watchedSessionOrder.removeAll()
@@ -4051,6 +4297,8 @@ public final class SartoState {
             outlineBySession.removeAll()
             if let slot = hostPool[activeHostID] {
                 slot.linkDropped = true
+                slot.linkGeneration &+= 1
+                slot.cancelReload()
                 slot.isLoaded = false
                 slot.watchedSessionOrder.removeAll()
                 slot.inFlightSnapshotSessionIDs.removeAll()
@@ -4061,11 +4309,13 @@ public final class SartoState {
             }
 
         case .hostLinkOpen:
-            // The first opening only says the session is there; one after a drop is a new session.
-            guard hostLinkDropped else { break }
-            hostLinkDropped = false
-            statusMessage = nil
-            await reloadAfterHostLinkReopened()
+            // The first opening only says the session is there; one after a drop (or while the
+            // foreground slot is still unloaded) needs a reload. Start non-blocking so a subsequent
+            // `.hostLinkClosed` can arrive and cancel the reload immediately.
+            let wasLinkDropped = hostLinkDropped || (hostPool[activeHostID]?.linkDropped ?? false)
+            let isUnloaded = !(hostPool[activeHostID]?.isLoaded ?? true)
+            guard wasLinkDropped || isUnloaded else { break }
+            startReloadAfterHostLinkReopened(force: wasLinkDropped)
 
         case .otherHostsUpdated, .otherHostPairing:
             break
@@ -4704,6 +4954,8 @@ public final class SartoState {
             syncReportedShownSessions()
         }
         let targetHost = hostSession
+        let startLinkGen = hostPool[activeHostID]?.linkGeneration
+        let startResyncGen = activeHostResyncGeneration
         async let watchCall: Bool = {
             do {
                 try await targetHost.watchSession(sessionId: id)
@@ -4716,13 +4968,17 @@ public final class SartoState {
             guard shouldReportShown else { return }
             _ = try? await targetHost.showSessions([id])
         }()
-        async let openCall: Void = reloadSnapshot(sessionId: id, force: true)
+        async let openCall: Bool = reloadSnapshot(sessionId: id, force: true)
         let watched = await watchCall
-        _ = await (showCall, openCall)
-        if self.hostSession === targetHost {
-            if watched {
+        let (_, reloaded) = await (showCall, openCall)
+        if !Task.isCancelled,
+           !hostLinkDropped,
+           self.hostSession === targetHost,
+           self.hostPool[self.activeHostID]?.linkGeneration == startLinkGen,
+           self.activeHostResyncGeneration == startResyncGen {
+            if watched && reloaded {
                 touchWatchedPool(id, host: targetHost)
-            } else {
+            } else if selectionGeneration == gen || replicas[id] == nil {
                 watchedSessionOrder.removeAll { $0 == id }
             }
         }
@@ -4801,23 +5057,23 @@ public final class SartoState {
         snapshotRetryBySession.removeValue(forKey: sessionId)
     }
 
-    private func reloadSnapshot(sessionId: String, force: Bool = false) async {
-        guard let hostSession else { return }
+    @discardableResult
+    private func reloadSnapshot(sessionId: String, force: Bool = false) async -> Bool {
+        guard !Task.isCancelled, !hostLinkDropped, let hostSession else { return false }
         if force {
             clearSnapshotFailure(sessionId: sessionId)
         } else if !canAutoReloadSnapshot(sessionId: sessionId) {
-            return
+            return false
         }
         let targetSession = hostSession
         if let existingTask = activeOpenTasks[sessionId] {
-            await existingTask.value
-            return
+            return await existingTask.value
         }
-        let task = Task { @MainActor [weak self] in
-            guard let self else { return }
+        let task = Task<Bool, Never> { @MainActor [weak self] in
+            guard let self else { return false }
             do {
                 let snapshot = try await targetSession.openSession(sessionId: sessionId)
-                guard !Task.isCancelled, self.hostSession === targetSession else { return }
+                guard !Task.isCancelled, !self.hostLinkDropped, self.hostSession === targetSession else { return false }
                 self.clearSnapshotFailure(sessionId: sessionId)
                 let incoming = ThreadReplica(snapshot: snapshot)
                 if let current = self.replicas[sessionId] {
@@ -4825,7 +5081,7 @@ public final class SartoState {
                     // received newer live patches in-flight. Forced reloads (explicit open, resync,
                     // or reconnect after a remote host restart that reset seq to 0) must replace it.
                     if !force && current.seq > incoming.seq {
-                        return
+                        return true
                     }
                     if current.seq == incoming.seq
                         && current.order.count == incoming.order.count
@@ -4837,7 +5093,7 @@ public final class SartoState {
                                 Task { [weak self] in await self?.refreshOutline(sessionId: sessionId) }
                             }
                         }
-                        return
+                        return true
                     }
                 }
                 self.toolVersionBySession[sessionId, default: 0] &+= 1
@@ -4853,17 +5109,20 @@ public final class SartoState {
                         await self?.refreshOutline(sessionId: sessionId)
                     }
                 }
+                return true
             } catch {
-                guard self.hostSession === targetSession else { return }
+                guard !Task.isCancelled, !self.hostLinkDropped, self.hostSession === targetSession else { return false }
                 self.recordSnapshotFailure(sessionId: sessionId)
                 self.reportConnectionError(error)
+                return false
             }
         }
         activeOpenTasks[sessionId] = task
-        await task.value
+        let result = await task.value
         if activeOpenTasks[sessionId] == task {
             activeOpenTasks.removeValue(forKey: sessionId)
         }
+        return result
     }
 
     private func syncConfigFromReplica(_ replica: ThreadReplica) {

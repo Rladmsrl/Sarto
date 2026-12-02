@@ -353,6 +353,7 @@ final class StageBackdropCoordinator: NSObject, MTKViewDelegate {
     private(set) var motionActive: Bool = true
     var interactiveRipples: Bool = true
     var isStreamingActivity: Bool = false
+    var reportToFPSMonitor: Bool = false
     var lastLiftoffToken: Int = 0
     private var lastStaticRenderSignature: Int = 0
 
@@ -543,7 +544,9 @@ final class StageBackdropCoordinator: NSObject, MTKViewDelegate {
             displayMaxFPS: PrismDisplayRefresh.maxFPS(for: view.window),
             conditions: PrismEnergyMonitor.shared.conditions
         )
-        PrismFrameRateMonitor.shared.updateTargetFPS(fps)
+        if reportToFPSMonitor {
+            PrismFrameRateMonitor.shared.updateTargetFPS(fps)
+        }
         if fps > 0 {
             if view.preferredFramesPerSecond != fps {
                 view.preferredFramesPerSecond = fps
@@ -639,7 +642,9 @@ final class StageBackdropCoordinator: NSObject, MTKViewDelegate {
         }
         lastDrawTime = now
 
-        PrismFrameRateMonitor.shared.recordFrame(at: now)
+        if reportToFPSMonitor {
+            PrismFrameRateMonitor.shared.recordFrame(at: now)
+        }
 
         // On-demand redraws of a paused backdrop keep the clock and the sea still.
         if running && motionActive {
@@ -792,6 +797,7 @@ private struct StageBackdropMetalRepresentable: NSViewRepresentable {
     let motionActive: Bool
     let interactiveRipples: Bool
     let isStreamingActivity: Bool
+    let reportToFPSMonitor: Bool
     let liftoffToken: Int
 
     func makeCoordinator() -> StageBackdropCoordinator {
@@ -851,6 +857,7 @@ private struct StageBackdropMetalRepresentable: NSViewRepresentable {
         coord.calmCenter = calmCenter
         coord.interactiveRipples = interactiveRipples
         coord.isStreamingActivity = isStreamingActivity
+        coord.reportToFPSMonitor = reportToFPSMonitor
         coord.setMotionActive(motionActive)
     }
 }
@@ -869,19 +876,22 @@ public struct AsciiRippleSeaView: View {
     public var intensity: Double
     public var bottomAuraState: PrismAuraState?
     public var interactiveRipples: Bool
+    public var reportToFPSMonitor: Bool
 
     public init(
         calmCenter: Bool = true,
         liftoffToken: Int = 0,
         intensity: Double = 1.0,
         bottomAuraState: PrismAuraState? = nil,
-        interactiveRipples: Bool = true
+        interactiveRipples: Bool = true,
+        reportToFPSMonitor: Bool = false
     ) {
         self.calmCenter = calmCenter
         self.liftoffToken = liftoffToken
         self.intensity = intensity
         self.bottomAuraState = bottomAuraState
         self.interactiveRipples = interactiveRipples
+        self.reportToFPSMonitor = reportToFPSMonitor
     }
 
     public var body: some View {
@@ -907,6 +917,7 @@ public struct AsciiRippleSeaView: View {
                     motionActive: motionActive,
                     interactiveRipples: interactiveRipples,
                     isStreamingActivity: isStreamingActivity,
+                    reportToFPSMonitor: reportToFPSMonitor,
                     liftoffToken: liftoffToken
                 )
             } else {

@@ -215,6 +215,27 @@ async function loadDecompress(): Promise<DecompressBuffer> {
   return (module.default ?? module) as DecompressBuffer
 }
 
+/**
+ * Refuses nested compressed archives (gzip, bzip2, zip) that `decompress` would expand without the
+ * `maxOutputLength` cap, and verifies a plain USTAR tar header before unpacking.
+ */
+function isPlainTarBuffer(buf: Buffer): boolean {
+  if (buf.length < 512) return false
+  if (buf[0] === 0x1f && buf[1] === 0x8b && buf[2] === 0x08) return false
+  if (buf[0] === 0x42 && buf[1] === 0x5a && buf[2] === 0x68 && buf[3]! >= 0x31 && buf[3]! <= 0x39) {
+    return false
+  }
+  if (
+    buf[0] === 0x50 &&
+    buf[1] === 0x4b &&
+    (buf[2] === 0x03 || buf[2] === 0x05 || buf[2] === 0x07) &&
+    (buf[3] === 0x04 || buf[3] === 0x06 || buf[3] === 0x08)
+  ) {
+    return false
+  }
+  return buf.subarray(257, 262).toString('ascii') === 'ustar'
+}
+
 /** Unpacks a `.tar.gz` in memory and checks each entry; throws when it is past the limits. */
 export async function readTarball(
   gz: Buffer,
@@ -235,6 +256,12 @@ export async function readTarball(
       { key: 'marketSkills.github.notTarball', params: { reason: (error as Error).message } },
       { cause: error },
     )
+  }
+  if (!isPlainTarBuffer(tar)) {
+    throw new LocalizedError({
+      key: 'marketSkills.github.notTarball',
+      params: { reason: 'expected a plain tar archive' },
+    })
   }
   const entries = await (decompress ?? (await loadDecompress()))(tar)
   return checkedEntries(entries, tarCommit(tar))

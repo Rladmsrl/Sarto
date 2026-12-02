@@ -191,7 +191,7 @@ private struct RailAgentGroup: View {
             .padding(.horizontal, 4)
 
             if !windows.isEmpty {
-                HStack(spacing: 14) {
+                HStack(spacing: 12) {
                     ForEach(windows) { window in
                         RailQuotaMeter(window: window)
                     }
@@ -244,31 +244,71 @@ private struct RailQuotaMeter: View {
                 RailQuotaResetLabel(
                     label: window.label,
                     resetsAtMs: resetsAt,
-                    color: window.remaining <= 0.1 ? tint : tokens.mutedForeground.opacity(0.8)
+                    activeColor: window.remaining <= 0.1 ? tint : tokens.mutedForeground.opacity(0.8),
+                    resetColor: tokens.mutedForeground.opacity(0.8)
                 )
             }
         }
-        .fixedSize()
     }
 }
 
-/// When a quota window resets, under its meter: a countdown within a day, else the weekday and
-/// time. Its own leaf view, so the minute tick re-renders only this text.
+/// Adaptive schedule for quota reset labels: silent once reset, jumps to the 24h countdown
+/// boundary when more than a day away, and ticks once a minute only during the final 24 hours.
+private struct QuotaResetTimelineSchedule: TimelineSchedule {
+    let resetsAt: Date
+
+    func entries(from startDate: Date, mode: TimelineScheduleMode) -> Entries {
+        Entries(current: startDate, resetsAt: resetsAt)
+    }
+
+    struct Entries: Sequence, IteratorProtocol {
+        var current: Date?
+        let resetsAt: Date
+
+        mutating func next() -> Date? {
+            guard let date = current else { return nil }
+            let remaining = resetsAt.timeIntervalSince(date)
+            if remaining <= 0 {
+                current = nil
+                return date
+            }
+            if remaining > 7 * 24 * 3600 {
+                let weekBoundary = resetsAt.addingTimeInterval(-7 * 24 * 3600)
+                current = weekBoundary > date ? weekBoundary : date.addingTimeInterval(60)
+                return date
+            }
+            if remaining > 24 * 3600 {
+                let dayBoundary = resetsAt.addingTimeInterval(-24 * 3600)
+                current = dayBoundary > date ? dayBoundary : date.addingTimeInterval(60)
+                return date
+            }
+            let nextMinute = date.addingTimeInterval(60)
+            current = nextMinute < resetsAt ? nextMinute : resetsAt
+            return date
+        }
+    }
+}
+
+/// When a quota window resets, under its meter: a countdown within a day, weekday & time within
+/// a week, else month & day. Its own leaf view, so ticks re-render only this text.
 private struct RailQuotaResetLabel: View {
     @Environment(\.prismL10n) private var l10n
     let label: String
     let resetsAtMs: Double
-    let color: Color
+    let activeColor: Color
+    let resetColor: Color
 
     var body: some View {
         let date = Date(timeIntervalSince1970: resetsAtMs / 1000)
         let locale = l10n.language.resolvedLocale
-        TimelineView(.everyMinute) { context in
+        TimelineView(QuotaResetTimelineSchedule(resetsAt: date)) { context in
+            let isReset = date.timeIntervalSince(context.date) <= 0
             Text(Self.text(resetsAt: date, now: context.date, l10n: l10n, locale: locale))
                 .font(.system(size: 9.5))
-                .foregroundStyle(color)
+                .foregroundStyle(isReset ? resetColor : activeColor)
                 .monospacedDigit()
                 .lineLimit(1)
+                .minimumScaleFactor(0.82)
         }
         .help(l10n.tr(
             "rail.quota.resetsTooltip",
@@ -281,10 +321,14 @@ private struct RailQuotaResetLabel: View {
         let seconds = resetsAt.timeIntervalSince(now)
         if seconds <= 0 { return l10n.tr("rail.quota.reset") }
         if seconds < 60 { return l10n.tr("rail.quota.resetsSoon") }
-        if seconds < 24 * 3600 {
+        if seconds <= 24 * 3600 {
             return l10n.tr("rail.quota.resetsIn", UsageCountdown.countdown(to: resetsAt, now: now, l10n: l10n))
         }
-        let when = resetsAt.formatted(Date.FormatStyle().weekday(.abbreviated).hour().minute().locale(locale))
+        if seconds <= 7 * 24 * 3600 {
+            let when = resetsAt.formatted(Date.FormatStyle().weekday(.abbreviated).hour().minute().locale(locale))
+            return l10n.tr("rail.quota.resetsAt", when)
+        }
+        let when = resetsAt.formatted(Date.FormatStyle().month(.abbreviated).day().locale(locale))
         return l10n.tr("rail.quota.resetsAt", when)
     }
 }
