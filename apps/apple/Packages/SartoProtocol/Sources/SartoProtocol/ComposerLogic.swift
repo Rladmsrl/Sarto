@@ -982,10 +982,11 @@ public enum ComposerChipsParser {
             let start = m.range.location
             return start..<caretUTF16
         }
-        // Partial URL still being typed (`https:/`).
+        // Partial URL still being typed (`https:/`). Scan back only over characters `urlRegex`
+        // accepts, so unspaced CJK text and full-width punctuation end the URL as they do there.
         let beforeChars = Array(before.utf16)
         var wordStart = beforeChars.count
-        while wordStart > 0 && !CharacterSet.whitespacesAndNewlines.contains(UnicodeScalar(beforeChars[wordStart - 1]) ?? " ") {
+        while wordStart > 0 && isURLUnit(beforeChars[wordStart - 1]) {
             wordStart -= 1
         }
         if wordStart < caretUTF16 {
@@ -995,6 +996,20 @@ public enum ComposerChipsParser {
             }
         }
         return nil
+    }
+
+    /// Whether `urlRegex` accepts this UTF-16 unit inside a URL; surrogate halves count, as the regex
+    /// excludes only BMP ranges.
+    private static func isURLUnit(_ unit: UInt16) -> Bool {
+        guard let scalar = UnicodeScalar(unit) else { return true }
+        if CharacterSet.whitespacesAndNewlines.contains(scalar) { return false }
+        switch unit {
+        case 0x3C, 0x3E, 0x22, 0x27, 0x60,
+             0x3000...0x303F, 0x4E00...0x9FFF, 0xFF00...0xFFEF:
+            return false
+        default:
+            return true
+        }
     }
 }
 

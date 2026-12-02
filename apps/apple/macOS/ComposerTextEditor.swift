@@ -1345,7 +1345,10 @@ final class ComposerNSTextView: NSTextView {
 
     override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting stillSelectingFlag: Bool) {
         super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelectingFlag)
-        guard !isSyncingStorage, !hasMarkedText() else { return }
+        // AppKit moves the selection from inside its own `endEditing` while it inserts or deletes;
+        // rebuilding storage there leaves the layout manager with stale ranges. The editing
+        // overrides re-sync through `handlePostEdit` once AppKit returns.
+        guard !isSyncingStorage, !isHandlingDirectEdit, !hasMarkedText() else { return }
         let sel = selectedPlainRange()
         if let typing = activeTypingRange {
             if sel.length > 0 || sel.location < typing.lowerBound || sel.location > typing.upperBound {

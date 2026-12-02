@@ -295,4 +295,22 @@ struct ComposerLogicTests {
         #expect(shifted[0].hasSameVisualContent(as: chips[0]))
         #expect(!shifted[0].hasSameVisualContent(as: chips[1]))
     }
+
+    @Test("typingRange stops at unspaced CJK text and full-width punctuation around links")
+    func typingRangeAroundUnspacedCJKLinks() {
+        func range(_ text: String, caret: Int? = nil) -> Range<Int>? {
+            ComposerChipsParser.typingRange(in: text, caretUTF16: caret ?? (text as NSString).length)
+        }
+        // A finished link followed by CJK text or full-width punctuation is no longer being typed.
+        #expect(range("看下https://a.com/x这个") == nil)
+        #expect(range("看 https://a.com/x这个") == nil)
+        #expect(range("看下https://a.com/x，") == nil)
+        // Caret at the end of or inside a link keeps that link editable.
+        #expect(range("看下https://a.com/x") == 2..<17)
+        #expect(range("看下https://a.com/x这个", caret: 10) == 2..<17)
+        // Partial URLs right after CJK text cover only the URL itself.
+        #expect(range("看下https:/") == 2..<9)
+        #expect(range("看下https://a.com/x这个和https:/") == 20..<27)
+        #expect(range("look https:/") == 5..<12)
+    }
 }
