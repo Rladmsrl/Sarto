@@ -78,7 +78,16 @@ async function readInstructionFiles(cwd: string, home: string): Promise<Instruct
   return out
 }
 
-async function scanSkillFolder(folder: string, out: Map<string, number>): Promise<void> {
+/**
+ * Adds the skills of `folder` that `mounted` keeps, by name, to `out`; a name taken by an earlier
+ * folder is skipped. A skill hidden from the model keeps its name, with no tokens: it still
+ * overrides the same name further down, yet puts nothing in the context.
+ */
+async function scanSkillFolder(
+  folder: string,
+  out: Map<string, number | null>,
+  mounted: (name: string, fields: Record<string, string>) => boolean = () => true,
+): Promise<void> {
   let entries
   try {
     entries = await readdir(folder, { withFileTypes: true })
@@ -104,7 +113,11 @@ async function scanSkillFolder(folder: string, out: Map<string, number>): Promis
       }
       const fields = frontmatter(head)
       const name = fields.name?.trim() || entry.name
-      if (out.has(name)) continue
+      if (out.has(name) || !mounted(name, fields)) continue
+      if (isTrue(fields['disable-model-invocation'])) {
+        out.set(name, null)
+        continue
+      }
       const description = fields.description?.trim() || ''
       const catalogLine = `- ${name} (${skillFile}): ${description}\n`
       out.set(name, estimateTokens(Buffer.byteLength(catalogLine, 'utf8')))
@@ -118,22 +131,37 @@ function bySize(a: ContextDefinitionEstimate, b: ContextDefinitionEstimate): num
   return (b.tokens ?? -1) - (a.tokens ?? -1) || a.name.localeCompare(b.name)
 }
 
-/** Discovers skills loaded by agy (user, project, and built-in) with frontmatter token estimates. */
+const isTrue = (value: string | undefined): boolean => value?.trim().toLowerCase() === 'true'
+
+/**
+ * Discovers skills loaded by agy (user, project, and built-in) with frontmatter token estimates.
+ * agy mounts only the built-in skills its config names, not every folder it ships, so with the
+ * session's slash commands a built-in skill counts when it is one of them, or when it is kept
+ * from the slash commands and only the model sees it.
+ */
 export async function estimateAgySkills(
   cwd: string,
   home = os.homedir(),
+  commands?: readonly string[],
 ): Promise<ContextDefinitionEstimate[]> {
-  const byName = new Map<string, number>()
+  const byName = new Map<string, number | null>()
   const roots = [
     path.join(cwd, '.agents', 'skills'),
     path.join(home, '.agents', 'skills'),
     path.join(home, '.gemini', 'antigravity-cli', 'skills'),
-    path.join(home, '.gemini', 'antigravity-cli', 'builtin', 'skills'),
   ]
   for (const root of roots) {
     await scanSkillFolder(root, byName)
   }
-  return [...byName.entries()].map(([name, tokens]) => ({ name, tokens })).sort(bySize)
+  const listed = commands ? new Set(commands) : null
+  await scanSkillFolder(
+    path.join(home, '.gemini', 'antigravity-cli', 'builtin', 'skills'),
+    byName,
+    (name, fields) => !listed || listed.has(name) || isTrue(fields['disable-slash-command']),
+  )
+  return [...byName.entries()]
+    .flatMap(([name, tokens]) => (tokens === null ? [] : [{ name, tokens }]))
+    .sort(bySize)
 }
 
 /** Lists MCP servers active on an agy session. */
@@ -154,8 +182,9 @@ export async function readAgyContextEstimates(
   cwd: string,
   servers: readonly McpServer[] | undefined,
   home = os.homedir(),
+  commands?: readonly string[],
 ): Promise<ContextEstimates> {
-  const skills = await estimateAgySkills(cwd, home)
+  const skills = await estimateAgySkills(cwd, home, commands)
   const mcpServers = estimateAgyMcpServers(servers)
   return {
     skills: skills.length > 0 ? skills : null,
@@ -170,6 +199,8 @@ export interface AgyContextInput {
   used: number
   size: number
   servers?: readonly McpServer[]
+  /** The session's slash commands, which name the built-in skills agy mounted. */
+  commands?: readonly string[]
   now?: number
 }
 
@@ -179,7 +210,7 @@ export async function buildAgyContextBreakdown(input: AgyContextInput): Promise<
   const now = input.now ?? Date.now()
   const [instructions, skills] = await Promise.all([
     readInstructionFiles(input.cwd, home),
-    estimateAgySkills(input.cwd, home),
+    estimateAgySkills(input.cwd, home, input.commands),
   ])
   const mcpServers = estimateAgyMcpServers(input.servers)
 

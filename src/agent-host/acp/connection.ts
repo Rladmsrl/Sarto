@@ -1338,6 +1338,7 @@ export class AcpConnection implements AgentConnection {
       used: session?.usage?.used ?? 0,
       size: session?.usage?.size ?? 0,
       servers: options.mcpServers ?? this.agyOpened.get(sessionId)?.options.mcpServers,
+      commands: this.agySlashCommands(sessionId),
     })
   }
 
@@ -1346,7 +1347,14 @@ export class AcpConnection implements AgentConnection {
       cwd,
       this.agyOpened.get(sessionId)?.options.mcpServers,
       this.hooks.agyHome ?? this.hooks.home,
+      this.agySlashCommands(sessionId),
     )
+  }
+
+  /** The slash commands agy reported for the session, or none before it reported any. */
+  private agySlashCommands(sessionId: string): string[] | undefined {
+    const commands = this.targets.get(sessionId)?.context().thread.session.commands
+    return commands && commands.length > 0 ? commands.map((command) => command.name) : undefined
   }
 
   /**

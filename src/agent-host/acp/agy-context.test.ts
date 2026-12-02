@@ -59,4 +59,33 @@ describe('agy-context', () => {
     expect(estimates.skills?.some((s) => s.name === 'demo-skill' && (s.tokens ?? 0) > 0)).toBe(true)
     expect(estimates.mcpServers).toEqual([{ name: 'sarto', tokens: null }])
   })
+
+  it('counts only the built-in skills agy mounts, and none hidden from the model', async () => {
+    const skill = async (root: string, folder: string, fields: string) => {
+      await mkdir(path.join(root, folder), { recursive: true })
+      await writeFile(
+        path.join(root, folder, 'SKILL.md'),
+        `---\nname: ${folder.replace(/_/g, '-')}\ndescription: About ${folder}.\n${fields}---\nBody\n`,
+      )
+    }
+    const builtin = path.join(home, '.gemini', 'antigravity-cli', 'builtin', 'skills')
+    await skill(builtin, 'listed_guide', '')
+    await skill(builtin, 'model-only', 'disable-slash-command: true\n')
+    await skill(builtin, 'unmounted', '')
+    await skill(builtin, 'user-only', 'disable-model-invocation: true\n')
+    await skill(path.join(home, '.agents', 'skills'), 'manual', 'disable-model-invocation: true\n')
+
+    const estimates = await readAgyContextEstimates(cwd, [], home, [
+      'listed-guide',
+      'user-only',
+      'manual',
+      'demo-skill',
+    ])
+
+    expect(estimates.skills?.map((s) => s.name).sort()).toEqual([
+      'demo-skill',
+      'listed-guide',
+      'model-only',
+    ])
+  })
 })
