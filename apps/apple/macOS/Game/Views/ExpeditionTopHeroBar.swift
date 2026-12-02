@@ -50,6 +50,26 @@ struct ExpeditionTopHeroBar: View {
                             .fixedSize()
                             .help(l10n.tr("game.vault.overdriveHelp"))
                     }
+
+                    if !state.codex.entries.isEmpty {
+                        let multText = String(format: "%.2f", state.codex.starMultiplier)
+                        Text("\(Image(systemName: "book.closed.fill")) \(l10n.tr("game.codex.heroPill", "\(state.codex.discoveredCount)", "\(state.codex.totalCards)", multText))")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(tokens.prismIris)
+                            .monospacedDigit()
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(tokens.prismIris.opacity(0.13)))
+                            .fixedSize()
+                            .help(l10n.tr(
+                                "game.codex.heroTooltip",
+                                "\(state.codex.discoveredCount)",
+                                "\(state.codex.totalCards)",
+                                "\(state.codex.totalStars)",
+                                "\(state.codex.maxStars)",
+                                multText
+                            ))
+                    }
                 }
                 .help(heroProfileTooltip)
 

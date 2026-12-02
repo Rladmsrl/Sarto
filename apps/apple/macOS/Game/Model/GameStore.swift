@@ -67,7 +67,8 @@ final class GameStore {
     /// Commands whose card/slot/choice inputs depend on the current server revision.
     private static let revisionGuardedCommands: Set<String> = [
         "equipCard", "unequipCard", "swapSlots", "reorderSlots", "openTodoCrate",
-        "pickTodoCrate", "salvageCard", "salvageBulk", "buyShopChip", "rerollShop", "claimBounty",
+        "pickTodoCrate", "salvageCard", "salvageBulk", "buyShopChip", "rerollShop",
+        "openPack", "revealPack", "pickPackCard", "dustPack", "claimBounty",
         "applyPatch", "merge", "pick", "runChoose", "runPick", "runBuy", "runCoffee",
         "runSwapSlots", "runSellSlot", "runReroll", "runAdvance", "runShopAction", "runMemory",
     ]
@@ -220,6 +221,7 @@ final class GameStore {
             let totalPower: Int
             let basePower: Int
             let proficiencyBonus: Double
+            let codexMultiplier: Double
             let chapter: Int
             let mergeMaxTier: Int
             let mergeComputePerTier: Int
@@ -245,6 +247,7 @@ final class GameStore {
                 totalPower = state.totalPower
                 basePower = state.basePower
                 proficiencyBonus = state.proficiencyBonus
+                codexMultiplier = state.codexMultiplier
                 chapter = state.chapter
                 mergeMaxTier = state.mergeMaxTier
                 mergeComputePerTier = state.mergeComputePerTier
@@ -1032,6 +1035,10 @@ final class GameStore {
         case "keep at least one chip": "game.command.keepOneChip"
         case "card equipped": "game.command.cardEquipped"
         case "already sold": "game.command.alreadySold"
+        case "pack pending": "game.command.packPending"
+        case "no pending pack": "game.command.noPendingPack"
+        case "reveal all first": "game.command.revealAllFirst"
+        case "already revealed": "game.command.alreadyRevealed"
         case "already claimed": "game.command.alreadyClaimed"
         case "not ready": "game.command.notReady"
         case "vfx locked": "game.command.vfxLocked"

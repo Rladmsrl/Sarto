@@ -339,7 +339,8 @@ The idle game runs on its own service and origin. `game.ts` holds every type and
   - loadout: `equipMain`, `equipAttackVfx`, `equipCard`, `unequipCard`, `swapSlots`,
     `reorderSlots`;
   - cards and the workshop: `merge`, `craftCard`, `applyPatch`, `salvageCard`, `salvageBulk`,
-    `openTodoCrate`, `pickTodoCrate`, `buyShopChip`, `rerollShop`, `claimBounty`;
+    `openTodoCrate`, `pickTodoCrate`, `buyShopChip`, `rerollShop`, `openPack`, `revealPack`,
+    `pickPackCard`, `dustPack`, `claimBounty`;
   - battle and choices: `challengeBoss`, `castUlt`, `setUltMode`, `pick`, `setPolicy`, `claim`;
   - runs (Hackathon and the Arcade Challenge): `runStart`, `runChoose`, `runPick`, `runBuy`,
     `runCoffee`, `runSkipFight`, `runSwapSlots`, `runSellSlot`, `runReroll`, `runAdvance`,

@@ -17,8 +17,14 @@ struct BalatroLoadoutSection: View {
     let onRequestConfirm: (GameConfirmModal) -> Void
     let onActionVfx: (GameActionVfxEvent.Kind) -> Void
 
+    private enum RightPanelTab: Hashable {
+        case bench
+        case codex
+    }
+
     @State private var inspectedSlot: Int? = nil
     @State private var availableWidth: CGFloat = 0
+    @State private var rightTab: RightPanelTab = .bench
 
     private typealias BenchEntry = GameStore.LoadoutAnalysisCache.BenchEntry
 
@@ -105,23 +111,32 @@ struct BalatroLoadoutSection: View {
                 .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(tokens.surface2))
                 .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(tokens.borderEtched, lineWidth: 1))
 
-                // 3-Slot Visible Chip Shop (replaces exponentially escalating blind draw)
-                if !state.shop.items.isEmpty {
+                // Blind 4-Pack Chip Shop (falls back to legacy 3-slot shelf on older servers)
+                if !state.packShop.packs.isEmpty {
+                    ChipPackShopSection(store: store, state: state)
+                } else if !state.shop.items.isEmpty {
                     chipShopTray(shopEntries: analysis.shopEntries)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .topLeading)
             .layoutPriority(1.38)
 
-            // Right Column (~42%): Bench List + Per-Chip Salvage + Smart Bulk Clean
+            // Right Column (~42%): Bench List + Codex Discovery Fog Wall
             VStack(alignment: .leading, spacing: 9) {
+                let hasCodex = !state.codex.entries.isEmpty
+                let activeRightTab: RightPanelTab = hasCodex ? rightTab : .bench
+
                 HStack(spacing: 6) {
-                    Text(l10n.tr("game.balatro.collectionTitle", "\(benchEntries.count)"))
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(tokens.foreground)
-                        .lineLimit(1)
+                    if hasCodex {
+                        rightPanelTabPicker(benchCount: benchEntries.count)
+                    } else {
+                        Text(l10n.tr("game.balatro.collectionTitle", "\(benchEntries.count)"))
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(tokens.foreground)
+                            .lineLimit(1)
+                    }
                     Spacer(minLength: 4)
-                    if !nonUpgrades.isEmpty {
+                    if activeRightTab == .bench && !nonUpgrades.isEmpty {
                         Button {
                             onRequestConfirm(.salvage)
                         } label: {
@@ -148,7 +163,9 @@ struct BalatroLoadoutSection: View {
                     }
                 }
 
-                if benchEntries.isEmpty {
+                if activeRightTab == .codex {
+                    CodexFogPanel(codex: state.codex)
+                } else if benchEntries.isEmpty {
                     Text(l10n.tr("game.loadout.noCards"))
                         .font(.system(size: 11.5))
                         .foregroundStyle(tokens.mutedForeground)
@@ -203,6 +220,42 @@ struct BalatroLoadoutSection: View {
                 if !stillPresent { inspectedSlot = nil }
             }
         }
+    }
+
+    private func rightPanelTabPicker(benchCount: Int) -> some View {
+        HStack(spacing: 2) {
+            rightTabButton(
+                title: l10n.tr("game.codex.benchTab", "\(benchCount)"),
+                active: rightTab == .bench
+            ) {
+                rightTab = .bench
+            }
+            rightTabButton(
+                title: l10n.tr("game.codex.tab"),
+                active: rightTab == .codex
+            ) {
+                rightTab = .codex
+            }
+        }
+        .padding(2)
+        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(tokens.surface1))
+        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(tokens.borderEtched, lineWidth: 0.8))
+    }
+
+    private func rightTabButton(title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 10.5, weight: active ? .bold : .medium))
+                .foregroundStyle(active ? tokens.foreground : tokens.mutedForeground)
+                .monospacedDigit()
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(active ? tokens.surface2 : Color.clear)
+                )
+        }
+        .buttonStyle(GamePressableButtonStyle())
     }
 
     private func chipShopTray(shopEntries: [Int: GameStore.LoadoutAnalysisCache.ShopEntry]) -> some View {
@@ -976,6 +1029,18 @@ private struct BenchChipRow: View {
                                     RoundedRectangle(cornerRadius: 4, style: .continuous)
                                         .fill(card.tier >= 2 ? tokens.prismAmber.opacity(0.14) : tokens.surface2)
                                 )
+                            let resolvedRarity = GameFormatting.resolvedRarity(for: card)
+                            if resolvedRarity != "common" {
+                                Text(GameFormatting.cardRarityCode(resolvedRarity, l10n: l10n))
+                                    .font(.system(size: 8.5, weight: .bold))
+                                    .foregroundStyle(GameFormatting.cardRarityBadgeInk(resolvedRarity, tokens: tokens))
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 1)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                            .fill(GameFormatting.cardRarityBadgeBackground(resolvedRarity, tokens: tokens))
+                                    )
+                            }
                             Text(GameFormatting.cardName(card, l10n: l10n))
                                 .font(.system(size: 11.5, weight: .bold))
                                 .foregroundStyle(tokens.foreground)

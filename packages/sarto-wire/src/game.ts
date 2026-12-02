@@ -22,9 +22,15 @@ export const FAMILIES: readonly Family[] = ['package', 'prompt', 'tool']
 
 export type Rarity = 'common' | 'rare' | 'legendary'
 
+export type CardRarity = 'common' | 'rare' | 'epic' | 'legendary'
+export const CARD_RARITIES: readonly CardRarity[] = ['common', 'rare', 'epic', 'legendary']
+
+export type PackId = 'core' | 'synergy' | 'econ' | 'ace'
+export const PACK_IDS: readonly PackId[] = ['core', 'synergy', 'econ', 'ace']
+
 export type CardEdition = 'none' | 'foil' | 'holo' | 'poly'
 
-export type CardEffectKind = 'chips' | 'mult' | 'xmult' | 'copyRight' | 'retrigger'
+export type CardEffectKind = 'chips' | 'mult' | 'xmult' | 'copyRight' | 'retrigger' | 'mirrorBoth'
 
 export type ArcadeStarterId = 'clone' | 'streak' | 'bank'
 export const ARCADE_STARTERS: readonly ArcadeStarterId[] = ['clone', 'streak', 'bank']
@@ -151,6 +157,10 @@ export type Command = CommandBase &
     | { type: 'salvageBulk'; args: { cardIds: string[] } }
     | { type: 'buyShopChip'; args: { index: number; autoEquip?: boolean } }
     | { type: 'rerollShop'; args: Record<string, never> }
+    | { type: 'openPack'; args: { packId: PackId } }
+    | { type: 'revealPack'; args: { index?: number; all?: boolean } }
+    | { type: 'pickPackCard'; args: { index: number; autoEquip?: boolean } }
+    | { type: 'dustPack'; args: Record<string, never> }
     | { type: 'claimBounty'; args: { id: string } }
     | { type: 'merge'; args: { cardIds: string[] } }
     | { type: 'craftCard'; args: { school?: School } }
@@ -190,6 +200,10 @@ export interface Card {
   tier: number
   /** Chip archetype id; legacy chips default from `school`. */
   def?: string
+  /** Intrinsic 4-tier chip rarity (`common` | `rare` | `epic` | `legendary`). */
+  rarity?: CardRarity
+  /** Current Codex star level (0..5) for this chip archetype. */
+  codexStars?: number
   /** Coating tier: none | foil (silver +chips) | holo (neon +mult) | poly (prism xMult). */
   edition?: CardEdition
   /** Server-resolved display & scoring fields included in GameStateView. */
@@ -203,6 +217,7 @@ export interface Card {
   bountyCoins?: number
   hasteBonus?: number
   bossBonus?: number
+  packRebate?: number
   /** Game Coins returned when salvaging this chip from the bench. */
   salvageValue?: number
   /** Arcade Challenge run-only metadata. */
@@ -289,6 +304,97 @@ export interface MainShopView {
   freeRerolls: number
 }
 
+export interface PackOfferView {
+  id: PackId
+  price: number
+  /** Rarity probabilities in whole percent summing to 100. */
+  rates: Record<CardRarity, number>
+  /** Minimum rarity guaranteed on slot 3 (`rare` or `epic`). */
+  slot3MinRarity: CardRarity
+  /** Share of same-rarity rolls weighted toward this pack's theme UP pool (0..100). */
+  themeUpPercent: number
+  minTier: number
+  maxTier: number
+  discoveredUpCount: number
+  totalUpCount: number
+}
+
+export interface PendingPackSlotView {
+  index: number
+  revealed: boolean
+  /** Aura glow shown on the sealed card back before flip (may disguise 1 tier lower for breakthrough drama). */
+  previewAura: CardRarity
+  /** Sent only after `revealed === true` so unflipped mystery cards never leak over the wire. */
+  rarity?: CardRarity
+  breakthrough?: boolean
+  card?: Card
+  shardGain?: number
+  wasNew?: boolean
+  starUps?: number
+  newStars?: number
+  newShards?: number
+  shardsNeeded?: number
+  /** Server-computed exact power previews once revealed. */
+  equipDelta?: number
+  mergeToTier?: number
+  mergeDelta?: number
+}
+
+export interface PendingPackView {
+  id: string
+  packId: PackId
+  isPity: boolean
+  rebateCoins: number
+  slots: PendingPackSlotView[]
+}
+
+export interface PackShopView {
+  packs: PackOfferView[]
+  /** Ace Pack legendary hard pity counter (0..acePityTarget-1). */
+  acePity: number
+  acePityTarget: number
+  /** Highest salvage value of any single chip obtainable this chapter (< cheapest pack price). */
+  maxChapterSalvage: number
+  pendingPack?: PendingPackView | null
+}
+
+export interface CodexRarityProgressView {
+  rarity: CardRarity
+  discovered: number
+  total: number
+  mastered: boolean
+  /** Multiplicative bonus granted when all chips of this rarity are discovered (e.g. 0.04..0.08). */
+  setBonus: number
+  /** Additive bonus per star of this rarity (e.g. 0.010..0.020). */
+  starBonus: number
+}
+
+export interface CodexEntryView {
+  /** Equals `def` when discovered; opaque placeholder when undiscovered so unowned chip ids never leak. */
+  id: string
+  packId: PackId
+  rarity: CardRarity
+  discovered: boolean
+  stars: number
+  shards: number
+  shardsNeeded: number
+  /** Present only when `discovered === true`. */
+  def?: string
+  school?: School
+  name?: string
+  desc?: string
+}
+
+export interface CodexView {
+  discoveredCount: number
+  totalCards: number
+  totalStars: number
+  maxStars: number
+  starMultiplier: number
+  rarityProgress: CodexRarityProgressView[]
+  entries: CodexEntryView[]
+}
+
 export interface DailyBountyView {
   id: string
   progress: number
@@ -322,7 +428,7 @@ export interface ScoringStep {
   copySlot?: number | null
   cardId: string
   /** Structured source for client i18n formatting. */
-  source?: 'card' | 'blueprint' | 'retrigger' | 'edition' | 'empty'
+  source?: 'card' | 'blueprint' | 'retrigger' | 'mirror' | 'edition' | 'empty'
   edition?: CardEdition
   kind: 'chips' | 'mult' | 'xmult'
   /** Numeric delta or multiplier applied in this step. */
@@ -386,6 +492,8 @@ export interface PowerBreakdown {
   startMult?: number
   chips?: number
   mult?: number
+  codexMultiplier?: number
+  relicMultiplier?: number
   hand?: BuildHandView
   steps?: ScoringStep[]
 }
@@ -494,6 +602,8 @@ export interface GameStateView {
   todoCrate?: TodoCrateView
   vault?: IdleVaultView
   shop?: MainShopView
+  packShop?: PackShopView
+  codex?: CodexView
   bounties?: DailyBountyView[]
   craftCost?: { random: number; targeted: number }
   patchCost?: { edition: number; rebase: number; upgrade: number }
@@ -1016,6 +1126,35 @@ export function parseCommand(raw: unknown): Command | string {
     }
     case 'rerollShop':
       return { ...base, type: 'rerollShop', args: {} }
+    case 'openPack': {
+      if (!PACK_IDS.includes(args.packId as PackId)) return 'bad packId'
+      return { ...base, type: 'openPack', args: { packId: args.packId as PackId } }
+    }
+    case 'revealPack': {
+      if (args.all !== undefined && typeof args.all !== 'boolean') return 'bad all'
+      if (args.index !== undefined && (!isCount(args.index) || args.index > 2)) return 'bad index'
+      if (args.all !== true && args.index === undefined) return 'bad args'
+      return {
+        ...base,
+        type: 'revealPack',
+        args: args.all === true ? { all: true } : { index: args.index as number },
+      }
+    }
+    case 'pickPackCard': {
+      if (!isCount(args.index) || args.index > 2) return 'bad index'
+      if (args.autoEquip !== undefined && typeof args.autoEquip !== 'boolean')
+        return 'bad autoEquip'
+      return {
+        ...base,
+        type: 'pickPackCard',
+        args:
+          args.autoEquip === undefined
+            ? { index: args.index }
+            : { index: args.index, autoEquip: args.autoEquip },
+      }
+    }
+    case 'dustPack':
+      return { ...base, type: 'dustPack', args: {} }
     case 'claimBounty':
       if (!isId(args.id, 64)) return 'bad id'
       return { ...base, type: 'claimBounty', args: { id: args.id } }

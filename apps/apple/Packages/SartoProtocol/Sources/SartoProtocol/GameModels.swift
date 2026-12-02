@@ -96,11 +96,15 @@ public struct GameCardInfo: Sendable, Equatable, Identifiable {
     public var school: String
     public var tier: Int
     public var def: String?
+    /// `common`, `rare`, `epic` or `legendary`.
+    public var rarity: String
+    /// Current Codex star level (`0...5`) for this chip archetype.
+    public var codexStars: Int
     /// `none`, `foil`, `holo` or `poly`.
     public var edition: String
     public var name: String?
     public var desc: String?
-    /// `chips`, `mult`, `xmult`, `copyRight` or `retrigger`.
+    /// `chips`, `mult`, `xmult`, `copyRight`, `retrigger` or `mirrorBoth`.
     public var effectKind: String?
     public var effectValue: Double?
     public var rightmostBonus: Double?
@@ -109,6 +113,7 @@ public struct GameCardInfo: Sendable, Equatable, Identifiable {
     public var bountyCoins: Int?
     public var hasteBonus: Double?
     public var bossBonus: Double?
+    public var packRebate: Double?
     public var salvageValue: Int
     /// Arcade Challenge run-only metadata.
     public var engineType: String?
@@ -122,6 +127,8 @@ public struct GameCardInfo: Sendable, Equatable, Identifiable {
         self.school = school
         tier = safeGameInt(obj["tier"]?.doubleValue, default: 1, min: 1, max: 99)
         def = obj["def"]?.stringValue
+        rarity = obj["rarity"]?.stringValue ?? "common"
+        codexStars = safeGameInt(obj["codexStars"]?.doubleValue, min: 0, max: 5)
         edition = obj["edition"]?.stringValue ?? "none"
         name = obj["name"]?.stringValue
         desc = obj["desc"]?.stringValue
@@ -133,6 +140,7 @@ public struct GameCardInfo: Sendable, Equatable, Identifiable {
         bountyCoins = safeGameOptionalInt(obj["bountyCoins"]?.doubleValue, min: 0)
         hasteBonus = obj["hasteBonus"]?.doubleValue
         bossBonus = obj["bossBonus"]?.doubleValue
+        packRebate = obj["packRebate"]?.doubleValue
         let fallbackSalvage = fallbackGameSalvageValue(tier: tier, edition: edition)
         salvageValue = safeGameOptionalInt(obj["salvageValue"]?.doubleValue, min: 0) ?? fallbackSalvage
         engineType = obj["engineType"]?.stringValue
@@ -283,6 +291,229 @@ public struct GameMainShopInfo: Sendable, Equatable {
         items = obj["items"]?.arrayValue?.compactMap { $0.objectValue.flatMap(GameMainShopItemInfo.init) } ?? []
         rerollCost = safeGameInt(obj["rerollCost"]?.doubleValue, default: 25, min: 0)
         freeRerolls = safeGameInt(obj["freeRerolls"]?.doubleValue, min: 0)
+    }
+}
+
+public struct GamePackOfferInfo: Sendable, Equatable, Identifiable {
+    /// `core`, `synergy`, `econ` or `ace`.
+    public var id: String
+    public var price: Int
+    public var commonRate: Int
+    public var rareRate: Int
+    public var epicRate: Int
+    public var legendaryRate: Int
+    public var slot3MinRarity: String
+    public var themeUpPercent: Int
+    public var minTier: Int
+    public var maxTier: Int
+    public var discoveredUpCount: Int
+    public var totalUpCount: Int
+
+    public func rate(for rarity: String) -> Int {
+        switch rarity {
+        case "legendary": legendaryRate
+        case "epic": epicRate
+        case "rare": rareRate
+        default: commonRate
+        }
+    }
+
+    init?(_ obj: [String: JSONValue]) {
+        guard let id = obj["id"]?.stringValue else { return nil }
+        self.id = id
+        price = safeGameInt(obj["price"]?.doubleValue, default: 150, min: 0)
+        let rates = obj["rates"]?.objectValue ?? [:]
+        commonRate = safeGameInt(rates["common"]?.doubleValue, min: 0, max: 100)
+        rareRate = safeGameInt(rates["rare"]?.doubleValue, min: 0, max: 100)
+        epicRate = safeGameInt(rates["epic"]?.doubleValue, min: 0, max: 100)
+        legendaryRate = safeGameInt(rates["legendary"]?.doubleValue, min: 0, max: 100)
+        slot3MinRarity = obj["slot3MinRarity"]?.stringValue ?? "rare"
+        themeUpPercent = safeGameInt(obj["themeUpPercent"]?.doubleValue, default: 70, min: 0, max: 100)
+        minTier = safeGameInt(obj["minTier"]?.doubleValue, default: 1, min: 1, max: 10)
+        maxTier = safeGameInt(obj["maxTier"]?.doubleValue, default: 2, min: 1, max: 10)
+        discoveredUpCount = safeGameInt(obj["discoveredUpCount"]?.doubleValue, min: 0)
+        totalUpCount = safeGameInt(obj["totalUpCount"]?.doubleValue, default: 7, min: 1)
+    }
+}
+
+public struct GamePendingPackSlotInfo: Sendable, Equatable, Identifiable {
+    public var id: Int { index }
+    public var index: Int
+    public var revealed: Bool
+    /// Preview aura shown on the sealed back (`common`, `rare`, `epic`, `legendary`).
+    public var previewAura: String
+    /// Present only when `revealed == true`.
+    public var rarity: String?
+    public var breakthrough: Bool
+    public var card: GameCardInfo?
+    public var shardGain: Int
+    public var wasNew: Bool
+    public var starUps: Int
+    public var newStars: Int
+    public var newShards: Int
+    public var shardsNeeded: Int
+    public var equipDelta: Int
+    public var mergeToTier: Int?
+    public var mergeDelta: Int?
+
+    init?(_ obj: [String: JSONValue]) {
+        index = safeGameInt(obj["index"]?.doubleValue, min: 0, max: 2)
+        revealed = obj["revealed"]?.boolValue ?? false
+        previewAura = obj["previewAura"]?.stringValue ?? "common"
+        rarity = obj["rarity"]?.stringValue
+        breakthrough = obj["breakthrough"]?.boolValue ?? false
+        card = obj["card"]?.objectValue.flatMap(GameCardInfo.init)
+        shardGain = safeGameInt(obj["shardGain"]?.doubleValue, default: 1, min: 0)
+        wasNew = obj["wasNew"]?.boolValue ?? false
+        starUps = safeGameInt(obj["starUps"]?.doubleValue, min: 0)
+        newStars = safeGameInt(obj["newStars"]?.doubleValue, min: 0, max: 5)
+        newShards = safeGameInt(obj["newShards"]?.doubleValue, min: 0)
+        shardsNeeded = safeGameInt(obj["shardsNeeded"]?.doubleValue, default: 2, min: 1)
+        equipDelta = safeGameInt(obj["equipDelta"]?.doubleValue, rounded: true)
+        mergeToTier = safeGameOptionalInt(obj["mergeToTier"]?.doubleValue, min: 2, max: 10)
+        mergeDelta = safeGameOptionalInt(obj["mergeDelta"]?.doubleValue, rounded: true)
+    }
+}
+
+public struct GamePendingPackInfo: Sendable, Equatable, Identifiable {
+    public var id: String
+    public var packId: String
+    public var isPity: Bool
+    public var rebateCoins: Int
+    public var slots: [GamePendingPackSlotInfo]
+
+    public var revealedCount: Int { slots.filter(\.revealed).count }
+    public var allRevealed: Bool { !slots.isEmpty && slots.allSatisfy(\.revealed) }
+
+    init?(_ obj: [String: JSONValue]) {
+        guard let id = obj["id"]?.stringValue, let packId = obj["packId"]?.stringValue else { return nil }
+        self.id = id
+        self.packId = packId
+        isPity = obj["isPity"]?.boolValue ?? false
+        rebateCoins = safeGameInt(obj["rebateCoins"]?.doubleValue, min: 0)
+        slots = obj["slots"]?.arrayValue?.compactMap { $0.objectValue.flatMap(GamePendingPackSlotInfo.init) } ?? []
+        if slots.isEmpty { return nil }
+    }
+}
+
+public struct GamePackShopInfo: Sendable, Equatable {
+    public var packs: [GamePackOfferInfo]
+    public var acePity: Int
+    public var acePityTarget: Int
+    public var maxChapterSalvage: Int
+    public var pendingPack: GamePendingPackInfo?
+
+    public init(
+        packs: [GamePackOfferInfo] = [],
+        acePity: Int = 0,
+        acePityTarget: Int = 4,
+        maxChapterSalvage: Int = 125,
+        pendingPack: GamePendingPackInfo? = nil
+    ) {
+        self.packs = packs
+        self.acePity = acePity
+        self.acePityTarget = max(1, acePityTarget)
+        self.maxChapterSalvage = maxChapterSalvage
+        self.pendingPack = pendingPack
+    }
+
+    init(_ obj: [String: JSONValue]) {
+        packs = obj["packs"]?.arrayValue?.compactMap { $0.objectValue.flatMap(GamePackOfferInfo.init) } ?? []
+        acePity = safeGameInt(obj["acePity"]?.doubleValue, min: 0)
+        acePityTarget = safeGameInt(obj["acePityTarget"]?.doubleValue, default: 4, min: 1)
+        maxChapterSalvage = safeGameInt(obj["maxChapterSalvage"]?.doubleValue, default: 125, min: 0)
+        pendingPack = obj["pendingPack"]?.objectValue.flatMap(GamePendingPackInfo.init)
+    }
+}
+
+public struct GameCodexRarityProgressInfo: Sendable, Equatable, Identifiable {
+    public var id: String { rarity }
+    public var rarity: String
+    public var discovered: Int
+    public var total: Int
+    public var mastered: Bool
+    public var setBonus: Double
+    public var starBonus: Double
+
+    init?(_ obj: [String: JSONValue]) {
+        guard let rarity = obj["rarity"]?.stringValue else { return nil }
+        self.rarity = rarity
+        discovered = safeGameInt(obj["discovered"]?.doubleValue, min: 0)
+        total = safeGameInt(obj["total"]?.doubleValue, default: 1, min: 1)
+        mastered = obj["mastered"]?.boolValue ?? false
+        setBonus = obj["setBonus"]?.doubleValue ?? 0
+        starBonus = obj["starBonus"]?.doubleValue ?? 0.01
+    }
+}
+
+public struct GameCodexEntryInfo: Sendable, Equatable, Identifiable {
+    public var id: String
+    public var packId: String
+    public var rarity: String
+    public var discovered: Bool
+    public var stars: Int
+    public var shards: Int
+    public var shardsNeeded: Int
+    public var def: String?
+    public var school: String?
+    public var name: String?
+    public var desc: String?
+
+    init?(_ obj: [String: JSONValue]) {
+        guard let id = obj["id"]?.stringValue,
+              let packId = obj["packId"]?.stringValue,
+              let rarity = obj["rarity"]?.stringValue
+        else { return nil }
+        self.id = id
+        self.packId = packId
+        self.rarity = rarity
+        discovered = obj["discovered"]?.boolValue ?? false
+        stars = safeGameInt(obj["stars"]?.doubleValue, min: 0, max: 5)
+        shards = safeGameInt(obj["shards"]?.doubleValue, min: 0)
+        shardsNeeded = safeGameInt(obj["shardsNeeded"]?.doubleValue, default: 2, min: 1)
+        def = obj["def"]?.stringValue
+        school = obj["school"]?.stringValue
+        name = obj["name"]?.stringValue
+        desc = obj["desc"]?.stringValue
+    }
+}
+
+public struct GameCodexInfo: Sendable, Equatable {
+    public var discoveredCount: Int
+    public var totalCards: Int
+    public var totalStars: Int
+    public var maxStars: Int
+    public var starMultiplier: Double
+    public var rarityProgress: [GameCodexRarityProgressInfo]
+    public var entries: [GameCodexEntryInfo]
+
+    public init(
+        discoveredCount: Int = 0,
+        totalCards: Int = 28,
+        totalStars: Int = 0,
+        maxStars: Int = 140,
+        starMultiplier: Double = 1.0,
+        rarityProgress: [GameCodexRarityProgressInfo] = [],
+        entries: [GameCodexEntryInfo] = []
+    ) {
+        self.discoveredCount = discoveredCount
+        self.totalCards = max(1, totalCards)
+        self.totalStars = totalStars
+        self.maxStars = max(1, maxStars)
+        self.starMultiplier = starMultiplier
+        self.rarityProgress = rarityProgress
+        self.entries = entries
+    }
+
+    init(_ obj: [String: JSONValue]) {
+        discoveredCount = safeGameInt(obj["discoveredCount"]?.doubleValue, min: 0)
+        totalCards = safeGameInt(obj["totalCards"]?.doubleValue, default: 28, min: 1)
+        totalStars = safeGameInt(obj["totalStars"]?.doubleValue, min: 0)
+        maxStars = safeGameInt(obj["maxStars"]?.doubleValue, default: 140, min: 1)
+        let rawMult = obj["starMultiplier"]?.doubleValue ?? 1.0
+        starMultiplier = rawMult.isFinite && rawMult >= 1.0 ? rawMult : 1.0
+        rarityProgress = obj["rarityProgress"]?.arrayValue?.compactMap { $0.objectValue.flatMap(GameCodexRarityProgressInfo.init) } ?? []
+        entries = obj["entries"]?.arrayValue?.compactMap { $0.objectValue.flatMap(GameCodexEntryInfo.init) } ?? []
     }
 }
 
@@ -910,6 +1141,8 @@ public struct GameStateInfo: Sendable, Equatable {
     public var startMult: Double
     public var chips: Int
     public var mult: Double
+    public var codexMultiplier: Double
+    public var relicMultiplier: Double
     public var buildHand: GameBuildHandInfo?
     public var scoringSteps: [GameScoringStepInfo]
     public var mainWeapon: String?
@@ -953,6 +1186,8 @@ public struct GameStateInfo: Sendable, Equatable {
     public var todoCrate: GameTodoCrateInfo
     public var vault: GameIdleVaultInfo
     public var shop: GameMainShopInfo
+    public var packShop: GamePackShopInfo
+    public var codex: GameCodexInfo
     public var bounties: [GameDailyBountyInfo]
     public var craftRandomCost: Int
     public var craftTargetedCost: Int
@@ -997,6 +1232,10 @@ public struct GameStateInfo: Sendable, Equatable {
         startMult = p["startMult"]?.doubleValue ?? 4.0
         chips = safeGameInt(p["chips"]?.doubleValue, default: defaultChips, min: 0, rounded: true)
         mult = p["mult"]?.doubleValue ?? 4.0
+        let rawCodexMult = p["codexMultiplier"]?.doubleValue ?? 1.0
+        codexMultiplier = rawCodexMult.isFinite && rawCodexMult >= 1.0 ? rawCodexMult : 1.0
+        let rawRelicMult = p["relicMultiplier"]?.doubleValue ?? 1.0
+        relicMultiplier = rawRelicMult.isFinite && rawRelicMult >= 1.0 ? rawRelicMult : 1.0
         buildHand = p["hand"]?.objectValue.flatMap(GameBuildHandInfo.init)
         scoringSteps = p["steps"]?.arrayValue?.compactMap { $0.objectValue.flatMap(GameScoringStepInfo.init) } ?? []
 
@@ -1067,6 +1306,8 @@ public struct GameStateInfo: Sendable, Equatable {
         todoCrate = obj["todoCrate"]?.objectValue.map(GameTodoCrateInfo.init) ?? GameTodoCrateInfo()
         vault = obj["vault"]?.objectValue.map(GameIdleVaultInfo.init) ?? GameIdleVaultInfo()
         shop = obj["shop"]?.objectValue.map(GameMainShopInfo.init) ?? GameMainShopInfo()
+        packShop = obj["packShop"]?.objectValue.map(GamePackShopInfo.init) ?? GamePackShopInfo()
+        codex = obj["codex"]?.objectValue.map(GameCodexInfo.init) ?? GameCodexInfo()
         bounties = obj["bounties"]?.arrayValue?.compactMap { $0.objectValue.flatMap(GameDailyBountyInfo.init) } ?? []
         let craft = obj["craftCost"]?.objectValue ?? [:]
         craftRandomCost = safeGameInt(craft["random"]?.doubleValue, default: 120, min: 0)

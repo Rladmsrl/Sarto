@@ -56,78 +56,122 @@ enum GameFormatting {
     }
 
     private struct MainCardSpec {
+        let rarity: String
         let kind: String
         let baseVal: Double
+        let frontChipsBonus: Double
+        let distinctChipsScale: Double
+        let startChipsPct: Double
+        let edgeMultBonus: Double
         let rightmostBonus: Double
         let leftmostBonus: Double
+        let centerBonus: Double
+        let flushBonus: Double
         let sameSchoolScale: Double
         let distinctSchoolScale: Double
         let coatedScale: Double
+        let polyScale: Double
+        let setScale: Double
         let bankScale: Double
         let bountyCoins: Int
         let hasteBonus: Double
         let bossBonus: Double
         let critRateBonus: Double
         let critDamageBonus: Double
+        let packRebate: Double
 
         var isProtectedMechanic: Bool {
-            kind == "copyRight" || kind == "retrigger"
+            rarity == "legendary" || rarity == "epic"
+                || kind == "copyRight" || kind == "retrigger" || kind == "mirrorBoth"
                 || bountyCoins > 0 || hasteBonus > 0 || bossBonus > 0
                 || critRateBonus > 0 || coatedScale > 0 || bankScale > 0
+                || polyScale > 0 || setScale > 0 || packRebate > 0
         }
 
         init(
+            rarity: String = "common",
             kind: String,
             baseVal: Double,
+            frontChipsBonus: Double = 0,
+            distinctChipsScale: Double = 0,
+            startChipsPct: Double = 0,
+            edgeMultBonus: Double = 0,
             rightmostBonus: Double = 0,
             leftmostBonus: Double = 0,
+            centerBonus: Double = 0,
+            flushBonus: Double = 0,
             sameSchoolScale: Double = 0,
             distinctSchoolScale: Double = 0,
             coatedScale: Double = 0,
+            polyScale: Double = 0,
+            setScale: Double = 0,
             bankScale: Double = 0,
             bountyCoins: Int = 0,
             hasteBonus: Double = 0,
             bossBonus: Double = 0,
             critRateBonus: Double = 0,
-            critDamageBonus: Double = 0
+            critDamageBonus: Double = 0,
+            packRebate: Double = 0
         ) {
+            self.rarity = rarity
             self.kind = kind
             self.baseVal = baseVal
+            self.frontChipsBonus = frontChipsBonus
+            self.distinctChipsScale = distinctChipsScale
+            self.startChipsPct = startChipsPct
+            self.edgeMultBonus = edgeMultBonus
             self.rightmostBonus = rightmostBonus
             self.leftmostBonus = leftmostBonus
+            self.centerBonus = centerBonus
+            self.flushBonus = flushBonus
             self.sameSchoolScale = sameSchoolScale
             self.distinctSchoolScale = distinctSchoolScale
             self.coatedScale = coatedScale
+            self.polyScale = polyScale
+            self.setScale = setScale
             self.bankScale = bankScale
             self.bountyCoins = bountyCoins
             self.hasteBonus = hasteBonus
             self.bossBonus = bossBonus
             self.critRateBonus = critRateBonus
             self.critDamageBonus = critDamageBonus
+            self.packRebate = packRebate
         }
     }
 
     private static let mainCardSpecs: [String: MainCardSpec] = [
-        "orch-pipe": MainCardSpec(kind: "chips", baseVal: 22),
-        "orch-pair": MainCardSpec(kind: "xmult", baseVal: 1.11, rightmostBonus: 0.22),
-        "orch-swarm": MainCardSpec(kind: "xmult", baseVal: 1.09, sameSchoolScale: 0.09),
-        "orch-nexus": MainCardSpec(kind: "xmult", baseVal: 1.1, coatedScale: 0.06),
-        "review-shield": MainCardSpec(kind: "mult", baseVal: 1.35),
-        "review-combo": MainCardSpec(kind: "mult", baseVal: 1.6),
-        "review-bounty": MainCardSpec(kind: "mult", baseVal: 1.25, bountyCoins: 2),
-        "review-shatter": MainCardSpec(kind: "xmult", baseVal: 1.11, bossBonus: 0.3),
-        "review-vaultlord": MainCardSpec(kind: "xmult", baseVal: 1.09, bankScale: 0.015, bountyCoins: 3),
-        "search-rag": MainCardSpec(kind: "chips", baseVal: 26),
-        "search-index": MainCardSpec(kind: "mult", baseVal: 1.45),
-        "search-crit": MainCardSpec(kind: "xmult", baseVal: 1.12, leftmostBonus: 0.22),
-        "search-spectrum": MainCardSpec(kind: "xmult", baseVal: 1.1, distinctSchoolScale: 0.1),
-        "search-overload": MainCardSpec(kind: "xmult", baseVal: 1.09, critRateBonus: 0.12, critDamageBonus: 0.35),
-        "rewrite-spark": MainCardSpec(kind: "mult", baseVal: 1.5),
-        "rewrite-turbo": MainCardSpec(kind: "xmult", baseVal: 1.14),
-        "rewrite-overdrive": MainCardSpec(kind: "chips", baseVal: 21, hasteBonus: 0.1),
-        "rewrite-echo": MainCardSpec(kind: "retrigger", baseVal: 1.0),
-        "rewrite-cascade": MainCardSpec(kind: "retrigger", baseVal: 1.0, hasteBonus: 0.08),
-        "joker-blueprint": MainCardSpec(kind: "copyRight", baseVal: 0),
+        // Common (8)
+        "search-rag": MainCardSpec(rarity: "common", kind: "chips", baseVal: 26, frontChipsBonus: 0.15),
+        "orch-pipe": MainCardSpec(rarity: "common", kind: "chips", baseVal: 22, distinctChipsScale: 0.06),
+        "review-shield": MainCardSpec(rarity: "common", kind: "mult", baseVal: 1.35, startChipsPct: 0.12),
+        "search-index": MainCardSpec(rarity: "common", kind: "mult", baseVal: 1.45, critRateBonus: 0.04),
+        "rewrite-spark": MainCardSpec(rarity: "common", kind: "mult", baseVal: 1.5, edgeMultBonus: 0.55),
+        "review-bounty": MainCardSpec(rarity: "common", kind: "mult", baseVal: 1.25, bountyCoins: 2),
+        "orch-pair": MainCardSpec(rarity: "common", kind: "xmult", baseVal: 1.11, rightmostBonus: 0.22),
+        "search-crit": MainCardSpec(rarity: "common", kind: "xmult", baseVal: 1.12, leftmostBonus: 0.22),
+        // Rare (9)
+        "rewrite-overdrive": MainCardSpec(rarity: "rare", kind: "chips", baseVal: 21, hasteBonus: 0.1),
+        "review-combo": MainCardSpec(rarity: "rare", kind: "mult", baseVal: 1.6),
+        "orch-swarm": MainCardSpec(rarity: "rare", kind: "xmult", baseVal: 1.09, sameSchoolScale: 0.09),
+        "search-spectrum": MainCardSpec(rarity: "rare", kind: "xmult", baseVal: 1.1, distinctSchoolScale: 0.1),
+        "review-monolith": MainCardSpec(rarity: "rare", kind: "xmult", baseVal: 1.1, flushBonus: 0.2),
+        "rewrite-railgun": MainCardSpec(rarity: "rare", kind: "xmult", baseVal: 1.11, centerBonus: 0.24),
+        "review-shatter": MainCardSpec(rarity: "rare", kind: "xmult", baseVal: 1.11, bossBonus: 0.3),
+        "search-sniper": MainCardSpec(rarity: "rare", kind: "xmult", baseVal: 1.08, critRateBonus: 0.08, critDamageBonus: 0.55),
+        "rewrite-clock": MainCardSpec(rarity: "rare", kind: "xmult", baseVal: 1.08, hasteBonus: 0.16),
+        // Epic (7)
+        "orch-nexus": MainCardSpec(rarity: "epic", kind: "xmult", baseVal: 1.1, coatedScale: 0.06),
+        "review-vaultlord": MainCardSpec(rarity: "epic", kind: "xmult", baseVal: 1.09, bankScale: 0.015, bountyCoins: 3),
+        "search-overload": MainCardSpec(rarity: "epic", kind: "xmult", baseVal: 1.09, critRateBonus: 0.12, critDamageBonus: 0.35),
+        "orch-tax": MainCardSpec(rarity: "epic", kind: "chips", baseVal: 19, packRebate: 0.08),
+        "rewrite-turbo": MainCardSpec(rarity: "epic", kind: "xmult", baseVal: 1.14),
+        "search-prism-core": MainCardSpec(rarity: "epic", kind: "xmult", baseVal: 1.12, polyScale: 0.09),
+        "review-catalyst": MainCardSpec(rarity: "epic", kind: "xmult", baseVal: 1.1, setScale: 0.16),
+        // Legendary (4)
+        "joker-blueprint": MainCardSpec(rarity: "legendary", kind: "copyRight", baseVal: 0),
+        "rewrite-echo": MainCardSpec(rarity: "legendary", kind: "retrigger", baseVal: 1.0),
+        "rewrite-cascade": MainCardSpec(rarity: "legendary", kind: "retrigger", baseVal: 1.0, hasteBonus: 0.08),
+        "orch-mirror": MainCardSpec(rarity: "legendary", kind: "mirrorBoth", baseVal: 0.55),
     ]
 
     private static let defaultDefBySchool: [String: String] = [
@@ -306,7 +350,11 @@ enum GameFormatting {
     static func scoringStepLabel(_ step: GameScoringStepInfo, l10n: PrismL10n) -> String {
         guard let source = step.source else { return step.label }
         if source == "empty" {
-            if step.label.lowercased().contains("left") {
+            let lower = step.label.lowercased()
+            if lower.contains("sides") {
+                return l10n.tr("game.step.emptySides")
+            }
+            if lower.contains("left") {
                 return l10n.tr("game.step.emptyLeft")
             }
             return l10n.tr("game.step.emptyRight")
@@ -322,6 +370,14 @@ enum GameFormatting {
             case "holo": return l10n.tr("game.step.holo", multVal)
             case "poly": return l10n.tr("game.step.poly", xVal)
             default: break
+            }
+        }
+        if source == "mirror" {
+            switch step.kind {
+            case "chips": return l10n.tr("game.step.mirrorChips", intVal)
+            case "mult": return l10n.tr("game.step.mirrorMult", multVal)
+            case "xmult": return l10n.tr("game.step.mirrorXMult", xVal)
+            default: return step.label
             }
         }
         if source == "retrigger" {
@@ -351,11 +407,23 @@ enum GameFormatting {
         let baseStr = formatCompact(state.basePower)
         let chipsStr = formatCompact(state.chips)
         let powerStr = formatCompact(state.power)
+        var text: String
         if state.chapter >= 2 {
             let relicPct = "\((state.chapter - 1) * 15)"
-            return l10n.tr("game.power.breakdownRelic", baseStr, prof, chipsStr, mult, relicPct, powerStr)
+            text = l10n.tr("game.power.breakdownRelic", baseStr, prof, chipsStr, mult, relicPct, powerStr)
+        } else {
+            text = l10n.tr("game.power.breakdown", baseStr, prof, chipsStr, mult, powerStr)
         }
-        return l10n.tr("game.power.breakdown", baseStr, prof, chipsStr, mult, powerStr)
+        if state.codexMultiplier > 1.001 {
+            let codexPart = l10n.tr(
+                "game.codex.summary",
+                "\(state.codex.discoveredCount)",
+                "\(state.codex.totalCards)",
+                String(format: "%.2f", state.codexMultiplier)
+            )
+            text += " · \(codexPart)"
+        }
+        return text
     }
 
     // MARK: - Chip & Coating Visuals
@@ -380,6 +448,10 @@ enum GameFormatting {
             }
             return l10n.tr("game.balatro.effectRetriggerLeft")
         }
+        if kind == "mirrorBoth" {
+            let scale = card.effectValue ?? mirrorTierScale(card.tier)
+            return l10n.tr("game.balatro.effectMirrorScaled", String(format: "%.2f", scale))
+        }
         let val = card.effectValue ?? spec.baseVal
         if kind == "chips" { return l10n.tr("game.balatro.effectChips", formatCompact(safeRoundInt(val))) }
         let formatted = formatMult(val)
@@ -393,7 +465,7 @@ enum GameFormatting {
             AnyShapeStyle(tokens.danger)
         case "xmult":
             AnyShapeStyle(LinearGradient(colors: [tokens.prismAmber, tokens.danger], startPoint: .leading, endPoint: .trailing))
-        case "copyRight":
+        case "copyRight", "mirrorBoth":
             AnyShapeStyle(LinearGradient(colors: [tokens.prismCobalt, tokens.prismIris], startPoint: .leading, endPoint: .trailing))
         case "retrigger":
             AnyShapeStyle(LinearGradient(colors: [tokens.prismIris, tokens.prismCoral], startPoint: .leading, endPoint: .trailing))
@@ -480,13 +552,129 @@ enum GameFormatting {
         return motionTier == .subtle ? min(30, policy) : policy
     }
 
-    /// Foreground text colour of a chip's effect kind: chips cobalt, mult red, xMult amber ink, Clone and Echo iris.
+    /// Foreground text colour of a chip's effect kind: chips cobalt, mult red, xMult amber ink, Clone/Echo/Mirror iris.
     static func statColor(_ effectKind: String?, tokens: PrismTokens) -> Color {
         switch effectKind {
         case "mult": tokens.danger
         case "xmult": tokens.prismAmberInk
-        case "copyRight", "retrigger": tokens.prismIris
+        case "copyRight", "retrigger", "mirrorBoth": tokens.prismIris
         default: tokens.prismCobalt
+        }
+    }
+
+    // MARK: - 4-Tier Chip Rarity & Blind Pack Helpers (strictly PrismTokens)
+
+    static let cardRarityDisplayOrder = ["legendary", "epic", "rare", "common"]
+
+    static func cardRarityRank(_ rarity: String) -> Int {
+        switch rarity {
+        case "legendary": 3
+        case "epic": 2
+        case "rare": 1
+        default: 0
+        }
+    }
+
+    /// Resolves a chip's rarity, falling back to local catalog metadata when connected to an older
+    /// server that omitted `card.rarity` (which decodes as `"common"`).
+    static func resolvedRarity(for card: GameCardInfo) -> String {
+        if card.rarity == "common", let def = card.def, let spec = mainCardSpecs[def], spec.rarity != "common" {
+            return spec.rarity
+        }
+        return card.rarity
+    }
+
+    static func cardRarityLabel(_ rarity: String, l10n: PrismL10n) -> String {
+        l10n.lookup("game.cardRarity.\(rarity)") ?? rarity
+    }
+
+    static func cardRarityCode(_ rarity: String, l10n: PrismL10n) -> String {
+        l10n.lookup("game.cardRarity.code.\(rarity)") ?? rarity
+    }
+
+    static func cardRarityAuraHint(_ rarity: String, l10n: PrismL10n) -> String {
+        l10n.lookup("game.cardRarity.aura.\(rarity)") ?? rarity
+    }
+
+    static func cardRarityStarBonusPercent(_ rarity: String) -> String {
+        switch rarity {
+        case "legendary": "2.0"
+        case "epic": "1.5"
+        case "rare": "1.2"
+        default: "1.0"
+        }
+    }
+
+    static func cardRarityColor(_ rarity: String, tokens: PrismTokens) -> Color {
+        switch rarity {
+        case "legendary": tokens.prismAmber
+        case "epic": tokens.prismIris
+        case "rare": tokens.prismCobalt
+        default: tokens.mutedForeground
+        }
+    }
+
+    static func cardRarityTextColor(_ rarity: String, tokens: PrismTokens) -> Color {
+        switch rarity {
+        case "legendary": tokens.prismAmberInk
+        case "epic": tokens.prismIris
+        case "rare": tokens.prismCobalt
+        default: tokens.mutedForeground
+        }
+    }
+
+    static func cardRarityBadgeBackground(_ rarity: String, tokens: PrismTokens) -> AnyShapeStyle {
+        switch rarity {
+        case "legendary":
+            AnyShapeStyle(LinearGradient(colors: [tokens.prismAmber, tokens.prismCoral], startPoint: .leading, endPoint: .trailing))
+        case "epic":
+            AnyShapeStyle(tokens.prismIris.opacity(0.15))
+        case "rare":
+            AnyShapeStyle(tokens.prismCobalt.opacity(0.14))
+        default:
+            AnyShapeStyle(tokens.surface2)
+        }
+    }
+
+    static func cardRarityBadgeInk(_ rarity: String, tokens: PrismTokens) -> Color {
+        rarity == "legendary" ? GameInk.onSolid(tokens) : cardRarityTextColor(rarity, tokens: tokens)
+    }
+
+    static func packName(_ packId: String, l10n: PrismL10n) -> String {
+        l10n.lookup("game.pack.\(packId).name") ?? packId
+    }
+
+    static func packBadge(_ packId: String, l10n: PrismL10n) -> String {
+        l10n.lookup("game.pack.\(packId).badge") ?? ""
+    }
+
+    static func packSubtitle(_ packId: String, l10n: PrismL10n) -> String {
+        l10n.lookup("game.pack.\(packId).sub") ?? ""
+    }
+
+    static func packSymbol(_ packId: String) -> String {
+        switch packId {
+        case "core": "shippingbox.fill"
+        case "synergy": "bolt.fill"
+        case "econ": "scope"
+        default: "sparkles"
+        }
+    }
+
+    static func packAccentColor(_ packId: String, tokens: PrismTokens) -> Color {
+        switch packId {
+        case "core": tokens.prismCobalt
+        case "synergy": tokens.prismAmber
+        case "econ": tokens.success
+        default: tokens.prismIris
+        }
+    }
+
+    static func packButtonInk(_ packId: String, tokens: PrismTokens) -> Color {
+        switch packId {
+        case "synergy": GameInk.onAmber(tokens)
+        case "econ": GameInk.onSuccess(tokens)
+        default: GameInk.onSolid(tokens)
         }
     }
 
@@ -570,6 +758,10 @@ enum GameFormatting {
         return (base * factor * 100.0).rounded() / 100.0
     }
 
+    private static func mirrorTierScale(_ tier: Int) -> Double {
+        (cloneTierScale(tier) * 0.55 * 100.0).rounded() / 100.0
+    }
+
     static func patchMaxTier(in state: GameStateInfo) -> Int {
         max(2, state.mergeMaxTier - 1)
     }
@@ -604,7 +796,12 @@ enum GameFormatting {
         case xmult
         case copyRight
         case retrigger
+        case mirrorBoth
         case other
+
+        var isMeta: Bool {
+            self == .copyRight || self == .retrigger || self == .mirrorBoth
+        }
     }
 
     fileprivate enum SimEdition: UInt8, Hashable, Sendable {
@@ -667,14 +864,22 @@ enum GameFormatting {
             let kind: UInt8
             let edition: UInt8
             let isWild: Bool
-            let rawChips: Int
-            let rawMult: Double
+            let rawChipsBase: Double
+            let rawMultBase: Double
             let xMultBase: Double
+            let frontChipsBonus: Double
+            let distinctChipsScale: Double
+            let startChipsPct: Double
+            let edgeMultBonus: Double
             let rightmostBonus: Double
             let leftmostBonus: Double
+            let centerBonus: Double
+            let flushBonus: Double
             let sameSchoolScale: Double
             let distinctSchoolScale: Double
             let coatedScale: Double
+            let polyScale: Double
+            let setScale: Double
             let bankScale: Double
             let hasteScaled: Double
             let critRateBonus: Double
@@ -686,14 +891,22 @@ enum GameFormatting {
         fileprivate let kind: SimKind
         fileprivate let edition: SimEdition
         fileprivate let isWild: Bool
-        fileprivate let rawChips: Int
-        fileprivate let rawMult: Double
+        fileprivate let rawChipsBase: Double
+        fileprivate let rawMultBase: Double
         fileprivate let xMultBase: Double
+        fileprivate let frontChipsBonus: Double
+        fileprivate let distinctChipsScale: Double
+        fileprivate let startChipsPct: Double
+        fileprivate let edgeMultBonus: Double
         fileprivate let rightmostBonus: Double
         fileprivate let leftmostBonus: Double
+        fileprivate let centerBonus: Double
+        fileprivate let flushBonus: Double
         fileprivate let sameSchoolScale: Double
         fileprivate let distinctSchoolScale: Double
         fileprivate let coatedScale: Double
+        fileprivate let polyScale: Double
+        fileprivate let setScale: Double
         fileprivate let bankScale: Double
         fileprivate let hasteScaled: Double
         fileprivate let critRateBonus: Double
@@ -711,6 +924,8 @@ enum GameFormatting {
         let chipScale: Double
         let foilChips: Int
         let relicMult: Double
+        let codexMult: Double
+        let activeFamilySets: Int
         let bankDivisor: Int
         let defaultBankBucket: Int
         fileprivate let perkSchools: SchoolQuad
@@ -729,14 +944,16 @@ enum GameFormatting {
             let chipScale = max(1.0, baseTotal / 100.0)
             self.chipScale = chipScale
             self.foilChips = max(1, GameFormatting.safeRoundInt(12.0 * chipScale))
-            self.relicMult = GameFormatting.chapterRelicMultiplier(chapter: state.chapter)
+            self.relicMult = state.relicMultiplier > 1.0 ? state.relicMultiplier : GameFormatting.chapterRelicMultiplier(chapter: state.chapter)
+            self.codexMult = max(1.0, state.codexMultiplier)
             let bankDivisor = 200 * max(1, state.chapter)
             self.bankDivisor = bankDivisor
             let defaultBankBucket = max(0, state.compute) / bankDivisor
             self.defaultBankBucket = defaultBankBucket
 
-            // Mirror battle.ts: perks (including monorepo wildcard) count toward 3-piece school sets.
+            // Mirror battle.ts: perks (including monorepo wildcard) count toward 3-piece school & family sets.
             var perkSchools = SchoolQuad()
+            var familyCounts: [String: Int] = [:]
             for perk in state.perks {
                 if perk.id == "monorepo" {
                     perkSchools.review += 1
@@ -745,9 +962,11 @@ enum GameFormatting {
                     perkSchools.orchestrate += 1
                 } else {
                     perkSchools.add(GameFormatting.schoolIndex(perk.school))
+                    familyCounts[perk.family, default: 0] += 1
                 }
             }
             self.perkSchools = perkSchools
+            self.activeFamilySets = familyCounts.values.filter { $0 >= 3 }.count
 
             var currentSlots: [SimCard?] = []
             var currentSlotIds: [String?] = []
@@ -781,6 +1000,15 @@ enum GameFormatting {
             self.curPower = simulatePower(slots: currentSlots, bankBucket: defaultBankBucket)
         }
 
+        private func activeSetsCount(schoolCounts: SchoolQuad) -> Int {
+            var total = activeFamilySets
+            if schoolCounts.review + perkSchools.review >= 3 { total += 1 }
+            if schoolCounts.search + perkSchools.search >= 3 { total += 1 }
+            if schoolCounts.rewrite + perkSchools.rewrite >= 3 { total += 1 }
+            if schoolCounts.orchestrate + perkSchools.orchestrate >= 3 { total += 1 }
+            return total
+        }
+
         func simCard(for card: GameCardInfo) -> SimCard {
             GameFormatting.makeSimCard(card, chipScale: chipScale)
         }
@@ -794,6 +1022,8 @@ enum GameFormatting {
             let schoolCounts: SchoolQuad
             let distinctSchools: Int
             let coatedCount: Int
+            let polyCount: Int
+            let activeSets: Int
             let adjustedEffectiveRatio: Double
             let startChips: Int
             let startMult: Double
@@ -801,13 +1031,17 @@ enum GameFormatting {
 
         private func makePrecomputedNoCopy(
             equipped: [SimCard],
-            hand: (chips: Int, mult: Double, speedBonus: Double)
+            hand: (chips: Int, mult: Double, speedBonus: Double, isFlush: Bool)
         ) -> PrecomputedNoCopy {
             var schoolCounts = SchoolQuad()
             var coatedCount = 0
+            var polyCount = 0
+            var startChipsBonus = 1.0
             for c in equipped {
                 schoolCounts.add(c.schoolIndex)
                 if c.edition != .none { coatedCount += 1 }
+                if c.edition == .poly { polyCount += 1 }
+                if c.startChipsPct > 0 { startChipsBonus += c.startChipsPct }
             }
             let candCombat = GameFormatting.cardCombatFactorSim(
                 equipped: equipped,
@@ -816,12 +1050,14 @@ enum GameFormatting {
                 perkSchools: perkSchools
             )
             let ratio = baseEffectiveRatio * (candCombat / max(0.1, curCombat))
-            let startChips = GameFormatting.safeRoundInt(baseTotal * 0.5 + Double(hand.chips) * chipScale)
+            let startChips = GameFormatting.safeRoundInt((baseTotal * 0.5 + Double(hand.chips) * chipScale) * startChipsBonus)
             let startMult = ((2.0 + hand.mult) * 100.0).rounded() / 100.0
             return PrecomputedNoCopy(
                 schoolCounts: schoolCounts,
                 distinctSchools: schoolCounts.distinctCount,
                 coatedCount: coatedCount,
+                polyCount: polyCount,
+                activeSets: activeSetsCount(schoolCounts: schoolCounts),
                 adjustedEffectiveRatio: ratio,
                 startChips: startChips,
                 startMult: startMult
@@ -841,13 +1077,20 @@ enum GameFormatting {
             let adjustedEffectiveRatio = baseEffectiveRatio * (candCombat / max(0.1, curCombat))
 
             if equipped.isEmpty {
-                return GameFormatting.safeRoundInt(baseTotal * relicMult * adjustedEffectiveRatio)
+                return GameFormatting.safeRoundInt(baseTotal * relicMult * codexMult * adjustedEffectiveRatio)
             }
 
             let distinctSchools = schoolCounts.distinctCount
             var coatedCount = 0
-            for c in equipped where c.edition != .none { coatedCount += 1 }
-            var chips = GameFormatting.safeRoundInt(baseTotal * 0.5 + Double(candHand.chips) * chipScale)
+            var polyCount = 0
+            var startChipsBonus = 1.0
+            for c in equipped {
+                if c.edition != .none { coatedCount += 1 }
+                if c.edition == .poly { polyCount += 1 }
+                if c.startChipsPct > 0 { startChipsBonus += c.startChipsPct }
+            }
+            let activeSets = activeSetsCount(schoolCounts: schoolCounts)
+            var chips = GameFormatting.safeRoundInt((baseTotal * 0.5 + Double(candHand.chips) * chipScale) * startChipsBonus)
             var mult = ((2.0 + candHand.mult) * 100.0).rounded() / 100.0
 
             func applyEdition(_ card: SimCard) {
@@ -871,7 +1114,7 @@ enum GameFormatting {
                     var targetSlot = -1
                     while nextSlot < activeSlots.count {
                         guard let cand = activeSlots[nextSlot] else { break }
-                        if cand.kind == .copyRight || cand.kind == .retrigger {
+                        if cand.kind.isMeta {
                             nextSlot += 1
                             continue
                         }
@@ -892,7 +1135,7 @@ enum GameFormatting {
                     var targetSlot = -1
                     while prevSlot >= 0 {
                         guard let cand = activeSlots[prevSlot] else { break }
-                        if cand.kind == .retrigger || cand.kind == .copyRight {
+                        if cand.kind.isMeta {
                             prevSlot -= 1
                             continue
                         }
@@ -907,21 +1150,45 @@ enum GameFormatting {
                     return
                 }
 
+                if card.kind == .mirrorBoth {
+                    let ownScale = scale * card.copyScale
+                    if sourceSlot > 0, let left = activeSlots[sourceSlot - 1], !left.kind.isMeta {
+                        applyCard(left, sourceSlot: sourceSlot - 1, scale: ownScale, isCopy: true)
+                    }
+                    if sourceSlot + 1 < activeSlots.count, let right = activeSlots[sourceSlot + 1], !right.kind.isMeta {
+                        applyCard(right, sourceSlot: sourceSlot + 1, scale: ownScale, isCopy: true)
+                    }
+                    if !isCopy { applyEdition(card) }
+                    return
+                }
+
                 let isRightmost = sourceSlot == count - 1
                 let isLeftmost = sourceSlot == 0
+                let isFrontTwo = sourceSlot <= 1
+                let isEdge = isLeftmost || isRightmost
+                let isCenter = count >= 3 && sourceSlot == count / 2
                 let otherSameSchool = max(0, schoolCounts.count(for: card.schoolIndex) - 1)
                 switch card.kind {
                 case .chips:
-                    let raw = card.rawChips
+                    var rawDouble = card.rawChipsBase
+                    if card.frontChipsBonus > 0 && isFrontTwo { rawDouble *= (1.0 + card.frontChipsBonus) }
+                    if card.distinctChipsScale > 0 && distinctSchools > 0 {
+                        rawDouble *= (1.0 + card.distinctChipsScale * Double(distinctSchools))
+                    }
+                    let raw = max(1, GameFormatting.safeRoundInt(rawDouble))
                     chips += isCopy ? max(1, GameFormatting.safeRoundInt(Double(raw) * scale)) : raw
                 case .mult:
-                    let raw = card.rawMult
+                    var raw = card.rawMultBase
+                    if card.edgeMultBonus > 0 && isEdge { raw += card.edgeMultBonus }
+                    raw = (raw * 100.0).rounded() / 100.0
                     let val = isCopy ? (raw * scale * 100.0).rounded() / 100.0 : raw
                     mult = ((mult + val) * 100.0).rounded() / 100.0
                 case .xmult:
                     var raw = card.xMultBase
                     if card.rightmostBonus > 0 && isRightmost { raw += card.rightmostBonus }
                     if card.leftmostBonus > 0 && isLeftmost { raw += card.leftmostBonus }
+                    if card.centerBonus > 0 && isCenter { raw += card.centerBonus }
+                    if card.flushBonus > 0 && candHand.isFlush { raw += card.flushBonus }
                     if card.sameSchoolScale > 0 && otherSameSchool > 0 {
                         raw += card.sameSchoolScale * Double(otherSameSchool)
                     }
@@ -931,13 +1198,19 @@ enum GameFormatting {
                     if card.coatedScale > 0 && coatedCount > 0 {
                         raw += card.coatedScale * Double(coatedCount)
                     }
+                    if card.polyScale > 0 && polyCount > 0 {
+                        raw += card.polyScale * Double(polyCount)
+                    }
+                    if card.setScale > 0 && activeSets > 0 {
+                        raw += card.setScale * Double(activeSets)
+                    }
                     if card.bankScale > 0 && bankBucket > 0 {
                         raw += min(0.36, Double(bankBucket) * card.bankScale)
                     }
                     raw = (raw * 100.0).rounded() / 100.0
                     let val = isCopy ? ((1.0 + (raw - 1.0) * scale) * 100.0).rounded() / 100.0 : raw
                     mult = (mult * val * 100.0).rounded() / 100.0
-                case .copyRight, .retrigger, .other:
+                case .copyRight, .retrigger, .mirrorBoth, .other:
                     break
                 }
                 if !isCopy {
@@ -950,7 +1223,7 @@ enum GameFormatting {
                 applyCard(card, sourceSlot: idx, scale: 1.0, isCopy: false)
             }
 
-            let total = Double(chips) * mult * relicMult
+            let total = Double(chips) * mult * relicMult * codexMult
             return GameFormatting.safeRoundInt(total * adjustedEffectiveRatio)
         }
 
@@ -960,12 +1233,14 @@ enum GameFormatting {
             cards: [SimCard],
             offset: Int,
             bankBucket: Int,
-            hand: (chips: Int, mult: Double, speedBonus: Double),
+            hand: (chips: Int, mult: Double, speedBonus: Double, isFlush: Bool),
             precomputedNoCopy: PrecomputedNoCopy?
         ) -> Int {
             let schoolCounts: SchoolQuad
             let distinctSchools: Int
             let coatedCount: Int
+            let polyCount: Int
+            let activeSets: Int
             let adjustedEffectiveRatio: Double
             var chips: Int
             var mult: Double
@@ -974,6 +1249,8 @@ enum GameFormatting {
                 schoolCounts = pre.schoolCounts
                 distinctSchools = pre.distinctSchools
                 coatedCount = pre.coatedCount
+                polyCount = pre.polyCount
+                activeSets = pre.activeSets
                 adjustedEffectiveRatio = pre.adjustedEffectiveRatio
                 chips = pre.startChips
                 mult = pre.startMult
@@ -981,8 +1258,16 @@ enum GameFormatting {
                 schoolCounts = GameFormatting.resolveSchoolCounts(contiguous: cards)
                 distinctSchools = schoolCounts.distinctCount
                 var coated = 0
-                for c in cards where c.edition != .none { coated += 1 }
+                var poly = 0
+                var startChipsBonus = 1.0
+                for c in cards {
+                    if c.edition != .none { coated += 1 }
+                    if c.edition == .poly { poly += 1 }
+                    if c.startChipsPct > 0 { startChipsBonus += c.startChipsPct }
+                }
                 coatedCount = coated
+                polyCount = poly
+                activeSets = activeSetsCount(schoolCounts: schoolCounts)
                 let candCombat = GameFormatting.cardCombatFactorSim(
                     equipped: cards,
                     handSpeedBonus: hand.speedBonus,
@@ -990,7 +1275,7 @@ enum GameFormatting {
                     perkSchools: perkSchools
                 )
                 adjustedEffectiveRatio = baseEffectiveRatio * (candCombat / max(0.1, curCombat))
-                chips = GameFormatting.safeRoundInt(baseTotal * 0.5 + Double(hand.chips) * chipScale)
+                chips = GameFormatting.safeRoundInt((baseTotal * 0.5 + Double(hand.chips) * chipScale) * startChipsBonus)
                 mult = ((2.0 + hand.mult) * 100.0).rounded() / 100.0
             }
 
@@ -1016,7 +1301,7 @@ enum GameFormatting {
                     var targetPos = -1
                     while nextPos < n {
                         let cand = cards[nextPos]
-                        if cand.kind == .copyRight || cand.kind == .retrigger {
+                        if cand.kind.isMeta {
                             nextPos += 1
                             continue
                         }
@@ -1035,7 +1320,7 @@ enum GameFormatting {
                     var targetPos = -1
                     while prevPos >= 0 {
                         let cand = cards[prevPos]
-                        if cand.kind == .retrigger || cand.kind == .copyRight {
+                        if cand.kind.isMeta {
                             prevPos -= 1
                             continue
                         }
@@ -1049,22 +1334,46 @@ enum GameFormatting {
                     return
                 }
 
+                if card.kind == .mirrorBoth {
+                    let ownScale = scale * card.copyScale
+                    if pos > 0, !cards[pos - 1].kind.isMeta {
+                        applyCard(cards[pos - 1], pos: pos - 1, scale: ownScale, isCopy: true)
+                    }
+                    if pos + 1 < n, !cards[pos + 1].kind.isMeta {
+                        applyCard(cards[pos + 1], pos: pos + 1, scale: ownScale, isCopy: true)
+                    }
+                    if !isCopy { applyEdition(card) }
+                    return
+                }
+
                 let sourceSlot = offset + pos
                 let isRightmost = sourceSlot == count - 1
                 let isLeftmost = sourceSlot == 0
+                let isFrontTwo = sourceSlot <= 1
+                let isEdge = isLeftmost || isRightmost
+                let isCenter = count >= 3 && sourceSlot == count / 2
                 let otherSameSchool = max(0, schoolCounts.count(for: card.schoolIndex) - 1)
                 switch card.kind {
                 case .chips:
-                    let raw = card.rawChips
+                    var rawDouble = card.rawChipsBase
+                    if card.frontChipsBonus > 0 && isFrontTwo { rawDouble *= (1.0 + card.frontChipsBonus) }
+                    if card.distinctChipsScale > 0 && distinctSchools > 0 {
+                        rawDouble *= (1.0 + card.distinctChipsScale * Double(distinctSchools))
+                    }
+                    let raw = max(1, GameFormatting.safeRoundInt(rawDouble))
                     chips += isCopy ? max(1, GameFormatting.safeRoundInt(Double(raw) * scale)) : raw
                 case .mult:
-                    let raw = card.rawMult
+                    var raw = card.rawMultBase
+                    if card.edgeMultBonus > 0 && isEdge { raw += card.edgeMultBonus }
+                    raw = (raw * 100.0).rounded() / 100.0
                     let val = isCopy ? (raw * scale * 100.0).rounded() / 100.0 : raw
                     mult = ((mult + val) * 100.0).rounded() / 100.0
                 case .xmult:
                     var raw = card.xMultBase
                     if card.rightmostBonus > 0 && isRightmost { raw += card.rightmostBonus }
                     if card.leftmostBonus > 0 && isLeftmost { raw += card.leftmostBonus }
+                    if card.centerBonus > 0 && isCenter { raw += card.centerBonus }
+                    if card.flushBonus > 0 && hand.isFlush { raw += card.flushBonus }
                     if card.sameSchoolScale > 0 && otherSameSchool > 0 {
                         raw += card.sameSchoolScale * Double(otherSameSchool)
                     }
@@ -1074,13 +1383,19 @@ enum GameFormatting {
                     if card.coatedScale > 0 && coatedCount > 0 {
                         raw += card.coatedScale * Double(coatedCount)
                     }
+                    if card.polyScale > 0 && polyCount > 0 {
+                        raw += card.polyScale * Double(polyCount)
+                    }
+                    if card.setScale > 0 && activeSets > 0 {
+                        raw += card.setScale * Double(activeSets)
+                    }
                     if card.bankScale > 0 && bankBucket > 0 {
                         raw += min(0.36, Double(bankBucket) * card.bankScale)
                     }
                     raw = (raw * 100.0).rounded() / 100.0
                     let val = isCopy ? ((1.0 + (raw - 1.0) * scale) * 100.0).rounded() / 100.0 : raw
                     mult = (mult * val * 100.0).rounded() / 100.0
-                case .copyRight, .retrigger, .other:
+                case .copyRight, .retrigger, .mirrorBoth, .other:
                     break
                 }
                 if !isCopy {
@@ -1092,34 +1407,38 @@ enum GameFormatting {
                 applyCard(cards[pos], pos: pos, scale: 1.0, isCopy: false)
             }
 
-            let total = Double(chips) * mult * relicMult
+            let total = Double(chips) * mult * relicMult * codexMult
             return GameFormatting.safeRoundInt(total * adjustedEffectiveRatio)
         }
 
         private struct OrderProfile {
             let hasCopyRight: Bool
             let hasRetrigger: Bool
-            let hasLeftmost: Bool
+            let hasMirror: Bool
+            let hasPositional: Bool
             let hasRightmost: Bool
+            let hasCenter: Bool
             let hasAddMult: Bool
             let mulMultCount: Int
             let allMulSame: Bool
 
             var isCompletelyOrderInvariant: Bool {
-                !hasCopyRight && !hasRetrigger && !hasLeftmost && !hasRightmost
+                !hasCopyRight && !hasRetrigger && !hasMirror && !hasPositional
                     && (mulMultCount == 0 || (!hasAddMult && (mulMultCount <= 1 || allMulSame)))
             }
 
             var hasNoMetaOrPosition: Bool {
-                !hasCopyRight && !hasRetrigger && !hasLeftmost && !hasRightmost
+                !hasCopyRight && !hasRetrigger && !hasMirror && !hasPositional
             }
         }
 
         private func classifyOrder(_ occupied: [SimCard]) -> OrderProfile {
             var hasCopyRight = false
             var hasRetrigger = false
-            var hasLeftmost = false
+            var hasMirror = false
+            var hasPositional = false
             var hasRightmost = false
+            var hasCenter = false
             var hasAddMult = false
             var mulMultCount = 0
             var firstMulSig: SimCard.Signature? = nil
@@ -1128,8 +1447,12 @@ enum GameFormatting {
             for c in occupied {
                 if c.kind == .copyRight { hasCopyRight = true }
                 if c.kind == .retrigger { hasRetrigger = true }
-                if c.leftmostBonus > 0 { hasLeftmost = true }
-                if c.rightmostBonus > 0 { hasRightmost = true }
+                if c.kind == .mirrorBoth { hasMirror = true }
+                if c.leftmostBonus > 0 || c.rightmostBonus > 0 || c.frontChipsBonus > 0 || c.edgeMultBonus > 0 || c.centerBonus > 0 {
+                    hasPositional = true
+                }
+                if c.rightmostBonus > 0 || c.edgeMultBonus > 0 { hasRightmost = true }
+                if c.centerBonus > 0 { hasCenter = true }
                 if c.kind == .mult || c.edition == .holo { hasAddMult = true }
                 if c.kind == .xmult || c.edition == .poly {
                     mulMultCount += 1
@@ -1143,12 +1466,34 @@ enum GameFormatting {
             return OrderProfile(
                 hasCopyRight: hasCopyRight,
                 hasRetrigger: hasRetrigger,
-                hasLeftmost: hasLeftmost,
+                hasMirror: hasMirror,
+                hasPositional: hasPositional,
                 hasRightmost: hasRightmost,
+                hasCenter: hasCenter,
                 hasAddMult: hasAddMult,
                 mulMultCount: mulMultCount,
                 allMulSame: allMulSame
             )
+        }
+
+        private func candidateOffsets(for k: Int, profile: OrderProfile) -> [Int] {
+            var offsets: [Int] = [0]
+            guard k < count else { return offsets }
+            let rightOffset = count - k
+            if profile.hasRightmost && rightOffset > 0 {
+                offsets.append(rightOffset)
+            }
+            if profile.hasCenter && count >= 3 {
+                let center = count / 2
+                let lo = max(0, center - k + 1)
+                let hi = min(rightOffset, center)
+                if lo <= hi {
+                    for off in lo...hi where !offsets.contains(off) {
+                        offsets.append(off)
+                    }
+                }
+            }
+            return offsets
         }
 
         private struct MulOp {
@@ -1165,10 +1510,14 @@ enum GameFormatting {
             schoolCounts: SchoolQuad,
             distinctSchools: Int,
             coatedCount: Int,
+            polyCount: Int,
+            activeSets: Int,
+            isFlush: Bool,
             bankBucket: Int
         ) -> Double {
             var raw = card.xMultBase
             let otherSameSchool = max(0, schoolCounts.count(for: card.schoolIndex) - 1)
+            if card.flushBonus > 0 && isFlush { raw += card.flushBonus }
             if card.sameSchoolScale > 0 && otherSameSchool > 0 {
                 raw += card.sameSchoolScale * Double(otherSameSchool)
             }
@@ -1178,19 +1527,25 @@ enum GameFormatting {
             if card.coatedScale > 0 && coatedCount > 0 {
                 raw += card.coatedScale * Double(coatedCount)
             }
+            if card.polyScale > 0 && polyCount > 0 {
+                raw += card.polyScale * Double(polyCount)
+            }
+            if card.setScale > 0 && activeSets > 0 {
+                raw += card.setScale * Double(activeSets)
+            }
             if card.bankScale > 0 && bankBucket > 0 {
                 raw += min(0.36, Double(bankBucket) * card.bankScale)
             }
             return (raw * 100.0).rounded() / 100.0
         }
 
-        /// Fast path when no meta (`copyRight`/`retrigger`) or positional (`leftmost`/`rightmost`) chips exist:
+        /// Fast path when no meta (`copyRight`/`retrigger`/`mirrorBoth`) or positional chips exist:
         /// pure chips and pure +Mult collapse to constants and only multiplicative chips permute.
         /// Returns nil if any custom xMult < 1.02 requires falling back to general permutation.
         private func bestNoMetaNoPosOrder(
             occupied: [SimCard],
             bankBucket: Int,
-            hand: (chips: Int, mult: Double, speedBonus: Double)
+            hand: (chips: Int, mult: Double, speedBonus: Double, isFlush: Bool)
         ) -> (power: Int, orderedIndices: [Int])? {
             let pre = makePrecomputedNoCopy(equipped: occupied, hand: hand)
             var baseChips = pre.startChips
@@ -1207,16 +1562,25 @@ enum GameFormatting {
             for idx in 0..<occupied.count {
                 let c = occupied[idx]
                 let isMul = c.kind == .xmult || c.edition == .poly
+                let chipsAdd: Int = {
+                    guard c.kind == .chips else { return 0 }
+                    var d = c.rawChipsBase
+                    if c.distinctChipsScale > 0 && pre.distinctSchools > 0 {
+                        d *= (1.0 + c.distinctChipsScale * Double(pre.distinctSchools))
+                    }
+                    return max(1, GameFormatting.safeRoundInt(d))
+                }()
+                let roundedMult = c.kind == .mult ? (c.rawMultBase * 100.0).rounded() / 100.0 : 0.0
                 if !isMul {
                     let isAdd = c.kind == .mult || c.edition == .holo
                     if isAdd {
                         pureAddIndices.append(idx)
-                        if c.kind == .chips { baseChips += c.rawChips }
+                        baseChips += chipsAdd
                         if c.edition == .foil { baseChips += foilChips }
                         var added = 0.0
                         if c.kind == .mult {
-                            baseMult = ((baseMult + c.rawMult) * 100.0).rounded() / 100.0
-                            added += c.rawMult
+                            baseMult = ((baseMult + roundedMult) * 100.0).rounded() / 100.0
+                            added += roundedMult
                         }
                         if c.edition == .holo {
                             baseMult = ((baseMult + 0.85) * 100.0).rounded() / 100.0
@@ -1225,11 +1589,11 @@ enum GameFormatting {
                         if added < minAddMult { minAddMult = added }
                     } else {
                         pureChipIndices.append(idx)
-                        if c.kind == .chips { baseChips += c.rawChips }
+                        baseChips += chipsAdd
                         if c.edition == .foil { baseChips += foilChips }
                     }
                 } else {
-                    if c.kind == .chips { baseChips += c.rawChips }
+                    baseChips += chipsAdd
                     if c.edition == .foil { baseChips += foilChips }
                     let xVal = c.kind == .xmult
                         ? fixedXMultValue(
@@ -1237,6 +1601,9 @@ enum GameFormatting {
                             schoolCounts: pre.schoolCounts,
                             distinctSchools: pre.distinctSchools,
                             coatedCount: pre.coatedCount,
+                            polyCount: pre.polyCount,
+                            activeSets: pre.activeSets,
+                            isFlush: hand.isFlush,
                             bankBucket: bankBucket
                         )
                         : 1.0
@@ -1253,7 +1620,7 @@ enum GameFormatting {
                     mulOps.append(MulOp(
                         kind: c.kind,
                         edition: c.edition,
-                        rawMult: c.rawMult,
+                        rawMult: roundedMult,
                         fixedXVal: xVal,
                         rank: rank,
                         originalIndex: idx
@@ -1274,7 +1641,7 @@ enum GameFormatting {
                         m = ((m + op.rawMult) * 100.0).rounded() / 100.0
                     case .xmult:
                         m = (m * op.fixedXVal * 100.0).rounded() / 100.0
-                    case .chips, .copyRight, .retrigger, .other:
+                    case .chips, .copyRight, .retrigger, .mirrorBoth, .other:
                         break
                     }
                     switch op.edition {
@@ -1306,7 +1673,7 @@ enum GameFormatting {
                 }
             }
 
-            let power = GameFormatting.safeRoundInt(Double(baseChips) * bestMult * relicMult * pre.adjustedEffectiveRatio)
+            let power = GameFormatting.safeRoundInt(Double(baseChips) * bestMult * relicMult * codexMult * pre.adjustedEffectiveRatio)
             var fullOrder: [Int] = []
             fullOrder.reserveCapacity(occupied.count)
             fullOrder.append(contentsOf: pureChipIndices)
@@ -1336,9 +1703,7 @@ enum GameFormatting {
             let preNoCopy: PrecomputedNoCopy? = profile.hasCopyRight
                 ? nil
                 : makePrecomputedNoCopy(equipped: occupied, hand: hand)
-            let hasGap = k < count
-            let testRightAligned = hasGap && profile.hasRightmost
-            let rightOffset = count - k
+            let offsets = candidateOffsets(for: k, profile: profile)
 
             var sigRanks: [SimCard.Signature: Int] = [:]
             var nextRank = 0
@@ -1360,23 +1725,15 @@ enum GameFormatting {
             var buffer: [SimCard] = items.map(\.card)
             while true {
                 for i in 0..<k { buffer[i] = items[i].card }
-                let pLeft = simulatePowerContiguous(
-                    cards: buffer,
-                    offset: 0,
-                    bankBucket: bankBucket,
-                    hand: hand,
-                    precomputedNoCopy: preNoCopy
-                )
-                if pLeft > best { best = pLeft }
-                if testRightAligned {
-                    let pRight = simulatePowerContiguous(
+                for off in offsets {
+                    let p = simulatePowerContiguous(
                         cards: buffer,
-                        offset: rightOffset,
+                        offset: off,
                         bankBucket: bankBucket,
                         hand: hand,
                         precomputedNoCopy: preNoCopy
                     )
-                    if pRight > best { best = pRight }
+                    if p > best { best = p }
                 }
                 if !GameFormatting.nextUniquePermutation(&items, rank: \.rank) { break }
             }
@@ -1440,9 +1797,7 @@ enum GameFormatting {
             let preNoCopy: PrecomputedNoCopy? = profile.hasCopyRight
                 ? nil
                 : makePrecomputedNoCopy(equipped: occupied, hand: hand)
-            let hasGap = k < count
-            let testRightAligned = hasGap && profile.hasRightmost
-            let rightOffset = count - k
+            let offsets = candidateOffsets(for: k, profile: profile)
 
             var sigRanks: [SimCard.Signature: Int] = [:]
             var nextRank = 0
@@ -1469,30 +1824,18 @@ enum GameFormatting {
 
             while true {
                 for i in 0..<k { buffer[i] = items[i].card }
-                let pLeft = simulatePowerContiguous(
-                    cards: buffer,
-                    offset: 0,
-                    bankBucket: defaultBankBucket,
-                    hand: hand,
-                    precomputedNoCopy: preNoCopy
-                )
-                if pLeft > bestPower {
-                    bestPower = pLeft
-                    bestIds = items.map(\.id)
-                    bestOffset = 0
-                }
-                if testRightAligned {
-                    let pRight = simulatePowerContiguous(
+                for off in offsets {
+                    let p = simulatePowerContiguous(
                         cards: buffer,
-                        offset: rightOffset,
+                        offset: off,
                         bankBucket: defaultBankBucket,
                         hand: hand,
                         precomputedNoCopy: preNoCopy
                     )
-                    if pRight > bestPower {
-                        bestPower = pRight
+                    if p > bestPower {
+                        bestPower = p
                         bestIds = items.map(\.id)
-                        bestOffset = rightOffset
+                        bestOffset = off
                     }
                 }
                 if !GameFormatting.nextUniquePermutation(&items, rank: \.rank) { break }
@@ -1516,6 +1859,7 @@ enum GameFormatting {
             case "xmult": .xmult
             case "copyRight": .copyRight
             case "retrigger": .retrigger
+            case "mirrorBoth": .mirrorBoth
             default: .other
             }
         }()
@@ -1527,13 +1871,15 @@ enum GameFormatting {
             default: .none
             }
         }()
+        let ownStarMult = 1.0 + Double(max(0, min(5, card.codexStars))) * 0.03
         let tScale = tierScale(card.tier)
-        let rawChips = kind == .chips ? max(1, safeRoundInt(spec.baseVal * tScale * chipScale)) : 0
-        let rawMult = kind == .mult ? (spec.baseVal * tScale * 100.0).rounded() / 100.0 : 0
-        let xMultBase = kind == .xmult ? 1.0 + (spec.baseVal - 1.0) * xMultTierScale(card.tier) : 0
+        let rawChipsBase = kind == .chips ? spec.baseVal * tScale * chipScale * ownStarMult : 0.0
+        let rawMultBase = kind == .mult ? spec.baseVal * tScale * ownStarMult : 0.0
+        let xMultBase = kind == .xmult ? 1.0 + (spec.baseVal - 1.0) * xMultTierScale(card.tier) * ownStarMult : 0
         let copyScale: Double = {
             if kind == .copyRight { return cloneTierScale(card.tier) }
             if kind == .retrigger { return retriggerTierScale(for: card) }
+            if kind == .mirrorBoth { return mirrorTierScale(card.tier) }
             return 1.0
         }()
         let hasteScaled = spec.hasteBonus > 0
@@ -1546,14 +1892,22 @@ enum GameFormatting {
             kind: kind.rawValue,
             edition: edition.rawValue,
             isWild: isWild,
-            rawChips: rawChips,
-            rawMult: rawMult,
+            rawChipsBase: rawChipsBase,
+            rawMultBase: rawMultBase,
             xMultBase: xMultBase,
+            frontChipsBonus: spec.frontChipsBonus,
+            distinctChipsScale: spec.distinctChipsScale,
+            startChipsPct: spec.startChipsPct,
+            edgeMultBonus: spec.edgeMultBonus,
             rightmostBonus: spec.rightmostBonus,
             leftmostBonus: spec.leftmostBonus,
+            centerBonus: spec.centerBonus,
+            flushBonus: spec.flushBonus,
             sameSchoolScale: spec.sameSchoolScale,
             distinctSchoolScale: spec.distinctSchoolScale,
             coatedScale: spec.coatedScale,
+            polyScale: spec.polyScale,
+            setScale: spec.setScale,
             bankScale: spec.bankScale,
             hasteScaled: hasteScaled,
             critRateBonus: spec.critRateBonus,
@@ -1565,14 +1919,22 @@ enum GameFormatting {
             kind: kind,
             edition: edition,
             isWild: isWild,
-            rawChips: rawChips,
-            rawMult: rawMult,
+            rawChipsBase: rawChipsBase,
+            rawMultBase: rawMultBase,
             xMultBase: xMultBase,
+            frontChipsBonus: spec.frontChipsBonus,
+            distinctChipsScale: spec.distinctChipsScale,
+            startChipsPct: spec.startChipsPct,
+            edgeMultBonus: spec.edgeMultBonus,
             rightmostBonus: spec.rightmostBonus,
             leftmostBonus: spec.leftmostBonus,
+            centerBonus: spec.centerBonus,
+            flushBonus: spec.flushBonus,
             sameSchoolScale: spec.sameSchoolScale,
             distinctSchoolScale: spec.distinctSchoolScale,
             coatedScale: spec.coatedScale,
+            polyScale: spec.polyScale,
+            setScale: spec.setScale,
             bankScale: spec.bankScale,
             hasteScaled: hasteScaled,
             critRateBonus: spec.critRateBonus,
@@ -1582,9 +1944,9 @@ enum GameFormatting {
         )
     }
 
-    private static func evaluateHandBonusSim(_ equipped: [SimCard]) -> (chips: Int, mult: Double, speedBonus: Double) {
+    private static func evaluateHandBonusSim(_ equipped: [SimCard]) -> (chips: Int, mult: Double, speedBonus: Double, isFlush: Bool) {
         let n = equipped.count
-        if n == 0 { return (0, 0, 0) }
+        if n == 0 { return (0, 0, 0, false) }
         var wildCount = 0
         var counts = SchoolQuad()
         for c in equipped {
@@ -1610,16 +1972,16 @@ enum GameFormatting {
         let canFullHouse = n >= 5 && (max(0, 3 - top1) + max(0, 2 - top2) <= wildCount)
         let canTwoPair = n >= 4 && (max(0, 2 - top1) + max(0, 2 - top2) <= wildCount)
         let distinct = min(4, nonZero + wildCount)
-        if n >= 5 && maxSame >= 5 { return (18, 1.6, 0.16) }
-        if canFullHouse { return (13, 1.1, 0.10) }
-        if n >= 4 && maxSame >= 4 { return (12, 1.0, 0.10) }
-        if n >= 4 && distinct >= 4 { return (16, 1.3, 0.08) }
-        if canTwoPair { return (8, 0.7, 0.06) }
-        if maxSame >= 3 { return (7, 0.6, 0.06) }
-        if distinct >= 3 { return (8, 0.5, 0.04) }
-        if maxSame == 2 { return (4, 0.3, 0.05) }
-        if n >= 2 { return (4, 0.2, 0) }
-        return (2, 0.1, 0)
+        if n >= 5 && maxSame >= 5 { return (18, 1.6, 0.16, true) }
+        if canFullHouse { return (13, 1.1, 0.10, true) }
+        if n >= 4 && maxSame >= 4 { return (12, 1.0, 0.10, true) }
+        if n >= 4 && distinct >= 4 { return (16, 1.3, 0.08, false) }
+        if canTwoPair { return (8, 0.7, 0.06, false) }
+        if maxSame >= 3 { return (7, 0.6, 0.06, true) }
+        if distinct >= 3 { return (8, 0.5, 0.04, false) }
+        if maxSame == 2 { return (4, 0.3, 0.05, false) }
+        if n >= 2 { return (4, 0.2, 0, false) }
+        return (2, 0.1, 0, false)
     }
 
     /// Mirrors server `equippedSchools`: Clone Chip adopts the school of the card to its right (or dominant school).
@@ -1881,10 +2243,13 @@ enum GameFormatting {
                     let aEq = equippedIds.contains(a.id) ? 1 : 0
                     let bEq = equippedIds.contains(b.id) ? 1 : 0
                     if aEq != bEq { return aEq < bEq }
-                    let aKind = resolveSpec(for: a).kind
-                    let bKind = resolveSpec(for: b).kind
-                    let aRare = (aKind == "copyRight" || aKind == "retrigger") ? 1 : 0
-                    let bRare = (bKind == "copyRight" || bKind == "retrigger") ? 1 : 0
+                    let aSpec = resolveSpec(for: a)
+                    let bSpec = resolveSpec(for: b)
+                    let aRarity = cardRarityRank(aSpec.rarity)
+                    let bRarity = cardRarityRank(bSpec.rarity)
+                    if aRarity != bRarity { return aRarity < bRarity }
+                    let aRare = (aSpec.kind == "copyRight" || aSpec.kind == "retrigger" || aSpec.kind == "mirrorBoth") ? 1 : 0
+                    let bRare = (bSpec.kind == "copyRight" || bSpec.kind == "retrigger" || bSpec.kind == "mirrorBoth") ? 1 : 0
                     if aRare != bRare { return aRare < bRare }
                     let aEd = editionRank(a.edition)
                     let bEd = editionRank(b.edition)
@@ -1954,10 +2319,16 @@ enum GameFormatting {
         let needCompute = state.mergeComputePerTier * first.tier
         let afterBucket = ctx.bankBucket(for: max(0, state.compute - needCompute))
 
-        let preferred = merged.first { resolveSpec(for: $0).kind == "copyRight" }
-            ?? merged.first { resolveSpec(for: $0).kind == "retrigger" }
-            ?? merged.first { resolveSpec(for: $0).kind == "xmult" }
-            ?? first
+        let preferred = merged.sorted { a, b in
+            let ra = cardRarityRank(resolveSpec(for: a).rarity)
+            let rb = cardRarityRank(resolveSpec(for: b).rarity)
+            if ra != rb { return ra > rb }
+            let ka = resolveSpec(for: a).kind
+            let kb = resolveSpec(for: b).kind
+            let kra = (ka == "copyRight" || ka == "retrigger" || ka == "mirrorBoth") ? 3 : (ka == "xmult" ? 2 : (ka == "mult" ? 1 : 0))
+            let krb = (kb == "copyRight" || kb == "retrigger" || kb == "mirrorBoth") ? 3 : (kb == "xmult" ? 2 : (kb == "mult" ? 1 : 0))
+            return kra > krb
+        }.first ?? first
         let bestEdition = merged.max { editionRank($0.edition) < editionRank($1.edition) }?.edition ?? "none"
         var forged = preferred
         forged.id = "merge-preview"

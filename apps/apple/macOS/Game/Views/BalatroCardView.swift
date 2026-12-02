@@ -37,13 +37,33 @@ struct BalatroCardView: View {
         GameFormatting.editionTextColor(card.edition, uncoated: tokens.secondaryForeground, tokens: tokens)
     }
 
+    private var resolvedRarity: String {
+        GameFormatting.resolvedRarity(for: card)
+    }
+
+    private var rarityAccent: Color {
+        GameFormatting.cardRarityColor(resolvedRarity, tokens: tokens)
+    }
+
+    private var rarityBorderColor: Color {
+        switch resolvedRarity {
+        case "legendary": tokens.prismAmber.opacity(0.62)
+        case "epic": tokens.prismIris.opacity(0.48)
+        case "rare": tokens.prismCobalt.opacity(0.36)
+        default: tokens.border
+        }
+    }
+
     var body: some View {
         let borderColor: Color = isTriggering
             ? tokens.prismAmber
             : (hovered && !previewOnly
                 ? tokens.borderStrong
-                : tokens.border)
+                : rarityBorderColor)
         let desc = GameFormatting.cardDesc(card, l10n: l10n)
+        let rarityText = compactRail
+            ? GameFormatting.cardRarityCode(resolvedRarity, l10n: l10n)
+            : GameFormatting.cardRarityLabel(resolvedRarity, l10n: l10n)
 
         VStack(alignment: .leading, spacing: compactRail ? 4 : 6) {
             VStack(alignment: .leading, spacing: compactRail ? 3.5 : 5) {
@@ -57,6 +77,16 @@ struct BalatroCardView: View {
                             RoundedRectangle(cornerRadius: 4, style: .continuous)
                                 .fill(card.tier >= 2 ? tokens.prismAmber.opacity(0.14) : tokens.surface2)
                         )
+                    Text(rarityText)
+                        .font(.system(size: compactRail ? 8.5 : 9, weight: .bold))
+                        .foregroundStyle(GameFormatting.cardRarityBadgeInk(resolvedRarity, tokens: tokens))
+                        .padding(.horizontal, compactRail ? 4 : 5)
+                        .padding(.vertical, 1.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(GameFormatting.cardRarityBadgeBackground(resolvedRarity, tokens: tokens))
+                        )
+                        .lineLimit(1)
                     if card.cursed {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 9.5))
@@ -70,14 +100,28 @@ struct BalatroCardView: View {
                         .lineLimit(1)
                 }
 
-                if card.edition != "none" {
-                    GameFormatting.editionText(card.edition, short: compactRail, l10n: l10n)
-                        .font(.system(size: compactRail ? 8.5 : 9, weight: .bold))
-                        .foregroundStyle(editionInk)
-                        .padding(.horizontal, compactRail ? 4.5 : 6)
-                        .padding(.vertical, 1.5)
-                        .background(Capsule().fill(editionAccent.opacity(0.12)))
-                        .lineLimit(1)
+                if card.edition != "none" || card.codexStars > 0 {
+                    HStack(spacing: 4) {
+                        if card.edition != "none" {
+                            GameFormatting.editionText(card.edition, short: compactRail, l10n: l10n)
+                                .font(.system(size: compactRail ? 8.5 : 9, weight: .bold))
+                                .foregroundStyle(editionInk)
+                                .padding(.horizontal, compactRail ? 4.5 : 6)
+                                .padding(.vertical, 1.5)
+                                .background(Capsule().fill(editionAccent.opacity(0.12)))
+                                .lineLimit(1)
+                        }
+                        if card.codexStars > 0 {
+                            Text("★\(card.codexStars)")
+                                .font(.system(size: compactRail ? 8.5 : 9, weight: .bold))
+                                .foregroundStyle(tokens.prismAmberInk)
+                                .monospacedDigit()
+                                .padding(.horizontal, 4.5)
+                                .padding(.vertical, 1.5)
+                                .background(Capsule().fill(tokens.prismAmber.opacity(0.13)))
+                                .help(l10n.tr("game.codex.ownStarHelp", "\(card.codexStars)", "\(card.codexStars * 3)"))
+                        }
+                    }
                 }
 
                 Text(GameFormatting.cardName(card, l10n: l10n))
@@ -124,9 +168,21 @@ struct BalatroCardView: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(tokens.surface1)
         )
+        .overlay(alignment: .top) {
+            if resolvedRarity != "common" {
+                Rectangle()
+                    .fill(
+                        resolvedRarity == "legendary"
+                            ? AnyShapeStyle(LinearGradient(colors: [tokens.prismAmber, tokens.prismCoral, tokens.prismAmber], startPoint: .leading, endPoint: .trailing))
+                            : AnyShapeStyle(rarityAccent)
+                    )
+                    .frame(height: resolvedRarity == "legendary" ? 3 : 2)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(borderColor, lineWidth: isTriggering ? 1.8 : 1.0)
+                .strokeBorder(borderColor, lineWidth: isTriggering ? 1.8 : (resolvedRarity == "legendary" ? 1.3 : 1.0))
         )
         .shadow(
             color: isTriggering ? tokens.prismAmber.opacity(0.22) : Color.clear,
