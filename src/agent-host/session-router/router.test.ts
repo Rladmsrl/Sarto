@@ -18,14 +18,17 @@ if (process.argv.includes('--help')) {
   process.stdout.write(process.env.AGENT_HELP ?? '')
   process.exit(0)
 }
+let initParams = null
 const where = () => ({
   cwd: process.cwd(),
   electron: process.env.ELECTRON_RUN_AS_NODE ?? null,
   pid: process.pid,
+  initParams,
 })
 createInterface({ input: process.stdin }).on('line', (line) => {
   const message = JSON.parse(line)
   if (message.id === undefined) return
+  if (message.method === 'initialize') initParams = message.params
   const seen = { params: message.params, args: process.argv.slice(2), ...where() }
   const result =
     message.method === 'session/new'
@@ -43,6 +46,7 @@ interface Seen {
   cwd: string
   electron: string | null
   pid: number
+  initParams: Record<string, unknown> | null
 }
 
 const dirs: string[] = []
@@ -56,8 +60,31 @@ afterEach(async () => {
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })))
 })
 
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function waitForExit(pid: number, ms = 4_000): Promise<void> {
+  const deadline = Date.now() + ms
+  while (Date.now() < deadline) {
+    if (!isAlive(pid)) return
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  throw new Error(`Process ${pid} did not exit within ${ms} ms`)
+}
+
 async function startRouter(
-  options: { folderPerSession?: boolean; sessionFlag?: string; help?: string } = {},
+  options: {
+    folderPerSession?: boolean
+    sessionFlag?: string
+    help?: string
+    controlIdleMs?: number
+  } = {},
 ) {
   const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'sarto-router-')))
   dirs.push(dir)
@@ -70,6 +97,9 @@ async function startRouter(
     ? ['--folder-per-session', program, child]
     : [process.execPath, child]
   if (options.sessionFlag) words.unshift(`--session-flag=${options.sessionFlag}`)
+  if (options.controlIdleMs !== undefined) {
+    words.unshift(`--control-idle-ms=${options.controlIdleMs}`)
+  }
   const router = spawn(process.execPath, [ROUTER, ...words], {
     cwd: dir,
     env: {
@@ -382,4 +412,104 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       expect(stderr).toContain('session-router: process stopped by SIGKILL')
     },
   )
+
+  it('ends an idle control process and starts one initialized one on demand', async () => {
+    const { request } = await startRouter({ controlIdleMs: 80 })
+    const initParams = { protocolVersion: 1, clientInfo: { name: 'test', version: '1.0' } }
+    const init = await request('initialize', initParams)
+    const firstControl = init._meta.pid
+
+    const opened = await request('session/new', { cwd: '/repo', mcpServers: [] })
+    const sessionPid = opened._meta.pid
+    expect(sessionPid).not.toBe(firstControl)
+
+    // The idle control process exits on its own, and the session's goes on.
+    await waitForExit(firstControl)
+    const prompted = await request('session/prompt', { sessionId: opened.sessionId, prompt: [] })
+    expect(prompted._meta.pid).toBe(sessionPid)
+
+    // Control requests that come together share one new process, initialized as the first.
+    const [listed, authed, deleted] = await Promise.all([
+      request('session/list', {}),
+      request('auth/status', {}),
+      request('session/delete', { sessionId: 'other-session' }),
+    ])
+    const secondControl = listed._meta.pid
+    expect(secondControl).not.toBe(firstControl)
+    expect(secondControl).not.toBe(sessionPid)
+    expect(authed._meta.pid).toBe(secondControl)
+    expect(deleted._meta.pid).toBe(secondControl)
+    expect(listed._meta.initParams).toEqual(initParams)
+
+    await waitForExit(secondControl)
+    const again = await request('session/prompt', { sessionId: opened.sessionId, prompt: [] })
+    expect(again._meta.pid).toBe(sessionPid)
+  })
+
+  it('keeps the control process while the host has not answered its request', async () => {
+    const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'sarto-router-ask-')))
+    dirs.push(dir)
+    const asking = path.join(dir, 'asking.mjs')
+    await writeFile(
+      asking,
+      `
+import { createInterface } from 'node:readline'
+const pending = new Map()
+let next = 1
+const write = (message) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\\n')
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const message = JSON.parse(line)
+  if (message.method === 'initialize') {
+    write({ id: message.id, result: { protocolVersion: 1, agentCapabilities: {}, _meta: { pid: process.pid } } })
+  } else if (message.method === 'authenticate') {
+    const id = next++
+    pending.set(id, message.id)
+    write({ id, method: 'elicitation/create', params: { url: 'https://example.test/auth' } })
+  } else if (message.method === undefined && pending.has(message.id)) {
+    const asked = pending.get(message.id)
+    pending.delete(message.id)
+    write({ id: asked, result: { ok: true, pid: process.pid, hostAnswer: message.result } })
+  }
+})
+`,
+    )
+    const router = spawn(
+      process.execPath,
+      [ROUTER, '--control-idle-ms=60', process.execPath, asking],
+      {
+        cwd: dir,
+        stdio: ['pipe', 'pipe', 'inherit'],
+      },
+    )
+    routers.push(router)
+    const waiting = new Map<number, (message: Record<string, unknown>) => void>()
+    createInterface({ input: router.stdout! }).on('line', (line) => {
+      const message = JSON.parse(line) as Record<string, unknown>
+      if (message.method === 'elicitation/create' && message.id !== undefined) {
+        // The host answers well after the control process's idle time.
+        setTimeout(() => {
+          router.stdin!.write(
+            `${JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { accepted: true } })}\n`,
+          )
+        }, 180)
+        return
+      }
+      if (typeof message.id === 'number') waiting.get(message.id)?.(message)
+    })
+    let next = 1
+    const send = (method: string, params: unknown) =>
+      new Promise<Record<string, unknown>>((resolve) => {
+        const id = next++
+        waiting.set(id, resolve)
+        router.stdin!.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`)
+      })
+
+    const init = await send('initialize', { protocolVersion: 1 })
+    const control = (init.result as { _meta: { pid: number } })._meta.pid
+    const auth = await send('authenticate', { methodId: 'oauth' })
+    expect(auth.error).toBeUndefined()
+    expect(auth.result).toEqual({ ok: true, pid: control, hostAnswer: { accepted: true } })
+    // Once the sign-in settled, the idle control process ends.
+    await waitForExit(control)
+  })
 })
