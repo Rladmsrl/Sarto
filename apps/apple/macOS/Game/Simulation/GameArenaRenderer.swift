@@ -183,6 +183,7 @@ enum GameArenaRenderer {
                 offset: CGPoint(x: sx * px, y: sy * px),
                 px: px,
                 t: auraTime,
+                crownMinTop: -Double(sy),
                 layer: .behind
             )
         }

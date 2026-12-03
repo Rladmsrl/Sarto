@@ -33,10 +33,21 @@ enum TuningVFX {
         "+\(tierLevels[clampedTier(tier)])"
     }
 
+    /// Motion mode shared by `TuningStageView` and `GameTuningFlow` so charge, sequence and
+    /// title-card timings always agree across full, subtle and still settings.
+    enum MotionMode: Equatable, Sendable {
+        case full
+        case subtle
+        case still
+    }
+
     /// How long the stage charges before an attempt at `level` resolves.
-    static func chargeSeconds(level: Int, reduced: Bool) -> Double {
-        if reduced { return 0.15 }
-        return min(0.9, 0.3 + 0.07 * Double(tierIndex(forLevel: level)))
+    static func chargeSeconds(level: Int, mode: MotionMode) -> Double {
+        switch mode {
+        case .still: return 0
+        case .subtle: return 0.15
+        case .full: return min(0.9, 0.3 + 0.07 * Double(tierIndex(forLevel: level)))
+        }
     }
 
     enum SequenceKind: Sendable, Equatable {
@@ -56,14 +67,18 @@ enum TuningVFX {
     }
 
     /// Length of the tier-up sequence that reveals `tier`; its new aura appears halfway through.
-    static func sequenceSeconds(toTier tier: Int, reduced: Bool) -> Double {
-        if reduced { return 0.6 }
-        switch sequenceKind(toTier: tier) {
-        case .minor: return 0.7
-        case .major: return 1.0
-        case .lts: return 1.4
-        case .star: return 1.5
-        case .ga: return 1.9
+    static func sequenceSeconds(toTier tier: Int, mode: MotionMode) -> Double {
+        switch mode {
+        case .still: return 0
+        case .subtle: return 0.6
+        case .full:
+            switch sequenceKind(toTier: tier) {
+            case .minor: return 0.7
+            case .major: return 1.0
+            case .lts: return 1.4
+            case .star: return 1.5
+            case .ga: return 1.9
+            }
         }
     }
 

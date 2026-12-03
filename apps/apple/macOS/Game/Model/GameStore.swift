@@ -647,6 +647,51 @@ final class GameStore {
     @ObservationIgnored private var sessionGeneration: UInt64 = 0
     /// Set while a bulk salvage runs: its own toast reports the coins, so the top bar does not too.
     @ObservationIgnored private var muteCoinBurst = false
+    /// Buffers incoming same-hero state/notices while the tuning stage charges so the top bar power,
+    /// aura and title banner never spoil the roll before the charge finishes.
+    @ObservationIgnored private var deferringForTuning = false
+    @ObservationIgnored private var deferredState: GameStateInfo?
+    @ObservationIgnored private var deferredNotice: (key: String, text: String)?
+
+    /// Most recent server state, including any state buffered during a tuning charge.
+    var latestTuningState: GameStateInfo? { deferredState ?? state }
+
+    func beginTuningRevealHold() {
+        deferringForTuning = true
+        deferredState = nil
+        deferredNotice = nil
+    }
+
+    func endTuningRevealHold() {
+        guard deferringForTuning else { return }
+        deferringForTuning = false
+        let pendingState = deferredState
+        let pendingNotice = deferredNotice
+        deferredState = nil
+        deferredNotice = nil
+        if let pendingState, isOn {
+            applyState(pendingState)
+        }
+        if let pendingNotice, isOn {
+            lastNoticeKey = pendingNotice.key
+            lastNoticeText = pendingNotice.text
+        }
+    }
+
+    private func clearTuningRevealHold() {
+        deferringForTuning = false
+        deferredState = nil
+        deferredNotice = nil
+    }
+
+    private func receiveState(_ next: GameStateInfo) {
+        if deferringForTuning, next.heroDisplayTag == state?.heroDisplayTag {
+            deferredState = next
+            return
+        }
+        clearTuningRevealHold()
+        applyState(next)
+    }
 
     private func clearTransientAnimations() {
         coinBurstTask?.cancel()
@@ -788,11 +833,12 @@ final class GameStore {
         // Discard stale responses if the user turned off the game or switched/deleted accounts while in flight.
         guard isOn, generation == sessionGeneration else { return false }
         if let next = outcome.state {
-            let allowUpdate = state == nil
-                || next.revision >= (state?.revision ?? 0)
-                || next.heroDisplayTag != state?.heroDisplayTag
+            let current = latestTuningState
+            let allowUpdate = current == nil
+                || next.revision >= (current?.revision ?? 0)
+                || next.heroDisplayTag != current?.heroDisplayTag
             if allowUpdate {
-                applyState(next)
+                receiveState(next)
             }
         }
         if let rep = outcome.report {
@@ -848,6 +894,7 @@ final class GameStore {
             if !next.enabled || !next.optedIn || deletedAccount {
                 sessionGeneration &+= 1
                 clearTransientAnimations()
+                clearTuningRevealHold()
                 tuningFlow.reset()
                 state = nil
                 resetLoadoutAnalysis()
@@ -862,11 +909,12 @@ final class GameStore {
             }
         case .gameFrame(.state(let next)):
             guard isOn else { return }
-            let allowUpdate = state == nil
-                || next.revision >= (state?.revision ?? 0)
-                || next.heroDisplayTag != state?.heroDisplayTag
+            let current = latestTuningState
+            let allowUpdate = current == nil
+                || next.revision >= (current?.revision ?? 0)
+                || next.heroDisplayTag != current?.heroDisplayTag
             if allowUpdate {
-                applyState(next)
+                receiveState(next)
             }
         case .gameFrame(.battle(let events)):
             guard !shownSurfaces.isEmpty else { return }
@@ -875,8 +923,12 @@ final class GameStore {
             frameRevision &+= 1
         case .gameFrame(.notice(let key, let text)):
             guard isOn else { return }
-            lastNoticeKey = key
-            lastNoticeText = text
+            if deferringForTuning {
+                deferredNotice = (key, text)
+            } else {
+                lastNoticeKey = key
+                lastNoticeText = text
+            }
         default:
             break
         }

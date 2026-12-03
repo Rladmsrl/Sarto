@@ -427,6 +427,13 @@ enum GameFormatting {
             )
             text += " · \(codexPart)"
         }
+        if state.tuningMultiplier > 1.001 {
+            let tuningPart = l10n.tr(
+                "game.power.tuningPart",
+                GameTuning.formatMultiplier(state.tuningMultiplier)
+            )
+            text += " · \(tuningPart)"
+        }
         return text
     }
 

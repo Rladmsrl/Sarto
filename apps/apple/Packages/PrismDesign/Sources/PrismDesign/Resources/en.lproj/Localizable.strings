@@ -3171,3 +3171,5 @@
 "game.command.noSnapshot" = "No snapshot left to spend.";
 "game.packShop.acePityHelp" = "Counts Ace packs since your last legendary, and a natural one resets it: pack %@ of a dry run holds one for sure.";
 "game.packShop.legendaryPackChance" = "≥1 legendary %@%%";
+"game.power.tuningPart" = "Tuning %@";
+"game.tuning.previewStillHelp" = "Motion is off, so the stage shows a still frame.";

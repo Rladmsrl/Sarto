@@ -14,11 +14,12 @@ struct TuningSection: View {
     let state: GameStateInfo
     var harnessName: (String) -> String = { $0 }
 
-    @State private var width: CGFloat = 0
+    @State private var width: CGFloat = 740
 
     private var flow: GameTuningFlow { store.tuningFlow }
-    /// The stage plays still frames and shows results only as text.
-    private var reduced: Bool { reduceMotion || motionTier == .off }
+    private var motionMode: TuningVFX.MotionMode {
+        TuningStageView.resolvedMotion(tier: motionTier, reduceMotion: reduceMotion).mode
+    }
 
     var body: some View {
         if let live = state.tuning {
@@ -45,7 +46,7 @@ struct TuningSection: View {
     private func card(_ t: GameTuningInfo) -> some View {
         let harness = GameTuning.activeHarness(in: state)
         let accent = GameSpriteAtlas.accentColor(for: harness, tokens: tokens)
-        let wide = width >= 640
+        let wide = width >= 680
 
         return GameSectionCard(borderColor: flow.charging ? accent.opacity(0.6) : nil) {
             VStack(alignment: .leading, spacing: 10) {
@@ -54,7 +55,7 @@ struct TuningSection: View {
                 if wide {
                     HStack(alignment: .top, spacing: 12) {
                         looksColumn(t, harness: harness)
-                            .frame(maxWidth: .infinity, alignment: .topLeading)
+                            .frame(maxWidth: 320, alignment: .topLeading)
                         attemptColumn(t, harness: harness)
                             .frame(maxWidth: .infinity, alignment: .topLeading)
                     }
@@ -187,13 +188,16 @@ struct TuningSection: View {
                     .foregroundStyle(tokens.secondaryForeground)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 6)
+                let still = motionMode == .still
                 GameActionButton(
                     title: l10n.tr("game.tuning.preview"),
                     prominent: false,
-                    disabled: flow.charging
+                    disabled: flow.charging,
+                    unavailable: still
                 ) {
                     flow.preview()
                 }
+                .help(still ? l10n.tr("game.tuning.previewStillHelp") : "")
             }
         }
     }
@@ -209,28 +213,32 @@ struct TuningSection: View {
                 "\(GameTuning.masterLevel)",
                 "\(GameTuning.weaponLevel(for: card.harness, in: state))"
             )
-        return VStack(spacing: 2) {
-            Text(l10n.tr(card.earned ? "game.tuning.titleCard.kicker" : "game.tuning.titleCard.lockedKicker"))
-                .font(.system(size: 9.5, weight: .heavy))
-                .tracking(0.6)
-                .foregroundStyle(tokens.prismAmberInk)
-            Text(name)
-                .font(.system(size: 15, weight: .black))
-                .foregroundStyle(tokens.foreground)
-            Text(detail)
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(tokens.secondaryForeground)
+        return Button {
+            flow.dismissTitleCard()
+        } label: {
+            VStack(spacing: 2) {
+                Text(l10n.tr(card.earned ? "game.tuning.titleCard.kicker" : "game.tuning.titleCard.lockedKicker"))
+                    .font(.system(size: 9.5, weight: .heavy))
+                    .tracking(0.6)
+                    .foregroundStyle(tokens.prismAmberInk)
+                Text(name)
+                    .font(.system(size: 15, weight: .black))
+                    .foregroundStyle(tokens.foreground)
+                Text(detail)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(tokens.secondaryForeground)
+            }
+            .multilineTextAlignment(.center)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(tokens.popoverBackground))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(tokens.prismAmber.opacity(0.7), lineWidth: 1)
+            )
+            .contentShape(Rectangle())
         }
-        .multilineTextAlignment(.center)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(tokens.popoverBackground))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(tokens.prismAmber.opacity(0.7), lineWidth: 1)
-        )
-        .contentShape(Rectangle())
-        .onTapGesture { flow.dismissTitleCard() }
+        .buttonStyle(.plain)
     }
 
     // MARK: - Looks and power
@@ -512,8 +520,8 @@ struct TuningSection: View {
         ) {
             let flow = self.flow
             let store = self.store
-            let reduced = self.reduced
-            Task { await flow.attempt(store: store, harness: harness, reduced: reduced) }
+            let mode = self.motionMode
+            Task { await flow.attempt(store: store, harness: harness, motionMode: mode) }
         }
     }
 

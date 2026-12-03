@@ -1143,7 +1143,7 @@ public struct GameTuningMilestoneInfo: Sendable, Equatable {
 }
 
 /// Weapon tuning: one account-wide level from +0 to +20, fed by Todo clears and boss wins, that
-/// mostly unlocks looks and lifts power by at most x1.90.
+/// mostly unlocks looks and lifts power by at most x1.60.
 public struct GameTuningInfo: Sendable, Equatable {
     public var level: Int
     public var maxLevel: Int
@@ -1197,8 +1197,8 @@ public struct GameTuningInfo: Sendable, Equatable {
         multiplier = rawMult.isFinite && rawMult >= 1.0 ? rawMult : 1.0
         let rawNext = obj["nextMultiplier"]?.doubleValue ?? multiplier
         nextMultiplier = rawNext.isFinite && rawNext >= multiplier ? rawNext : multiplier
-        let rawMax = obj["maxMultiplier"]?.doubleValue ?? 1.9
-        maxMultiplier = rawMax.isFinite && rawMax >= nextMultiplier ? rawMax : Swift.max(1.9, nextMultiplier)
+        let rawMax = obj["maxMultiplier"]?.doubleValue ?? 1.6
+        maxMultiplier = rawMax.isFinite && rawMax >= nextMultiplier ? rawMax : Swift.max(1.6, nextMultiplier)
         todayClears = safeGameInt(obj["todayClears"]?.doubleValue, min: 0)
         todaySparks = safeGameInt(obj["todaySparks"]?.doubleValue, min: 0)
         nextMilestone = obj["nextMilestone"]?.objectValue.flatMap(GameTuningMilestoneInfo.init)

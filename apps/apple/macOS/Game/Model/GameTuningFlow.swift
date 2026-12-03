@@ -146,8 +146,9 @@ final class GameTuningFlow {
         stageEvent = .preview(id: takeID())
     }
 
-    /// Runs one attempt for `harness`. `reduced` follows Reduce Motion and the motion tier.
-    func attempt(store: GameStore, harness: String, reduced: Bool) async {
+    /// Runs one attempt for `harness`. `motionMode` matches `TuningStageView` so charge, sequence
+    /// and title-card timings stay synchronized across full, subtle and still settings.
+    func attempt(store: GameStore, harness: String, motionMode: TuningVFX.MotionMode) async {
         guard !charging, !store.busy, let before = store.state?.tuning,
               !before.maxed, before.sparks >= before.cost
         else { return }
@@ -158,13 +159,35 @@ final class GameTuningFlow {
         hideTitleCard()
         heldTuning = before
         charging = true
-        stageEvent = .charge(id: takeID(), level: before.level)
+        let chargeDuration = TuningVFX.chargeSeconds(level: before.level, mode: motionMode)
+        if chargeDuration > 0 {
+            stageEvent = .charge(id: takeID(), level: before.level)
+        }
+        store.beginTuningRevealHold()
+        var holdActive = true
+        defer {
+            if holdActive {
+                store.endTuningRevealHold()
+            }
+        }
 
         let clock = ContinuousClock()
         let start = clock.now
         let ok = await store.send("tune", args: ["useSnapshot": .bool(spendSnapshot)])
-        let remaining = Duration.seconds(TuningVFX.chargeSeconds(level: before.level, reduced: reduced))
-            - (clock.now - start)
+        guard generation == started else { return }
+
+        // If the server refused or the request failed, stop charging right away instead of holding
+        // the button disabled while the error banner is already visible.
+        if !ok {
+            holdActive = false
+            store.endTuningRevealHold()
+            charging = false
+            heldTuning = nil
+            stageEvent = .miss(id: takeID())
+            return
+        }
+
+        let remaining = Duration.seconds(chargeDuration) - (clock.now - start)
         if remaining > .zero {
             try? await Task.sleep(for: remaining)
         }
@@ -172,15 +195,17 @@ final class GameTuningFlow {
         // A reply without state leaves the roll to the next state push; wait a little for it.
         let shown = lastShownRollNo ?? -1
         var waited = 0
-        while ok, (store.state?.tuning?.lastRoll?.rollNo ?? -1) <= shown, waited < 15 {
+        while (store.latestTuningState?.tuning?.lastRoll?.rollNo ?? -1) <= shown, waited < 15 {
             try? await Task.sleep(for: .milliseconds(100))
             guard generation == started else { return }
             waited += 1
         }
 
+        holdActive = false
+        store.endTuningRevealHold()
         charging = false
         heldTuning = nil
-        guard ok, let state = store.state, let after = state.tuning, let roll = after.lastRoll,
+        guard let state = store.state, let after = state.tuning, let roll = after.lastRoll,
               roll.rollNo > shown
         else {
             // No result to show: let the charge fizzle. A refusal shows in the error banner.
@@ -188,7 +213,17 @@ final class GameTuningFlow {
             return
         }
         lastShownRollNo = roll.rollNo
-        reveal(roll, before: before, after: after, harness: harness, titles: state.titles, reduced: reduced)
+        if roll.usedSnapshot || after.snapshots <= 0 {
+            useSnapshot = false
+        }
+        reveal(
+            roll,
+            before: before,
+            after: after,
+            harness: harness,
+            titles: state.titles,
+            motionMode: motionMode
+        )
     }
 
     /// Forgets everything, for a new account or a game turned off.
@@ -217,7 +252,7 @@ final class GameTuningFlow {
         after: GameTuningInfo,
         harness: String,
         titles: [String],
-        reduced: Bool
+        motionMode: TuningVFX.MotionMode
     ) {
         let fromTier = TuningVFX.tierIndex(forLevel: roll.fromLevel)
         let toTier = TuningVFX.tierIndex(forLevel: roll.level)
@@ -242,8 +277,17 @@ final class GameTuningFlow {
         guard newLook, toTier == TuningVFX.tierLevels.count - 1 else { return }
         let id = GameSpriteAtlas.canonicalHarness(harness) ?? harness
         let card = TitleCard(id: takeID(), harness: id, earned: titles.contains("\(id)-ascended"))
-        let delay = TuningVFX.sequenceSeconds(toTier: toTier, reduced: reduced)
+        let delay = TuningVFX.sequenceSeconds(toTier: toTier, mode: motionMode)
         titleTask?.cancel()
+        if delay <= 0 {
+            titleCard = card
+            titleTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(5))
+                guard !Task.isCancelled, let self else { return }
+                if self.titleCard?.id == card.id { self.titleCard = nil }
+            }
+            return
+        }
         titleTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(delay))
             guard !Task.isCancelled, let self else { return }

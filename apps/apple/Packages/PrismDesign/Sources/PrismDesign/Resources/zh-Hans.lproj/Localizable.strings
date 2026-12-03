@@ -3171,3 +3171,5 @@
 "game.command.noSnapshot" = "没有可用的快照了。";
 "game.packShop.acePityHelp" = "按距上次出传说的王牌包数计，自然出传说会重置：连续第 %@ 包没出就必出 1 张。";
 "game.packShop.legendaryPackChance" = "至少 1 张传说 %@%%";
+"game.power.tuningPart" = "调校 %@";
+"game.tuning.previewStillHelp" = "当前已关闭动效，舞台仅展示静态外观。";

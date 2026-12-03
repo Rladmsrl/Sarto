@@ -51,6 +51,31 @@ struct TuningLook {
     var ringTone: TuningTone { rainbow.isEmpty ? .fx : .rainbow(3) }
 }
 
+/// Caches resolved `TuningLook` values per `(atlas, agentId)` so 24–60 fps arena and stage frames
+/// avoid re-copying palette dictionaries and rainbow arrays every tick.
+private final class TuningLookCache: @unchecked Sendable {
+    static let shared = TuningLookCache()
+
+    private struct Key: Hashable {
+        let atlasID: ObjectIdentifier
+        let styleID: String
+    }
+
+    private let lock = NSLock()
+    private var cache: [Key: TuningLook] = [:]
+
+    func look(for style: TuningAgentStyle, atlas: GameSpriteAtlas) -> TuningLook {
+        let key = Key(atlasID: ObjectIdentifier(atlas), styleID: style.id)
+        if let hit = lock.withLock({ cache[key] }) { return hit }
+        let resolved = TuningLook(style: style, atlas: atlas)
+        lock.withLock {
+            if cache.count >= 64 { cache.removeAll(keepingCapacity: true) }
+            cache[key] = resolved
+        }
+        return resolved
+    }
+}
+
 /// Sprites recolored to one flat color, for outlines and afterimages, baked once per color.
 final class TuningSpriteTints: @unchecked Sendable {
     static let shared = TuningSpriteTints()
@@ -172,10 +197,17 @@ struct TuningPixelPainter {
         guard alpha > 0, r > 0 else { return }
         let steps = max(10, Int((abs(a1 - a0) * max(2, r) * 1.6).rounded(.up)))
         let path = CGMutablePath()
+        var lastX = Int.min
+        var lastY = Int.min
         for i in 0...steps {
             if dash > 0 && (i / dash) % 2 == 1 { continue }
             let a = a0 + (a1 - a0) * (Double(i) / Double(steps))
-            path.addRect(cell(Self.round(cx + cos(a) * r), Self.round(cy + sin(a) * r * sy)))
+            let ix = Self.round(cx + cos(a) * r)
+            let iy = Self.round(cy + sin(a) * r * sy)
+            if ix == lastX && iy == lastY { continue }
+            lastX = ix
+            lastY = iy
+            path.addRect(cell(ix, iy))
         }
         context.fill(Path(path), with: .color(color(tone, alpha)))
     }
@@ -241,11 +273,40 @@ struct TuningPixelPainter {
         }
     }
 
-    /// A 1 px outline: the recolored sprite at the four neighboring offsets.
+    /// A 1 px outline: the recolored sprite at the four neighboring offsets, looking up the tinted
+    /// sprite once per call instead of locking the cache four times.
     func outline(_ key: String, _ x: Double, _ y: Double, scale: Int = 1, tint: TuningTone, alpha: Double) {
-        for (ox, oy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
-            sprite(key, x + ox, y + oy, scale: scale, alpha: alpha, tint: tint)
+        guard alpha > 0, let base = atlas.sprite(key),
+              let tinted = TuningSpriteTints.shared.tinted(base, key: key, tint: look.rgba(tint))
+        else { return }
+        let a = min(1, alpha) * alphaScale
+        let drawTarget: (GraphicsContext) -> Void = { ctx in
+            for (ox, oy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
+                let rect = cell(Self.round(x + ox), Self.round(y + oy), tinted.width * scale, tinted.height * scale)
+                ctx.draw(tinted.swiftUIImage, in: rect)
+            }
         }
+        if a < 0.999 {
+            var faded = context
+            faded.opacity = a
+            drawTarget(faded)
+        } else {
+            drawTarget(context)
+        }
+    }
+
+    func fillPath(_ path: CGPath, _ tone: TuningTone, _ alpha: Double = 1) {
+        guard alpha > 0, !path.isEmpty else { return }
+        context.fill(Path(path), with: .color(color(tone, alpha)))
+    }
+
+    func fillPath(_ path: CGPath, fill: Color) {
+        guard !path.isEmpty else { return }
+        context.fill(Path(path), with: .color(fill))
+    }
+
+    func rectInGrid(_ x: Int, _ y: Int, _ w: Int = 1, _ h: Int = 1) -> CGRect {
+        cell(x, y, w, h)
     }
 
     func spriteSize(_ key: String) -> (w: Double, h: Double) {
@@ -370,10 +431,15 @@ enum TuningStageRenderer {
         if m >= 4 {
             p.ring(ax, ay, (13 + sin(t * 3) * 0.6) * s, 0.9, ring, 0.55)
             p.ring(ax, f.floorY, 16 * s, 0.25, .fx, 0.7)
+            let floorDots = CGMutablePath()
             for k in 0..<4 {
                 let a = Double(k) * .pi / 2 + t
-                p.dot(ax + cos(a) * 16 * s, f.floorY + sin(a) * 4 * s, .gold, 0.9)
+                floorDots.addRect(p.rectInGrid(
+                    TuningPixelPainter.round(ax + cos(a) * 16 * s),
+                    TuningPixelPainter.round(f.floorY + sin(a) * 4 * s)
+                ))
             }
+            p.fillPath(floorDots, .gold, 0.9)
             if showCrown {
                 let top = max(f.crownMinTop, Double(TuningPixelPainter.round(ay - f.spriteHeight / 2 - 6)))
                 p.crown(ax, top)
@@ -453,12 +519,13 @@ enum TuningStageRenderer {
         offset: CGPoint,
         px: CGFloat,
         t: Double,
+        crownMinTop: Double = 0,
         layer: ArenaAuraLayer
     ) {
         guard tier > 0, let style = TuningVFX.styles[agentId], let sprite = atlas.sprite(spriteKey) else { return }
         let painter = TuningPixelPainter(
             context: context, originX: offset.x, originY: offset.y, px: px, atlas: atlas,
-            look: TuningLook(style: style, atlas: atlas), alphaScale: 0.8
+            look: TuningLookCache.shared.look(for: style, atlas: atlas), alphaScale: 0.8
         )
         let w = Double(sprite.width)
         let h = Double(sprite.height)
@@ -468,7 +535,7 @@ enum TuningStageRenderer {
             let ay = Double(topLeft.y) + h / 2
             let frame = AuraFrame(
                 ax: ax, ay: ay, floorY: min(Double(groundY) - 1, ay + h / 2 + 6), spriteHeight: h,
-                scale: 0.85, crownMinTop: 0
+                scale: 0.85, crownMinTop: crownMinTop
             )
             drawAura(painter, tier: tier, frame: frame, t: t, spin: 0.6, showCrown: true)
             drawOrbs(painter, agentId: agentId, tier: tier, frame: frame, t: t, spin: 0.6)
@@ -521,16 +588,19 @@ enum TuningStageRenderer {
         guard let style = scene.style ?? fallbackStyle else { return }
         let p = TuningPixelPainter(
             context: context, originX: ox + shx * px, originY: oy + shy * px, px: px, atlas: atlas,
-            look: TuningLook(style: style, atlas: atlas)
+            look: TuningLookCache.shared.look(for: style, atlas: atlas)
         )
         let shadow = atlas.palette("dummy")["o"]?.swiftUIColor ?? tokens.background
 
         p.rect(6, ground, S.width - 12, 1, fill: groundPainterFill.opacity(0.07))
-        var gx = 10.0
-        while gx < S.width - 10 {
-            p.rect(gx, ground + 2, 3, 1, fill: groundPainterFill.opacity(0.05))
+        let dashPath = CGMutablePath()
+        let dashY = TuningPixelPainter.round(ground + 2)
+        var gx = 10
+        while Double(gx) < S.width - 10 {
+            dashPath.addRect(p.rectInGrid(gx, dashY, 3, 1))
             gx += 12
         }
+        p.fillPath(dashPath, fill: groundPainterFill.opacity(0.05))
 
         let hasAgent = scene.style != nil
         if hasAgent && scene.marks.master {
@@ -546,7 +616,10 @@ enum TuningStageRenderer {
         let spin = reduced ? 0.5 : 1
 
         if hasAgent {
-            drawAura(p, tier: ti, frame: auraFrame, t: t, spin: spin, showCrown: scene.seq == nil)
+            // Only the +15 LTS and +20 GA sequences animate the crown dropping into place; keep the
+            // earned crown visible during +18 Star Ring so it does not disappear mid-sequence.
+            let seqDropsCrown = scene.seq.map { $0.kind == .lts || $0.kind == .ga } ?? false
+            drawAura(p, tier: ti, frame: auraFrame, t: t, spin: spin, showCrown: !seqDropsCrown)
             drawOrbs(p, agentId: id, tier: ti, frame: auraFrame, t: t, spin: spin)
         }
 
@@ -653,16 +726,25 @@ enum TuningStageRenderer {
         }
     }
 
-    /// The master mark: the agent's 5 x 5 emblem on a floor plate under it.
+    /// The master mark: the agent's 5 x 5 emblem on a floor plate under it, batched by tone.
     private static func drawEmblem(_ p: TuningPixelPainter, style: TuningAgentStyle, cx: Double, top: Double) {
         p.ring(cx, top + 2, 9, 0.36, .deep, 0.7)
-        let left = cx - 2
+        let left = TuningPixelPainter.round(cx - 2)
+        let topInt = TuningPixelPainter.round(top)
+        let shadowPath = CGMutablePath()
+        var bodyByTone: [TuningTone: CGMutablePath] = [:]
         for (y, row) in style.emblem.enumerated() {
+            let tone: TuningTone = style.rainbow ? .rainbow(y) : .fx
             for (x, ch) in row.enumerated() where ch == "#" {
-                let tone: TuningTone = style.rainbow ? .rainbow(y) : .fx
-                p.dot(left + Double(x) + 1, top + Double(y) + 1, .deep, 0.8)
-                p.dot(left + Double(x), top + Double(y), tone, 0.95)
+                shadowPath.addRect(p.rectInGrid(left + x + 1, topInt + y + 1))
+                let path = bodyByTone[tone] ?? CGMutablePath()
+                bodyByTone[tone] = path
+                path.addRect(p.rectInGrid(left + x, topInt + y))
             }
+        }
+        p.fillPath(shadowPath, .deep, 0.8)
+        for (tone, path) in bodyByTone {
+            p.fillPath(path, tone, 0.95)
         }
     }
 
@@ -1082,9 +1164,12 @@ enum TuningStageRenderer {
         let x = ax + (tx - 10 - ax) * go
         let y = ay - sin(go * .pi) * (pr < 0.5 ? 12 : -8)
         let sc = c.big ? 2 : 1
-        if m >= 1 { p.sprite(c.key, x - 5, y, scale: sc, alpha: 0.3, tint: .fx) }
-        if m >= 5 { p.sprite(c.key, x - 10, y, scale: sc, alpha: 0.25, tint: .deep) }
-        p.sprite(c.key, x - (c.sw * Double(sc)) / 2, y - (c.sh * Double(sc)) / 2, scale: sc)
+        let bx = x - (c.sw * Double(sc)) / 2
+        let by = y - (c.sh * Double(sc)) / 2
+        let trailDir: Double = pr < 0.5 ? -1 : 1
+        if m >= 1 { p.sprite(c.key, bx + trailDir * 5, by, scale: sc, alpha: 0.3, tint: .fx) }
+        if m >= 5 { p.sprite(c.key, bx + trailDir * 10, by, scale: sc, alpha: 0.25, tint: .deep) }
+        p.sprite(c.key, bx, by, scale: sc)
         if m >= 4 && c.big {
             p.sprite(c.key, x - 6, y - 14, alpha: 0.9, tint: .light)
             p.sprite(c.key, x - 6, y + 12, alpha: 0.9, tint: .light)

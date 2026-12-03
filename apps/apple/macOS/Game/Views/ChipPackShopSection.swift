@@ -154,7 +154,7 @@ private struct BlindPackTile: View {
     }
 
     /// One decimal, without a trailing `.0`.
-    private static func formatChance(_ value: Double) -> String {
+    fileprivate static func formatChance(_ value: Double) -> String {
         let tenths = (value * 10).rounded()
         return tenths.truncatingRemainder(dividingBy: 10) == 0
             ? String(format: "%.0f", tenths / 10)
@@ -977,6 +977,23 @@ private struct PackPoolModalSheet: View {
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .strokeBorder(accent.opacity(pct > 0 ? 0.48 : 0.18), lineWidth: 1)
                     )
+                }
+            }
+
+            if currentPack.legendaryPackChance != nil || currentPack.id == "ace" {
+                VStack(alignment: .leading, spacing: 3) {
+                    if let chance = currentPack.legendaryPackChance {
+                        Text(l10n.tr("game.packShop.legendaryPackChance", BlindPackTile.formatChance(chance)))
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundStyle(tokens.prismAmberInk)
+                            .monospacedDigit()
+                    }
+                    if currentPack.id == "ace" {
+                        Text(l10n.tr("game.packShop.acePityHelp", "\(state.packShop.acePityTarget)"))
+                            .font(.system(size: 10))
+                            .foregroundStyle(tokens.secondaryForeground)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
 

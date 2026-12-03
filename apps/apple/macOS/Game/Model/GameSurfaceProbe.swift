@@ -2,10 +2,10 @@ import AppKit
 import SwiftUI
 
 /// Tells a game surface whether it is on screen: its window shown, not miniaturized, and not
-/// occluded (plus active app when `requiresActiveApp` is true). Registers the surface in
-/// `GameStore` only while visible so the daemon streams battle frames strictly on demand.
+/// occluded (plus active app when `requiresActiveApp` is true). When given a `GameStore`, registers
+/// the surface only while visible so the daemon streams battle frames strictly on demand.
 struct GameSurfaceProbe: NSViewRepresentable {
-    let store: GameStore
+    var store: GameStore? = nil
     var requiresActiveApp: Bool
     @Binding var onScreen: Bool
 

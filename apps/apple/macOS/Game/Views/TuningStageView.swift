@@ -1,4 +1,3 @@
-import AppKit
 import PrismDesign
 import SwiftUI
 
@@ -28,12 +27,15 @@ struct TuningStageView: View {
         self.event = event
     }
 
-    var body: some View {
-        let _ = GameSpriteAtlas.Readiness.shared.isLoaded
-        let arenaTokens = PrismTokens.resolved(palette: tokens.palette.darkCounterpart, accent: tokens.accentMode)
+    /// Resolves the stage frame rate and motion mode under `PrismEnergyPolicy`, shared with
+    /// `TuningSection` so charge, sequence and title-card timings never diverge.
+    @MainActor
+    static func resolvedMotion(
+        tier: PrismMotionTier,
+        reduceMotion: Bool
+    ) -> (fps: Int, mode: TuningVFX.MotionMode) {
         let conditions = PrismEnergyMonitor.shared.conditions
         let activity: PrismRenderActivity = conditions.isConstrained ? .streaming : .interactive
-        let tierCap = motionTier == .subtle ? min(Self.targetFPS, 30) : Self.targetFPS
         let fps = PrismEnergyPolicy.capped(
             PrismEnergyPolicy.framesPerSecond(
                 for: activity,
@@ -41,11 +43,20 @@ struct TuningStageView: View {
                 displayMaxFPS: 60,
                 conditions: conditions
             ),
-            requestedFPS: tierCap
+            requestedFPS: targetFPS
         )
-        let still = reduceMotion || motionTier == .off || fps <= 0
-        let reduced = motionTier == .subtle
-        let live = onScreen && !still
+        if reduceMotion || tier == .off || fps <= 0 {
+            return (0, .still)
+        }
+        return (fps, tier == .subtle ? .subtle : .full)
+    }
+
+    var body: some View {
+        let _ = GameSpriteAtlas.Readiness.shared.isLoaded
+        let arenaTokens = PrismTokens.resolved(palette: tokens.palette.darkCounterpart, accent: tokens.accentMode)
+        let (fps, motionMode) = Self.resolvedMotion(tier: motionTier, reduceMotion: reduceMotion)
+        let reduced = motionMode == .subtle
+        let live = onScreen && motionMode != .still
         let scale = displayScale
 
         Group {
@@ -62,14 +73,14 @@ struct TuningStageView: View {
             }
         }
         .background(arenaTokens.surface2)
-        .background(TuningStageVisibilityProbe(onScreen: $onScreen))
+        .background(GameSurfaceProbe(store: nil, requiresActiveApp: false, onScreen: $onScreen))
         .accessibilityHidden(true)
         .onAppear {
             driver.prepare(harness: harness, level: level, marks: marks, seenEventID: event?.id)
         }
         .onChange(of: event) { _, next in
             guard let next else { return }
-            driver.play(next, harness: harness, level: level, marks: marks, live: live, reduced: reduced)
+            driver.play(next, harness: harness, level: level, marks: marks, live: live, motionMode: motionMode)
         }
         .onChange(of: live) { _, next in
             driver.setLive(next, level: level)
@@ -167,12 +178,17 @@ final class TuningStageDriver {
     }
 
     func play(
-        _ event: TuningStageEvent, harness: String, level: Int, marks: TuningAgentMarks, live: Bool, reduced: Bool
+        _ event: TuningStageEvent,
+        harness: String,
+        level: Int,
+        marks: TuningAgentMarks,
+        live: Bool,
+        motionMode: TuningVFX.MotionMode
     ) {
         guard event.id != seenEventID else { return }
         seenEventID = event.id
         var current = currentScene(harness: harness, level: level, marks: marks)
-        current.reduced = reduced
+        current.reduced = motionMode == .subtle
         tierMismatch = 0
         switch event {
         case .preview:
@@ -180,7 +196,7 @@ final class TuningStageDriver {
         case .charge(_, let attemptLevel):
             if live {
                 if current.seq == nil { current.tier = TuningVFX.tierIndex(forLevel: attemptLevel) }
-                current.startCharge(seconds: TuningVFX.chargeSeconds(level: attemptLevel, reduced: reduced))
+                current.startCharge(seconds: TuningVFX.chargeSeconds(level: attemptLevel, mode: motionMode))
             }
         case .success(_, let fromLevel, let toLevel):
             let fromTier = TuningVFX.tierIndex(forLevel: fromLevel)
@@ -213,118 +229,5 @@ final class TuningStageDriver {
         scene = fresh
         tierMismatch = 0
         return fresh
-    }
-}
-
-/// Reports whether the stage's window is shown, not miniaturized and not occluded, so the stage
-/// stops drawing when nobody can see it.
-private struct TuningStageVisibilityProbe: NSViewRepresentable {
-    @Binding var onScreen: Bool
-
-    func makeNSView(context: Context) -> ProbeView {
-        let view = ProbeView()
-        view.report = makeReport()
-        return view
-    }
-
-    func updateNSView(_ view: ProbeView, context: Context) {
-        view.report = makeReport()
-    }
-
-    static func dismantleNSView(_ view: ProbeView, coordinator: ()) {
-        view.stop()
-    }
-
-    private func makeReport() -> (Bool) -> Void {
-        let binding = $onScreen
-        return { shown in
-            if binding.wrappedValue != shown { binding.wrappedValue = shown }
-        }
-    }
-
-    final class ProbeView: NSView {
-        var report: ((Bool) -> Void)?
-        private var reported = false
-        private var stopped = false
-        private nonisolated(unsafe) var observers: [NSObjectProtocol] = []
-        private weak var observedWindow: NSWindow?
-
-        deinit {
-            for token in observers {
-                NotificationCenter.default.removeObserver(token)
-            }
-        }
-
-        override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            observe(window)
-            Task { @MainActor [weak self] in self?.evaluate() }
-        }
-
-        func stop() {
-            stopped = true
-            removeObservers()
-            observedWindow = nil
-            guard reported else { return }
-            reported = false
-            let rep = report
-            report = nil
-            Task { @MainActor in rep?(false) }
-        }
-
-        private func evaluate() {
-            guard !stopped else { return }
-            let shown: Bool = {
-                guard let window,
-                      window.isVisible,
-                      !window.isMiniaturized,
-                      window.occlusionState.contains(.visible)
-                else { return false }
-                return true
-            }()
-            guard shown != reported else { return }
-            reported = shown
-            report?(shown)
-        }
-
-        private func removeObservers() {
-            for token in observers {
-                NotificationCenter.default.removeObserver(token)
-            }
-            observers.removeAll()
-        }
-
-        private func observe(_ next: NSWindow?) {
-            guard next !== observedWindow || observers.isEmpty else { return }
-            removeObservers()
-            observedWindow = next
-            guard let next else {
-                evaluate()
-                return
-            }
-            let names: [Notification.Name] = [
-                NSWindow.didChangeOcclusionStateNotification,
-                NSWindow.didMiniaturizeNotification,
-                NSWindow.didDeminiaturizeNotification,
-                NSWindow.willCloseNotification,
-            ]
-            observers = names.map { name in
-                let closing = name == NSWindow.willCloseNotification
-                return NotificationCenter.default.addObserver(forName: name, object: next, queue: .main) { [weak self] _ in
-                    MainActor.assumeIsolated {
-                        guard let self else { return }
-                        if closing {
-                            guard !self.stopped, self.reported else { return }
-                            self.reported = false
-                            self.report?(false)
-                        } else {
-                            self.evaluate()
-                        }
-                    }
-                }
-            }
-        }
     }
 }

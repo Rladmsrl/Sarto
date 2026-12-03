@@ -1061,9 +1061,9 @@ struct ProtocolReviewFixTests {
                 "snapshotUsable": .bool(true),
                 "pity": .number(1),
                 "pityTarget": .number(4),
-                "multiplier": .number(1.636),
-                "nextMultiplier": .number(1.66),
-                "maxMultiplier": .number(1.9),
+                "multiplier": .number(1.426),
+                "nextMultiplier": .number(1.45),
+                "maxMultiplier": .number(1.6),
                 "todayClears": .number(7),
                 "todaySparks": .number(50),
                 "nextMilestone": .object(["clears": .number(12), "sparks": .number(12), "snapshots": .number(1)]),
@@ -1093,9 +1093,9 @@ struct ProtocolReviewFixTests {
         #expect(t.pityTarget == 4)
         #expect(!t.guaranteed)
         #expect(!t.maxed)
-        #expect(t.multiplier == 1.636)
-        #expect(t.nextMultiplier == 1.66)
-        #expect(t.maxMultiplier == 1.9)
+        #expect(t.multiplier == 1.426)
+        #expect(t.nextMultiplier == 1.45)
+        #expect(t.maxMultiplier == 1.6)
         #expect(t.todayClears == 7)
         #expect(t.todaySparks == 50)
         #expect(t.nextMilestone?.clears == 12)
@@ -1167,7 +1167,7 @@ struct ProtocolReviewFixTests {
         #expect(t.pityTarget == 1)
         #expect(t.multiplier == 1.0)
         #expect(t.nextMultiplier == 1.0)
-        #expect(t.maxMultiplier == 1.9)
+        #expect(t.maxMultiplier == 1.6)
         #expect(t.nextMilestone == nil)
         #expect(t.lastRoll == nil)
         #expect(s.tuningMultiplier == 1.0)

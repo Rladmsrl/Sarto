@@ -285,7 +285,7 @@ struct TuningStageScene {
     mutating func playTierUp(toTier: Int) {
         let target = TuningVFX.clampedTier(toTier)
         let kind = TuningVFX.sequenceKind(toTier: target)
-        let dur = TuningVFX.sequenceSeconds(toTier: target, reduced: reduced)
+        let dur = TuningVFX.sequenceSeconds(toTier: target, mode: reduced ? .subtle : .full)
         castAge = -1
         charge = nil
         seq = Sequence(kind: kind, dur: dur, toTier: target, label: TuningVFX.sequenceLabel(toTier: target))
