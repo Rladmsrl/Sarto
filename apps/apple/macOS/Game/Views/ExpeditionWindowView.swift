@@ -169,7 +169,7 @@ struct ExpeditionWindowView: View {
 
     private var registrationRequiredView: some View {
         VStack(spacing: 14) {
-            GameHeroSpriteView(avatar: nil, boxSize: 64)
+            GameHeroSpriteView(avatar: nil, boxSize: 64, respectEquippedSkin: false)
                 .frame(width: 82, height: 86)
                 .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(tokens.surface1))
                 .overlay(

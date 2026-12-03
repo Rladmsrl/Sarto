@@ -450,8 +450,15 @@ private struct PendingPackRevealStage: View {
                             .transition(.opacity)
                         } else {
                             SealedPackCardView(slot: slot, busy: store.busy) {
-                                Task {
-                                    await store.send("revealPack", args: ["all": .bool(true)])
+                                if pending.allRevealed {
+                                    // Already revealed on the server; skip the remaining stagger delay locally.
+                                    flipTask?.cancel()
+                                    flipTask = nil
+                                    visualRevealedIndices = Set(pending.slots.map(\.index))
+                                } else {
+                                    Task {
+                                        await store.send("revealPack", args: ["all": .bool(true)])
+                                    }
                                 }
                             }
                             .transition(.opacity)

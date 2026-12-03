@@ -773,6 +773,45 @@ final class GameCosmeticStore {
         pinnedBadges = UserDefaults.standard.stringArray(forKey: Keys.pinnedBadges) ?? []
     }
 
+    /// Unlocked cosmetics for the currently signed-in game account, so switching accounts on the
+    /// same Mac never renders locked skins/themes while preserving saved preferences per account.
+    private(set) var unlockedArenaThemes: Set<GameArenaThemeId>? = nil
+    private(set) var unlockedHeroSkins: Set<GameHeroSkinId>? = nil
+
+    func syncUnlockedCosmetics(for state: GameStateInfo?) {
+        guard let state else {
+            unlockedArenaThemes = nil
+            unlockedHeroSkins = nil
+            return
+        }
+        let nextThemes = Set(
+            GameCosmeticsCatalog.arenaThemes.filter { $0.isUnlocked(state: state) }.map(\.theme)
+        )
+        if unlockedArenaThemes != nextThemes {
+            unlockedArenaThemes = nextThemes
+        }
+        let nextSkins = Set(
+            GameCosmeticsCatalog.heroSkins.filter { $0.isUnlocked(state: state) }.map(\.skin)
+        )
+        if unlockedHeroSkins != nextSkins {
+            unlockedHeroSkins = nextSkins
+        }
+    }
+
+    var effectiveArenaTheme: GameArenaThemeId {
+        if let unlocked = unlockedArenaThemes, !unlocked.contains(arenaTheme) {
+            return .classicTerminal
+        }
+        return arenaTheme
+    }
+
+    var effectiveHeroSkin: GameHeroSkinId {
+        if let unlocked = unlockedHeroSkins, !unlocked.contains(heroSkin) {
+            return .custom
+        }
+        return heroSkin
+    }
+
     /// Resolves the active Attack VFX id: honors an unlocked client-extended override if set, otherwise server's equipped VFX.
     func effectiveAttackVfx(for state: GameStateInfo?) -> String {
         if let local = localAttackVfx, let entry = GameCosmeticsCatalog.vfxEntry(for: local) {
@@ -791,7 +830,7 @@ final class GameCosmeticStore {
         overrideSkin: GameHeroSkinId? = nil,
         respectEquippedSkin: Bool = true
     ) -> GameHeroAvatar? {
-        let active = overrideSkin ?? (respectEquippedSkin ? heroSkin : .custom)
+        let active = overrideSkin ?? (respectEquippedSkin ? effectiveHeroSkin : .custom)
         if active == .custom { return serverAvatar }
         return GameCosmeticsCatalog.heroSkinEntry(for: active).presetAvatar ?? serverAvatar
     }

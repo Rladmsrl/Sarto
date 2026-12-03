@@ -204,8 +204,8 @@ struct WeaponsReportSectionView: View {
         let snappy = PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion)
         let equippedVfx = cosmeticStore.effectiveAttackVfx(for: state)
         let shownVfx = previewVfx ?? equippedVfx
-        let shownTheme = previewTheme ?? cosmeticStore.arenaTheme
-        let shownHero = previewHeroSkin ?? cosmeticStore.heroSkin
+        let shownTheme = previewTheme ?? cosmeticStore.effectiveArenaTheme
+        let shownHero = previewHeroSkin ?? cosmeticStore.effectiveHeroSkin
         let isPreviewingOther = previewVfx != nil || previewTheme != nil || previewHeroSkin != nil
 
         let unlockedVfxCount = GameCosmeticsCatalog.attackVfx.filter {
@@ -451,7 +451,7 @@ struct WeaponsReportSectionView: View {
 
     private func arenaThemeCard(item: GameArenaThemeEntry, shownTheme: GameArenaThemeId) -> some View {
         let isUnlocked = item.isUnlocked(state: state)
-        let isEquipped = cosmeticStore.arenaTheme == item.theme
+        let isEquipped = cosmeticStore.effectiveArenaTheme == item.theme
         let isPreviewing = shownTheme == item.theme && previewTheme == item.theme
         let accent = GameFormatting.arenaThemeAccent(item.theme, tokens: tokens)
         let darkTokens = PrismTokens.resolved(palette: tokens.palette.darkCounterpart, accent: tokens.accentMode)
@@ -544,7 +544,7 @@ struct WeaponsReportSectionView: View {
         )
         .contentShape(Rectangle())
         .onTapGesture {
-            previewTheme = (item.theme == cosmeticStore.arenaTheme) ? nil : item.theme
+            previewTheme = (item.theme == cosmeticStore.effectiveArenaTheme) ? nil : item.theme
         }
     }
 
@@ -558,7 +558,7 @@ struct WeaponsReportSectionView: View {
         return LazyVGrid(columns: cols, spacing: 8) {
             ForEach(GameCosmeticsCatalog.heroSkins) { item in
                 let isUnlocked = item.isUnlocked(state: state)
-                let isEquipped = cosmeticStore.heroSkin == item.skin
+                let isEquipped = cosmeticStore.effectiveHeroSkin == item.skin
                 let isPreviewing = shownHero == item.skin && previewHeroSkin == item.skin
 
                 HStack(spacing: 10) {
@@ -647,7 +647,7 @@ struct WeaponsReportSectionView: View {
                 )
                 .contentShape(Rectangle())
                 .onTapGesture {
-                    previewHeroSkin = (item.skin == cosmeticStore.heroSkin) ? nil : item.skin
+                    previewHeroSkin = (item.skin == cosmeticStore.effectiveHeroSkin) ? nil : item.skin
                 }
             }
         }
@@ -719,6 +719,7 @@ private struct CosmeticLivePreviewStage: View {
     let onResetPreview: () -> Void
 
     @State private var driver = CosmeticPreviewDriver()
+    @State private var onScreen = false
 
     var body: some View {
         let stageTokens = PrismTokens.resolved(palette: tokens.palette.darkCounterpart, accent: tokens.accentMode)
@@ -733,7 +734,7 @@ private struct CosmeticLivePreviewStage: View {
             ),
             requestedFPS: tierCap
         )
-        let still = reduceMotion || motionTier == .off || fps <= 0
+        let still = !onScreen || reduceMotion || motionTier == .off || fps <= 0
         let resolvedHero = GameCosmeticStore.shared.resolvedHeroAvatar(
             serverAvatar: serverAvatar,
             overrideSkin: heroSkin
@@ -786,6 +787,10 @@ private struct CosmeticLivePreviewStage: View {
         }
         .frame(maxWidth: .infinity)
         .frame(height: 118)
+        .background(
+            GameSurfaceProbe(store: nil, requiresActiveApp: false, onScreen: $onScreen)
+                .allowsHitTesting(false)
+        )
         .background(stageTokens.surface2)
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(

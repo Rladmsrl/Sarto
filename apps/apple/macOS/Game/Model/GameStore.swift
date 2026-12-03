@@ -987,6 +987,7 @@ final class GameStore {
         }
         let tuningTier = TuningVFX.tierIndex(forLevel: next.tuning?.level ?? 0)
         let tuningMarks = GameTuning.marks(for: GameTuning.activeHarness(in: next), in: next)
+        GameCosmeticStore.shared.syncUnlockedCosmetics(for: next)
         let effectiveVfx = GameCosmeticStore.shared.effectiveAttackVfx(for: next)
         var main = displays["main"] ?? Display()
         main.scene.syncWeapon(next.mainWeapon)
@@ -1072,6 +1073,7 @@ final class GameStore {
         let name = lane
         var display = displays[name] ?? Display()
         display.scene.syncWeapon(state?.mainWeapon)
+        display.scene.syncAttackVfx(GameCosmeticStore.shared.effectiveAttackVfx(for: state))
         display.scene.tuningTier = TuningVFX.tierIndex(forLevel: state?.tuning?.level ?? 0)
         display.scene.tuningMarks = state.map {
             GameTuning.marks(for: GameTuning.activeHarness(in: $0), in: $0)

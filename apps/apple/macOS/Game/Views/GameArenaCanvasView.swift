@@ -87,7 +87,7 @@ struct GameArenaCanvasView: View {
     var body: some View {
         let _ = GameSpriteAtlas.Readiness.shared.isLoaded
         let cosmeticStore = GameCosmeticStore.shared
-        let activeTheme = arenaThemeOverride ?? cosmeticStore.arenaTheme
+        let activeTheme = arenaThemeOverride ?? cosmeticStore.effectiveArenaTheme
         let effectiveAvatar = cosmeticStore.resolvedHeroAvatar(
             serverAvatar: heroAvatar,
             overrideSkin: heroSkinOverride
