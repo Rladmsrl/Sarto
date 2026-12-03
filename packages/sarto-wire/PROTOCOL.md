@@ -341,6 +341,10 @@ The idle game runs on its own service and origin. `game.ts` holds every type and
   - cards and the workshop: `merge`, `craftCard`, `applyPatch`, `salvageCard`, `salvageBulk`,
     `openTodoCrate`, `pickTodoCrate`, `buyShopChip`, `rerollShop`, `openPack`, `revealPack`,
     `pickPackCard`, `dustPack`, `claimBounty`;
+  - weapon tuning: `tune { useSnapshot? }`, one attempt rolled on the service, from the player
+    only. It fails with `tuning maxed`, `not enough sparks`, or `no snapshot` when `useSnapshot`
+    asks for a snapshot that would help but none is held; a snapshot that cannot help is not
+    spent;
   - battle and choices: `challengeBoss`, `castUlt`, `setUltMode`, `pick`, `setPolicy`, `claim`;
   - runs (Hackathon and the Arcade Challenge): `runStart`, `runChoose`, `runPick`, `runBuy`,
     `runCoffee`, `runSkipFight`, `runSwapSlots`, `runSellSlot`, `runReroll`, `runAdvance`,
@@ -349,3 +353,11 @@ The idle game runs on its own service and origin. `game.ts` holds every type and
 
   A command from the `agent` actor never mints or spends anything. A repeated `actionId` answers with the first
   result and the current state for a day after a command succeeded; failures are not kept.
+
+- **State additions.** Fields added to `GameStateView` after protocol 1 shipped are optional, and
+  older clients ignore them: `tuning` (`TuningView`: level, stars, sparks, snapshots, the next
+  attempt's cost, rates and pity, the power multipliers, today's clears and the last roll; the
+  service sets every number, the maximum multiplier included, so clients show them as sent),
+  `power.tuningMultiplier`, and `legendaryPackChance` on each pack offer, the percent chance that
+  the next pack of that kind holds at least one legendary. `packShop.acePity` counts Ace Packs
+  since the last legendary.

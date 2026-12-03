@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  parseCommand,
   parseFact,
   parseLeaderboardLimit,
   parseLeaderboardMetric,
@@ -149,5 +150,25 @@ describe('game wire leaderboard parsers', () => {
     expect(parseLeaderboardVisibility({ hidden: 'true' })).toBe('hidden boolean required')
     expect(parseLeaderboardVisibility([])).toBe('hidden boolean required')
     expect(parseLeaderboardVisibility(null)).toBe('hidden boolean required')
+  })
+})
+
+describe('game wire command parser', () => {
+  const tune = (args?: unknown) =>
+    parseCommand({ v: 1, actionId: 'a1', actor: 'player', type: 'tune', args })
+
+  it('takes a tune command with an optional boolean useSnapshot', () => {
+    expect(tune()).toEqual({ v: 1, actionId: 'a1', actor: 'player', type: 'tune', args: {} })
+    expect(tune({ useSnapshot: true })).toMatchObject({ type: 'tune', args: { useSnapshot: true } })
+    expect(tune({ useSnapshot: false })).toMatchObject({ args: { useSnapshot: false } })
+    expect(tune({ useSnapshot: 'yes' })).toBe('bad useSnapshot')
+    expect(tune({ useSnapshot: 1 })).toBe('bad useSnapshot')
+    expect(tune({ extra: 5 })).toEqual({
+      v: 1,
+      actionId: 'a1',
+      actor: 'player',
+      type: 'tune',
+      args: {},
+    })
   })
 })

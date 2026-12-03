@@ -162,6 +162,7 @@ export type Command = CommandBase &
     | { type: 'pickPackCard'; args: { index: number; autoEquip?: boolean } }
     | { type: 'dustPack'; args: Record<string, never> }
     | { type: 'claimBounty'; args: { id: string } }
+    | { type: 'tune'; args: { useSnapshot?: boolean } }
     | { type: 'merge'; args: { cardIds: string[] } }
     | { type: 'craftCard'; args: { school?: School } }
     | { type: 'applyPatch'; args: { patch: PatchKind; cardId: string; school?: School } }
@@ -317,6 +318,8 @@ export interface PackOfferView {
   maxTier: number
   discoveredUpCount: number
   totalUpCount: number
+  /** Chance in percent (1 decimal) that the next pack of this kind holds at least one legendary. */
+  legendaryPackChance?: number
 }
 
 export interface PendingPackSlotView {
@@ -350,7 +353,10 @@ export interface PendingPackView {
 
 export interface PackShopView {
   packs: PackOfferView[]
-  /** Ace Pack legendary hard pity counter (0..acePityTarget-1). */
+  /**
+   * Ace Packs opened since the last legendary (0..acePityTarget-1); a natural legendary resets it,
+   * and the Ace Pack opened at acePityTarget-1 is guaranteed one.
+   */
   acePity: number
   acePityTarget: number
   /** Highest salvage value of any single chip obtainable this chapter (< cheapest pack price). */
@@ -494,6 +500,8 @@ export interface PowerBreakdown {
   mult?: number
   codexMultiplier?: number
   relicMultiplier?: number
+  /** Weapon tuning's share of `total`: 1 at +0, up to `tuning.maxMultiplier`, set by the service. */
+  tuningMultiplier?: number
   hand?: BuildHandView
   steps?: ScoringStep[]
 }
@@ -557,6 +565,66 @@ export interface BossResult {
   advice: string[]
 }
 
+/** The latest weapon tuning attempt, kept until the next one. */
+export interface TuningLastRoll {
+  rollNo: number
+  /** ms since the epoch. */
+  at: number
+  fromLevel: number
+  fromStars: number
+  /** Level and lit stars after the roll. */
+  level: number
+  stars: number
+  success: boolean
+  usedSnapshot: boolean
+  /** Pity made the attempt certain. */
+  guaranteed: boolean
+}
+
+/** A counted Todo clear of the day that pays extra sparks and snapshots. */
+export interface TuningMilestone {
+  clears: number
+  sparks: number
+  snapshots: number
+}
+
+/** Account-wide weapon tuning, +0..+20, fed by Todo clears and boss wins and rolled on the server. */
+export interface TuningView {
+  /** 0..maxLevel. */
+  level: number
+  maxLevel: number
+  /** Lit stars at this level; 0 when starsRequired is 0. */
+  stars: number
+  /** Stars a level needs before it rises: 3 at +15..+19, else 0. */
+  starsRequired: number
+  sparks: number
+  snapshots: number
+  /** Sparks the next attempt costs; 0 at max. */
+  cost: number
+  /** Success percent of the next attempt without a snapshot; 100 when guaranteed. */
+  rate: number
+  /** Success percent with a snapshot; equals `rate` when a snapshot cannot help. */
+  rateWithSnapshot: number
+  /** Whether a snapshot would help the next attempt, whether or not one is held. */
+  snapshotUsable: boolean
+  /** Failures at this level since its last success, and the count that makes the next certain. */
+  pity: number
+  pityTarget: number
+  /** Power multiplier now, lit stars included. */
+  multiplier: number
+  /** Multiplier after the next success (a star or a level); equals `multiplier` at max. */
+  nextMultiplier: number
+  /** The multiplier at maxLevel; the service sets it, so clients never hard-code it. */
+  maxMultiplier: number
+  /** Counted Todo clears today, the same count as `today.todoRewards`. */
+  todayClears: number
+  /** Sparks Todo clears paid today. */
+  todaySparks: number
+  /** The next milestone clear today, or null once all are reached. */
+  nextMilestone?: TuningMilestone | null
+  lastRoll?: TuningLastRoll | null
+}
+
 export interface GameStateView {
   v: number
   revision: number
@@ -600,6 +668,7 @@ export interface GameStateView {
   hackathon: HackathonView
   today: { todoRewards: number; todoCap: number }
   todoCrate?: TodoCrateView
+  tuning?: TuningView
   vault?: IdleVaultView
   shop?: MainShopView
   packShop?: PackShopView
@@ -1158,6 +1227,15 @@ export function parseCommand(raw: unknown): Command | string {
     case 'claimBounty':
       if (!isId(args.id, 64)) return 'bad id'
       return { ...base, type: 'claimBounty', args: { id: args.id } }
+    case 'tune':
+      if (args.useSnapshot !== undefined && typeof args.useSnapshot !== 'boolean') {
+        return 'bad useSnapshot'
+      }
+      return {
+        ...base,
+        type: 'tune',
+        args: args.useSnapshot === undefined ? {} : { useSnapshot: args.useSnapshot },
+      }
     case 'merge': {
       const ids = args.cardIds
       if (
