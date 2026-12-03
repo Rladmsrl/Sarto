@@ -226,6 +226,15 @@ export class PortHub {
     return found
   }
 
+  /** The latest open port of this host's own desktop app that runs browser calls, or null. */
+  localBrowserPort(): string | null {
+    let found: string | null = null
+    for (const [portId, device] of this.devices) {
+      if (device.local === true && device.browser) found = portId
+    }
+    return found
+  }
+
   broadcast(event: HostEvent): void {
     let bytesOnly: HostEvent | null = null
     // Each port's kind encodes the event once, whatever number of its ports take it.

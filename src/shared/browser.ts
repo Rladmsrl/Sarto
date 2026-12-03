@@ -244,14 +244,13 @@ export type BrowserToolErrorCode =
   | 'navigation_failed'
   | 'no_page'
   | 'invalid'
-  // Nobody on a desktop app sent the turn, so no browser can open for it.
+  // No Sarto desktop app is open on the host, so no browser can open for the turn.
   | 'unavailable'
 
-/** What an agent is told when the turn did not come from a desktop app, which has the browser. */
+/** What an agent is told when no desktop app, which has the browser, is open on the host. */
 export const BROWSER_UNAVAILABLE =
-  'The browser is unavailable: it opens in the Sarto desktop app of whoever sent this turn, and ' +
-  'this turn did not come from one. Ask the user to check the page themselves, or to send their ' +
-  'next message from the desktop app.'
+  'The browser is unavailable: it opens in the Sarto desktop app, and none is open on this host ' +
+  'now. Ask the user to check the page themselves, or to open Sarto on this Mac and try again.'
 
 /** A refused browser call, whose message says what to do next. */
 export interface BrowserToolError {

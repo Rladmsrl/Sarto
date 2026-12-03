@@ -1,7 +1,7 @@
 // Where a session's browser calls run: on the page of the desktop app that sent its latest turn,
-// through that app's port, or in main, whose browser serves the host's own windows and, on a
-// desktop host, the devices that have none. A navigation to a dev server on this host names the
-// forward the app's page needs to reach it.
+// through that app's port; for a turn from a device without a browser (a phone) or from nobody, on
+// this host's own desktop app when it is open, else in main. A navigation to a dev server on this
+// host names the forward the app's page needs to reach it.
 
 import type { HostEvent } from '@shared/agent-host'
 import {
@@ -84,6 +84,8 @@ function tabOf(value: unknown): { id: string; title: string } | null {
 export interface BrowserPorts {
   deviceOf(portId: string): PortDevice | null
   browserPort(deviceId: string): string | null
+  /** The latest open port of this host's own desktop app that runs browser calls, if any. */
+  localBrowserPort(): string | null
 }
 
 /** Main, a desktop app's port, or none: the app that sent the turn has gone. */
@@ -91,12 +93,15 @@ export type BrowserTarget = { kind: 'main' } | { kind: 'device'; portId: string 
 
 /**
  * Where the calls of a session whose latest turn `sender` sent go: a desktop app's own port, or
- * another of the same app's once that one closed; main for a window, a device without a browser
- * and a turn nobody sent, as a routine's.
+ * another of the same app's once that one closed. A window, a device without a browser (a phone)
+ * and a turn nobody sent (a routine's) use this host's own desktop app when it is open, and main
+ * otherwise.
  */
 export function browserTarget(sender: TurnSender | null, ports: BrowserPorts): BrowserTarget {
-  if (!sender?.device) return { kind: 'main' }
-  if (!sender.device.browser) return { kind: 'main' }
+  if (!sender?.device?.browser) {
+    const local = ports.localBrowserPort()
+    return local ? { kind: 'device', portId: local } : { kind: 'main' }
+  }
   if (ports.deviceOf(sender.portId)?.browser) return { kind: 'device', portId: sender.portId }
   const portId = ports.browserPort(sender.device.id)
   return portId ? { kind: 'device', portId } : { kind: 'gone' }
