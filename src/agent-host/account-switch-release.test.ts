@@ -473,10 +473,13 @@ describe('releasing live sessions on account switch', () => {
     })
     await window.until(() => window.thread(session.id).session.status === 'ready')
 
+    const sessionCloses = () =>
+      primary.closedSessions.filter((c) => c.sessionId === session.acpSessionId)
+
     // Identical refreshes (regular and forced) must NOT release the live session.
     await window.request('agents.refreshAccount', { agentId: 'antigravity' })
     await window.request('agents.refreshAccount', { agentId: 'antigravity', force: true })
-    expect(primary.closedSessions).toEqual([])
+    expect(sessionCloses()).toEqual([])
     expect(window.thread(session.id).session.status).toBe('ready')
 
     // External account switch to a different email triggers release.
@@ -488,7 +491,7 @@ describe('releasing live sessions on account switch', () => {
     await window.request('agents.refreshAccount', { agentId: 'antigravity', force: true })
 
     await window.until(() => window.thread(session.id).session.status === 'closed')
-    expect(primary.closedSessions.map((c) => c.sessionId)).toEqual([session.acpSessionId])
+    expect(sessionCloses().map((c) => c.sessionId)).toEqual([session.acpSessionId])
 
     // Reopen on account-b, then observe signed-in -> signed-out via refreshAccount.
     await window.request('sessions.prompt', {
@@ -509,14 +512,20 @@ describe('releasing live sessions on account switch', () => {
     primary.authStatus = { state: 'unauthenticated', accounts: [] }
     await window.request('agents.refreshAccount', { agentId: 'antigravity', force: true })
     await window.until(() => window.thread(session.id).session.status === 'closed')
-    expect(primary.closedSessions).toHaveLength(2)
+    expect(sessionCloses()).toHaveLength(2)
 
     // Re-attach while still unauthenticated, then observe signed-out -> signed-in via refreshAccount.
     await window.request('sessions.prompt', {
       sessionId: session.id,
       content: [{ type: 'text', text: 'before relogin' }],
     })
-    await window.until(() => window.thread(session.id).session.status === 'ready')
+    await window.until(
+      () =>
+        window.thread(session.id).session.status === 'ready' &&
+        window
+          .entries(session.id)
+          .some((e) => e.kind === 'agent' && e.markdown.includes('before relogin')),
+    )
     primary.account = 'account-c@example.com'
     primary.authStatus = {
       state: 'authenticated',
@@ -524,7 +533,7 @@ describe('releasing live sessions on account switch', () => {
     }
     await window.request('agents.refreshAccount', { agentId: 'antigravity', force: true })
     await window.until(() => window.thread(session.id).session.status === 'closed')
-    expect(primary.closedSessions).toHaveLength(3)
+    expect(sessionCloses()).toHaveLength(3)
   })
 
   it('defers release of a busy turn until truly idle, then resumes fresh', async () => {
