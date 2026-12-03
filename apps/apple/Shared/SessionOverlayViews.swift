@@ -2,20 +2,310 @@ import SartoProtocol
 import PrismDesign
 import SwiftUI
 
+// MARK: - 0. Composer Tray
+
+/// The tray behind the composer's top edge: the notices, the session board and the queue sit in it
+/// as rows of one piece instead of strips floating over each other.
+public struct ComposerTrayChrome: ViewModifier {
+    @Environment(\.prismTokens) private var tokens
+
+    public init() {}
+
+    public func body(content: Content) -> some View {
+        let shape = UnevenRoundedRectangle(
+            topLeadingRadius: tokens.rLG,
+            topTrailingRadius: tokens.rLG,
+            style: .continuous
+        )
+        content
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(shape.fill(tokens.palette.isDark ? tokens.surface2.opacity(0.8) : tokens.surface3.opacity(0.82)))
+            .clipShape(shape)
+            // The stroke runs past the bottom, so the composer's own top edge is the only seam.
+            .overlay(shape.strokeBorder(tokens.border, lineWidth: 1).padding(.bottom, -2))
+            .clipShape(Rectangle())
+            .shadow(color: tokens.borderStrong.opacity(tokens.palette.isDark ? 0.3 : 0.12), radius: 10, y: -2)
+            .padding(.horizontal, 10)
+    }
+}
+
+public extension View {
+    func composerTrayChrome() -> some View {
+        modifier(ComposerTrayChrome())
+    }
+
+    /// A tray row's tint, washing in from its leading edge.
+    func composerTrayTint(_ color: Color?) -> some View {
+        background {
+            if let color {
+                LinearGradient(
+                    colors: [color, color.opacity(0)],
+                    startPoint: .leading,
+                    endPoint: UnitPoint(x: 0.72, y: 0.5)
+                )
+            }
+        }
+    }
+
+    /// The hairline between two tray rows, drawn by the lower one.
+    func composerTrayDivider(_ shown: Bool = true) -> some View {
+        modifier(ComposerTrayDividerModifier(shown: shown))
+    }
+}
+
+private struct ComposerTrayDividerModifier: ViewModifier {
+    @Environment(\.prismTokens) private var tokens
+    let shown: Bool
+
+    func body(content: Content) -> some View {
+        content.overlay(alignment: .top) {
+            if shown {
+                Rectangle().fill(tokens.borderEtched).frame(height: 1)
+            }
+        }
+    }
+}
+
+/// A small capsule action in a tray row.
+public struct ComposerTrayButton: View {
+    public enum Role { case plain, prominent, destructive }
+
+    @Environment(\.prismTokens) private var tokens
+    @State private var isHovered = false
+
+    let title: String
+    let icon: String?
+    let role: Role
+    let action: () -> Void
+
+    public init(_ title: String, icon: String? = nil, role: Role = .plain, action: @escaping () -> Void) {
+        self.title = title
+        self.icon = icon
+        self.role = role
+        self.action = action
+    }
+
+    public var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                if let icon {
+                    Image(systemName: icon)
+                        .font(.system(size: 9.5, weight: .semibold))
+                }
+                Text(title)
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(foreground)
+            .padding(.horizontal, 8)
+            .frame(height: 22)
+            .background(Capsule().fill(fill))
+            .overlay(Capsule().strokeBorder(role == .plain ? (isHovered ? tokens.border : tokens.borderEtched) : Color.clear, lineWidth: 1))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(ComposerTrayPressStyle())
+        .onHover { isHovered = $0 }
+        .fixedSize()
+    }
+
+    private var foreground: Color {
+        switch role {
+        case .plain: isHovered ? tokens.foreground : tokens.secondaryForeground
+        case .prominent: tokens.inverseInk
+        case .destructive: tokens.danger
+        }
+    }
+
+    private var fill: Color {
+        switch role {
+        case .plain: isHovered ? tokens.activeWash : tokens.hoverWash
+        case .prominent: isHovered ? tokens.warning.opacity(0.88) : tokens.warning
+        case .destructive: isHovered ? tokens.danger.opacity(0.22) : tokens.dangerSoft
+        }
+    }
+}
+
+struct ComposerTrayPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.96 : 1)
+            .opacity(configuration.isPressed ? 0.85 : 1)
+    }
+}
+
+/// The round chevron that opens and closes a tray row.
+public struct ComposerTrayChevron: View {
+    @Environment(\.prismTokens) private var tokens
+    @State private var isHovered = false
+
+    let isOpen: Bool
+    let help: String?
+    let action: () -> Void
+
+    public init(isOpen: Bool, help: String? = nil, action: @escaping () -> Void) {
+        self.isOpen = isOpen
+        self.help = help
+        self.action = action
+    }
+
+    public var body: some View {
+        Button(action: action) {
+            Image(systemName: "chevron.down")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(isHovered ? tokens.foreground : tokens.mutedForeground)
+                .rotationEffect(.degrees(isOpen ? 180 : 0))
+                .frame(width: 22, height: 22)
+                .background(Circle().fill(isHovered ? tokens.hoverWash : Color.clear))
+                .contentShape(Circle())
+        }
+        .buttonStyle(ComposerTrayPressStyle())
+        .onHover { isHovered = $0 }
+        .help(help ?? "")
+    }
+}
+
+/// The tray's top row: the one notice most in the way, with the rest behind a `+N`.
+public struct ComposerTrayStateRow<Actions: View>: View {
+    @Environment(\.prismTokens) private var tokens
+    @Environment(\.prismL10n) private var l10n
+    @Environment(\.prismMotionTier) private var motionTier
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    let icon: String
+    let tint: Color
+    let softTint: Color
+    let titleColor: Color
+    let title: String
+    let detail: String?
+    let otherTitles: [String]
+    let details: String?
+    let actions: Actions
+
+    @State private var showsDetails = false
+
+    public init(
+        icon: String,
+        tint: Color,
+        softTint: Color,
+        titleColor: Color? = nil,
+        title: String,
+        detail: String? = nil,
+        otherTitles: [String] = [],
+        details: String? = nil,
+        @ViewBuilder actions: () -> Actions
+    ) {
+        self.icon = icon
+        self.tint = tint
+        self.softTint = softTint
+        self.titleColor = titleColor ?? tint
+        self.title = title
+        self.detail = detail
+        self.otherTitles = otherTitles
+        self.details = details
+        self.actions = actions()
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(tint)
+                    .frame(width: 18, height: 18)
+                    .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(softTint))
+
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(titleColor)
+                    .lineLimit(1)
+                    .fixedSize()
+
+                if let detail, !detail.isEmpty {
+                    Text(detail)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(tokens.mutedForeground)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help(detail)
+                }
+
+                Spacer(minLength: 6)
+
+                if !otherTitles.isEmpty {
+                    Text("+\(otherTitles.count)")
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(tokens.secondaryForeground)
+                        .padding(.horizontal, 7)
+                        .frame(height: 18)
+                        .background(Capsule().fill(tokens.hoverWash))
+                        .overlay(Capsule().strokeBorder(tokens.borderEtched, lineWidth: 1))
+                        .help(otherTitles.joined(separator: "\n"))
+                }
+
+                actions
+
+                if details != nil {
+                    ComposerTrayChevron(isOpen: showsDetails, help: l10n.tr("tray.details")) {
+                        withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion)) {
+                            showsDetails.toggle()
+                        }
+                    }
+                }
+            }
+            .padding(.leading, 11)
+            .padding(.trailing, 8)
+            .frame(minHeight: 34)
+
+            if showsDetails, let details {
+                Text(details)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(tokens.secondaryForeground)
+                    .textSelection(.enabled)
+                    .lineLimit(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 9)
+                    .background(
+                        RoundedRectangle(cornerRadius: tokens.rSM, style: .continuous)
+                            .fill(tokens.codeHeaderBackground)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: tokens.rSM, style: .continuous)
+                            .strokeBorder(tokens.borderEtched, lineWidth: 1)
+                    )
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 10)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        .composerTrayTint(softTint)
+    }
+}
+
 // MARK: - 1. In-Flight Message Queue Stack (Item 2 — mirrors src/renderer/src/features/session/queue-stack.tsx)
 
 public struct QueueStackView: View {
     @Environment(\.prismTokens) private var tokens
     @Environment(\.prismL10n) private var l10n
+    @Environment(\.prismMotionTier) private var motionTier
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public let items: [QueuedPrompt]
     public let isPaused: Bool
     public let onSendNow: (String) -> Void
     public let onEdit: (QueuedPrompt) -> Void
     public let onRemove: (QueuedPrompt) -> Void
+    public let onRemoveAll: (() -> Void)?
     public let onResume: () -> Void
     public let onOpenSession: ((String) -> Void)?
     public let resolveSessionTitle: ((String) -> String?)?
+
+    @State private var isExpanded = false
+    @State private var confirmingRemoveAll = false
+
+    /// Rows the open list shows before it scrolls.
+    private static let visibleRows = 5
+    private static let rowHeight: CGFloat = 30
 
     public init(
         items: [QueuedPrompt],
@@ -23,6 +313,7 @@ public struct QueueStackView: View {
         onSendNow: @escaping (String) -> Void,
         onEdit: @escaping (QueuedPrompt) -> Void,
         onRemove: @escaping (QueuedPrompt) -> Void,
+        onRemoveAll: (() -> Void)? = nil,
         onResume: @escaping () -> Void,
         onOpenSession: ((String) -> Void)? = nil,
         resolveSessionTitle: ((String) -> String?)? = nil
@@ -32,72 +323,174 @@ public struct QueueStackView: View {
         self.onSendNow = onSendNow
         self.onEdit = onEdit
         self.onRemove = onRemove
+        self.onRemoveAll = onRemoveAll
         self.onResume = onResume
         self.onOpenSession = onOpenSession
         self.resolveSessionTitle = resolveSessionTitle
     }
 
     public var body: some View {
+        let open = isExpanded && items.count > 1
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                Image(systemName: isPaused ? "pause.circle.fill" : "text.line.first.and.arrowtriangle.forward")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(isPaused ? tokens.warning : tokens.prismCobalt)
-
-                Text(isPaused ? l10n.tr("queue.pausedBanner") : l10n.tr("queue.header", items.count))
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(isPaused ? tokens.warning : tokens.secondaryForeground)
-                    .lineLimit(1)
-
-                Spacer(minLength: 8)
-
-                if isPaused {
-                    Button {
-                        onResume()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "play.fill")
-                                .font(.system(size: 8.5))
-                            Text(l10n.tr("queue.resume"))
-                                .font(.system(size: 10.5, weight: .semibold))
-                        }
-                        .foregroundStyle(tokens.inverseInk)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 3.5)
-                        .background(Capsule().fill(tokens.warning))
-                    }
-                    .buttonStyle(.plain)
-                }
+            header(open: open)
+            if open {
+                openList
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            } else if let first = items.first {
+                stackedCard(first)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .background(isPaused ? tokens.warningSoft.opacity(0.65) : tokens.codeHeaderBackground)
-
-            Rectangle().fill(tokens.borderEtched).frame(height: 1)
-
-            VStack(spacing: 0) {
-                ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
-                    QueueItemRowView(
-                        index: idx + 1,
-                        item: item,
-                        resolvedTitle: item.from.flatMap { resolvedSessionTitle(for: $0) },
-                        onSendNow: { onSendNow(item.id) },
-                        onEdit: { onEdit(item) },
-                        onRemove: { onRemove(item) },
-                        onOpenSession: onOpenSession
-                    )
-
-                    if idx + 1 < items.count {
-                        Rectangle().fill(tokens.borderEtched.opacity(0.55)).frame(height: 1)
-                    }
-                }
-            }
-            .background(tokens.surface1.opacity(0.82))
         }
-        .clipShape(RoundedRectangle(cornerRadius: tokens.rMD, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: tokens.rMD, style: .continuous)
-                .strokeBorder(isPaused ? tokens.warning.opacity(0.4) : tokens.borderEtched, lineWidth: 1)
+        .composerTrayTint(isPaused ? tokens.warningSoft : nil)
+        .onChange(of: items.count) { _, count in
+            if count <= 1 {
+                isExpanded = false
+                confirmingRemoveAll = false
+            }
+        }
+    }
+
+    private func toggle() {
+        guard items.count > 1 else { return }
+        withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion)) {
+            isExpanded.toggle()
+            confirmingRemoveAll = false
+        }
+    }
+
+    private func header(open: Bool) -> some View {
+        let ink = isPaused ? tokens.prismAmberInk : tokens.foreground
+        return HStack(spacing: 8) {
+            Image(systemName: isPaused ? "pause.circle.fill" : "text.line.first.and.arrowtriangle.forward")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(isPaused ? tokens.warning : tokens.prismCobalt)
+                .frame(width: 18)
+
+            Text(isPaused ? l10n.tr("queue.pausedBanner") : l10n.tr("queue.trayHeader", items.count))
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(ink)
+                .lineLimit(1)
+
+            Spacer(minLength: 8)
+
+            if isPaused {
+                ComposerTrayButton(l10n.tr("queue.resume"), icon: "play.fill", role: .prominent, action: onResume)
+            }
+
+            if items.count > 1 {
+                ComposerTrayChevron(
+                    isOpen: open,
+                    help: l10n.tr(open ? "queue.collapse" : "queue.expand"),
+                    action: toggle
+                )
+            }
+        }
+        .padding(.leading, 11)
+        .padding(.trailing, 8)
+        .frame(height: 30)
+        .contentShape(Rectangle())
+        .onTapGesture(perform: toggle)
+    }
+
+    private var cardFill: Color {
+        tokens.palette.isDark ? tokens.surface3.opacity(0.92) : tokens.surface1
+    }
+
+    private var cardStroke: Color {
+        isPaused ? tokens.warning.opacity(0.45) : tokens.border
+    }
+
+    /// The next prompt on a card, with the edges of the ones behind it peeking out below.
+    private func stackedCard(_ first: QueuedPrompt) -> some View {
+        let shape = RoundedRectangle(cornerRadius: tokens.rMD, style: .continuous)
+        let behind = min(items.count - 1, 2)
+        return ZStack(alignment: .top) {
+            ForEach((0..<behind).reversed(), id: \.self) { depth in
+                shape
+                    .fill(cardFill)
+                    .overlay(shape.strokeBorder(cardStroke, lineWidth: 1))
+                    .frame(height: Self.rowHeight + 4)
+                    .padding(.horizontal, CGFloat(depth + 1) * 6.5)
+                    .offset(y: CGFloat(depth + 1) * 4)
+                    .opacity(depth == 0 ? 0.9 : 0.6)
+            }
+            row(first, index: 1, moreCount: items.count - 1)
+                .frame(height: Self.rowHeight + 4)
+                .background(shape.fill(cardFill))
+                .clipShape(shape)
+                .overlay(shape.strokeBorder(cardStroke, lineWidth: 1))
+        }
+        .padding(.horizontal, 8)
+        .padding(.top, 2)
+        .padding(.bottom, 8 + CGFloat(behind) * 4)
+    }
+
+    private var openList: some View {
+        let shape = RoundedRectangle(cornerRadius: tokens.rMD, style: .continuous)
+        let rows = VStack(spacing: 0) {
+            ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                row(item, index: idx + 1, moreCount: 0)
+                    .frame(height: Self.rowHeight)
+                    .composerTrayDivider(idx > 0)
+            }
+        }
+        return VStack(alignment: .trailing, spacing: 0) {
+            Group {
+                if items.count > Self.visibleRows {
+                    ScrollView { rows }
+                        .frame(height: CGFloat(Self.visibleRows) * Self.rowHeight + Self.rowHeight / 2)
+                } else {
+                    rows
+                }
+            }
+            .background(shape.fill(cardFill))
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(cardStroke, lineWidth: 1))
+            .padding(.horizontal, 8)
+
+            if let onRemoveAll {
+                HStack(spacing: 6) {
+                    Spacer(minLength: 0)
+                    if confirmingRemoveAll {
+                        Text(l10n.tr("queue.removeAllConfirm", items.count))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(tokens.danger)
+                        ComposerTrayButton(l10n.tr("queue.removeAllCancel")) {
+                            withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion)) {
+                                confirmingRemoveAll = false
+                            }
+                        }
+                        ComposerTrayButton(l10n.tr("queue.remove"), role: .destructive) {
+                            confirmingRemoveAll = false
+                            onRemoveAll()
+                        }
+                    } else {
+                        ComposerTrayButton(l10n.tr("queue.removeAll"), icon: "xmark", role: .destructive) {
+                            withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion)) {
+                                confirmingRemoveAll = true
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.top, 7)
+                .padding(.bottom, 9)
+            } else {
+                Color.clear.frame(height: 8)
+            }
+        }
+    }
+
+    private func row(_ item: QueuedPrompt, index: Int, moreCount: Int) -> some View {
+        QueueItemRowView(
+            index: index,
+            item: item,
+            resolvedTitle: item.from.flatMap { resolvedSessionTitle(for: $0) },
+            moreCount: moreCount,
+            onShowMore: toggle,
+            onSendNow: { onSendNow(item.id) },
+            onEdit: { onEdit(item) },
+            onRemove: { onRemove(item) },
+            onOpenSession: onOpenSession
         )
     }
 
@@ -122,17 +515,28 @@ private struct QueueItemRowView: View {
     let index: Int
     let item: QueuedPrompt
     let resolvedTitle: String?
+    let moreCount: Int
+    let onShowMore: () -> Void
     let onSendNow: () -> Void
     let onEdit: () -> Void
     let onRemove: () -> Void
     let onOpenSession: ((String) -> Void)?
 
+    private var showsActions: Bool {
+        #if os(iOS)
+        true
+        #else
+        isRowHovered
+        #endif
+    }
+
     var body: some View {
+        let fadeBase = tokens.palette.isDark ? tokens.surface3 : tokens.surface1
         HStack(spacing: 8) {
             Text("\(index)")
                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
                 .foregroundStyle(tokens.placeholder)
-                .frame(width: 14)
+                .frame(width: 14, alignment: .trailing)
 
             if let from = item.from, let ended = from.ended {
                 sessionReportContent(from: from, ended: ended)
@@ -144,38 +548,88 @@ private struct QueueItemRowView: View {
 
             Spacer(minLength: 8)
 
-            HStack(spacing: 4) {
-                queueActionButton(
-                    icon: "arrow.up.circle",
-                    label: l10n.tr("queue.sendNow"),
-                    tint: tokens.prismCobalt,
-                    action: onSendNow
-                )
-
-                if item.isUserEditable {
-                    queueActionButton(
-                        icon: "pencil",
-                        label: l10n.tr("queue.edit"),
-                        tint: tokens.secondaryForeground,
-                        action: onEdit
-                    )
+            if moreCount > 0 {
+                Button(action: onShowMore) {
+                    Text(l10n.tr("queue.moreCount", moreCount))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(tokens.secondaryForeground)
+                        .padding(.horizontal, 7)
+                        .frame(height: 18)
+                        .background(Capsule().fill(tokens.hoverWash))
+                        .overlay(Capsule().strokeBorder(tokens.borderEtched, lineWidth: 1))
+                        .contentShape(Capsule())
                 }
-
-                Button(action: onRemove) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(tokens.mutedForeground)
-                        .frame(width: 22, height: 22)
-                        .background(Circle().fill(tokens.hoverWash.opacity(0.7)))
-                }
-                .buttonStyle(.plain)
-                .help(l10n.tr("queue.remove"))
+                .buttonStyle(ComposerTrayPressStyle())
+                .fixedSize()
+                .opacity(showsActions ? 0 : 1)
+                .allowsHitTesting(!showsActions)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(isRowHovered ? tokens.hoverWash.opacity(0.35) : Color.clear)
+        .padding(.leading, 6)
+        .padding(.trailing, 6)
+        .frame(maxHeight: .infinity)
+        .overlay(alignment: .trailing) {
+            actions
+                .padding(.leading, 26)
+                .padding(.trailing, 6)
+                .frame(maxHeight: .infinity)
+                .background {
+                    LinearGradient(
+                        stops: [
+                            .init(color: fadeBase.opacity(0), location: 0),
+                            .init(color: fadeBase, location: 0.3),
+                        ],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                    if isRowHovered {
+                        LinearGradient(
+                            stops: [
+                                .init(color: tokens.hoverWash.opacity(0), location: 0),
+                                .init(color: tokens.hoverWash, location: 0.3),
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    }
+                }
+                .opacity(showsActions ? 1 : 0)
+                .allowsHitTesting(showsActions)
+        }
+        .background(isRowHovered ? tokens.hoverWash : Color.clear)
+        .contentShape(Rectangle())
         .onHover { isRowHovered = $0 }
+    }
+
+    private var actions: some View {
+        HStack(spacing: 4) {
+            queueActionButton(
+                icon: "arrow.up.circle",
+                label: l10n.tr("queue.sendNow"),
+                tint: tokens.prismCobalt,
+                action: onSendNow
+            )
+
+            if item.isUserEditable {
+                queueActionButton(
+                    icon: "pencil",
+                    label: l10n.tr("queue.edit"),
+                    tint: tokens.secondaryForeground,
+                    action: onEdit
+                )
+            }
+
+            Button(action: onRemove) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(tokens.mutedForeground)
+                    .frame(width: 22, height: 22)
+                    .background(Circle().fill(tokens.hoverWash))
+                    .contentShape(Circle())
+            }
+            .buttonStyle(ComposerTrayPressStyle())
+            .help(l10n.tr("queue.remove"))
+        }
     }
 
     @ViewBuilder
@@ -395,151 +849,7 @@ enum SessionReportStyle {
     }
 }
 
-// MARK: - 2. Mid-Session Agent Switch Strip, Cache Notice & History Header
-
-public struct AgentSwitchStripView: View {
-    @Environment(\.prismTokens) private var tokens
-    @Environment(\.prismL10n) private var l10n
-
-    public let targetAgentName: String
-    public let settingsSummary: String?
-    @Binding public var summarize: Bool
-    public let onConfigure: (() -> Void)?
-    public let onCancel: () -> Void
-
-    public init(
-        targetAgentName: String,
-        settingsSummary: String? = nil,
-        summarize: Binding<Bool>,
-        onConfigure: (() -> Void)? = nil,
-        onCancel: @escaping () -> Void
-    ) {
-        self.targetAgentName = targetAgentName
-        self.settingsSummary = settingsSummary
-        self._summarize = summarize
-        self.onConfigure = onConfigure
-        self.onCancel = onCancel
-    }
-
-    public var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "arrow.triangle.swap")
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(tokens.prismIris)
-
-            VStack(alignment: .leading, spacing: 1.5) {
-                Text(l10n.tr("composer.switchStrip", targetAgentName))
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(tokens.foreground)
-                    .lineLimit(1)
-
-                if let settingsSummary, !settingsSummary.isEmpty {
-                    Button {
-                        onConfigure?()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text(settingsSummary)
-                                .font(.system(size: 10.5, design: .monospaced))
-                                .foregroundStyle(tokens.mutedForeground)
-                                .lineLimit(1)
-                            if onConfigure != nil {
-                                Image(systemName: "slider.horizontal.3")
-                                    .font(.system(size: 9))
-                                    .foregroundStyle(tokens.prismIris.opacity(0.85))
-                            }
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(onConfigure == nil)
-                }
-            }
-
-            Spacer(minLength: 6)
-
-            Button {
-                summarize.toggle()
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: summarize ? "checkmark.square.fill" : "square")
-                        .font(.system(size: 11))
-                        .foregroundStyle(summarize ? tokens.prismIris : tokens.mutedForeground)
-                    Text(l10n.tr("composer.switchSummarize"))
-                        .font(.system(size: 11))
-                        .foregroundStyle(tokens.secondaryForeground)
-                }
-            }
-            .buttonStyle(.plain)
-
-            Button {
-                onCancel()
-            } label: {
-                Text(l10n.tr("composer.switchCancel"))
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(tokens.mutedForeground)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Capsule().fill(tokens.hoverWash))
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .prismSurface(elevation: .raised, cornerRadius: tokens.rSM)
-        .overlay(
-            RoundedRectangle(cornerRadius: tokens.rSM, style: .continuous)
-                .strokeBorder(tokens.prismIris.opacity(0.45), lineWidth: 1)
-        )
-    }
-}
-
-public struct ComposerCacheNoticeView: View {
-    @Environment(\.prismTokens) private var tokens
-    @Environment(\.prismL10n) private var l10n
-
-    public let usedTokens: Double
-    public let onDismiss: () -> Void
-
-    public init(usedTokens: Double, onDismiss: @escaping () -> Void) {
-        self.usedTokens = usedTokens
-        self.onDismiss = onDismiss
-    }
-
-    public var body: some View {
-        HStack(spacing: 9) {
-            Image(systemName: "timer")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(tokens.warning)
-
-            VStack(alignment: .leading, spacing: 1.5) {
-                Text(l10n.tr("composer.cacheExpiredTitle"))
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(tokens.foreground)
-                Text(l10n.tr("composer.cacheExpiredBody", PrismTelemetryFormat.compactTokens(usedTokens)))
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(tokens.mutedForeground)
-                    .lineLimit(2)
-            }
-
-            Spacer(minLength: 6)
-
-            Button(action: onDismiss) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(tokens.mutedForeground)
-                    .frame(width: 22, height: 22)
-                    .background(Circle().fill(tokens.hoverWash))
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7.5)
-        .prismSurface(elevation: .raised, cornerRadius: tokens.rSM)
-        .overlay(
-            RoundedRectangle(cornerRadius: tokens.rSM, style: .continuous)
-                .strokeBorder(tokens.warning.opacity(0.42), lineWidth: 1)
-        )
-    }
-}
+// MARK: - 2. History Header
 
 public struct ComposerHistoryHeaderView: View {
     @Environment(\.prismTokens) private var tokens
@@ -1895,6 +2205,27 @@ public struct SubagentBarView: View {
 /// Appears only while genuine background tasks or subagents are live:
 /// - Defaults to a calm collapsed single-line bar when only 1 item is running (no permission waiting).
 /// - Defaults to expanded when 2+ live items are active or any subagent awaits approval.
+/// The session board's own floating card, or nothing but a tint as a row of the composer tray.
+private struct ActivityDockChrome: ViewModifier {
+    @Environment(\.prismTokens) private var tokens
+    let embedded: Bool
+    let stroke: Color
+    let tint: Color?
+
+    func body(content: Content) -> some View {
+        if embedded {
+            content.composerTrayTint(tint)
+        } else {
+            content
+                .prismSurface(elevation: .raised, cornerRadius: tokens.rMD)
+                .overlay(
+                    RoundedRectangle(cornerRadius: tokens.rMD, style: .continuous)
+                        .strokeBorder(stroke, lineWidth: 1)
+                )
+        }
+    }
+}
+
 public struct SessionActivityDockView: View {
     @Environment(\.prismTokens) private var tokens
     @Environment(\.prismL10n) private var l10n
@@ -1907,6 +2238,8 @@ public struct SessionActivityDockView: View {
     public let onJumpToToolEntry: ((String) -> Void)?
     public let onStopTask: (String) -> Void
     public let onReadTaskOutput: (String) async -> BackgroundTaskOutput?
+    /// As a row of the composer tray: no surface or stroke of its own.
+    public let embedded: Bool
 
     @State private var showEarlierInline = false
     @State private var expandedTaskIDs: Set<String> = []
@@ -1920,7 +2253,8 @@ public struct SessionActivityDockView: View {
         onOpenSubagent: @escaping (String) -> Void,
         onJumpToToolEntry: ((String) -> Void)? = nil,
         onStopTask: @escaping (String) -> Void,
-        onReadTaskOutput: @escaping (String) async -> BackgroundTaskOutput?
+        onReadTaskOutput: @escaping (String) async -> BackgroundTaskOutput?,
+        embedded: Bool = false
     ) {
         self.subagents = subagents
         self.tasks = tasks
@@ -1929,6 +2263,7 @@ public struct SessionActivityDockView: View {
         self.onJumpToToolEntry = onJumpToToolEntry
         self.onStopTask = onStopTask
         self.onReadTaskOutput = onReadTaskOutput
+        self.embedded = embedded
     }
 
     private func isSubagentWaiting(_ s: SessionSummary) -> Bool {
@@ -2015,16 +2350,17 @@ public struct SessionActivityDockView: View {
                             expandedOverride = !isExpanded
                         }
                     } label: {
-                        Image(systemName: effectivelyCollapsed ? "chevron.up" : "chevron.down")
+                        Image(systemName: (effectivelyCollapsed != embedded) ? "chevron.up" : "chevron.down")
                             .font(.system(size: 9.5, weight: .semibold))
                             .foregroundStyle(tokens.mutedForeground)
                             .frame(width: 22, height: 22)
-                            .background(Circle().fill(tokens.hoverWash.opacity(0.65)))
+                            .background(Circle().fill(embedded ? Color.clear : tokens.hoverWash.opacity(0.65)))
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
                 }
-                .padding(.horizontal, 12)
+                .padding(.leading, embedded ? 11 : 12)
+                .padding(.trailing, embedded ? 8 : 12)
                 .frame(height: 34)
                 .contentShape(Rectangle())
                 .onTapGesture {
@@ -2082,15 +2418,12 @@ public struct SessionActivityDockView: View {
                     .frame(maxHeight: 220)
                 }
             }
-            .prismSurface(elevation: .raised, cornerRadius: tokens.rMD)
-            .overlay(
-                RoundedRectangle(cornerRadius: tokens.rMD, style: .continuous)
-                    .strokeBorder(
-                        waitingCount > 0 ? tokens.warning.opacity(0.5)
-                            : (effectivelyCollapsed ? tokens.borderEtched : tokens.primaryBorder),
-                        lineWidth: 1
-                    )
-            )
+            .modifier(ActivityDockChrome(
+                embedded: embedded,
+                stroke: waitingCount > 0 ? tokens.warning.opacity(0.5)
+                    : (effectivelyCollapsed ? tokens.borderEtched : tokens.primaryBorder),
+                tint: waitingCount > 0 ? tokens.warningSoft.opacity(0.7) : nil
+            ))
             .onChange(of: liveCount) { oldCount, newCount in
                 if newCount == 0 {
                     expandedOverride = nil

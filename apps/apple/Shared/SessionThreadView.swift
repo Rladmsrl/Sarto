@@ -55,6 +55,8 @@ public struct SessionThreadView: View {
     public let onEditFromMessage: ((String) -> Void)?
     /// Hides the pinned top execution plan pill when the right-hand running rail already displays it.
     public let showsPlanHeader: Bool
+    /// Off where the sign-in notice shows elsewhere, as in the Mac composer tray.
+    public let showsAuthRequiredBanner: Bool
     /// Hydrates a digested tool entry on demand via `sessions.entry`.
     public let onLoadToolEntry: ((String) async -> Void)?
 
@@ -438,6 +440,7 @@ public struct SessionThreadView: View {
         canRewindFiles: Bool = false,
         onEditFromMessage: ((String) -> Void)? = nil,
         showsPlanHeader: Bool = true,
+        showsAuthRequiredBanner: Bool = true,
         onLoadToolEntry: ((String) async -> Void)? = nil
     ) {
         self.replica = replica
@@ -473,6 +476,7 @@ public struct SessionThreadView: View {
         self.canRewindFiles = canRewindFiles
         self.onEditFromMessage = onEditFromMessage
         self.showsPlanHeader = showsPlanHeader
+        self.showsAuthRequiredBanner = showsAuthRequiredBanner
         self.onLoadToolEntry = onLoadToolEntry
     }
 
@@ -523,7 +527,7 @@ public struct SessionThreadView: View {
                                     }
                                 }
 
-                                if replica.session.status == .authRequired {
+                                if showsAuthRequiredBanner && replica.session.status == .authRequired {
                                     authRequiredBanner()
                                 }
 

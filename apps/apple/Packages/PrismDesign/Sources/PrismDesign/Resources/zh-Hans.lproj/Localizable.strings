@@ -364,6 +364,16 @@
 "queue.fromSessionBadge" = "来自 %@";
 "queue.sartoBadge" = "Sarto";
 "queue.commentsBadge" = "%d 条批注";
+"tray.details" = "详情";
+"tray.dismiss" = "知道了";
+"composer.switchConfigure" = "设置";
+"queue.trayHeader" = "排队中 · %d 条";
+"queue.moreCount" = "还有 %d 条";
+"queue.expand" = "展开全部";
+"queue.collapse" = "收起";
+"queue.removeAll" = "全部移除";
+"queue.removeAllConfirm" = "移除全部 %d 条？";
+"queue.removeAllCancel" = "取消";
 "composer.switchStrip" = "下一条消息将切换为 %@ 接管";
 "composer.switchSummarize" = "先总结前文";
 "composer.switchCancel" = "取消切换";

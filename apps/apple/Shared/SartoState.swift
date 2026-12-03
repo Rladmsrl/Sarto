@@ -5582,6 +5582,21 @@ public final class SartoState {
 
     // MARK: - Queue, Steering, Retry, Session Management, Fork, Find, Outline & Takeover
 
+    /// Removes every queued prompt currently in the selected session, pinning `sessionId` so
+    /// switching sessions mid-flight cannot unqueue against another session.
+    public func clearActiveQueue() async {
+        guard let sessionId = selectedSessionSummary?.id, let hostSession else { return }
+        let items = activeQueue
+        for item in items {
+            do {
+                try await hostSession.unqueuePrompt(sessionId: sessionId, itemId: item.id)
+            } catch {
+                reportConnectionError(error)
+                break
+            }
+        }
+    }
+
     public func unqueueItem(_ item: QueuedPrompt, editInComposer: Bool) async {
         guard let sessionId = selectedSessionSummary?.id, let hostSession else { return }
         do {

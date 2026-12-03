@@ -364,6 +364,16 @@
 "queue.fromSessionBadge" = "From %@";
 "queue.sartoBadge" = "Sarto";
 "queue.commentsBadge" = "%d comment(s)";
+"tray.details" = "Details";
+"tray.dismiss" = "Dismiss";
+"composer.switchConfigure" = "Settings";
+"queue.trayHeader" = "Queued · %d";
+"queue.moreCount" = "%d more";
+"queue.expand" = "Show all";
+"queue.collapse" = "Collapse";
+"queue.removeAll" = "Remove all";
+"queue.removeAllConfirm" = "Remove all %d?";
+"queue.removeAllCancel" = "Cancel";
 "composer.switchStrip" = "Next message switches to %@";
 "composer.switchSummarize" = "Summarize first";
 "composer.switchCancel" = "Cancel";

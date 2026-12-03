@@ -14,6 +14,7 @@ struct MacWorkbenchView: View {
     @Bindable var island: PrismDynamicIslandCoordinator
     @Bindable var settingsRouter: PrismSettingsRouter
     @Environment(ProblemReportCoordinator.self) private var problemReport
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     fileprivate enum ComposerPopoverKind: Equatable {
         case attach
@@ -949,6 +950,7 @@ struct MacWorkbenchView: View {
                         }
                     },
                     showsPlanHeader: !runningRailShowsPlan(for: summary.id),
+                    showsAuthRequiredBanner: false,
                     onLoadToolEntry: { entryId in
                         await state.hydrateToolEntry(sessionId: summary.id, entryId: entryId)
                     }
@@ -1593,59 +1595,6 @@ struct MacWorkbenchView: View {
         }
     }
 
-    /// Banner above the composer when a mode switch (such as agy Full access) is waiting to take effect.
-    private func pendingModeSwitchStripView(
-        pending: PendingConfig,
-        targetName: String,
-        tokens: PrismTokens,
-        l10n: PrismL10n
-    ) -> some View {
-        let message: String = switch pending.wait {
-        case .turn: String(format: l10n.tr("composer.modePending.turn"), targetName)
-        case .background: String(format: l10n.tr("composer.modePending.background"), targetName)
-        case .restarting: String(format: l10n.tr("composer.modePending.restarting"), targetName)
-        }
-        return HStack(spacing: 8) {
-            if pending.wait == .restarting {
-                PrismTurnDotsView(phase: .working, size: 11)
-            } else {
-                Image(systemName: "arrow.triangle.2.circlepath")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(tokens.warning)
-            }
-            Text(message)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(tokens.foreground)
-                .lineLimit(1)
-                .truncationMode(.tail)
-            Spacer(minLength: 8)
-            if pending.wait != .restarting {
-                Button {
-                    Task { await state.cancelPendingModeSwitch() }
-                } label: {
-                    Text(l10n.tr("composer.modePending.cancel"))
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(tokens.secondaryForeground)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2.5)
-                        .background(Capsule().fill(tokens.surface2))
-                        .overlay(Capsule().strokeBorder(tokens.borderEtched, lineWidth: 1))
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .background(
-            RoundedRectangle(cornerRadius: tokens.rSM, style: .continuous)
-                .fill(tokens.warningSoft.opacity(0.55))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: tokens.rSM, style: .continuous)
-                .strokeBorder(tokens.warning.opacity(0.4), lineWidth: 1)
-        )
-    }
-
     /// The running / waiting board pill: the only part of the top bar that reads the replica.
     @ViewBuilder
     fileprivate func boardPill(tokens: PrismTokens, l10n: PrismL10n) -> some View {
@@ -1694,6 +1643,243 @@ struct MacWorkbenchView: View {
         }
     }
 
+    // MARK: - 3a. Composer Tray
+
+    /// A notice the composer tray can show in its top row, in order of how much it is in the way.
+    fileprivate enum ComposerTrayNotice {
+        case failed(message: String, detail: String?)
+        case authRequired
+        case agentSwitch(agentId: String)
+        case modeSwitch(PendingConfig, targetName: String)
+
+        var key: String {
+            switch self {
+            case .failed: "failed"
+            case .authRequired: "auth"
+            case .agentSwitch: "agentSwitch"
+            case .modeSwitch: "modeSwitch"
+            }
+        }
+    }
+
+    private func composerTrayNotices() -> [ComposerTrayNotice] {
+        var notices: [ComposerTrayNotice] = []
+        if !state.showStudioHome, let replica = state.activeReplica {
+            if replica.session.status == .authRequired {
+                notices.append(.authRequired)
+            }
+            if let err = replica.session.error {
+                notices.append(.failed(message: err.message, detail: err.detail))
+            }
+        }
+        if let target = state.pendingSwitchAgentID {
+            notices.append(.agentSwitch(agentId: target))
+        }
+        if let pending = state.activePendingModeSwitch {
+            notices.append(.modeSwitch(pending.pending, targetName: pending.targetName))
+        }
+        return notices
+    }
+
+    /// The error under the input: what the tray does not already show.
+    private func composerInlineError(isNewSessionStage: Bool) -> String? {
+        if let attachErr = state.attachmentBannerError, !attachErr.isEmpty {
+            return attachErr
+        }
+        if !isNewSessionStage && !state.showStudioHome && state.activeReplica?.session.error != nil {
+            return state.connectionError
+        }
+        return state.activeSessionError
+    }
+
+    private func trayNoticeTitle(_ notice: ComposerTrayNotice, l10n: PrismL10n) -> String {
+        switch notice {
+        case .failed: l10n.tr("thread.notice.turnFailed")
+        case .authRequired: l10n.tr("thread.authRequiredTitle")
+        case .agentSwitch(let agentId): l10n.tr("composer.switchStrip", agentDisplayName(for: agentId))
+        case .modeSwitch(let pending, let targetName): modeSwitchMessage(pending, targetName: targetName, l10n: l10n)
+        }
+    }
+
+    private func modeSwitchMessage(_ pending: PendingConfig, targetName: String, l10n: PrismL10n) -> String {
+        switch pending.wait {
+        case .turn: String(format: l10n.tr("composer.modePending.turn"), targetName)
+        case .background: String(format: l10n.tr("composer.modePending.background"), targetName)
+        case .restarting: String(format: l10n.tr("composer.modePending.restarting"), targetName)
+        }
+    }
+
+    /// The tray behind the composer's top edge: the notice most in the way, the session board and
+    /// the queue, as rows of one piece.
+    @ViewBuilder
+    fileprivate func composerTray(tokens: PrismTokens, l10n: PrismL10n, maxWidth: CGFloat) -> some View {
+        let notices = composerTrayNotices()
+        let showsBoard = !state.isViewingSubagent
+            && (state.activeBoardRunningCount > 0 || state.activeBoardWaitingCount > 0)
+        let showsQueue = !state.activeQueue.isEmpty
+
+        if notices.isEmpty && !showsBoard && !showsQueue {
+            ComposerCacheNoticeLeaf(host: self, alone: true, maxWidth: maxWidth)
+                .equatable()
+        } else {
+            VStack(spacing: 0) {
+                if let first = notices.first {
+                    trayStateRow(
+                        first,
+                        others: notices.dropFirst().map { trayNoticeTitle($0, l10n: l10n) },
+                        tokens: tokens,
+                        l10n: l10n
+                    )
+                    .id(first.key)
+                    .transition(.opacity)
+                } else {
+                    ComposerCacheNoticeLeaf(host: self, alone: false, maxWidth: maxWidth)
+                        .equatable()
+                }
+
+                if showsBoard {
+                    SessionActivityDockView(
+                        subagents: state.activeSubagents,
+                        tasks: state.activeBackgroundTasks,
+                        expandedOverride: Bindable(ui).activityDockExpandedOverride,
+                        onOpenSubagent: { sid in Task { await state.selectSession(sid) } },
+                        onJumpToToolEntry: { entryId in jumpToEntry(entryId) },
+                        onStopTask: { tid in Task { await state.stopBackgroundTask(taskId: tid) } },
+                        onReadTaskOutput: { tid in await state.readBackgroundTaskOutput(taskId: tid) },
+                        embedded: true
+                    )
+                    .composerTrayDivider(!notices.isEmpty)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                }
+
+                if showsQueue {
+                    QueueStackView(
+                        items: state.activeQueue,
+                        isPaused: state.activeQueuePaused,
+                        onSendNow: { id in Task { await state.sendQueuedNow(itemId: id) } },
+                        onEdit: { item in
+                            Task {
+                                await state.unqueueItem(item, editInComposer: true)
+                                ui.requestComposerFocus()
+                            }
+                        },
+                        onRemove: { item in Task { await state.unqueueItem(item, editInComposer: false) } },
+                        onRemoveAll: {
+                            Task { await state.clearActiveQueue() }
+                        },
+                        onResume: { Task { await state.resumeQueue() } },
+                        onOpenSession: { sid in Task { await state.selectSession(sid) } },
+                        resolveSessionTitle: { sid in state.sessionSummary(for: sid)?.title }
+                    )
+                    .composerTrayDivider(!notices.isEmpty || showsBoard)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                }
+            }
+            .composerTrayChrome()
+            .frame(maxWidth: maxWidth)
+            // Flush against the composer: the dock's spacing would leave a gap under the tray.
+            .padding(.bottom, -8)
+            .transition(.opacity.combined(with: .move(edge: .bottom)))
+        }
+    }
+
+    @ViewBuilder
+    private func trayStateRow(
+        _ notice: ComposerTrayNotice,
+        others: [String],
+        tokens: PrismTokens,
+        l10n: PrismL10n
+    ) -> some View {
+        let title = trayNoticeTitle(notice, l10n: l10n)
+        switch notice {
+        case .failed(let message, let detail):
+            let full = [message, detail].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
+            ComposerTrayStateRow(
+                icon: "exclamationmark.triangle.fill",
+                tint: tokens.danger,
+                softTint: tokens.dangerSoft,
+                title: title,
+                detail: message,
+                otherTitles: others,
+                details: (detail?.isEmpty == false) ? full : nil
+            ) {
+                ComposerTrayButton(l10n.tr("thread.retryTurn"), icon: "arrow.clockwise") {
+                    Task { await state.retryActiveTurn() }
+                }
+                if let summary = state.selectedSessionSummary {
+                    ComposerTrayButton(l10n.tr("report.turnCard.report"), icon: "ladybug") {
+                        openTurnErrorReport(errorText: "\(title)\n\(full)", summary: summary)
+                    }
+                }
+            }
+        case .authRequired:
+            let agentId = state.activeReplica?.session.agentId ?? state.selectedAgentID
+            ComposerTrayStateRow(
+                icon: "person.badge.key.fill",
+                tint: tokens.warning,
+                softTint: tokens.warningSoft,
+                titleColor: tokens.prismAmberInk,
+                title: title,
+                detail: l10n.tr("thread.authRequiredBody", agentDisplayName(for: agentId)),
+                otherTitles: others
+            ) {
+                ComposerTrayButton(l10n.tr("thread.retryTurn"), icon: "arrow.clockwise", role: .prominent) {
+                    Task { await state.retryActiveTurn() }
+                }
+            }
+        case .agentSwitch:
+            ComposerTrayStateRow(
+                icon: "arrow.triangle.swap",
+                tint: tokens.prismIris,
+                softTint: tokens.prismIris.opacity(0.14),
+                title: title,
+                detail: state.pendingSwitchSummaryText,
+                otherTitles: others
+            ) {
+                Button {
+                    state.pendingSwitchSummarize.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: state.pendingSwitchSummarize ? "checkmark.square.fill" : "square")
+                            .font(.system(size: 11))
+                            .foregroundStyle(state.pendingSwitchSummarize ? tokens.prismIris : tokens.mutedForeground)
+                        Text(l10n.tr("composer.switchSummarize"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(tokens.secondaryForeground)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+                ComposerTrayButton(l10n.tr("composer.switchConfigure"), icon: "slider.horizontal.3") {
+                    openModelOrAgentMenu(preferAgentSwitcher: true)
+                }
+                ComposerTrayButton(l10n.tr("composer.switchCancel")) {
+                    withAnimation(PrismSpringSpec.snappy.animation(tier: state.motionTier, reduceMotion: reduceMotion)) {
+                        state.cancelAgentSwitch()
+                    }
+                }
+            }
+        case .modeSwitch(let pending, _):
+            ComposerTrayStateRow(
+                icon: "arrow.triangle.2.circlepath",
+                tint: tokens.warning,
+                softTint: tokens.warningSoft,
+                titleColor: tokens.prismAmberInk,
+                title: title,
+                otherTitles: others
+            ) {
+                if pending.wait == .restarting {
+                    PrismTurnDotsView(phase: .working, size: 11)
+                } else {
+                    ComposerTrayButton(l10n.tr("composer.modePending.cancel")) {
+                        Task { await state.cancelPendingModeSwitch() }
+                    }
+                }
+            }
+        }
+    }
+
     // MARK: - 3. Two-Tier Floating Glass Composer + Recessed Tray
 
     fileprivate func floatingComposerDock(
@@ -1727,72 +1913,7 @@ struct MacWorkbenchView: View {
                 .equatable()
 
             if !isNewSessionStage {
-                ComposerCacheNoticeLeaf(host: self)
-                    .equatable()
-            }
-
-            if !isNewSessionStage, let targetAgent = state.pendingSwitchAgentID {
-                AgentSwitchStripView(
-                    targetAgentName: agentDisplayName(for: targetAgent),
-                    settingsSummary: state.pendingSwitchSummaryText,
-                    summarize: $state.pendingSwitchSummarize,
-                    onConfigure: {
-                        openModelOrAgentMenu(preferAgentSwitcher: true)
-                    },
-                    onCancel: {
-                        withAnimation(PrismSpringSpec.snappy.animation(tier: state.motionTier)) {
-                            state.cancelAgentSwitch()
-                        }
-                    }
-                )
-                .frame(maxWidth: 760)
-                .transition(.opacity.combined(with: .move(edge: .bottom)))
-            }
-
-            if !isNewSessionStage, let pending = state.activePendingModeSwitch {
-                pendingModeSwitchStripView(
-                    pending: pending.pending,
-                    targetName: pending.targetName,
-                    tokens: tokens,
-                    l10n: l10n
-                )
-                .frame(maxWidth: 760)
-                .transition(.opacity.combined(with: .move(edge: .bottom)))
-            }
-
-            if !isNewSessionStage && !state.isViewingSubagent
-                && (state.activeBoardRunningCount > 0 || state.activeBoardWaitingCount > 0) {
-                SessionActivityDockView(
-                    subagents: state.activeSubagents,
-                    tasks: state.activeBackgroundTasks,
-                    expandedOverride: Bindable(ui).activityDockExpandedOverride,
-                    onOpenSubagent: { sid in Task { await state.selectSession(sid) } },
-                    onJumpToToolEntry: { entryId in jumpToEntry(entryId) },
-                    onStopTask: { tid in Task { await state.stopBackgroundTask(taskId: tid) } },
-                    onReadTaskOutput: { tid in await state.readBackgroundTaskOutput(taskId: tid) }
-                )
-                .frame(maxWidth: 760)
-                .transition(.opacity.combined(with: .move(edge: .bottom)))
-            }
-
-            if !isNewSessionStage && !state.activeQueue.isEmpty {
-                QueueStackView(
-                    items: state.activeQueue,
-                    isPaused: state.activeQueuePaused,
-                    onSendNow: { id in Task { await state.sendQueuedNow(itemId: id) } },
-                    onEdit: { item in
-                        Task {
-                            await state.unqueueItem(item, editInComposer: true)
-                            ui.requestComposerFocus()
-                        }
-                    },
-                    onRemove: { item in Task { await state.unqueueItem(item, editInComposer: false) } },
-                    onResume: { Task { await state.resumeQueue() } },
-                    onOpenSession: { sid in Task { await state.selectSession(sid) } },
-                    resolveSessionTitle: { sid in state.sessionSummary(for: sid)?.title }
-                )
-                .frame(maxWidth: 760)
-                .transition(.opacity.combined(with: .move(edge: .bottom)))
+                composerTray(tokens: tokens, l10n: l10n, maxWidth: composerMaxWidth)
             }
 
             // Unified Two-Tier Composer Vessel (Upper Glass Input Card + Lower Recessed Tray)
@@ -1885,7 +2006,7 @@ struct MacWorkbenchView: View {
                         }
                         .foregroundStyle(tokens.danger)
                         .padding(.horizontal, 8)
-                    } else if let err = state.activeSessionError {
+                    } else if let err = composerInlineError(isNewSessionStage: isNewSessionStage) {
                         HStack(spacing: 6) {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .font(.system(size: 10.5))
@@ -5615,10 +5736,19 @@ extension MacWorkbenchView {
         }
     }
 
+    /// The expired prompt cache notice: the tray's top row, or a tray of its own when nothing else
+    /// is in it. A leaf of its own because it reads the draft.
     fileprivate struct ComposerCacheNoticeLeaf: View, Equatable {
         let host: MacWorkbenchView
+        let alone: Bool
+        let maxWidth: CGFloat
 
-        nonisolated static func == (lhs: Self, rhs: Self) -> Bool { true }
+        @Environment(\.prismTokens) private var tokens
+        @Environment(\.prismL10n) private var l10n
+
+        nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.alone == rhs.alone && lhs.maxWidth == rhs.maxWidth
+        }
 
         var body: some View {
             let state = host.state
@@ -5626,12 +5756,31 @@ extension MacWorkbenchView {
                 || !state.activeDraftAttachments.isEmpty
                 || !state.activeDraftComments.isEmpty
             if let usedTokens = state.expiredCacheNoticeTokens(draftNonEmpty: draftNonEmpty) {
-                ComposerCacheNoticeView(
-                    usedTokens: usedTokens,
-                    onDismiss: { state.dismissActiveCacheNotice() }
-                )
-                .frame(maxWidth: 760)
-                .transition(.opacity.combined(with: .move(edge: .bottom)))
+                let row = ComposerTrayStateRow(
+                    icon: "timer",
+                    tint: tokens.warning,
+                    softTint: tokens.warningSoft,
+                    titleColor: tokens.prismAmberInk,
+                    title: l10n.tr("composer.cacheExpiredTitle"),
+                    detail: l10n.tr("composer.cacheExpiredBody", PrismTelemetryFormat.compactTokens(usedTokens))
+                ) {
+                    ComposerTrayButton(l10n.tr("tray.dismiss"), icon: "xmark") {
+                        state.dismissActiveCacheNotice()
+                    }
+                }
+                if alone {
+                    row
+                        .composerTrayChrome()
+                        .frame(maxWidth: maxWidth)
+                        .padding(.bottom, -8)
+                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                } else {
+                    row
+                        .overlay(alignment: .bottom) {
+                            Rectangle().fill(tokens.borderEtched).frame(height: 1)
+                        }
+                        .transition(.opacity)
+                }
             }
         }
     }
