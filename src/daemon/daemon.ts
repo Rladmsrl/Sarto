@@ -199,6 +199,11 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
   const accountConnections = new Set<ControlConnection>()
   const presentConnections = new Set<ControlConnection>()
   const presenceClosers = new WeakSet<ControlConnection>()
+  /** What each desktop app connection last said of its windows; one that says nothing counts none. */
+  const windowConnections = new Map<ControlConnection, boolean>()
+  // Shown until an app says otherwise, as before apps told, and while any app says so.
+  const windowsVisible = (): boolean =>
+    windowConnections.size === 0 || [...windowConnections.values()].some(Boolean)
   const gameConnections = new Set<ControlConnection>()
   const watchingGameConnections = new Set<ControlConnection>()
   const gameClosers = new WeakSet<ControlConnection>()
@@ -318,6 +323,17 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         presentConnections.delete(connection)
       }
       running.setPresence(presentConnections.size > 0)
+      return null
+    },
+    'windows.set': async ({ visible }, connection) => {
+      const running = starting()
+      if (!windowConnections.has(connection)) {
+        connection.onClose(() => {
+          if (windowConnections.delete(connection)) hosts?.setWindowsVisible(windowsVisible())
+        })
+      }
+      windowConnections.set(connection, visible)
+      running.setWindowsVisible(windowsVisible())
       return null
     },
     'report.build': async ({ request }) =>

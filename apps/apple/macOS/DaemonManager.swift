@@ -48,6 +48,13 @@ public final class LocalDaemonManager {
     private var presenceUnsupportedForSession = false
     private var presenceSyncTask: Task<Void, Never>? = nil
     private var presenceSyncGeneration: UInt64 = 0
+    /// Whether one of this app's windows shows, sent so the daemon's device host stops listing
+    /// devices while none does; nil until the app has looked.
+    private var windowsVisible: Bool? = nil
+    /// Last window visibility the current `syncSession` accepted.
+    private var syncedWindowsVisible: Bool? = nil
+    private var windowsSyncTask: Task<Void, Never>? = nil
+    private var windowsSyncGeneration: UInt64 = 0
 
     private var process: Process?
     /// The runtime folder the connected daemon runs from; nil when unknown, as for a daemon an
@@ -169,6 +176,7 @@ public final class LocalDaemonManager {
         subscribeRetryTask = nil
         resetPresenceSync()
         resetGameWatchSync()
+        resetWindowsSync()
         syncTask?.cancel()
         syncTask = nil
         guard let existing = syncSession else { return }
@@ -201,6 +209,7 @@ public final class LocalDaemonManager {
         let gameSubscribed = await subscribeGame(on: session)
         guard gen == syncStartGeneration, self.syncSession === session else { return }
         triggerPresenceSync()
+        triggerWindowsSync()
         syncTask = Task { [weak self] in
             for await event in session.events {
                 guard let self, !Task.isCancelled else { break }
@@ -241,6 +250,7 @@ public final class LocalDaemonManager {
             self.subscribeRetryTask = nil
             self.resetPresenceSync()
             self.resetGameWatchSync()
+            self.resetWindowsSync()
             if var staleStatus = self.lastGameStatus, staleStatus.connected {
                 staleStatus.connected = false
                 self.lastGameStatus = staleStatus
@@ -373,6 +383,55 @@ public final class LocalDaemonManager {
             }
             if let self, self.gameWatchSyncGeneration == gen {
                 self.gameWatchSyncTask = nil
+            }
+        }
+    }
+
+    /// Reports whether one of this app's windows shows. A daemon counts the windows shown until a
+    /// connection says otherwise and again once it closes, so a value lost with the session is safe.
+    public func setWindowsVisible(_ visible: Bool) {
+        windowsVisible = visible
+        guard syncSession != nil else { return }
+        if syncedWindowsVisible == visible && windowsSyncTask == nil { return }
+        triggerWindowsSync()
+    }
+
+    private func resetWindowsSync() {
+        windowsSyncGeneration &+= 1
+        windowsSyncTask?.cancel()
+        windowsSyncTask = nil
+        syncedWindowsVisible = nil
+    }
+
+    /// Serializes `windows.set` RPCs on `syncSession` so windows that open and close quickly cannot
+    /// leave the daemon with an older value. A daemon from before `windows.set` is not asked again
+    /// until the visibility changes.
+    private func triggerWindowsSync() {
+        guard windowsSyncTask == nil, let session = syncSession else { return }
+        guard let desired = windowsVisible, syncedWindowsVisible != desired else { return }
+        windowsSyncGeneration &+= 1
+        let gen = windowsSyncGeneration
+        windowsSyncTask = Task { @MainActor [weak self] in
+            var delay: Duration = .milliseconds(300)
+            while let self, !Task.isCancelled, self.syncSession === session, self.windowsSyncGeneration == gen {
+                guard let target = self.windowsVisible, self.syncedWindowsVisible != target else { break }
+                do {
+                    try await session.daemonSetWindowsVisible(target)
+                    guard self.syncSession === session, self.windowsSyncGeneration == gen else { break }
+                    self.syncedWindowsVisible = target
+                    delay = .milliseconds(300)
+                } catch let error as PortRPCError where error.code == "unknown_method" || error.code == "invalid_params" {
+                    if self.syncSession === session, self.windowsSyncGeneration == gen {
+                        self.syncedWindowsVisible = target
+                    }
+                    break
+                } catch {
+                    try? await Task.sleep(for: delay)
+                    delay = min(delay * 2, .seconds(30))
+                }
+            }
+            if let self, self.windowsSyncGeneration == gen {
+                self.windowsSyncTask = nil
             }
         }
     }

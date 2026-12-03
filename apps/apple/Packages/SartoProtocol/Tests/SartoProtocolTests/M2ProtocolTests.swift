@@ -86,6 +86,28 @@ struct M2ProtocolTests {
         await session.close()
     }
 
+    @Test("Control socket windows.set encodes visible boolean matching src/daemon/control.ts")
+    func controlWindowsSetCompliance() async throws {
+        let transport = MockPortTransport { raw in
+            let req = try! JSONDecoder().decode(JSONValue.self, from: raw).objectValue!
+            let id = req["id"]!.doubleValue!
+            let method = req["method"]!.stringValue!
+            let params = req["params"]!.objectValue!
+            #expect(method == "windows.set")
+            #expect(params == ["visible": .bool(false)])
+            let reply = JSONValue.object([
+                "type": .string("response"),
+                "id": .number(id),
+                "result": .null,
+            ])
+            return [try! JSONEncoder().encode(reply)]
+        }
+
+        let session = SartoHostSession(transport: transport)
+        try await session.daemonSetWindowsVisible(false)
+        await session.close()
+    }
+
     @Test("Git and Files RPC payloads decode exact Sarto host JSON shapes")
     func gitAndFilesRPCDecoding() async throws {
         let transport = MockPortTransport { raw in

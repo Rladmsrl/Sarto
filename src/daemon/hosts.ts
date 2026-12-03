@@ -347,6 +347,8 @@ export class Hosts {
     null
   /** Whether a desktop app reported the user is at this computer; null until any does. */
   private present: boolean | null = null
+  /** Whether a desktop app window shows, for the device host's listing; true until one says not. */
+  private windowsVisible = true
   private readonly reportRequests = new Map<number, (result: ReportBuildResult) => void>()
   private nextReport = 1
   private readonly usageExportRequests = new Map<
@@ -487,6 +489,7 @@ export class Hosts {
         dataDir: options.dataPath,
         resourcesPath: null,
         allowDevices: true,
+        windowsVisible: this.windowsVisible,
         socketPath: socketPath ?? undefined,
       }),
       shutdownMessage: { type: 'device-host:shutdown' },
@@ -761,6 +764,14 @@ export class Hosts {
     if (this.present === present) return
     this.present = present
     this.remote.post({ type: 'remote-host:presence', present })
+  }
+
+  /** Tells the device host whether a desktop window shows, which it lists devices again for. */
+  setWindowsVisible(visible: boolean): void {
+    if (this.windowsVisible === visible) return
+    this.windowsVisible = visible
+    // Not running, it starts with the value from its init message.
+    this.deviceHost.post({ type: 'device-host:windows-visible', visible })
   }
 
   /** Renames a device, which its sessions hear; false when it is not paired or not running. */

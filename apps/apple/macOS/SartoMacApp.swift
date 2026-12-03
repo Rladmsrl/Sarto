@@ -316,6 +316,7 @@ struct SartoMacApp: App {
     @State private var updater = SartoUpdater()
     @State private var problemReport = ProblemReportCoordinator()
     @State private var presenceMonitor = DesktopPresenceMonitor()
+    @State private var windowsMonitor = DesktopWindowsMonitor()
     @State private var didWireAppLifecycle = false
     @State private var didBootstrapBoundDaemon = false
     @State private var announcedApprovals = AnnouncedApprovals()
@@ -500,8 +501,9 @@ struct SartoMacApp: App {
         appDelegate.onMenuBarResidentChange = { [islandCoordinator] resident in
             islandCoordinator.setMenuBarResident(resident)
         }
-        appDelegate.onWillTerminate = { [daemonManager, appState, updater, problemReport, presenceMonitor] in
+        appDelegate.onWillTerminate = { [daemonManager, appState, updater, problemReport, presenceMonitor, windowsMonitor] in
             presenceMonitor.stop()
+            windowsMonitor.stop()
             problemReport.removeCrashMarkerOnCleanQuit()
             appState.flushDraftsNow()
             // A quit that installs an update waits for the daemon, whose files it replaces.
@@ -591,6 +593,10 @@ struct SartoMacApp: App {
         presenceMonitor.onPresenceChanged = { [daemonManager] present in
             daemonManager.setDesktopPresence(present)
         }
+        windowsMonitor.onVisibilityChanged = { [daemonManager] visible in
+            daemonManager.setWindowsVisible(visible)
+        }
+        windowsMonitor.start()
         appState.onPauseMobilePushWhenActiveChanged = { [presenceMonitor] enabled in
             presenceMonitor.setEnabled(enabled)
         }

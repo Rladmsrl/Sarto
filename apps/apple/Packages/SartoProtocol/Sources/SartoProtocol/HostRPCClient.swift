@@ -2859,6 +2859,12 @@ public actor SartoHostSession {
         _ = try await request("presence.set", params: .object(["present": .bool(present)]))
     }
 
+    /// Tells the daemon whether one of the desktop app's windows shows, so its device host stops
+    /// listing devices while none does.
+    public func daemonSetWindowsVisible(_ visible: Bool) async throws {
+        _ = try await request("windows.set", params: .object(["visible": .bool(visible)]))
+    }
+
     public func daemonSetVerbose(_ on: Bool) async throws -> Double? {
         let res = try await request("verbose.set", params: .object(["on": .bool(on)]))
         return res.objectValue?["until"]?.doubleValue

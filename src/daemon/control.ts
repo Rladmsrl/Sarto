@@ -154,6 +154,11 @@ export interface ControlCalls {
   /** Reports whether the user is actively at the desktop app, for `onlyAway` push notifications. */
   'presence.set': { params: { present: boolean }; result: null }
   /**
+   * Reports whether one of the desktop app's windows shows, so the device host stops listing
+   * devices while none does. Until a connection says otherwise, or once it closes, one counts as shown.
+   */
+  'windows.set': { params: { visible: boolean }; result: null }
+  /**
    * What a computer adding this one over SSH connects with, after adding its `device`, whose key
    * came over the login, as a device of the owner's.
    */
@@ -630,6 +635,13 @@ const validators: { [M in ControlMethod]: (raw: unknown) => Params<M> } = {
       throw new ControlError('invalid_params', 'present must be a boolean')
     }
     return { present }
+  },
+  'windows.set': (raw) => {
+    const { visible } = record(raw)
+    if (typeof visible !== 'boolean') {
+      throw new ControlError('invalid_params', 'visible must be a boolean')
+    }
+    return { visible }
   },
   'ssh.setup': (raw) => {
     const { device } = record(raw)
