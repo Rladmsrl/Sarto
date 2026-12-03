@@ -1450,6 +1450,7 @@ export class SessionManager {
     deps.agents.hooks = {
       liveSessions: (agentId) => this.connectedCount(agentId),
       activeSessions: (agentId) => this.connectedCount(agentId, false),
+      busySessions: (agentId) => this.busyCount(agentId),
       agentExited: (agentId, info) => this.agentExited(agentId, info),
       signedIn: (agentId) => this.agentSignedIn(agentId),
       accountChanged: (agentId) => this.accountChanged(agentId),
@@ -1654,6 +1655,19 @@ export class SessionManager {
       ) {
         count++
       }
+    }
+    return count
+  }
+
+  /** The agent's sessions on this computer at work, by what holds them; see `holdReason`. */
+  private busyCount(agentId: AgentId): number {
+    let count = 0
+    for (const live of this.live.values()) {
+      if (live.record.agentId !== agentId || live.record.modelHost) continue
+      // A subagent's work counts toward its root session, through `workingSubagents`.
+      if (live.record.origin === 'subagent' && this.rootOf(live) !== null) continue
+      const reason = this.holdReason(live)
+      if (reason !== null && reason !== 'auth_required' && reason !== 'failed') count++
     }
     return count
   }
@@ -7119,6 +7133,7 @@ export class SessionManager {
 
   /** Arms the release of the session `from` belongs to, from when it became idle and hidden. */
   private refreshRelease(from: Live): void {
+    this.deps.agents.sessionActivityChanged?.(from.record.agentId)
     const live = this.rootOf(from)
     if (!live) return
     this.showStillRunning(live)

@@ -373,6 +373,11 @@ export interface AgentSessionHooks {
   liveSessions(agentId: AgentId): number
   /** The connected sessions but prepared ones nobody has used yet; `liveSessions` when absent. */
   activeSessions?(agentId: AgentId): number
+  /**
+   * The sessions at work: a turn, a request waiting for the user, background commands, scheduled
+   * jobs or subagents.
+   */
+  busySessions?(agentId: AgentId): number
   agentExited(agentId: AgentId, info: ExitInfo): void
   signedIn(agentId: AgentId): void
   /** The agent's sign-in or account changed: release idle live sessions and defer busy ones. */
@@ -594,6 +599,10 @@ class Slot {
   limitsFailures = 0
   /** The way the agent signs in has no plan limits to read, such as Codex with an API key. */
   limitsUnsupported = false
+  /** A limits read waited for busy sessions, and runs once they are idle. */
+  limitsDeferred = false
+  /** The deferred read's check is queued for the end of the current task. */
+  limitsFlushQueued = false
   /** Why the last limits read failed; null once one succeeds. */
   limitsError: string | null = null
   /** Codex's reset credits as last read; null while it holds none or none were read. */
@@ -4586,15 +4595,28 @@ export class AgentManager {
     if (force) this.resetLimitsBackoff(slot)
     // A forced read is how a finished sign-in clears "required": the last failure must not stick.
     if (!slot.runtime && slot.h.detection?.state !== 'available') return
-    if (!force && slot.signIn === 'required') return
+    if (!force && slot.signIn === 'required') {
+      slot.limitsDeferred = false
+      return
+    }
     if (slot.limitsRun) return slot.limitsRun
     const now = Date.now()
     if (!force && (slot.limitsUnsupported || now < slot.limitsNextReadAt)) return
-    if (!force && now - slot.limitsReadAt < this.timings.limitsMs) return
+    if (!force && now - slot.limitsReadAt < this.timings.limitsMs) {
+      slot.limitsDeferred = false
+      return
+    }
+    if (!force && this.antigravityBusy(slot)) {
+      this.deferAntigravityLimits(slot)
+      return
+    }
+    slot.limitsDeferred = false
     slot.limitsRun = this.afterOpenings(slot)
       .then(() => this.limitedRead(slot, this.readLimits(slot, force)))
       .then(
         (outcome) => {
+          // A read that found sessions at work read nothing: it neither succeeded nor failed.
+          if (slot.limitsDeferred) return
           if (outcome === 'unsupported') {
             slot.limitsFailures = 0
             slot.limitsNextReadAt = 0
@@ -4612,8 +4634,58 @@ export class AgentManager {
       )
       .finally(() => {
         slot.limitsRun = null
+        if (slot.limitsDeferred) this.sessionActivityChanged(slot.id)
       })
     return slot.limitsRun
+  }
+
+  /**
+   * Whether Google Antigravity has sessions at work. A new `agy -p` process runs agy's startup
+   * recovery, which can interrupt their turns and background work
+   * (google-antigravity/antigravity-cli#1884), so reads other than the user's own wait for them.
+   */
+  private antigravityBusy(slot: Slot): boolean {
+    return slot.def.id === 'antigravity' && (this.hooks.busySessions?.(slot.id) ?? 0) > 0
+  }
+
+  private deferAntigravityLimits(slot: Slot): void {
+    if (slot.limitsDeferred) return
+    slot.limitsDeferred = true
+    this.deps.diagnostics.event(slot.id, 'limits read deferred', 'busy sessions')
+  }
+
+  /**
+   * A session of the agent may have stopped or started work: runs a limits read deferred for busy
+   * sessions once none is. It waits for the end of the current task, so a queued prompt that
+   * starts as a turn ends keeps the agent busy.
+   */
+  sessionActivityChanged(agentId: AgentId): void {
+    const slot = this.slots.get(agentId)
+    if (!slot || !slot.limitsDeferred || slot.limitsFlushQueued || this.stopped) return
+    slot.limitsFlushQueued = true
+    queueMicrotask(() => {
+      slot.limitsFlushQueued = false
+      if (this.stopped || !slot.limitsDeferred || slot.limitsRun) return
+      if (this.antigravityBusy(slot)) return
+      if (
+        !slot.runtime ||
+        this.isDisabled(slot.id) ||
+        throughGateway(slot) ||
+        slot.limitsUnsupported ||
+        slot.signIn === 'required' ||
+        Date.now() < slot.limitsNextReadAt
+      ) {
+        slot.limitsDeferred = false
+        return
+      }
+      this.refreshLimits(slot.id).catch((error: unknown) => {
+        const message = (error as Error).message
+        this.deps.diagnostics.log(
+          'warn',
+          `${slot.name}: the deferred plan limits read failed: ${message}`,
+        )
+      })
+    })
   }
 
   private resetLimitsBackoff(slot: Slot): void {
@@ -4730,7 +4802,7 @@ export class AgentManager {
       return 'ok'
     }
     if (slot.def.id === 'antigravity') {
-      await this.readAntigravityLimits(slot)
+      await this.readAntigravityLimits(slot, force)
       return 'ok'
     }
     const runtime = await this.ensureReady(slot.id)
@@ -4996,7 +5068,7 @@ export class AgentManager {
    * process running: only on a Google or Gemini Enterprise sign-in, since a signed-out agy answers
    * by opening a browser to sign in. A sign-in Sarto does not know yet it asks agy for first.
    */
-  private async readAntigravityLimits(slot: Slot): Promise<void> {
+  private async readAntigravityLimits(slot: Slot, force = false): Promise<void> {
     let method = await this.readSignInMethod(slot)
     if ((method === null && !slot.signInAnswered) || slot.signIn === 'required') {
       method = await this.askAntigravitySignIn(slot)
@@ -5015,6 +5087,11 @@ export class AgentManager {
       ...command.env,
     })
     await mkdir(this.deps.reportsDir, { recursive: true })
+    // A turn may have started while the sign-in was read.
+    if (!force && this.antigravityBusy(slot)) {
+      this.deferAntigravityLimits(slot)
+      return
+    }
     const now = Date.now()
     let usage: VendorUsage
     try {
