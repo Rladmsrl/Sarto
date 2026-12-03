@@ -2750,11 +2750,13 @@ enum GamePackDustResult: Equatable {
                 shardsNeeded: entry.shardsNeeded
             )
         }
+        let gainedCoins = max(0, after.compute - before.compute)
         switch predicted {
         case .refund(let coins):
-            return coins > 0 ? .refund(coins: coins) : nil
+            let actual = gainedCoins > 0 ? min(gainedCoins, max(coins, 50)) : coins
+            return actual > 0 ? .refund(coins: actual) : nil
         case .shards:
-            return nil
+            return gainedCoins > 0 ? .refund(coins: gainedCoins) : nil
         }
     }
 }

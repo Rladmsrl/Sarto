@@ -489,6 +489,7 @@ private struct PendingPackRevealStage: View {
                 : l10n.tr("game.packReveal.dustHelpProgress", "\(shards)", "\(need)", "\(after)", "\(need)")
             return "\(who)\n\(progress)"
         case .refund(let coins):
+            guard coins > 0 else { return l10n.tr("game.packReveal.dustAll") }
             return l10n.tr("game.packReveal.dustHelpRefund", GameFormatting.formatCompact(coins))
         }
     }
