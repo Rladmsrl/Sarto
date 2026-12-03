@@ -189,11 +189,24 @@ struct TuningStageScene {
     /// Contact frames of each choreography, in cast progress.
     static func hitTimes(agentId: String, major m: Int, big: Bool) -> [Hit] {
         func projectiles(_ n: Int, _ gap: Double) -> [Hit] {
-            (0..<n).map { i in Hit(p: (1 + Double(i) * gap) / 1.9, main: i == n - 1) }
+            var out: [Hit] = []
+            out.reserveCapacity(n)
+            for i in 0..<n {
+                let progress: Double = (1.0 + Double(i) * gap) / 1.9
+                out.append(Hit(p: progress, main: i == n - 1))
+            }
+            return out
         }
         func landings(_ n: Int, offset: (Double) -> Double) -> [Hit] {
-            let seg = 0.72 / Double(n)
-            return (0..<n).map { i in Hit(p: offset(seg) + Double(i) * seg, main: true, final: i == n - 1) }
+            let seg: Double = 0.72 / Double(n)
+            let start: Double = offset(seg)
+            var out: [Hit] = []
+            out.reserveCapacity(n)
+            for i in 0..<n {
+                let progress: Double = start + Double(i) * seg
+                out.append(Hit(p: progress, main: true, final: i == n - 1))
+            }
+            return out
         }
         switch agentId {
         case "claude-code":
@@ -212,11 +225,16 @@ struct TuningStageScene {
             if !big { return projectiles(m >= 1 ? 4 : 3, 0.14) }
             return landings(m >= 5 ? 2 : 1) { $0 * 0.55 }
         case "pi":
-            let n = big ? (m >= 4 ? 4 : 3) : (m >= 1 ? 2 : 1)
-            let gap = big ? 0.14 : 0.22
-            return (0..<n).map { i in
-                Hit(p: Double(i) * gap + 0.30, main: i == n - 1, final: big && i == n - 1)
+            let n: Int = big ? (m >= 4 ? 4 : 3) : (m >= 1 ? 2 : 1)
+            let gap: Double = big ? 0.14 : 0.22
+            var out: [Hit] = []
+            out.reserveCapacity(n)
+            for i in 0..<n {
+                let progress: Double = Double(i) * gap + 0.30
+                let isLast: Bool = i == n - 1
+                out.append(Hit(p: progress, main: isLast, final: big && isLast))
             }
+            return out
         case "qwen":
             var out = [Hit(p: 0.5, main: true, final: big && m < 3)]
             if m >= 3 { out.append(Hit(p: 0.68, main: true, final: big)) }
