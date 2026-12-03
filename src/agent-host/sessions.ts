@@ -4580,6 +4580,7 @@ export class SessionManager {
     this.syncIdleRelease()
     this.updateBusy()
     this.deps.agents.sessionsChanged(live.record.agentId)
+    this.deps.agents.sessionActivityChanged?.(live.record.agentId)
   }
 
   /** Reads the memory for idle release only while a session here has its agent's process. */
@@ -11107,7 +11108,10 @@ export class SessionManager {
     try {
       await tracked
     } finally {
-      if (live.detaching === tracked) live.detaching = null
+      if (live.detaching === tracked) {
+        live.detaching = null
+        this.deps.agents.sessionActivityChanged?.(live.record.agentId)
+      }
     }
   }
 

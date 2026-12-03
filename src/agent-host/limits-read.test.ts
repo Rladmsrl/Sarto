@@ -1,11 +1,15 @@
 import { chmod, mkdir, writeFile } from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { AgentStatus, PlanLimit } from '@shared/agent-host'
 import { DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
 import { AgentManager } from './agents'
+import { ANTIGRAVITY } from './agents/antigravity'
 import { CODEX } from './agents/codex'
 import { OPENCODE } from './agents/opencode'
+import agyCredits from './vendor-usage/fixtures/agy-credits.json'
+import agyUsage from './vendor-usage/fixtures/agy-usage.json'
 import type { AgentConnection, AgentInit, ConnectionHooks } from './connection'
 import { Diagnostics } from './diagnostics'
 import type { ProcessDriver } from './driver'
@@ -707,4 +711,115 @@ it('does not trigger a false OpenCode account switch when active flag is omitted
     agents.status('opencode').providers?.find((p) => p.id === 'openai')?.accounts[0]?.active,
   ).toBe(true)
   expect(accountChanges).toEqual([])
+})
+
+it('defers Antigravity limits reads while busy, flushes without a live runtime once idle, and honors force', async () => {
+  const root = await tempFolder('sarto-agy-defer-')
+  const binDir = path.join(root, 'bin')
+  await mkdir(binDir, { recursive: true })
+  const agy = path.join(binDir, process.platform === 'win32' ? 'agy.cmd' : 'agy')
+  await writeFile(agy, '')
+  await chmod(agy, 0o755)
+  // Sign-in state file so readAntigravityLimits knows agy uses Google OAuth without spawning ACP.
+  const stateDir = path.join(root, '.gemini', 'antigravity-cli', 'cache')
+  await mkdir(stateDir, { recursive: true })
+  await writeFile(
+    path.join(stateDir, 'acp-auth-state.json'),
+    JSON.stringify({ methodId: 'oauth-personal' }),
+  )
+  const homedirSpy = vi.spyOn(os, 'homedir').mockReturnValue(root)
+  try {
+    const platform = process.platform === 'win32' ? 'win32' : process.platform
+    const nodeRuntime = { command: process.execPath, env: {} }
+    const usageCalls: string[][] = []
+    let busy = 1
+
+    const settings: HostSettings = {
+      ...DEFAULT_SETTINGS,
+      locale: 'en',
+      initialSetupDone: true,
+      agents: { antigravity: { enabled: true, binaryPath: agy } },
+      addedAgents: [],
+      disabledAgents: [],
+      usage: { fromComputer: false },
+      sessionTitles: true,
+      promptSuggestions: true,
+      continueAfterLimit: true,
+      agentPasswords: false,
+      lightModel: { mode: 'small' },
+      defaultAgent: null,
+      downloadService: false,
+    }
+
+    const agents = new AgentManager({
+      catalog: [ANTIGRAVITY],
+      platform,
+      nodeRuntime,
+      appVersion: '0.1.9',
+      env: new EnvironmentService({
+        platform,
+        nodeRuntime,
+        baseEnv: { PATH: binDir, HOME: root },
+        resolve: async ({ baseEnv }) => ({
+          env: baseEnv,
+          source: 'inherited',
+          shell: null,
+          durationMs: 0,
+          warning: null,
+        }),
+        probe: async () => ({ nodeVersion: '24.0.0', npmPath: null, nodePath: null }),
+      }),
+      diagnostics: new Diagnostics(),
+      launcher: { launch: () => mockRun() },
+      probeCli: async () => ({ version: '1.5.17' }),
+      runProgram: async ({ args }) => {
+        usageCalls.push([...args])
+        return {
+          code: 0,
+          signal: null,
+          timedOut: false,
+          aborted: false,
+          output: new TextRing(64),
+          stdout: JSON.stringify(args.includes('/usage') ? agyUsage : agyCredits),
+        }
+      },
+      settings: () => settings,
+      reportsDir: path.join(root, 'reports'),
+      adaptersDir: root,
+      status: () => {},
+      processes: () => {},
+      authCommands: () => {},
+    })
+
+    agents.hooks = {
+      liveSessions: () => 0,
+      busySessions: () => busy,
+      agentExited: () => {},
+      signedIn: () => {},
+      accountChanged: () => {},
+      optionsKnown: () => true,
+      optionsSeen: () => {},
+      configChanged: () => {},
+    }
+
+    // Non-forced read defers while a session is busy.
+    await agents.refreshLimits('antigravity')
+    expect(usageCalls).toEqual([])
+
+    // Becoming idle flushes the deferred read even with no live ACP runtime.
+    busy = 0
+    agents.sessionActivityChanged('antigravity')
+    await vi.waitFor(() => {
+      expect(agents.status('antigravity').limits.length).toBeGreaterThan(0)
+    })
+    expect(usageCalls.map((a) => a[1])).toEqual(['/usage', '/credits'])
+
+    // A forced read still runs even while sessions are busy.
+    usageCalls.length = 0
+    busy = 1
+    await agents.refreshLimits('antigravity', { force: true })
+    expect(usageCalls.map((a) => a[1])).toEqual(['/usage', '/credits'])
+  } finally {
+    homedirSpy.mockRestore()
+  }
 })

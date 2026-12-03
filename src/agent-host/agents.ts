@@ -601,6 +601,8 @@ class Slot {
   limitsUnsupported = false
   /** A limits read waited for busy sessions, and runs once they are idle. */
   limitsDeferred = false
+  /** A forced limits read arrived while a non-forced read was already in flight. */
+  limitsForceRequested = false
   /** The deferred read's check is queued for the end of the current task. */
   limitsFlushQueued = false
   /** Why the last limits read failed; null once one succeeds. */
@@ -4599,7 +4601,14 @@ export class AgentManager {
       slot.limitsDeferred = false
       return
     }
-    if (slot.limitsRun) return slot.limitsRun
+    if (slot.limitsRun) {
+      if (!force) return slot.limitsRun
+      slot.limitsForceRequested = true
+      await slot.limitsRun
+      if (!slot.limitsDeferred) return
+      // The in-flight non-forced read deferred before seeing force; run the forced read now.
+      return this.refreshLimits(agentId, options)
+    }
     const now = Date.now()
     if (!force && (slot.limitsUnsupported || now < slot.limitsNextReadAt)) return
     if (!force && now - slot.limitsReadAt < this.timings.limitsMs) {
@@ -4611,6 +4620,7 @@ export class AgentManager {
       return
     }
     slot.limitsDeferred = false
+    slot.limitsForceRequested = force
     slot.limitsRun = this.afterOpenings(slot)
       .then(() => this.limitedRead(slot, this.readLimits(slot, force)))
       .then(
@@ -4634,6 +4644,7 @@ export class AgentManager {
       )
       .finally(() => {
         slot.limitsRun = null
+        slot.limitsForceRequested = false
         if (slot.limitsDeferred) this.sessionActivityChanged(slot.id)
       })
     return slot.limitsRun
@@ -4668,7 +4679,7 @@ export class AgentManager {
       if (this.stopped || !slot.limitsDeferred || slot.limitsRun) return
       if (this.antigravityBusy(slot)) return
       if (
-        !slot.runtime ||
+        (!slot.runtime && slot.h.detection?.state !== 'available') ||
         this.isDisabled(slot.id) ||
         throughGateway(slot) ||
         slot.limitsUnsupported ||
@@ -5088,7 +5099,7 @@ export class AgentManager {
     })
     await mkdir(this.deps.reportsDir, { recursive: true })
     // A turn may have started while the sign-in was read.
-    if (!force && this.antigravityBusy(slot)) {
+    if (!force && !slot.limitsForceRequested && this.antigravityBusy(slot)) {
       this.deferAntigravityLimits(slot)
       return
     }
@@ -5104,6 +5115,7 @@ export class AgentManager {
           cwd: this.deps.reportsDir,
           platform: this.deps.platform,
           timeoutMs: 30_000,
+          ...(this.deps.runProgram ? { run: this.deps.runProgram } : {}),
         },
         now,
       )
