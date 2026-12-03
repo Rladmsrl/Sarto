@@ -15,6 +15,9 @@ struct GameArenaScene {
     var ultCharge: Int?
     var popups: [GameStore.Popup] = []
     var banner: GameStore.Banner?
+    /// Weapon tuning's looks tier (0...9, `TuningVFX.tierIndex(forLevel:)` of the tuning level),
+    /// drawn as a quiet idle aura around the agent.
+    var tuningTier: Int = 0
 
     var shots: [Projectile] = []
     var barrageBolts: [BarrageBolt] = []

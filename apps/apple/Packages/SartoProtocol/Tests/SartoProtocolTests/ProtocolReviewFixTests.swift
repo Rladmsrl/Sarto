@@ -1024,4 +1024,154 @@ struct ProtocolReviewFixTests {
         #expect(s.pendingReport.leveledUpFrom == 18)
         #expect(s.pendingReport.leveledUpTo == 20)
     }
+
+    private func decodedGameState(_ fields: [String: JSONValue]) -> GameStateInfo? {
+        var state = fields
+        state["hero"] = .object(["name": .string("Tuner")])
+        let event = HostEvent.decode(from: .object([
+            "type": .string("game.frame"),
+            "frame": .object(["type": .string("state"), "state": .object(state)]),
+        ]))
+        guard case .gameFrame(.state(let decoded)) = event else { return nil }
+        return decoded
+    }
+
+    @Test("Game state decodes tuning, its last roll and milestone, the tuning multiplier and pack legendary chance")
+    func gameStateDecodesTuning() throws {
+        let s = try #require(decodedGameState([
+            "power": .object(["total": .number(500), "tuningMultiplier": .number(1.36)]),
+            "packShop": .object([
+                "acePity": .number(2),
+                "acePityTarget": .number(4),
+                "packs": .array([
+                    .object(["id": .string("ace"), "legendaryPackChance": .number(31.4)]),
+                    .object(["id": .string("core")]),
+                ]),
+            ]),
+            "tuning": .object([
+                "level": .number(16),
+                "maxLevel": .number(20),
+                "stars": .number(2),
+                "starsRequired": .number(3),
+                "sparks": .number(140),
+                "snapshots": .number(3),
+                "cost": .number(15),
+                "rate": .number(26),
+                "rateWithSnapshot": .number(46),
+                "snapshotUsable": .bool(true),
+                "pity": .number(1),
+                "pityTarget": .number(4),
+                "multiplier": .number(1.636),
+                "nextMultiplier": .number(1.66),
+                "maxMultiplier": .number(1.9),
+                "todayClears": .number(7),
+                "todaySparks": .number(50),
+                "nextMilestone": .object(["clears": .number(12), "sparks": .number(12), "snapshots": .number(1)]),
+                "lastRoll": .object([
+                    "rollNo": .number(41),
+                    "at": .number(1_795_900_000_000),
+                    "fromLevel": .number(16),
+                    "fromStars": .number(1),
+                    "level": .number(16),
+                    "stars": .number(2),
+                    "success": .bool(true),
+                    "usedSnapshot": .bool(true),
+                    "guaranteed": .bool(false),
+                ]),
+            ]),
+        ]))
+        let t = try #require(s.tuning)
+        #expect(t.level == 16)
+        #expect(t.stars == 2)
+        #expect(t.starsRequired == 3)
+        #expect(t.sparks == 140)
+        #expect(t.cost == 15)
+        #expect(t.rate == 26)
+        #expect(t.rateWithSnapshot == 46)
+        #expect(t.snapshotUsable)
+        #expect(t.pity == 1)
+        #expect(t.pityTarget == 4)
+        #expect(!t.guaranteed)
+        #expect(!t.maxed)
+        #expect(t.multiplier == 1.636)
+        #expect(t.nextMultiplier == 1.66)
+        #expect(t.maxMultiplier == 1.9)
+        #expect(t.todayClears == 7)
+        #expect(t.todaySparks == 50)
+        #expect(t.nextMilestone?.clears == 12)
+        #expect(t.nextMilestone?.snapshots == 1)
+        #expect(t.lastRoll?.rollNo == 41)
+        #expect(t.lastRoll?.fromStars == 1)
+        #expect(t.lastRoll?.stars == 2)
+        #expect(t.lastRoll?.success == true)
+        #expect(t.lastRoll?.usedSnapshot == true)
+        #expect(t.lastRoll?.guaranteed == false)
+        #expect(s.tuningMultiplier == 1.36)
+        #expect(s.packShop.acePity == 2)
+        #expect(s.packShop.packs.first?.legendaryPackChance == 31.4)
+        #expect(s.packShop.packs.last?.legendaryPackChance == nil)
+    }
+
+    @Test("A game service without tuning leaves it nil, the multiplier at 1 and the pack chance absent")
+    func gameStateWithoutTuning() throws {
+        let s = try #require(decodedGameState([
+            "power": .object(["total": .number(500)]),
+            "packShop": .object(["packs": .array([.object(["id": .string("ace")])])]),
+        ]))
+        #expect(s.tuning == nil)
+        #expect(s.tuningMultiplier == 1.0)
+        #expect(s.packShop.packs.first?.legendaryPackChance == nil)
+    }
+
+    @Test("Malformed tuning decodes to nil or to clamped values, never to a trap")
+    func gameStateMalformedTuning() throws {
+        let notAnObject = try #require(decodedGameState(["tuning": .string("+20")]))
+        #expect(notAnObject.tuning == nil)
+
+        let noLevel = try #require(decodedGameState(["tuning": .object(["sparks": .number(10)])]))
+        #expect(noLevel.tuning == nil)
+
+        let s = try #require(decodedGameState([
+            "power": .object(["tuningMultiplier": .number(0.2)]),
+            "packShop": .object(["packs": .array([
+                .object(["id": .string("ace"), "legendaryPackChance": .number(250)]),
+                .object(["id": .string("core"), "legendaryPackChance": .string("12%")]),
+            ])]),
+            "tuning": .object([
+                "level": .number(1e30),
+                "maxLevel": .number(20),
+                "stars": .number(7),
+                "starsRequired": .number(0),
+                "sparks": .number(-5),
+                "cost": .number(1e30),
+                "rate": .number(180),
+                "pity": .number(-1),
+                "pityTarget": .number(0),
+                "multiplier": .number(.infinity),
+                "nextMultiplier": .number(0.5),
+                "nextMilestone": .null,
+                "lastRoll": .object(["level": .number(3)]),
+            ]),
+        ]))
+        let t = try #require(s.tuning)
+        #expect(t.level == 20)
+        #expect(t.maxed)
+        #expect(!t.guaranteed)
+        #expect(t.stars == 0)
+        #expect(t.sparks == 0)
+        #expect(t.cost > 1_000_000_000)
+        #expect(t.rate == 100)
+        #expect(t.rateWithSnapshot == 100)
+        #expect(!t.snapshotUsable)
+        #expect(t.pity == 0)
+        #expect(t.pityTarget == 1)
+        #expect(t.multiplier == 1.0)
+        #expect(t.nextMultiplier == 1.0)
+        #expect(t.maxMultiplier == 1.9)
+        #expect(t.nextMilestone == nil)
+        #expect(t.lastRoll == nil)
+        #expect(s.tuningMultiplier == 1.0)
+        #expect(s.packShop.packs.first?.legendaryPackChance == 100)
+        #expect(s.packShop.packs.last?.legendaryPackChance == nil)
+    }
 }

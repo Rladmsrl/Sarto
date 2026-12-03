@@ -39,6 +39,9 @@ struct WeaponsReportSectionView: View {
                                 Text(l10n.tr("game.weapons.level", harnessName(w.harness), "\(w.level)"))
                                     .font(.system(size: 12, weight: .semibold))
                                     .foregroundStyle(tokens.foreground)
+                                if let mark = GameTuning.highestMark(for: w.harness, in: state) {
+                                    TuningMarkBadge(mark: mark)
+                                }
                                 Text(l10n.tr("game.weapons.minutes", "\(w.minutes)", "\(w.todayMinutes)"))
                                     .font(.system(size: 11))
                                     .foregroundStyle(tokens.secondaryForeground)
@@ -78,6 +81,8 @@ struct WeaponsReportSectionView: View {
                     }
                 }
             }
+
+            TuningSection(store: store, state: state, harnessName: harnessName)
 
             // Zero-stat Attack VFX Finisher Skins unlocked by completing entire Todo plans
             attackVfxSection

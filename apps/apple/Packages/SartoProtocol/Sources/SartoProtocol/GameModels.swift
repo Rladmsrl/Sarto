@@ -308,6 +308,9 @@ public struct GamePackOfferInfo: Sendable, Equatable, Identifiable {
     public var maxTier: Int
     public var discoveredUpCount: Int
     public var totalUpCount: Int
+    /// Server-computed percent (one decimal) of packs holding at least one legendary; nil from
+    /// older services.
+    public var legendaryPackChance: Double?
 
     public func rate(for rarity: String) -> Int {
         switch rarity {
@@ -333,6 +336,11 @@ public struct GamePackOfferInfo: Sendable, Equatable, Identifiable {
         maxTier = safeGameInt(obj["maxTier"]?.doubleValue, default: 2, min: 1, max: 10)
         discoveredUpCount = safeGameInt(obj["discoveredUpCount"]?.doubleValue, min: 0)
         totalUpCount = safeGameInt(obj["totalUpCount"]?.doubleValue, default: 7, min: 1)
+        if let chance = obj["legendaryPackChance"]?.doubleValue, chance.isFinite {
+            legendaryPackChance = Swift.min(100, Swift.max(0, chance))
+        } else {
+            legendaryPackChance = nil
+        }
     }
 }
 
@@ -398,6 +406,8 @@ public struct GamePendingPackInfo: Sendable, Equatable, Identifiable {
 
 public struct GamePackShopInfo: Sendable, Equatable {
     public var packs: [GamePackOfferInfo]
+    /// Ace packs opened since the last legendary (0..acePityTarget-1); the pack that reaches the
+    /// target holds one for sure.
     public var acePity: Int
     public var acePityTarget: Int
     public var maxChapterSalvage: Int
@@ -1086,7 +1096,116 @@ public struct GameHeroAvatar: Sendable, Equatable, Hashable {
     }
 }
 
-/// The game state the app draws and acts upon.
+/// The last tuning attempt the server rolled, so a client can show its result once.
+public struct GameTuningLastRollInfo: Sendable, Equatable {
+    public var rollNo: Int
+    /// Epoch ms.
+    public var at: Double
+    public var fromLevel: Int
+    public var fromStars: Int
+    /// The level after the roll.
+    public var level: Int
+    /// The lit stars after the roll.
+    public var stars: Int
+    public var success: Bool
+    public var usedSnapshot: Bool
+    /// Pity made the attempt certain.
+    public var guaranteed: Bool
+
+    init?(_ obj: [String: JSONValue]) {
+        guard let rawNo = obj["rollNo"]?.doubleValue, rawNo.isFinite else { return nil }
+        rollNo = safeGameInt(rawNo, min: 0)
+        let rawAt = obj["at"]?.doubleValue ?? 0
+        at = rawAt.isFinite ? rawAt : 0
+        fromLevel = safeGameInt(obj["fromLevel"]?.doubleValue, min: 0, max: 100)
+        fromStars = safeGameInt(obj["fromStars"]?.doubleValue, min: 0, max: 9)
+        level = safeGameInt(obj["level"]?.doubleValue, default: fromLevel, min: 0, max: 100)
+        stars = safeGameInt(obj["stars"]?.doubleValue, min: 0, max: 9)
+        success = obj["success"]?.boolValue ?? false
+        usedSnapshot = obj["usedSnapshot"]?.boolValue ?? false
+        guaranteed = obj["guaranteed"]?.boolValue ?? false
+    }
+}
+
+/// The next Todo clear of the day that pays extra sparks and a snapshot.
+public struct GameTuningMilestoneInfo: Sendable, Equatable {
+    /// The day's counted clear that reaches it (5th, 12th or 20th).
+    public var clears: Int
+    public var sparks: Int
+    public var snapshots: Int
+
+    init?(_ obj: [String: JSONValue]) {
+        guard let rawClears = obj["clears"]?.doubleValue, rawClears.isFinite else { return nil }
+        clears = safeGameInt(rawClears, min: 1)
+        sparks = safeGameInt(obj["sparks"]?.doubleValue, min: 0)
+        snapshots = safeGameInt(obj["snapshots"]?.doubleValue, min: 0)
+    }
+}
+
+/// Weapon tuning: one account-wide level from +0 to +20, fed by Todo clears and boss wins, that
+/// mostly unlocks looks and lifts power by at most x1.90.
+public struct GameTuningInfo: Sendable, Equatable {
+    public var level: Int
+    public var maxLevel: Int
+    /// Lit stars at this level; 0 when `starsRequired` is 0.
+    public var stars: Int
+    /// 3 at +15 to +19, else 0.
+    public var starsRequired: Int
+    public var sparks: Int
+    public var snapshots: Int
+    /// Sparks for the next attempt; 0 at max.
+    public var cost: Int
+    /// Success percent of the next attempt without a snapshot; 100 when guaranteed.
+    public var rate: Int
+    /// Equals `rate` when a snapshot cannot help.
+    public var rateWithSnapshot: Int
+    /// A snapshot would raise the next attempt's rate, whether or not one is held.
+    public var snapshotUsable: Bool
+    public var pity: Int
+    public var pityTarget: Int
+    /// Power multiplier now, stars included.
+    public var multiplier: Double
+    /// After the next success (a star or a level); equals `multiplier` at max.
+    public var nextMultiplier: Double
+    public var maxMultiplier: Double
+    /// Counted Todo clears today (the same count as `todoRewardsToday`).
+    public var todayClears: Int
+    /// Sparks from Todo today.
+    public var todaySparks: Int
+    public var nextMilestone: GameTuningMilestoneInfo?
+    public var lastRoll: GameTuningLastRollInfo?
+
+    public var maxed: Bool { level >= maxLevel }
+    /// Pity is full, so the next attempt succeeds.
+    public var guaranteed: Bool { !maxed && pity >= pityTarget }
+
+    init?(_ obj: [String: JSONValue]) {
+        guard let rawLevel = obj["level"]?.doubleValue, rawLevel.isFinite else { return nil }
+        maxLevel = safeGameInt(obj["maxLevel"]?.doubleValue, default: 20, min: 1, max: 100)
+        level = safeGameInt(rawLevel, min: 0, max: maxLevel)
+        starsRequired = safeGameInt(obj["starsRequired"]?.doubleValue, min: 0, max: 9)
+        stars = safeGameInt(obj["stars"]?.doubleValue, min: 0, max: starsRequired)
+        sparks = safeGameInt(obj["sparks"]?.doubleValue, min: 0)
+        snapshots = safeGameInt(obj["snapshots"]?.doubleValue, min: 0)
+        cost = safeGameInt(obj["cost"]?.doubleValue, min: 0)
+        rate = safeGameInt(obj["rate"]?.doubleValue, min: 0, max: 100, rounded: true)
+        rateWithSnapshot = safeGameInt(obj["rateWithSnapshot"]?.doubleValue, default: rate, min: 0, max: 100, rounded: true)
+        snapshotUsable = obj["snapshotUsable"]?.boolValue ?? false
+        pity = safeGameInt(obj["pity"]?.doubleValue, min: 0)
+        pityTarget = safeGameInt(obj["pityTarget"]?.doubleValue, default: 1, min: 1)
+        let rawMult = obj["multiplier"]?.doubleValue ?? 1.0
+        multiplier = rawMult.isFinite && rawMult >= 1.0 ? rawMult : 1.0
+        let rawNext = obj["nextMultiplier"]?.doubleValue ?? multiplier
+        nextMultiplier = rawNext.isFinite && rawNext >= multiplier ? rawNext : multiplier
+        let rawMax = obj["maxMultiplier"]?.doubleValue ?? 1.9
+        maxMultiplier = rawMax.isFinite && rawMax >= nextMultiplier ? rawMax : Swift.max(1.9, nextMultiplier)
+        todayClears = safeGameInt(obj["todayClears"]?.doubleValue, min: 0)
+        todaySparks = safeGameInt(obj["todaySparks"]?.doubleValue, min: 0)
+        nextMilestone = obj["nextMilestone"]?.objectValue.flatMap(GameTuningMilestoneInfo.init)
+        lastRoll = obj["lastRoll"]?.objectValue.flatMap(GameTuningLastRollInfo.init)
+    }
+}
+
 /// Zero-stat cosmetic unlocks earned by completing full multi-step Todo plans.
 public struct GameCosmeticsInfo: Sendable, Equatable {
     public var plansCompleted: Int
@@ -1107,6 +1226,7 @@ public struct GameCosmeticsInfo: Sendable, Equatable {
     }
 }
 
+/// The game state the app draws and acts upon.
 public struct GameStateInfo: Sendable, Equatable {
     public var revision: Int
     @GameClockReading public var serverNow: Double = 0
@@ -1143,6 +1263,8 @@ public struct GameStateInfo: Sendable, Equatable {
     public var mult: Double
     public var codexMultiplier: Double
     public var relicMultiplier: Double
+    /// Tuning's share of the total, applied next to the relic and codex multipliers.
+    public var tuningMultiplier: Double
     public var buildHand: GameBuildHandInfo?
     public var scoringSteps: [GameScoringStepInfo]
     public var mainWeapon: String?
@@ -1199,6 +1321,8 @@ public struct GameStateInfo: Sendable, Equatable {
     public var mergeMaxTier: Int
     public var titles: [String]
     public var cosmetics: GameCosmeticsInfo
+    /// Nil from a game service that does not tune yet.
+    public var tuning: GameTuningInfo?
     public var pendingReport: GameReportInfo
 
     init?(_ obj: [String: JSONValue]) {
@@ -1236,6 +1360,8 @@ public struct GameStateInfo: Sendable, Equatable {
         codexMultiplier = rawCodexMult.isFinite && rawCodexMult >= 1.0 ? rawCodexMult : 1.0
         let rawRelicMult = p["relicMultiplier"]?.doubleValue ?? 1.0
         relicMultiplier = rawRelicMult.isFinite && rawRelicMult >= 1.0 ? rawRelicMult : 1.0
+        let rawTuningMult = p["tuningMultiplier"]?.doubleValue ?? 1.0
+        tuningMultiplier = rawTuningMult.isFinite && rawTuningMult >= 1.0 ? rawTuningMult : 1.0
         buildHand = p["hand"]?.objectValue.flatMap(GameBuildHandInfo.init)
         scoringSteps = p["steps"]?.arrayValue?.compactMap { $0.objectValue.flatMap(GameScoringStepInfo.init) } ?? []
 
@@ -1322,6 +1448,7 @@ public struct GameStateInfo: Sendable, Equatable {
         mergeMaxTier = safeGameInt(merge["maxTier"]?.doubleValue, default: 4, min: 2, max: 99)
         titles = obj["titles"]?.arrayValue?.compactMap(\.stringValue) ?? []
         cosmetics = obj["cosmetics"]?.objectValue.map(GameCosmeticsInfo.init) ?? GameCosmeticsInfo()
+        tuning = obj["tuning"]?.objectValue.flatMap(GameTuningInfo.init)
         pendingReport = GameReportInfo(obj["pendingReport"]?.objectValue ?? [:])
     }
 }

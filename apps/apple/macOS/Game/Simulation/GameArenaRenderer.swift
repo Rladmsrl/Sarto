@@ -147,6 +147,46 @@ enum GameArenaRenderer {
             )
         }
 
+        // Where the agent stands and which frame it shows, shared by its tuning aura and its sprite.
+        let agentPose: (spec: GameWeaponSpec, home: CGPoint, key: String)? = activeSpec.map { spec in
+            var home = still ? spec.home : scene.weaponHome(for: spec)
+            if !still && scene.lunge > 0 { home.x += 2 }
+            if !still && scene.hop > 0 {
+                home.y -= round(CGFloat(sin((1 - scene.hop / 0.28) * .pi)) * 5)
+            }
+            var key = spec.id
+            if !still {
+                if spec.kind == .clawd && Int(floor(scene.t * 4)) % 2 == 1 {
+                    key = "claude-code:step"
+                } else if spec.kind == .laser && scene.lit > 0 {
+                    key = "cline:lit"
+                } else if spec.kind == .spinner {
+                    let frames = ["qwen", "qwen:30", "qwen:60", "qwen:90"]
+                    key = frames[Int(floor(scene.t * 3)) % 4]
+                }
+            }
+            return (spec, home, key)
+        }
+        let agentShown = still || scene.hidden <= 0
+        let auraTime = still ? 0 : scene.t
+
+        // The tuning tier's aura behind the hero and the agent, so both stay in front of it.
+        if let pose = agentPose, agentShown, scene.tuningTier > 0 {
+            TuningStageRenderer.drawArenaAura(
+                context: context,
+                atlas: atlas,
+                agentId: pose.spec.id,
+                tier: TuningVFX.clampedTier(scene.tuningTier),
+                spriteKey: atlas.sprite(pose.key) != nil ? pose.key : pose.spec.id,
+                topLeft: pose.home,
+                groundY: GameArenaScene.groundY,
+                offset: CGPoint(x: sx * px, y: sy * px),
+                px: px,
+                t: auraTime,
+                layer: .behind
+            )
+        }
+
         // Hero sprite on the left.
         let heroBob: CGFloat = still ? 0 : round(CGFloat(sin(scene.t * 4)) * 0.6)
         let heroLunge: CGFloat = (!still && scene.lunge > 0) ? 2 : 0
@@ -194,24 +234,23 @@ enum GameArenaRenderer {
         }
 
         // Active Agent companion at home.
-        if let spec = activeSpec {
-            var home = still ? spec.home : scene.weaponHome(for: spec)
-            if !still && scene.lunge > 0 { home.x += 2 }
-            if !still && scene.hop > 0 {
-                home.y -= round(CGFloat(sin((1 - scene.hop / 0.28) * .pi)) * 5)
-            }
-
-            if still || scene.hidden <= 0 {
-                var key = spec.id
-                if !still {
-                    if spec.kind == .clawd && Int(floor(scene.t * 4)) % 2 == 1 {
-                        key = "claude-code:step"
-                    } else if spec.kind == .laser && scene.lit > 0 {
-                        key = "cline:lit"
-                    } else if spec.kind == .spinner {
-                        let frames = ["qwen", "qwen:30", "qwen:60", "qwen:90"]
-                        key = frames[Int(floor(scene.t * 3)) % 4]
-                    }
+        if let pose = agentPose {
+            let (spec, home, key) = pose
+            if agentShown {
+                if scene.tuningTier > 0 {
+                    TuningStageRenderer.drawArenaAura(
+                        context: context,
+                        atlas: atlas,
+                        agentId: spec.id,
+                        tier: TuningVFX.clampedTier(scene.tuningTier),
+                        spriteKey: atlas.sprite(key) != nil ? key : spec.id,
+                        topLeft: home,
+                        groundY: GameArenaScene.groundY,
+                        offset: CGPoint(x: sx * px, y: sy * px),
+                        px: px,
+                        t: auraTime,
+                        layer: .outline
+                    )
                 }
 
                 if !still, let ult = scene.ult, ult.age < 0.6, Int(floor(ult.age * 16)) % 2 == 0,

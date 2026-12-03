@@ -39,6 +39,8 @@ final class GameStore {
     private(set) var todoPulseTotal: Int?
     private(set) var todoPulsePlanClear: Bool = false
     private(set) var todoPulseToken: Int = 0
+    /// The tuning card's attempt in progress and its result.
+    let tuningFlow = GameTuningFlow()
 
     var showInRail: Bool {
         didSet { UserDefaults.standard.set(showInRail, forKey: Self.showInRailKey) }
@@ -71,6 +73,7 @@ final class GameStore {
         "openPack", "revealPack", "pickPackCard", "dustPack", "claimBounty",
         "applyPatch", "merge", "pick", "runChoose", "runPick", "runBuy", "runCoffee",
         "runSwapSlots", "runSellSlot", "runReroll", "runAdvance", "runShopAction", "runMemory",
+        "tune",
     ]
 
     init() {
@@ -222,6 +225,7 @@ final class GameStore {
             let basePower: Int
             let proficiencyBonus: Double
             let codexMultiplier: Double
+            let tuningMultiplier: Double
             let chapter: Int
             let mergeMaxTier: Int
             let mergeComputePerTier: Int
@@ -248,6 +252,7 @@ final class GameStore {
                 basePower = state.basePower
                 proficiencyBonus = state.proficiencyBonus
                 codexMultiplier = state.codexMultiplier
+                tuningMultiplier = state.tuningMultiplier
                 chapter = state.chapter
                 mergeMaxTier = state.mergeMaxTier
                 mergeComputePerTier = state.mergeComputePerTier
@@ -843,6 +848,7 @@ final class GameStore {
             if !next.enabled || !next.optedIn || deletedAccount {
                 sessionGeneration &+= 1
                 clearTransientAnimations()
+                tuningFlow.reset()
                 state = nil
                 resetLoadoutAnalysis()
                 pending.removeAll()
@@ -882,6 +888,7 @@ final class GameStore {
         if !sameHero {
             sessionGeneration &+= 1
             clearTransientAnimations()
+            tuningFlow.reset()
             resetLoadoutAnalysis()
             pending.removeAll()
             displays.removeAll()
@@ -901,9 +908,11 @@ final class GameStore {
                 inFlightAnalysisInputs = nil
             }
         }
+        let tuningTier = TuningVFX.tierIndex(forLevel: next.tuning?.level ?? 0)
         var main = displays["main"] ?? Display()
         main.scene.syncWeapon(next.mainWeapon)
         main.scene.syncAttackVfx(next.cosmetics.attackVfx)
+        main.scene.tuningTier = tuningTier
         if let prev = previous, next.heroRegistered, prev.heroRegistered {
             if next.compute - prev.compute >= 15 {
                 triggerCoinBurst(next.compute - prev.compute)
@@ -929,6 +938,7 @@ final class GameStore {
         var run = displays["run"] ?? Display()
         run.scene.syncWeapon(next.mainWeapon)
         run.scene.syncAttackVfx(next.cosmetics.attackVfx)
+        run.scene.tuningTier = tuningTier
         if !pending.contains(where: { $0.lane == "run" }) || run.target == nil {
             run.target = next.runTarget
         }
@@ -981,6 +991,7 @@ final class GameStore {
         let name = lane
         var display = displays[name] ?? Display()
         display.scene.syncWeapon(state?.mainWeapon)
+        display.scene.tuningTier = TuningVFX.tierIndex(forLevel: state?.tuning?.level ?? 0)
         display.scene.step(to: date, still: still)
         displays[name] = display
         return display
@@ -1042,6 +1053,9 @@ final class GameStore {
         case "already claimed": "game.command.alreadyClaimed"
         case "not ready": "game.command.notReady"
         case "vfx locked": "game.command.vfxLocked"
+        case "tuning maxed": "game.command.tuningMaxed"
+        case "not enough sparks": "game.command.notEnoughSparks"
+        case "no snapshot": "game.command.noSnapshot"
         case "registration required": "game.reg.windowSubtitle"
         case "account deleted": "game.error.rejected"
         default: "game.command.failed"

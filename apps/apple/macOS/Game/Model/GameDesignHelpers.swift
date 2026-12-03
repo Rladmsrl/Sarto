@@ -285,6 +285,10 @@ enum GameFormatting {
             let num = title.dropFirst("chapter-".count).dropLast("-clear".count)
             return l10n.tr("game.title.chapterClear", String(num))
         }
+        if title.hasSuffix("-ascended") {
+            let agent = String(title.dropLast("-ascended".count))
+            return l10n.tr("game.title.weaponAscended", agent)
+        }
         if title.hasSuffix("-master") {
             let agent = String(title.dropLast("-master".count))
             return l10n.tr("game.title.weaponMaster", agent)
@@ -927,6 +931,8 @@ enum GameFormatting {
         let foilChips: Int
         let relicMult: Double
         let codexMult: Double
+        /// Tuning's multiplier, which the service applies next to the relic and codex ones.
+        let tuningMult: Double
         let activeFamilySets: Int
         let bankDivisor: Int
         let defaultBankBucket: Int
@@ -948,6 +954,7 @@ enum GameFormatting {
             self.foilChips = max(1, GameFormatting.safeRoundInt(12.0 * chipScale))
             self.relicMult = state.relicMultiplier > 1.0 ? state.relicMultiplier : GameFormatting.chapterRelicMultiplier(chapter: state.chapter)
             self.codexMult = max(1.0, state.codexMultiplier)
+            self.tuningMult = max(1.0, state.tuningMultiplier)
             let bankDivisor = 200 * max(1, state.chapter)
             self.bankDivisor = bankDivisor
             let defaultBankBucket = max(0, state.compute) / bankDivisor
@@ -1079,7 +1086,7 @@ enum GameFormatting {
             let adjustedEffectiveRatio = baseEffectiveRatio * (candCombat / max(0.1, curCombat))
 
             if equipped.isEmpty {
-                return GameFormatting.safeRoundInt(baseTotal * relicMult * codexMult * adjustedEffectiveRatio)
+                return GameFormatting.safeRoundInt(baseTotal * relicMult * codexMult * tuningMult * adjustedEffectiveRatio)
             }
 
             let distinctSchools = schoolCounts.distinctCount
@@ -1225,7 +1232,7 @@ enum GameFormatting {
                 applyCard(card, sourceSlot: idx, scale: 1.0, isCopy: false)
             }
 
-            let total = Double(chips) * mult * relicMult * codexMult
+            let total = Double(chips) * mult * relicMult * codexMult * tuningMult
             return GameFormatting.safeRoundInt(total * adjustedEffectiveRatio)
         }
 
@@ -1409,7 +1416,7 @@ enum GameFormatting {
                 applyCard(cards[pos], pos: pos, scale: 1.0, isCopy: false)
             }
 
-            let total = Double(chips) * mult * relicMult * codexMult
+            let total = Double(chips) * mult * relicMult * codexMult * tuningMult
             return GameFormatting.safeRoundInt(total * adjustedEffectiveRatio)
         }
 
@@ -1675,7 +1682,7 @@ enum GameFormatting {
                 }
             }
 
-            let power = GameFormatting.safeRoundInt(Double(baseChips) * bestMult * relicMult * codexMult * pre.adjustedEffectiveRatio)
+            let power = GameFormatting.safeRoundInt(Double(baseChips) * bestMult * relicMult * codexMult * tuningMult * pre.adjustedEffectiveRatio)
             var fullOrder: [Int] = []
             fullOrder.reserveCapacity(occupied.count)
             fullOrder.append(contentsOf: pureChipIndices)

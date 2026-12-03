@@ -44,7 +44,7 @@ struct ChipPackShopSection: View {
 
                 (pityReady
                     ? Text("\(Image(systemName: "sparkles")) \(l10n.tr("game.packShop.acePityReady", "\(GameFormatting.patchMaxTier(in: state))"))")
-                    : Text(l10n.tr("game.packShop.acePity", "\(packShop.acePity)", "\(packShop.acePityTarget)")))
+                    : Text(l10n.tr("game.packShop.acePity", "\(max(1, packShop.acePityTarget - packShop.acePity))")))
                 .font(.system(size: 9.5, weight: .bold))
                 .foregroundStyle(pityReady ? GameInk.onAmber(tokens) : tokens.prismIris)
                 .monospacedDigit()
@@ -55,11 +55,14 @@ struct ChipPackShopSection: View {
                 )
                 .lineLimit(1)
                 .fixedSize()
-                .help(l10n.tr(
-                    "game.packShop.salvageGuard",
-                    GameFormatting.formatCompact(packShop.maxChapterSalvage),
-                    GameFormatting.formatCompact(minPackPrice)
-                ))
+                .help(
+                    l10n.tr("game.packShop.acePityHelp", "\(packShop.acePityTarget)") + "\n"
+                        + l10n.tr(
+                            "game.packShop.salvageGuard",
+                            GameFormatting.formatCompact(packShop.maxChapterSalvage),
+                            GameFormatting.formatCompact(minPackPrice)
+                        )
+                )
             }
 
             if let pending = packShop.pendingPack {
@@ -150,6 +153,14 @@ private struct BlindPackTile: View {
         )
     }
 
+    /// One decimal, without a trailing `.0`.
+    private static func formatChance(_ value: Double) -> String {
+        let tenths = (value * 10).rounded()
+        return tenths.truncatingRemainder(dividingBy: 10) == 0
+            ? String(format: "%.0f", tenths / 10)
+            : String(format: "%.1f", tenths / 10)
+    }
+
     var body: some View {
         let disabled = busy || !canAfford
 
@@ -201,6 +212,14 @@ private struct BlindPackTile: View {
                     .monospacedDigit()
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
+                if let chance = pack.legendaryPackChance {
+                    Text(l10n.tr("game.packShop.legendaryPackChance", Self.formatChance(chance)))
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(tokens.prismAmberInk)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
             }
 
             Spacer(minLength: 2)
