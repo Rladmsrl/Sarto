@@ -61,9 +61,7 @@ struct BalatroCardView: View {
                 ? tokens.borderStrong
                 : rarityBorderColor)
         let desc = GameFormatting.cardDesc(card, l10n: l10n)
-        let rarityText = compactRail
-            ? GameFormatting.cardRarityCode(resolvedRarity, l10n: l10n)
-            : GameFormatting.cardRarityLabel(resolvedRarity, l10n: l10n)
+        let rarityText = GameFormatting.cardRarityLabel(resolvedRarity, l10n: l10n)
 
         VStack(alignment: .leading, spacing: compactRail ? 4 : 6) {
             VStack(alignment: .leading, spacing: compactRail ? 3.5 : 5) {
@@ -166,7 +164,7 @@ struct BalatroCardView: View {
         .frame(maxWidth: .infinity, minHeight: previewOnly ? 124 : (inRail ? 148 : 138), maxHeight: inRail ? .infinity : nil)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(tokens.surface1)
+                .fill(inRail ? tokens.surface2 : tokens.surface1)
         )
         .overlay(alignment: .top) {
             if resolvedRarity != "common" {

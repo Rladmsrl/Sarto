@@ -89,6 +89,7 @@ struct TodoAirdropChoiceSheet: View {
                         let dimmed = pickedOption != nil && !isPicked
 
                         choiceCard(choice, isPicked: isPicked)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                             .opacity(shown ? (dimmed ? 0.32 : 1.0) : 0.0)
                             .scaleEffect(shown ? (isPicked ? 1.04 : (hoveredOption == choice.index ? 1.015 : 1.0)) : 0.90)
                             .offset(y: shown ? (isPicked ? -4 : 0) : 12)
@@ -100,6 +101,7 @@ struct TodoAirdropChoiceSheet: View {
                             }
                     }
                 }
+                .fixedSize(horizontal: false, vertical: true)
             } else {
                 Text(l10n.tr("game.command.noCrate"))
                     .font(.system(size: 12.5))
@@ -109,7 +111,7 @@ struct TodoAirdropChoiceSheet: View {
         }
         .padding(20)
         .frame(width: 660)
-        .overlay(alignment: .top) {
+        .overlay(alignment: .bottom) {
             if let grantStamp {
                 Label(grantStamp, systemImage: "checkmark.circle.fill")
                     .font(.system(size: 12, weight: .bold))
@@ -117,8 +119,8 @@ struct TodoAirdropChoiceSheet: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 5)
                     .background(Capsule().fill(tokens.success))
-                    .padding(.top, 10)
-                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .padding(.bottom, 12)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
                     .allowsHitTesting(false)
             }
         }

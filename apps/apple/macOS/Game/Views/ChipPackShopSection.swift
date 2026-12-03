@@ -19,23 +19,22 @@ struct ChipPackShopSection: View {
 
     var body: some View {
         let packShop = state.packShop
-        let minPackPrice = packShop.packs.map(\.price).min() ?? 150
         let pityReady = packShop.acePity + 1 >= packShop.acePityTarget
-        let columnsCount = shopWidth >= 560 ? 4 : 2
+        let columnsCount = shopWidth >= 520 ? 4 : 2
         let gridColumns = Array(
             repeating: GridItem(.flexible(minimum: 118), spacing: 8, alignment: .top),
             count: columnsCount
         )
 
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 6) {
                 VStack(alignment: .leading, spacing: 1.5) {
-                    Text("\(Image(systemName: "shippingbox.fill")) \(l10n.tr("game.packShop.title"))")
-                        .font(.system(size: 12, weight: .bold))
+                    Text("\(Image(systemName: "rectangle.stack.fill")) \(l10n.tr("game.packShop.title"))")
+                        .font(.system(size: 12.5, weight: .bold))
                         .foregroundStyle(tokens.foreground)
                         .lineLimit(1)
                     Text(l10n.tr("game.packShop.subtitle"))
-                        .font(.system(size: 10))
+                        .font(.system(size: 10.5))
                         .foregroundStyle(tokens.mutedForeground)
                         .lineLimit(1)
                 }
@@ -55,14 +54,7 @@ struct ChipPackShopSection: View {
                 )
                 .lineLimit(1)
                 .fixedSize()
-                .help(
-                    l10n.tr("game.packShop.acePityHelp", "\(packShop.acePityTarget)") + "\n"
-                        + l10n.tr(
-                            "game.packShop.salvageGuard",
-                            GameFormatting.formatCompact(packShop.maxChapterSalvage),
-                            GameFormatting.formatCompact(minPackPrice)
-                        )
-                )
+                .help(l10n.tr("game.packShop.acePityHelp", "\(packShop.acePityTarget)"))
             }
 
             if let pending = packShop.pendingPack {
@@ -76,9 +68,12 @@ struct ChipPackShopSection: View {
                             busy: store.busy,
                             onOpen: {
                                 Task {
-                                    await store.send("openPack", args: [
+                                    let opened = await store.send("openPack", args: [
                                         "packId": .string(pack.id),
                                     ])
+                                    if opened, store.state?.packShop.pendingPack?.allRevealed == false {
+                                        _ = await store.send("revealPack", args: ["all": .bool(true)])
+                                    }
                                 }
                             },
                             onInspectPool: {
@@ -89,10 +84,10 @@ struct ChipPackShopSection: View {
                 }
             }
         }
-        .padding(11)
+        .padding(14)
         .frame(maxWidth: .infinity, alignment: .topLeading)
-        .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(tokens.surface2))
-        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(tokens.borderEtched, lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(tokens.surface1))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(tokens.borderEtched, lineWidth: 1))
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width
         } action: { width in
@@ -175,14 +170,6 @@ private struct BlindPackTile: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.84)
                 Spacer(minLength: 2)
-                Text(l10n.tr("game.packShop.upProgress", "\(pack.discoveredUpCount)", "\(pack.totalUpCount)"))
-                    .font(.system(size: 8.5, weight: .bold))
-                    .foregroundStyle(tokens.secondaryForeground)
-                    .monospacedDigit()
-                    .padding(.horizontal, 4.5)
-                    .padding(.vertical, 1)
-                    .background(Capsule().fill(tokens.surface2))
-                    .lineLimit(1)
             }
 
             Text(GameFormatting.packBadge(pack.id, l10n: l10n))
@@ -259,13 +246,13 @@ private struct BlindPackTile: View {
                 .foregroundStyle(tokens.secondaryForeground)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 2.5)
-                .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(tokens.surface2.opacity(0.75)))
+                .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(tokens.surface1.opacity(0.8)))
             }
             .buttonStyle(GamePressableButtonStyle())
         }
-        .padding(9)
+        .padding(9.5)
         .frame(maxWidth: .infinity, minHeight: 162, alignment: .topLeading)
-        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(tokens.surface1))
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(tokens.surface2))
         .overlay(alignment: .top) {
             Rectangle()
                 .fill(accent)
@@ -344,22 +331,34 @@ private struct RarityDistributionBar: View {
     }
 }
 
-// MARK: - Inline Blind Pack Reveal Stage (Flip -> Pick 1 or Dust All)
+// MARK: - Inline Blind Pack Reveal Stage (Auto-Flip -> Pick 1 or Salvage All)
 
 private struct PendingPackRevealStage: View {
     @Environment(\.prismTokens) private var tokens
     @Environment(\.prismL10n) private var l10n
+    @Environment(\.prismMotionTier) private var motionTier
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var store: GameStore
     let state: GameStateInfo
     let pending: GamePendingPackInfo
     let onActionVfx: (GameActionVfxEvent.Kind) -> Void
 
+    @State private var autoRequestedPackID: String? = nil
+    @State private var visualRevealedIndices: Set<Int> = []
+    @State private var lastAnimatedPackID: String? = nil
+    @State private var flipTask: Task<Void, Never>? = nil
+
+    private var animateEnabled: Bool {
+        !reduceMotion && motionTier != .off
+    }
+
     var body: some View {
         let packName = GameFormatting.packName(pending.packId, l10n: l10n)
+        let visuallyReady = pending.allRevealed && visualRevealedIndices.count >= pending.slots.count
         let headerTitle: String = {
-            if !pending.allRevealed {
-                return l10n.tr("game.packReveal.sealedHeader", packName, "\(pending.revealedCount)")
+            if !visuallyReady {
+                return l10n.tr("game.packReveal.autoFlippingHeader", packName)
             }
             if pending.isPity {
                 return l10n.tr("game.packReveal.readyPityHeader", packName)
@@ -373,7 +372,7 @@ private struct PendingPackRevealStage: View {
             HStack(alignment: .center, spacing: 6) {
                 Text(headerTitle)
                     .font(.system(size: 11.5, weight: .bold))
-                    .foregroundStyle(pending.isPity && pending.allRevealed ? tokens.prismAmberInk : tokens.foreground)
+                    .foregroundStyle(pending.isPity && visuallyReady ? tokens.prismAmberInk : tokens.foreground)
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
 
@@ -389,25 +388,14 @@ private struct PendingPackRevealStage: View {
 
                 Spacer(minLength: 4)
 
-                if !pending.allRevealed {
-                    Button {
-                        Task {
-                            await store.send("revealPack", args: ["all": .bool(true)])
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "rectangle.portrait.on.rectangle.portrait.angled.fill")
-                                .font(.system(size: 9.5, weight: .bold))
-                            Text(l10n.tr("game.packReveal.flipAll"))
-                                .font(.system(size: 10.5, weight: .bold))
-                        }
-                        .foregroundStyle(GameInk.onAmber(tokens))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(tokens.prismAmber))
+                if !visuallyReady {
+                    HStack(spacing: 5) {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text(l10n.tr("game.packReveal.revealing"))
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(tokens.mutedForeground)
                     }
-                    .buttonStyle(GamePressableButtonStyle())
-                    .disabled(store.busy)
                 } else {
                     let dustTarget = GamePackDustTarget.predict(pending: pending, state: state)
                     Button {
@@ -438,32 +426,44 @@ private struct PendingPackRevealStage: View {
 
             HStack(alignment: .top, spacing: 8) {
                 ForEach(pending.slots) { slot in
-                    if slot.revealed, let card = slot.card {
-                        let mergePositive = slot.mergeToTier != nil && (slot.mergeDelta ?? 0) > 0
-                        let willAutoEquip = !mergePositive && (hasEmptySlot || slot.equipDelta > 0)
-                        RevealedPackCardView(
-                            slot: slot,
-                            card: card,
-                            hasEmptySlot: hasEmptySlot,
-                            allRevealed: pending.allRevealed,
-                            busy: store.busy
-                        ) {
-                            Task {
-                                await store.send("pickPackCard", args: [
-                                    "index": .number(Double(slot.index)),
-                                    "autoEquip": .bool(willAutoEquip),
-                                ])
+                    let isFaceUp = slot.revealed && slot.card != nil && visualRevealedIndices.contains(slot.index)
+                    let flipSpring = PrismSpringSpec.gentle.animation(tier: motionTier, reduceMotion: reduceMotion)
+
+                    ZStack {
+                        if isFaceUp, let card = slot.card {
+                            let mergePositive = slot.mergeToTier != nil && (slot.mergeDelta ?? 0) > 0
+                            let willAutoEquip = !mergePositive && (hasEmptySlot || slot.equipDelta > 0)
+                            RevealedPackCardView(
+                                slot: slot,
+                                card: card,
+                                hasEmptySlot: hasEmptySlot,
+                                allRevealed: visuallyReady,
+                                busy: store.busy
+                            ) {
+                                Task {
+                                    await store.send("pickPackCard", args: [
+                                        "index": .number(Double(slot.index)),
+                                        "autoEquip": .bool(willAutoEquip),
+                                    ])
+                                }
                             }
-                        }
-                    } else {
-                        SealedPackCardView(slot: slot, busy: store.busy) {
-                            Task {
-                                await store.send("revealPack", args: [
-                                    "index": .number(Double(slot.index)),
-                                ])
+                            .transition(.opacity)
+                        } else {
+                            SealedPackCardView(slot: slot, busy: store.busy) {
+                                Task {
+                                    await store.send("revealPack", args: ["all": .bool(true)])
+                                }
                             }
+                            .transition(.opacity)
                         }
                     }
+                    .rotation3DEffect(
+                        .degrees(animateEnabled ? (isFaceUp ? 0 : -12) : 0),
+                        axis: (x: 0, y: 1, z: 0),
+                        perspective: 0.45
+                    )
+                    .scaleEffect(animateEnabled && !isFaceUp ? 0.97 : 1.0)
+                    .animation(flipSpring, value: isFaceUp)
                 }
             }
             .fixedSize(horizontal: false, vertical: true)
@@ -471,7 +471,7 @@ private struct PendingPackRevealStage: View {
         .padding(10)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(tokens.surface1.opacity(0.65))
+                .fill(tokens.surface2.opacity(0.65))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -480,6 +480,56 @@ private struct PendingPackRevealStage: View {
                     lineWidth: 1
                 )
         )
+        .task(id: pending.id) {
+            flipTask?.cancel()
+            flipTask = nil
+            if pending.allRevealed {
+                if lastAnimatedPackID != pending.id {
+                    lastAnimatedPackID = pending.id
+                    startStaggeredFlip(for: pending)
+                }
+                return
+            }
+            visualRevealedIndices = Set(pending.slots.filter(\.revealed).map(\.index))
+            guard autoRequestedPackID != pending.id else { return }
+            autoRequestedPackID = pending.id
+            // Wait briefly if openPack is still settling before sending revealPack(all: true).
+            for _ in 0..<20 where store.busy {
+                try? await Task.sleep(for: .milliseconds(40))
+            }
+            guard !Task.isCancelled, store.state?.packShop.pendingPack?.id == pending.id,
+                  store.state?.packShop.pendingPack?.allRevealed == false
+            else { return }
+            _ = await store.send("revealPack", args: ["all": .bool(true)])
+        }
+        .onChange(of: pending.allRevealed) { _, allRevealed in
+            guard allRevealed else { return }
+            lastAnimatedPackID = pending.id
+            startStaggeredFlip(for: pending)
+        }
+        .onDisappear {
+            flipTask?.cancel()
+            flipTask = nil
+        }
+    }
+
+    private func startStaggeredFlip(for pack: GamePendingPackInfo) {
+        flipTask?.cancel()
+        let ordered = pack.slots.map(\.index).sorted()
+        guard animateEnabled else {
+            visualRevealedIndices = Set(ordered)
+            return
+        }
+        let stepMs: UInt64 = motionTier == .subtle ? 75 : 130
+        flipTask = Task { @MainActor in
+            for (idx, slotIndex) in ordered.enumerated() {
+                if idx > 0 {
+                    try? await Task.sleep(for: .milliseconds(stepMs))
+                }
+                guard !Task.isCancelled else { return }
+                visualRevealedIndices.insert(slotIndex)
+            }
+        }
     }
 
     private func dustLabel(_ target: GamePackDustTarget) -> String {
@@ -951,6 +1001,7 @@ private struct PackPoolModalSheet: View {
                 }
                 Spacer()
                 GameActionButton(title: l10n.tr("game.packModal.close"), prominent: false, disabled: false, action: onClose)
+                    .keyboardShortcut(.cancelAction)
             }
 
             HStack(spacing: 8) {
@@ -1024,6 +1075,7 @@ struct CodexFogPanel: View {
     @Environment(\.prismL10n) private var l10n
 
     let codex: GameCodexInfo
+    var embeddedInScroll: Bool = true
 
     @State private var selectedRarity: String? = nil
 
@@ -1092,15 +1144,26 @@ struct CodexFogPanel: View {
                 }
             }
 
-            ScrollView {
-                LazyVStack(spacing: 6) {
+            if embeddedInScroll {
+                ScrollView {
+                    LazyVStack(spacing: 6) {
+                        ForEach(filteredEntries) { entry in
+                            CodexEntryCardView(entry: entry, compact: true)
+                        }
+                    }
+                    .padding(.vertical, 1)
+                }
+                .frame(maxHeight: 440)
+            } else {
+                LazyVGrid(
+                    columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)],
+                    spacing: 7
+                ) {
                     ForEach(filteredEntries) { entry in
-                        CodexEntryCardView(entry: entry, compact: true)
+                        CodexEntryCardView(entry: entry, compact: false)
                     }
                 }
-                .padding(.vertical, 1)
             }
-            .frame(maxHeight: 440)
         }
     }
 
@@ -1126,7 +1189,7 @@ struct CodexFogPanel: View {
             .padding(.horizontal, 6.5)
             .padding(.vertical, 3)
             .background(
-                Capsule().fill(active ? accent.opacity(0.18) : tokens.surface1)
+                Capsule().fill(active ? accent.opacity(0.18) : (embeddedInScroll ? tokens.surface1 : tokens.surface2))
             )
             .overlay(
                 Capsule().strokeBorder(active ? accent.opacity(0.7) : tokens.borderEtched, lineWidth: 0.85)
@@ -1210,7 +1273,7 @@ private struct CodexEntryCardView: View {
                 HStack(spacing: 6) {
                     GeometryReader { proxy in
                         ZStack(alignment: .leading) {
-                            Capsule().fill(tokens.surface2)
+                            Capsule().fill(compact ? tokens.surface2 : tokens.surface3)
                             Capsule()
                                 .fill(maxed ? tokens.success : rarityAccent)
                                 .frame(width: max(3, proxy.size.width * progress))
@@ -1228,7 +1291,7 @@ private struct CodexEntryCardView: View {
             .padding(.horizontal, 8.5)
             .padding(.vertical, 7)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(tokens.surface1))
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(compact ? tokens.surface1 : tokens.surface2))
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .strokeBorder(

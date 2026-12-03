@@ -159,6 +159,21 @@ extension GameArenaScene {
         var width: CGFloat
     }
 
+    enum BarrageShape: Sendable, Hashable {
+        case pixel
+        case beam
+        case meteor
+        case zigzag
+        case helix
+        case confetti
+        case petal
+        case diamond
+        case matrix
+        case spear
+        case ribbon
+        case glitch
+    }
+
     struct BarrageBolt {
         var x: CGFloat
         var y: CGFloat
@@ -170,6 +185,11 @@ extension GameArenaScene {
         var tailLength: Int
         var thick: Bool
         var delay: Double = 0
+        var shape: BarrageShape = .pixel
+        var waveAmp: CGFloat = 0
+        var waveFreq: CGFloat = 0
+        var phase: CGFloat = 0
+        var age: Double = 0
     }
 
     struct BarrageWave {
@@ -186,5 +206,41 @@ extension GameArenaScene {
         var big: Bool
         var weaponId: String
         var payload: ImpactPayload?
+    }
+
+    /// An active tier-scaled weapon attack or finisher played on the live battle arena using the
+    /// same choreography and VFX tiers as the Weapon Tuning stage.
+    struct TuningArenaCast {
+        let agentId: String
+        let tier: Int
+        let major: Int
+        let big: Bool
+        var age: Double = 0
+        let windup: Double
+        let dur: Double
+        let hits: [TuningStageScene.Hit]
+        var hitIdx: Int = 0
+        /// Index into `hits` where the server-authoritative `payload` lands.
+        let deliveryHitIdx: Int
+        var payload: ImpactPayload?
+        var payloadDelivered: Bool = false
+
+        var progress: Double {
+            guard dur > 0 else { return 1 }
+            return max(0, min(1, (age - windup) / dur))
+        }
+
+        var isWinding: Bool { age < windup }
+        var isFinished: Bool { age >= windup + dur }
+
+        var bodyLaunches: Bool {
+            !isWinding && (
+                (agentId == "claude-code" && big)
+                    || (agentId == "deepseek" && big)
+                    || agentId == "qwen"
+                    || (agentId == "goose" && big)
+                    || (agentId == "antigravity" && big)
+            )
+        }
     }
 }

@@ -76,6 +76,8 @@ struct GameArenaCanvasView: View {
     let display: GameStore.Display
     let weaponHarness: String?
     let heroAvatar: GameHeroAvatar?
+    var arenaThemeOverride: GameArenaThemeId? = nil
+    var heroSkinOverride: GameHeroSkinId? = nil
     let tokens: PrismTokens
     let l10n: PrismL10n
     let now: Date
@@ -84,13 +86,20 @@ struct GameArenaCanvasView: View {
 
     var body: some View {
         let _ = GameSpriteAtlas.Readiness.shared.isLoaded
+        let cosmeticStore = GameCosmeticStore.shared
+        let activeTheme = arenaThemeOverride ?? cosmeticStore.arenaTheme
+        let effectiveAvatar = cosmeticStore.resolvedHeroAvatar(
+            serverAvatar: heroAvatar,
+            overrideSkin: heroSkinOverride
+        )
         Canvas(rendersAsynchronously: false) { context, size in
             GameArenaRenderer.draw(
                 context: &context,
                 size: size,
                 display: display,
                 weaponHarness: weaponHarness,
-                heroAvatar: heroAvatar,
+                heroAvatar: effectiveAvatar,
+                arenaTheme: activeTheme,
                 tokens: tokens,
                 l10n: l10n,
                 now: now,

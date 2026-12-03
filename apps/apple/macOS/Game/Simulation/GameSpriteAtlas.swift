@@ -505,16 +505,23 @@ final class GameSpriteAtlas: @unchecked Sendable {
     }
 }
 
-/// Crisp nearest-neighbor SwiftUI preview of the player's 16x22 pixel hero (custom or default).
+/// Crisp nearest-neighbor SwiftUI preview of the player's 16x22 pixel hero (custom or equipped skin).
 struct GameHeroSpriteView: View {
     @Environment(\.prismTokens) private var tokens
 
     let avatar: GameHeroAvatar?
     var boxSize: CGFloat = 44
+    var overrideSkin: GameHeroSkinId? = nil
+    var respectEquippedSkin: Bool = true
 
     var body: some View {
         let _ = GameSpriteAtlas.Readiness.shared.isLoaded
-        if let baked = GameSpriteAtlas.loadedIfReady?.heroSprite(for: avatar) {
+        let resolved = GameCosmeticStore.shared.resolvedHeroAvatar(
+            serverAvatar: avatar,
+            overrideSkin: overrideSkin,
+            respectEquippedSkin: respectEquippedSkin
+        )
+        if let baked = GameSpriteAtlas.loadedIfReady?.heroSprite(for: resolved) {
             baked.swiftUIImage
                 .resizable()
                 .aspectRatio(contentMode: .fit)

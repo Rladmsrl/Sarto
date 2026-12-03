@@ -2,11 +2,8 @@ import PrismDesign
 import SartoProtocol
 import SwiftUI
 
-/// Tab 1 (v2.0): Dual-column Obsidian Prism Build Console.
-/// Left column: Active 3~4 slot chip rail (with in-place Upgrade Popover + live pulse feedback)
-///              + 3-slot visible Chip Shop right underneath.
-/// Right column: Bench chips sorted by live `+XX Power` gain, with `2/3` merge progress badges,
-///               per-chip Salvage buttons, and one-click Smart Bulk Clean.
+/// Build tab (v3.0): Focused full-width Active Chip Rail + Bench Chips (with Blind Pack Shop &
+/// Codex moved to their dedicated sidebar page, eliminating 5-slot collapse and nested scrolling).
 struct BalatroLoadoutSection: View {
     @Environment(\.prismTokens) private var tokens
     @Environment(\.prismL10n) private var l10n
@@ -16,15 +13,10 @@ struct BalatroLoadoutSection: View {
     var animator: BalatroScoringAnimator
     let onRequestConfirm: (GameConfirmModal) -> Void
     let onActionVfx: (GameActionVfxEvent.Kind) -> Void
-
-    private enum RightPanelTab: Hashable {
-        case bench
-        case codex
-    }
+    var onNavigateToPacks: () -> Void = {}
 
     @State private var inspectedSlot: Int? = nil
     @State private var availableWidth: CGFloat = 0
-    @State private var rightTab: RightPanelTab = .bench
 
     private typealias BenchEntry = GameStore.LoadoutAnalysisCache.BenchEntry
 
@@ -35,22 +27,18 @@ struct BalatroLoadoutSection: View {
         let mergeGroup = analysis.mergeGroup
         let optimalOrder = analysis.optimalOrder
         let visibleSlots = max(3, state.slotCount)
-        let compactRail = visibleSlots >= 4
-        // Below this width the bench beside the rail leaves each rail card too narrow to read, so
-        // the bench moves under it. AnyLayout keeps the children's identity across the switch.
-        let stacked = availableWidth > 0 && availableWidth < (visibleSlots >= 5 ? 900 : 700)
-        let columns = stacked
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
-            : AnyLayout(HStackLayout(alignment: .top, spacing: 12))
+        let compactRail = visibleSlots >= 5 && availableWidth < 680
+        let benchColumns = availableWidth >= 560
+            ? [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
+            : [GridItem(.flexible(), spacing: 8)]
 
-        columns {
-            // Left Column (~58%): Active Chip Rail + 3-Slot Chip Shop
-            VStack(alignment: .leading, spacing: 11) {
-                // Active Rail Tray
+        VStack(alignment: .leading, spacing: 12) {
+            // Card 1: Full-width Active Chip Rail (surface1 outer card -> surface2 slot cards)
+            GameSectionCard {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(alignment: .center, spacing: 6) {
                         Text(l10n.tr("game.balatro.railTitle"))
-                            .font(.system(size: 12, weight: .bold))
+                            .font(.system(size: 12.5, weight: .bold))
                             .foregroundStyle(tokens.foreground)
                             .lineLimit(1)
 
@@ -67,8 +55,12 @@ struct BalatroLoadoutSection: View {
                                 }
                                 Task { await store.send("reorderSlots", args: ["order": .array(orderJson)]) }
                             } label: {
-                                Text(l10n.tr("game.rail.autoOrder", GameFormatting.formatCompact(opt.gain)))
-                                    .font(.system(size: 10.5, weight: .bold))
+                                HStack(spacing: 4) {
+                                    Image(systemName: "sparkles")
+                                        .font(.system(size: 9.5, weight: .bold))
+                                    Text(l10n.tr("game.rail.autoOrder", GameFormatting.formatCompact(opt.gain)))
+                                        .font(.system(size: 10.5, weight: .bold))
+                                }
                                     .foregroundStyle(GameInk.onSuccess(tokens))
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 3.5)
@@ -92,9 +84,10 @@ struct BalatroLoadoutSection: View {
                                     state: state,
                                     slot: idx,
                                     compactRail: compactRail,
-                                    hasUnequipped: !benchEntries.isEmpty,
+                                    recommendedBenchCardId: benchEntries.first?.card.id,
                                     animator: animator,
-                                    inspectedSlot: $inspectedSlot
+                                    inspectedSlot: $inspectedSlot,
+                                    onOpenPacks: onNavigateToPacks
                                 )
                             }
                         }
@@ -106,108 +99,98 @@ struct BalatroLoadoutSection: View {
                         mergeBannerView(candidate)
                     }
                 }
-                .padding(11)
-                .frame(maxWidth: .infinity, alignment: .topLeading)
-                .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(tokens.surface2))
-                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(tokens.borderEtched, lineWidth: 1))
-
-                // Blind 4-Pack Chip Shop (falls back to legacy 3-slot shelf on older servers)
-                if !state.packShop.packs.isEmpty {
-                    ChipPackShopSection(store: store, state: state, onActionVfx: onActionVfx)
-                } else if !state.shop.items.isEmpty {
-                    chipShopTray(shopEntries: analysis.shopEntries)
-                }
             }
-            .frame(maxWidth: .infinity, alignment: .topLeading)
-            .layoutPriority(1.38)
 
-            // Right Column (~42%): Bench List + Codex Discovery Fog Wall
-            VStack(alignment: .leading, spacing: 9) {
-                let hasCodex = !state.codex.entries.isEmpty
-                let activeRightTab: RightPanelTab = hasCodex ? rightTab : .bench
+            // Legacy 3-slot shop fallback for older servers without blind packs
+            if state.packShop.packs.isEmpty && !state.shop.items.isEmpty {
+                chipShopTray(shopEntries: analysis.shopEntries)
+            }
 
-                HStack(spacing: 6) {
-                    if hasCodex {
-                        rightPanelTabPicker(benchCount: benchEntries.count)
-                    } else {
+            // Card 2: Bench Chips (surface1 outer card -> surface2 rows)
+            GameSectionCard {
+                VStack(alignment: .leading, spacing: 9) {
+                    HStack(spacing: 6) {
                         Text(l10n.tr("game.balatro.collectionTitle", "\(benchEntries.count)"))
-                            .font(.system(size: 12, weight: .bold))
+                            .font(.system(size: 12.5, weight: .bold))
                             .foregroundStyle(tokens.foreground)
                             .lineLimit(1)
-                    }
-                    Spacer(minLength: 4)
-                    if activeRightTab == .bench && !nonUpgrades.isEmpty {
-                        Button {
-                            onRequestConfirm(.salvage)
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "arrow.3.trianglepath")
-                                    .font(.system(size: 9.5, weight: .bold))
-                                Text(l10n.tr("game.salvage.allBtn", "\(nonUpgrades.count)"))
-                                    .font(.system(size: 10.5, weight: .bold))
-                                    .monospacedDigit()
-                            }
-                            .foregroundStyle(tokens.prismAmberInk)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(tokens.prismAmber.opacity(0.14)))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .strokeBorder(tokens.prismAmber.opacity(0.45), lineWidth: 0.85)
-                            )
-                            .fixedSize()
-                        }
-                        .buttonStyle(GamePressableButtonStyle())
-                        .disabled(store.busy)
-                        .help(l10n.tr("game.salvage.allHelp"))
-                    }
-                }
-
-                if activeRightTab == .codex {
-                    CodexFogPanel(codex: state.codex)
-                } else if benchEntries.isEmpty {
-                    Text(l10n.tr("game.loadout.noCards"))
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(tokens.mutedForeground)
-                        .multilineTextAlignment(.center)
-                        .padding(14)
-                        .frame(maxWidth: .infinity, minHeight: 160, alignment: .center)
-                        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(tokens.surface1.opacity(0.7)))
-                        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(tokens.borderEtched, lineWidth: 0.8))
-                } else {
-                    VStack(spacing: 7) {
-                        ForEach(benchEntries) { entry in
-                            BenchChipRow(
-                                card: entry.card,
-                                delta: entry.sim.delta,
-                                mergeCount: entry.mergeCount,
-                                busy: store.busy,
-                                onEquip: {
-                                    Task {
-                                        await store.send("equipCard", args: [
-                                            "cardId": .string(entry.card.id),
-                                            "slot": .number(Double(entry.sim.targetSlot)),
-                                        ])
-                                    }
-                                },
-                                onSalvage: {
-                                    Task {
-                                        await store.send("salvageCard", args: [
-                                            "cardId": .string(entry.card.id),
-                                        ])
-                                    }
+                        Spacer(minLength: 4)
+                        if !nonUpgrades.isEmpty {
+                            Button {
+                                onRequestConfirm(.salvage)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "arrow.3.trianglepath")
+                                        .font(.system(size: 9.5, weight: .bold))
+                                    Text(l10n.tr("game.salvage.allBtn", "\(nonUpgrades.count)"))
+                                        .font(.system(size: 10.5, weight: .bold))
+                                        .monospacedDigit()
                                 }
-                            )
-                            .draggable(entry.card.id)
+                                .foregroundStyle(tokens.prismAmberInk)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(tokens.prismAmber.opacity(0.14)))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .strokeBorder(tokens.prismAmber.opacity(0.45), lineWidth: 0.85)
+                                )
+                                .fixedSize()
+                            }
+                            .buttonStyle(GamePressableButtonStyle())
+                            .disabled(store.busy)
+                            .help(l10n.tr("game.salvage.allHelp"))
+                        }
+                    }
+
+                    if benchEntries.isEmpty {
+                        VStack(spacing: 8) {
+                            Text(l10n.tr("game.loadout.noCards"))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(tokens.mutedForeground)
+                                .multilineTextAlignment(.center)
+                            if !state.packShop.packs.isEmpty {
+                                GameActionButton(
+                                    title: l10n.tr("game.loadout.goPacks"),
+                                    prominent: false,
+                                    disabled: false,
+                                    action: onNavigateToPacks
+                                )
+                            }
+                        }
+                        .padding(14)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(tokens.surface2.opacity(0.75)))
+                        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(tokens.borderEtched, lineWidth: 0.8))
+                    } else {
+                        LazyVGrid(columns: benchColumns, spacing: 7) {
+                            ForEach(benchEntries) { entry in
+                                BenchChipRow(
+                                    card: entry.card,
+                                    delta: entry.sim.delta,
+                                    mergeCount: entry.mergeCount,
+                                    busy: store.busy,
+                                    onEquip: {
+                                        Task {
+                                            await store.send("equipCard", args: [
+                                                "cardId": .string(entry.card.id),
+                                                "slot": .number(Double(entry.sim.targetSlot)),
+                                            ])
+                                        }
+                                    },
+                                    onSalvage: {
+                                        Task {
+                                            await store.send("salvageCard", args: [
+                                                "cardId": .string(entry.card.id),
+                                            ])
+                                        }
+                                    }
+                                )
+                                .draggable(entry.card.id)
+                            }
                         }
                     }
                 }
             }
-            .padding(11)
-            .frame(width: stacked ? nil : (visibleSlots >= 5 ? 276 : 292), alignment: .topLeading)
-            .frame(maxWidth: stacked ? .infinity : nil, alignment: .topLeading)
-            .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(tokens.surface2))
-            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(tokens.borderEtched, lineWidth: 1))
         }
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width
@@ -220,42 +203,6 @@ struct BalatroLoadoutSection: View {
                 if !stillPresent { inspectedSlot = nil }
             }
         }
-    }
-
-    private func rightPanelTabPicker(benchCount: Int) -> some View {
-        HStack(spacing: 2) {
-            rightTabButton(
-                title: l10n.tr("game.codex.benchTab", "\(benchCount)"),
-                active: rightTab == .bench
-            ) {
-                rightTab = .bench
-            }
-            rightTabButton(
-                title: l10n.tr("game.codex.tab"),
-                active: rightTab == .codex
-            ) {
-                rightTab = .codex
-            }
-        }
-        .padding(2)
-        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(tokens.surface1))
-        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(tokens.borderEtched, lineWidth: 0.8))
-    }
-
-    private func rightTabButton(title: String, active: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 10.5, weight: active ? .bold : .medium))
-                .foregroundStyle(active ? tokens.foreground : tokens.mutedForeground)
-                .monospacedDigit()
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .fill(active ? tokens.surface2 : Color.clear)
-                )
-        }
-        .buttonStyle(GamePressableButtonStyle())
     }
 
     private func chipShopTray(shopEntries: [Int: GameStore.LoadoutAnalysisCache.ShopEntry]) -> some View {
@@ -453,11 +400,14 @@ private struct BalatroSlotView: View {
     let state: GameStateInfo
     let slot: Int
     let compactRail: Bool
-    let hasUnequipped: Bool
+    let recommendedBenchCardId: String?
     var animator: BalatroScoringAnimator
     @Binding var inspectedSlot: Int?
+    let onOpenPacks: () -> Void
 
     @State private var isDropTargeted = false
+
+    private var hasUnequipped: Bool { recommendedBenchCardId != nil }
 
     var body: some View {
         let locked = slot >= state.slotCount
@@ -526,31 +476,47 @@ private struct BalatroSlotView: View {
                         .presentationBackground(tokens.background)
                     }
                 } else {
-                    VStack(spacing: 6) {
-                        Text(l10n.tr("game.balatro.slotEmpty", "\(slot + 1)"))
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(tokens.mutedForeground)
-                        Image(systemName: "plus.circle")
-                            .font(.system(size: 20, weight: .medium))
-                            .foregroundStyle(hasUnequipped ? tokens.primary : tokens.mutedForeground)
-                        Text(l10n.tr("game.balatro.slotEmptyGuide"))
-                            .font(.system(size: 10.5, weight: hasUnequipped ? .semibold : .regular))
-                            .foregroundStyle(hasUnequipped ? tokens.primary : tokens.mutedForeground)
-                            .multilineTextAlignment(.center)
+                    Button {
+                        if let cardId = recommendedBenchCardId {
+                            Task {
+                                await store.send("equipCard", args: [
+                                    "cardId": .string(cardId),
+                                    "slot": .number(Double(slot)),
+                                ])
+                            }
+                        } else {
+                            onOpenPacks()
+                        }
+                    } label: {
+                        VStack(spacing: 6) {
+                            Text(l10n.tr("game.balatro.slotEmpty", "\(slot + 1)"))
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(tokens.mutedForeground)
+                            Image(systemName: "plus.circle")
+                                .font(.system(size: 20, weight: .medium))
+                                .foregroundStyle(hasUnequipped ? tokens.primary : tokens.mutedForeground)
+                            Text(l10n.tr(hasUnequipped ? "game.balatro.slotEmptyQuickEquip" : "game.balatro.slotEmptyGoPacks"))
+                                .font(.system(size: 10.5, weight: hasUnequipped ? .semibold : .regular))
+                                .foregroundStyle(hasUnequipped ? tokens.primary : tokens.mutedForeground)
+                                .multilineTextAlignment(.center)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, minHeight: 148, maxHeight: .infinity)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(isDropTargeted ? tokens.primarySoft : tokens.surface2.opacity(0.6))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(
+                                    (isDropTargeted || hasUnequipped) ? tokens.primary : tokens.border,
+                                    style: StrokeStyle(lineWidth: isDropTargeted ? 2 : 1.2, dash: [5, 4])
+                                )
+                        )
+                        .contentShape(Rectangle())
                     }
-                    .padding(10)
-                    .frame(maxWidth: .infinity, minHeight: 148, maxHeight: .infinity)
-                    .background(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(isDropTargeted ? tokens.primarySoft : tokens.surface1)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(
-                                (isDropTargeted || hasUnequipped) ? tokens.primary : tokens.border,
-                                style: StrokeStyle(lineWidth: isDropTargeted ? 2 : 1.2, dash: [5, 4])
-                            )
-                    )
+                    .buttonStyle(GamePressableButtonStyle())
+                    .disabled(store.busy)
                 }
             }
             .overlay {
@@ -996,6 +962,14 @@ private struct BenchChipRow: View {
     let onSalvage: () -> Void
 
     @State private var hovered = false
+    @State private var armedSalvage = false
+    @State private var armResetTask: Task<Void, Never>? = nil
+
+    private var isProtectedCard: Bool {
+        GameFormatting.resolvedRarity(for: card) == "legendary"
+            || card.edition != "none"
+            || mergeCount >= 2
+    }
 
     private var statColor: Color {
         GameFormatting.statColor(card.effectKind, tokens: tokens)
@@ -1031,7 +1005,7 @@ private struct BenchChipRow: View {
                                 )
                             let resolvedRarity = GameFormatting.resolvedRarity(for: card)
                             if resolvedRarity != "common" {
-                                Text(GameFormatting.cardRarityCode(resolvedRarity, l10n: l10n))
+                                Text(GameFormatting.cardRarityLabel(resolvedRarity, l10n: l10n))
                                     .font(.system(size: 8.5, weight: .bold))
                                     .foregroundStyle(GameFormatting.cardRarityBadgeInk(resolvedRarity, tokens: tokens))
                                     .padding(.horizontal, 4)
@@ -1088,33 +1062,49 @@ private struct BenchChipRow: View {
             .buttonStyle(.plain)
             .disabled(busy)
 
-            // Compact Salvage-for-Coins button
-            Button(action: onSalvage) {
+            // Compact Salvage-for-Coins button (high-value chips require a second confirm tap)
+            Button {
+                if isProtectedCard && !armedSalvage {
+                    armedSalvage = true
+                    armResetTask?.cancel()
+                    armResetTask = Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(4))
+                        guard !Task.isCancelled else { return }
+                        armedSalvage = false
+                    }
+                } else {
+                    armResetTask?.cancel()
+                    armedSalvage = false
+                    onSalvage()
+                }
+            } label: {
                 HStack(spacing: 2.5) {
-                    Image(systemName: "arrow.3.trianglepath")
+                    Image(systemName: armedSalvage ? "exclamationmark.triangle.fill" : "arrow.3.trianglepath")
                         .font(.system(size: 8.5, weight: .bold))
-                    Text(l10n.tr("game.salvage.btnShort", salvageText))
+                    Text(armedSalvage ? l10n.tr("game.salvage.confirmShort") : l10n.tr("game.salvage.btnShort", salvageText))
                         .font(.system(size: 9.5, weight: .bold))
                         .monospacedDigit()
                 }
-                .foregroundStyle(tokens.prismAmberInk)
+                .foregroundStyle(armedSalvage ? GameInk.onDanger(tokens) : tokens.prismAmberInk)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 4)
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(tokens.prismAmber.opacity(0.12))
+                        .fill(armedSalvage ? tokens.danger : tokens.prismAmber.opacity(0.12))
                 )
             }
             .buttonStyle(GamePressableButtonStyle())
             .disabled(busy)
-            .help(l10n.tr("game.salvage.help", salvageText))
+            .help(isProtectedCard
+                ? l10n.tr("game.salvage.protectedHelp", salvageText)
+                : l10n.tr("game.salvage.help", salvageText))
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 7.5)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(positive ? tokens.successSoft : (hovered ? tokens.surface1 : tokens.surface1.opacity(0.95)))
+                .fill(positive ? tokens.successSoft : (hovered ? tokens.surface3.opacity(0.65) : tokens.surface2))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -1129,6 +1119,10 @@ private struct BenchChipRow: View {
             withAnimation(PrismSpringSpec.micro.animation(tier: motionTier, reduceMotion: reduceMotion)) {
                 hovered = isHovering && !busy
             }
+        }
+        .onDisappear {
+            armResetTask?.cancel()
+            armResetTask = nil
         }
         .help(GameFormatting.cardDesc(card, l10n: l10n))
     }

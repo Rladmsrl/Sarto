@@ -32,7 +32,7 @@ struct TuningSection: View {
     private var unavailableCard: some View {
         GameSectionCard {
             HStack(spacing: 8) {
-                Text("\(Image(systemName: "tuningfork")) \(l10n.tr("game.tuning.title"))")
+                Text("\(Image(systemName: "hammer.fill")) \(l10n.tr("game.tuning.title"))")
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(tokens.foreground)
                 Text(l10n.tr("game.tuning.unavailable"))
@@ -46,21 +46,24 @@ struct TuningSection: View {
     private func card(_ t: GameTuningInfo) -> some View {
         let harness = GameTuning.activeHarness(in: state)
         let accent = GameSpriteAtlas.accentColor(for: harness, tokens: tokens)
-        let wide = width >= 680
+        let wide = width >= 760
 
         return GameSectionCard(borderColor: flow.charging ? accent.opacity(0.6) : nil) {
             VStack(alignment: .leading, spacing: 10) {
                 header(t, harness: harness, accent: accent)
                 stage(t, harness: harness, accent: accent)
+                if state.weapons.count > 1 {
+                    agentQuickSwitchStrip(activeHarness: harness)
+                }
                 if wide {
                     HStack(alignment: .top, spacing: 12) {
                         looksColumn(t, harness: harness)
-                            .frame(maxWidth: 320, alignment: .topLeading)
+                            .frame(maxWidth: 280, alignment: .topLeading)
                         attemptColumn(t, harness: harness)
                             .frame(maxWidth: .infinity, alignment: .topLeading)
                     }
                 } else {
-                    looksColumn(t, harness: harness)
+                    compactLooksSummary(t, harness: harness)
                     attemptColumn(t, harness: harness)
                 }
             }
@@ -73,12 +76,92 @@ struct TuningSection: View {
         .animation(PrismSpringSpec.micro.animation(tier: motionTier, reduceMotion: reduceMotion), value: flow.charging)
     }
 
+    private func agentQuickSwitchStrip(activeHarness: String) -> some View {
+        GameFlowLayout(spacing: 6, lineSpacing: 6) {
+            ForEach(state.weapons) { w in
+                let canonical = GameSpriteAtlas.canonicalHarness(w.harness) ?? w.harness
+                let isSelected = canonical == activeHarness
+                let accent = GameSpriteAtlas.accentColor(for: canonical, tokens: tokens)
+                Button {
+                    guard !isSelected else { return }
+                    Task {
+                        await store.send("equipMain", args: ["harness": .string(w.harness)])
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        GameSpriteBadge(harness: w.harness, boxSize: 14)
+                        Text(harnessName(w.harness))
+                            .font(.system(size: 11, weight: isSelected ? .bold : .medium))
+                            .foregroundStyle(isSelected ? tokens.foreground : tokens.secondaryForeground)
+                            .lineLimit(1)
+                        Text(l10n.tr("game.hero.level", "\(w.level)"))
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(tokens.mutedForeground)
+                        if let mark = GameTuning.highestMark(for: w.harness, in: state) {
+                            TuningMarkBadge(mark: mark)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(isSelected ? accent.opacity(0.14) : tokens.surface2)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(isSelected ? accent.opacity(0.6) : tokens.borderEtched, lineWidth: isSelected ? 1 : 0.8)
+                    )
+                }
+                .buttonStyle(GamePressableButtonStyle())
+                .disabled(store.busy || flow.charging)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+    }
+
+    private func compactLooksSummary(_ t: GameTuningInfo, harness: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(t.maxed
+                    ? l10n.tr("game.tuning.powerMaxed", GameTuning.formatMultiplier(t.multiplier))
+                    : l10n.tr(
+                        "game.tuning.power",
+                        GameTuning.formatMultiplier(t.multiplier),
+                        GameTuning.formatMultiplier(t.nextMultiplier),
+                        GameTuning.formatMultiplier(t.maxMultiplier)
+                    ))
+                    .font(.system(size: 11.5, weight: .bold))
+                    .monospacedDigit()
+                    .foregroundStyle(tokens.foreground)
+                Spacer(minLength: 6)
+                if let next = GameTuning.nextTier(after: t.level) {
+                    Text(l10n.tr(
+                        "game.tuning.nextLook",
+                        "+\(TuningVFX.tierLevels[next])",
+                        GameTuning.tierName(next, l10n: l10n)
+                    ))
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(tokens.secondaryForeground)
+                    .lineLimit(1)
+                } else {
+                    Text(l10n.tr("game.tuning.maxedLook"))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(tokens.prismAmberInk)
+                }
+            }
+            if t.starsRequired > 0 && !t.maxed {
+                starBar(t)
+            }
+        }
+    }
+
     // MARK: - Header
 
     private func header(_ t: GameTuningInfo, harness: String, accent: Color) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 7) {
-                Text("\(Image(systemName: "tuningfork")) \(l10n.tr("game.tuning.title"))")
+                Text("\(Image(systemName: "hammer.fill")) \(l10n.tr("game.tuning.title"))")
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(tokens.foreground)
                     .lineLimit(1)
@@ -188,21 +271,12 @@ struct TuningSection: View {
                     .foregroundStyle(tokens.secondaryForeground)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 6)
-                let still = motionMode == .still
-                GameActionButton(
-                    title: l10n.tr("game.tuning.preview"),
-                    prominent: false,
-                    disabled: flow.charging,
-                    unavailable: still
-                ) {
-                    flow.preview()
-                }
-                .help(still ? l10n.tr("game.tuning.previewStillHelp") : "")
             }
         }
     }
 
     private func titleCard(_ card: GameTuningFlow.TitleCard) -> some View {
+        let stageTokens = PrismTokens.resolved(palette: tokens.palette.darkCounterpart, accent: tokens.accentMode)
         let name = GameFormatting.titleDisplayName("\(card.harness)-ascended", l10n: l10n)
         let agent = harnessName(card.harness)
         let detail = card.earned
@@ -220,21 +294,21 @@ struct TuningSection: View {
                 Text(l10n.tr(card.earned ? "game.tuning.titleCard.kicker" : "game.tuning.titleCard.lockedKicker"))
                     .font(.system(size: 9.5, weight: .heavy))
                     .tracking(0.6)
-                    .foregroundStyle(tokens.prismAmberInk)
+                    .foregroundStyle(stageTokens.prismAmberInk)
                 Text(name)
                     .font(.system(size: 15, weight: .black))
-                    .foregroundStyle(tokens.foreground)
+                    .foregroundStyle(stageTokens.foreground)
                 Text(detail)
                     .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(tokens.secondaryForeground)
+                    .foregroundStyle(stageTokens.secondaryForeground)
             }
             .multilineTextAlignment(.center)
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
-            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(tokens.popoverBackground))
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(stageTokens.popoverBackground))
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(tokens.prismAmber.opacity(0.7), lineWidth: 1)
+                    .strokeBorder(stageTokens.prismAmber.opacity(0.75), lineWidth: 1)
             )
             .contentShape(Rectangle())
         }
@@ -355,11 +429,10 @@ struct TuningSection: View {
         VStack(alignment: .leading, spacing: 8) {
             if t.maxed {
                 maxedStrip(t)
+                materialCards(t)
             } else {
                 rateBoxes(t)
-            }
-            HStack(spacing: 7) {
-                snapshotToggle(t)
+                materialCards(t)
                 mainButton(t, harness: harness)
             }
             todayLine(t)
@@ -391,31 +464,53 @@ struct TuningSection: View {
         let on = snapshotOn(t)
         let rate = on ? t.rateWithSnapshot : t.rate
         let rateTag: String
+        let rateTagColor: Color
         if t.guaranteed {
             rateTag = l10n.tr("game.tuning.rate.guaranteed")
+            rateTagColor = tokens.success
         } else if on {
             rateTag = l10n.tr("game.tuning.rate.snapshot", "\(max(0, t.rateWithSnapshot - t.rate))")
+            rateTagColor = tokens.prismCobalt
         } else {
             rateTag = l10n.tr("game.tuning.rate.base")
+            rateTagColor = tokens.mutedForeground
         }
-        let pityFraction = Double(min(t.pity, t.pityTarget)) / Double(max(1, t.pityTarget))
+
+        let safeBase = !t.guaranteed && t.rate >= 100
+        let pityTag: String
+        let pityTagColor: Color
+        if t.guaranteed {
+            pityTag = l10n.tr("game.tuning.pity.tagGuaranteed")
+            pityTagColor = tokens.success
+        } else if safeBase {
+            pityTag = l10n.tr("game.tuning.pity.tagLossless")
+            pityTagColor = tokens.success
+        } else {
+            pityTag = l10n.tr("game.tuning.pity.detail", "\(t.pityTarget)")
+            pityTagColor = tokens.mutedForeground
+        }
+        let pityFraction = (t.guaranteed || safeBase)
+            ? 1.0
+            : Double(min(t.pity, t.pityTarget)) / Double(max(1, t.pityTarget))
 
         return HStack(spacing: 8) {
             rateBox(
                 title: l10n.tr("game.tuning.rate.label"),
                 tag: rateTag,
+                tagColor: rateTagColor,
                 value: "\(rate)%",
-                valueColor: rateColor(rate),
+                valueColor: on && rate < 100 ? tokens.prismCobalt : rateColor(rate),
                 fraction: Double(rate) / 100,
-                fill: rate >= 100 ? tokens.success : tokens.prismAmber
+                fill: rate >= 100 ? tokens.success : (on ? tokens.prismCobalt : tokens.prismAmber)
             )
             rateBox(
                 title: l10n.tr("game.tuning.pity.label", "\(t.level)"),
-                tag: l10n.tr("game.tuning.pity.detail", "\(t.pityTarget)"),
-                value: t.guaranteed ? l10n.tr("game.tuning.pity.certain") : "\(t.pity)/\(t.pityTarget)",
-                valueColor: t.guaranteed ? tokens.success : tokens.prismAmberInk,
+                tag: pityTag,
+                tagColor: pityTagColor,
+                value: (t.guaranteed || safeBase) ? l10n.tr("game.tuning.pity.certain") : "\(t.pity)/\(t.pityTarget)",
+                valueColor: (t.guaranteed || safeBase) ? tokens.success : tokens.prismAmberInk,
                 fraction: pityFraction,
-                fill: t.guaranteed ? tokens.success : tokens.prismAmber
+                fill: (t.guaranteed || safeBase) ? tokens.success : tokens.prismAmber
             )
             .help(l10n.tr("game.tuning.lossless"))
         }
@@ -430,6 +525,7 @@ struct TuningSection: View {
     private func rateBox(
         title: String,
         tag: String,
+        tagColor: Color,
         value: String,
         valueColor: Color,
         fraction: Double,
@@ -438,13 +534,14 @@ struct TuningSection: View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 4) {
                 Text(title)
+                    .foregroundStyle(tokens.mutedForeground)
                 Spacer(minLength: 2)
                 Text(tag)
+                    .foregroundStyle(tagColor)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
             }
             .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(tokens.mutedForeground)
             Text(value)
                 .font(.system(size: 17, weight: .heavy))
                 .monospacedDigit()
@@ -460,6 +557,100 @@ struct TuningSection: View {
         .animation(PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion), value: value)
     }
 
+    // MARK: - Materials (Sparks & Snapshots)
+
+    private func materialCards(_ t: GameTuningInfo) -> some View {
+        Group {
+            if width >= 440 {
+                HStack(alignment: .top, spacing: 8) {
+                    sparksCard(t)
+                    snapshotCard(t)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    sparksCard(t)
+                    snapshotCard(t)
+                }
+            }
+        }
+    }
+
+    private func sparksCard(_ t: GameTuningInfo) -> some View {
+        let enough = !t.maxed && t.sparks >= t.cost
+        let short = !t.maxed && t.sparks < t.cost
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+
+        let statusText: String
+        let statusInk: Color
+        let statusFill: Color
+        if t.maxed {
+            statusText = l10n.tr("game.tuning.material.maxed")
+            statusInk = tokens.mutedForeground
+            statusFill = tokens.surface3
+        } else if enough {
+            statusText = l10n.tr("game.tuning.sparks.ready")
+            statusInk = tokens.success
+            statusFill = tokens.successSoft
+        } else {
+            statusText = l10n.tr("game.tuning.sparks.needMore", "\(t.cost - t.sparks)")
+            statusInk = tokens.prismAmberInk
+            statusFill = tokens.prismAmber.opacity(0.14)
+        }
+
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 5) {
+                Image(systemName: "sparkle")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundStyle(tokens.prismAmberInk)
+                Text(l10n.tr("game.tuning.sparks.name"))
+                    .font(.system(size: 11.5, weight: .bold))
+                    .foregroundStyle(tokens.foreground)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(t.maxed
+                    ? GameFormatting.formatCompact(t.sparks)
+                    : "\(GameFormatting.formatCompact(t.sparks))/\(t.cost)")
+                    .font(.system(size: 11.5, weight: .heavy))
+                    .monospacedDigit()
+                    .foregroundStyle(short ? tokens.secondaryForeground : tokens.prismAmberInk)
+                    .lineLimit(1)
+                    .fixedSize()
+                materialStatusPill(statusText, ink: statusInk, fill: statusFill)
+            }
+
+            Text(t.maxed
+                ? l10n.tr("game.tuning.sparks.roleMaxed")
+                : l10n.tr("game.tuning.sparks.role", "\(t.cost)"))
+                .font(.system(size: 10.5))
+                .foregroundStyle(tokens.secondaryForeground)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Spacer(minLength: 0)
+
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Image(systemName: "arrow.down.circle")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(tokens.prismAmberInk.opacity(0.85))
+                Text(l10n.tr("game.tuning.sparks.source"))
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(tokens.mutedForeground)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(shape.fill(enough ? tokens.prismAmber.opacity(0.08) : tokens.surface2))
+        .overlay(
+            shape.strokeBorder(
+                enough ? tokens.prismAmber.opacity(0.42) : tokens.borderEtched,
+                lineWidth: 0.9
+            )
+        )
+        .help(l10n.tr("game.tuning.sparksHelp"))
+    }
+
     private func snapshotReason(_ t: GameTuningInfo) -> String {
         if t.maxed { return l10n.tr("game.tuning.snapshot.reason.maxed") }
         if t.guaranteed { return l10n.tr("game.tuning.snapshot.reason.guaranteed") }
@@ -469,28 +660,158 @@ struct TuningSection: View {
         return l10n.tr("game.tuning.snapshot.help", "\(max(0, t.rateWithSnapshot - t.rate))")
     }
 
-    private func snapshotToggle(_ t: GameTuningInfo) -> some View {
-        let available = t.snapshotUsable && t.snapshots > 0
+    private func snapshotCard(_ t: GameTuningInfo) -> some View {
+        let available = !t.maxed && t.snapshotUsable && t.snapshots > 0
         let on = snapshotOn(t)
         let bonus = max(0, t.rateWithSnapshot - t.rate)
-        let title = t.snapshotUsable
-            ? l10n.tr("game.tuning.snapshot.toggle", "\(bonus)", "\(t.snapshots)")
-            : l10n.tr("game.tuning.snapshot.toggleIdle", "\(t.snapshots)")
-        return TuningToggleButton(
-            title: title,
-            symbol: on ? "shield.lefthalf.filled" : "shield",
-            on: on,
-            available: available,
-            disabled: flow.charging,
-            help: snapshotReason(t)
-        ) {
-            flow.useSnapshot.toggle()
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+
+        let statusText: String
+        let statusInk: Color
+        let statusFill: Color
+        if on {
+            statusText = l10n.tr("game.tuning.snapshot.statusOn", "\(bonus)")
+            statusInk = GameInk.onSolid(tokens)
+            statusFill = tokens.prismCobalt
+        } else if available {
+            statusText = l10n.tr("game.tuning.snapshot.statusUse", "\(bonus)")
+            statusInk = tokens.prismCobalt
+            statusFill = tokens.prismCobalt.opacity(0.14)
+        } else if t.maxed {
+            statusText = l10n.tr("game.tuning.material.maxed")
+            statusInk = tokens.mutedForeground
+            statusFill = tokens.surface3
+        } else if t.guaranteed {
+            statusText = l10n.tr("game.tuning.snapshot.statusGuaranteed")
+            statusInk = tokens.success
+            statusFill = tokens.successSoft
+        } else if t.level < 10 {
+            statusText = l10n.tr("game.tuning.snapshot.statusUnlockAt10")
+            statusInk = tokens.prismCobalt
+            statusFill = tokens.prismCobalt.opacity(0.10)
+        } else if !t.snapshotUsable {
+            statusText = l10n.tr("game.tuning.snapshot.statusHighRate")
+            statusInk = tokens.mutedForeground
+            statusFill = tokens.surface3
+        } else {
+            statusText = l10n.tr("game.tuning.snapshot.statusNone")
+            statusInk = tokens.mutedForeground
+            statusFill = tokens.surface3
         }
+
+        let roleText: String
+        if on {
+            roleText = l10n.tr("game.tuning.snapshots.roleOn", "\(t.rateWithSnapshot)")
+        } else if available {
+            roleText = l10n.tr("game.tuning.snapshots.roleReady", "\(bonus)")
+        } else {
+            roleText = l10n.tr("game.tuning.snapshots.role")
+        }
+
+        let cardBody = VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 5) {
+                Image(systemName: on ? "shield.lefthalf.filled" : "shield")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundStyle(on || available ? tokens.prismCobalt : tokens.mutedForeground)
+                Text(l10n.tr("game.tuning.snapshots.name"))
+                    .font(.system(size: 11.5, weight: .bold))
+                    .foregroundStyle(tokens.foreground)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text("×\(t.snapshots)")
+                    .font(.system(size: 11.5, weight: .heavy))
+                    .monospacedDigit()
+                    .foregroundStyle(t.snapshots > 0 ? tokens.prismCobalt : tokens.secondaryForeground)
+                    .lineLimit(1)
+                    .fixedSize()
+                if available {
+                    HStack(spacing: 3) {
+                        Image(systemName: on ? "checkmark.square.fill" : "square")
+                            .font(.system(size: 9.5, weight: .bold))
+                        Text(statusText)
+                            .font(.system(size: 9.5, weight: .bold))
+                            .monospacedDigit()
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(statusInk)
+                    .fixedSize()
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(statusFill))
+                    .overlay(
+                        Capsule().strokeBorder(
+                            on ? Color.clear : tokens.prismCobalt.opacity(0.45),
+                            lineWidth: 0.8
+                        )
+                    )
+                } else {
+                    materialStatusPill(statusText, ink: statusInk, fill: statusFill)
+                }
+            }
+
+            Text(roleText)
+                .font(.system(size: 10.5, weight: on ? .medium : .regular))
+                .foregroundStyle(on ? tokens.prismCobalt : tokens.secondaryForeground)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Spacer(minLength: 0)
+
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Image(systemName: "arrow.down.circle")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(tokens.prismCobalt.opacity(0.85))
+                Text(l10n.tr("game.tuning.snapshots.source"))
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(tokens.mutedForeground)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(shape.fill(on ? tokens.prismCobalt.opacity(0.12) : tokens.surface2))
+        .overlay(
+            shape.strokeBorder(
+                on ? tokens.prismCobalt : (available ? tokens.prismCobalt.opacity(0.45) : tokens.borderEtched),
+                lineWidth: on ? 1.2 : 0.9
+            )
+        )
+        .contentShape(shape)
+
+        return Group {
+            if available {
+                Button {
+                    flow.useSnapshot.toggle()
+                } label: {
+                    cardBody
+                }
+                .buttonStyle(GamePressableButtonStyle())
+                .disabled(flow.charging)
+                .accessibilityAddTraits(on ? .isSelected : [])
+            } else {
+                cardBody
+            }
+        }
+        .animation(PrismSpringSpec.micro.animation(tier: motionTier, reduceMotion: reduceMotion), value: on)
+        .help(snapshotReason(t))
+    }
+
+    private func materialStatusPill(_ text: String, ink: Color, fill: Color) -> some View {
+        Text(text)
+            .font(.system(size: 9.5, weight: .bold))
+            .monospacedDigit()
+            .foregroundStyle(ink)
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 5.5)
+            .padding(.vertical, 1.5)
+            .background(Capsule().fill(fill))
     }
 
     private func mainButton(_ t: GameTuningInfo, harness: String) -> some View {
         let short = !t.maxed && t.sparks < t.cost
         let starLevel = t.starsRequired > 0
+        let withSnapshot = snapshotOn(t)
         let title: String
         let symbol: String
         if t.maxed {
@@ -500,14 +821,18 @@ struct TuningSection: View {
             title = l10n.tr("game.tuning.button.charging")
             symbol = "bolt.fill"
         } else if short {
-            title = l10n.tr("game.tuning.button.short", "\(t.sparks)", "\(t.cost)")
+            title = l10n.tr("game.tuning.button.shortDetail", "\(t.sparks)", "\(t.cost)", "\(t.cost - t.sparks)")
             symbol = "sparkle"
         } else if starLevel {
-            title = l10n.tr("game.tuning.button.star", "\(t.cost)")
+            title = withSnapshot
+                ? l10n.tr("game.tuning.button.starWithSnapshot", "\(t.cost)")
+                : l10n.tr("game.tuning.button.star", "\(t.cost)")
             symbol = "star.fill"
         } else {
-            title = l10n.tr("game.tuning.button.tune", "\(t.level)", "\(t.level + 1)", "\(t.cost)")
-            symbol = "tuningfork"
+            title = withSnapshot
+                ? l10n.tr("game.tuning.button.tuneWithSnapshot", "\(t.level)", "\(t.level + 1)", "\(t.cost)")
+                : l10n.tr("game.tuning.button.tune", "\(t.level)", "\(t.level + 1)", "\(t.cost)")
+            symbol = "hammer.fill"
         }
         return TuningMainButton(
             title: title,
@@ -526,8 +851,9 @@ struct TuningSection: View {
     }
 
     private func todayLine(_ t: GameTuningInfo) -> some View {
+        let capReached = state.todoCap > 0 && t.todayClears >= state.todoCap
         let today = Text(l10n.tr(
-            "game.tuning.today",
+            capReached ? "game.tuning.todayCapped" : "game.tuning.today",
             "\(t.todayClears)",
             "\(state.todoCap)",
             "\(t.todaySparks)"
@@ -541,6 +867,8 @@ struct TuningSection: View {
                 "\(next.snapshots)",
                 "\(max(0, next.clears - t.todayClears))"
             ))
+        } else if capReached {
+            milestone = Text(l10n.tr("game.tuning.milestoneDoneCapped"))
         } else {
             milestone = Text(l10n.tr("game.tuning.milestoneDone"))
         }
@@ -626,48 +954,7 @@ private struct TuningMainButton: View {
     }
 }
 
-/// The snapshot switch: tinted while a snapshot goes into the next attempt.
-private struct TuningToggleButton: View {
-    @Environment(\.prismTokens) private var tokens
-
-    let title: String
-    let symbol: String
-    let on: Bool
-    /// A snapshot is held and can help; otherwise the switch is drawn dashed and says why in help.
-    let available: Bool
-    let disabled: Bool
-    let help: String
-    let action: () -> Void
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
-        Button(action: action) {
-            Text("\(Image(systemName: symbol)) \(title)")
-                .font(.system(size: 11, weight: .bold))
-                .monospacedDigit()
-                .lineLimit(1)
-                .fixedSize()
-                .foregroundStyle(!available ? tokens.mutedForeground : (on ? tokens.prismCobalt : tokens.secondaryForeground))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(shape.fill(!available ? Color.clear : (on ? tokens.prismCobalt.opacity(0.14) : tokens.surface2)))
-                .overlay {
-                    if available {
-                        shape.strokeBorder(on ? tokens.prismCobalt : tokens.borderStrong, lineWidth: on ? 1.2 : 0.9)
-                    } else {
-                        shape.strokeBorder(tokens.border, style: StrokeStyle(lineWidth: 0.9, dash: [3, 3]))
-                    }
-                }
-                .contentShape(shape)
-        }
-        .buttonStyle(GamePressableButtonStyle())
-        .disabled(disabled || !available)
-        .help(help)
-        .accessibilityAddTraits(on ? .isSelected : [])
-    }
-}
-
-/// The result of an attempt, over the stage's corner.
+/// The result of an attempt, over the dark stage's top-right corner.
 private struct TuningResultPillView: View {
     @Environment(\.prismTokens) private var tokens
     @Environment(\.prismL10n) private var l10n
@@ -675,14 +962,28 @@ private struct TuningResultPillView: View {
     let pill: GameTuningFlow.Pill
 
     var body: some View {
-        Text("\(Image(systemName: symbol)) \(text)")
-            .font(.system(size: 11, weight: .heavy))
-            .monospacedDigit()
-            .lineLimit(1)
-            .foregroundStyle(pill.success ? GameInk.onSuccess(tokens) : GameInk.onSolid(tokens))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
-            .background(Capsule().fill(pill.success ? tokens.success : tokens.prismCobalt))
+        let stageTokens = PrismTokens.resolved(palette: tokens.palette.darkCounterpart, accent: tokens.accentMode)
+        HStack(spacing: 4) {
+            Image(systemName: symbol)
+                .font(.system(size: 10.5, weight: .heavy))
+                .foregroundStyle(pill.success ? stageTokens.background : stageTokens.prismCobalt)
+            Text(text)
+                .font(.system(size: 11, weight: .heavy))
+                .monospacedDigit()
+                .lineLimit(1)
+                .foregroundStyle(pill.success ? stageTokens.background : stageTokens.foreground)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4.5)
+        .background(
+            Capsule().fill(pill.success ? stageTokens.success : stageTokens.popoverBackground)
+        )
+        .overlay(
+            Capsule().strokeBorder(
+                pill.success ? Color.clear : stageTokens.prismCobalt.opacity(0.7),
+                lineWidth: 1
+            )
+        )
     }
 
     private var symbol: String {

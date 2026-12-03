@@ -30,6 +30,7 @@ enum GameArenaRenderer {
         display: GameStore.Display,
         weaponHarness: String?,
         heroAvatar: GameHeroAvatar? = nil,
+        arenaTheme: GameArenaThemeId = .classicTerminal,
         tokens: PrismTokens,
         l10n: PrismL10n,
         now: Date,
@@ -52,6 +53,20 @@ enum GameArenaRenderer {
 
         let activeWeaponId = GameSpriteAtlas.canonicalHarness(weaponHarness) ?? scene.weaponId
         let activeSpec = activeWeaponId.flatMap { GameSpriteAtlas.weaponSpecs[$0] }
+
+        // Pixel-art Arena Stage Theme backdrop & parallax environment (distinct from Weapon Tuning).
+        drawArenaThemeBackdrop(
+            arenaTheme,
+            virtualW: virtualW,
+            virtualH: virtualH,
+            groundY: groundY,
+            px: px,
+            t: still ? 0 : scene.t,
+            compact: compact,
+            size: size,
+            tokens: tokens,
+            in: &context
+        )
 
         // Subtle Ship it! full-arena color wash.
         if !still, let ult = scene.ult, ult.age < 1.4 {
@@ -77,20 +92,18 @@ enum GameArenaRenderer {
         let sx = originX + shakePx
         let sy = originY
 
-        // Full-width ground baseline and right-to-left scrolling dashes as hero advances right.
+        // Full-width ground baseline and themed scrolling floor dashes as hero advances right.
         let groundPtY = groundY * px
-        context.fill(
-            Path(CGRect(x: 0, y: groundPtY, width: size.width, height: px)),
-            with: .color(tokens.border)
+        drawArenaThemeGround(
+            arenaTheme,
+            virtualW: virtualW,
+            groundY: groundY,
+            px: px,
+            t: still ? 0 : scene.t,
+            size: size,
+            tokens: tokens,
+            in: &context
         )
-        let dashOffset = still ? 0 : (6 - (Int(floor(scene.t * 12)) % 6)) % 6
-        let dashPath = CGMutablePath()
-        var dx = dashOffset
-        while CGFloat(dx) < virtualW {
-            dashPath.addRect(CGRect(x: CGFloat(dx) * px, y: (groundY + 3) * px, width: 3 * px, height: px))
-            dx += 6
-        }
-        context.fill(Path(dashPath), with: .color(tokens.borderEtched))
 
         // Full-canvas prism sweep during Plan Clear finisher.
         if !still && scene.todoPlanFlash > 0 {
@@ -148,27 +161,50 @@ enum GameArenaRenderer {
         }
 
         // Where the agent stands and which frame it shows, shared by its tuning aura and its sprite.
+        let activeCast = still ? nil : scene.tuningCast
         let agentPose: (spec: GameWeaponSpec, home: CGPoint, key: String)? = activeSpec.map { spec in
             var home = still ? spec.home : scene.weaponHome(for: spec)
-            if !still && scene.lunge > 0 { home.x += 2 }
-            if !still && scene.hop > 0 {
-                home.y -= round(CGFloat(sin((1 - scene.hop / 0.28) * .pi)) * 5)
+            if !still {
+                if let cast = activeCast, cast.agentId == spec.id, !cast.isWinding, !cast.bodyLaunches, cast.progress < 0.25 {
+                    home.x += round(CGFloat(sin(cast.progress * 4 * .pi) * 4))
+                } else if scene.lunge > 0 {
+                    home.x += 2
+                }
+                if scene.hop > 0 {
+                    home.y -= round(CGFloat(sin((1 - scene.hop / 0.28) * .pi)) * 5)
+                }
             }
             var key = spec.id
             if !still {
                 if spec.kind == .clawd && Int(floor(scene.t * 4)) % 2 == 1 {
                     key = "claude-code:step"
-                } else if spec.kind == .laser && scene.lit > 0 {
+                } else if spec.kind == .laser && (scene.lit > 0 || activeCast?.agentId == "cline") {
                     key = "cline:lit"
                 } else if spec.kind == .spinner {
                     let frames = ["qwen", "qwen:30", "qwen:60", "qwen:90"]
-                    key = frames[Int(floor(scene.t * 3)) % 4]
+                    let major = TuningVFX.major(ofTier: TuningVFX.clampedTier(scene.tuningTier))
+                    let spinRate: Double = activeCast?.agentId == "qwen" ? 18 : 5 + Double(major) * 2
+                    key = frames[Int(floor(scene.t * spinRate)) % 4]
                 }
             }
             return (spec, home, key)
         }
-        let agentShown = still || scene.hidden <= 0
+        let agentShown = still || (scene.hidden <= 0 && activeCast?.bodyLaunches != true)
         let auraTime = still ? 0 : scene.t
+
+        // Master proficiency floor emblem under the agent.
+        if let pose = agentPose, scene.tuningMarks.master {
+            let sprW = CGFloat(atlas.sprite(pose.key)?.width ?? atlas.sprite(pose.spec.id)?.width ?? 16)
+            TuningStageRenderer.drawArenaEmblem(
+                context: context,
+                atlas: atlas,
+                agentId: pose.spec.id,
+                centerX: pose.home.x + sprW / 2,
+                groundY: GameArenaScene.groundY,
+                offset: CGPoint(x: sx * px, y: sy * px),
+                px: px
+            )
+        }
 
         // The tuning tier's aura behind the hero and the agent, so both stay in front of it.
         if let pose = agentPose, agentShown, scene.tuningTier > 0 {
@@ -296,8 +332,16 @@ enum GameArenaRenderer {
             }
         }
 
-        // Antigravity lift effect.
+        // Antigravity lift effect (from either legacy rise or unified tuning cast).
         var lift: CGFloat = 0
+        if let cast = activeCast, !cast.isWinding, cast.agentId == "antigravity" {
+            lift = max(lift, CGFloat(TuningStageRenderer.antigravityTargetLift(
+                major: cast.major,
+                big: cast.big,
+                progress: cast.progress,
+                arenaScale: 0.78
+            )))
+        }
         if !still && scene.rise > 0 && scene.riseMax > 0 {
             let k = 1.0 - scene.rise / scene.riseMax
             let factor = k < 0.75 ? min(1.0, k / 0.35) : max(0.0, 1.0 - (k - 0.75) / 0.25)
@@ -399,6 +443,47 @@ enum GameArenaRenderer {
 
             drawParticles(scene.particles, sx: sx, sy: sy, px: px, atlas: atlas, tokens: tokens, in: &context)
 
+            if let cast = activeCast {
+                let castSpec = GameSpriteAtlas.weaponSpecs[cast.agentId]
+                let castHome: CGPoint = {
+                    if let pose = agentPose, pose.spec.id == cast.agentId { return pose.home }
+                    if let spec = castSpec { return scene.weaponHome(for: spec) }
+                    return CGPoint(x: 28, y: 20)
+                }()
+                let castKey: String = {
+                    if let pose = agentPose, pose.spec.id == cast.agentId { return pose.key }
+                    return cast.agentId
+                }()
+                let castSprite = atlas.sprite(castKey) ?? atlas.sprite(cast.agentId)
+                let agentCenter = CGPoint(
+                    x: castHome.x + CGFloat(castSprite?.width ?? 16) / 2,
+                    y: castHome.y + CGFloat(castSprite?.height ?? 16) / 2
+                )
+                TuningStageRenderer.drawArenaAttack(
+                    context: context,
+                    atlas: atlas,
+                    cast: cast,
+                    spriteKey: castKey,
+                    agentCenter: agentCenter,
+                    targetCenter: CGPoint(x: GameArenaScene.targetCenterX + 4, y: GameArenaScene.targetCenterY),
+                    groundY: GameArenaScene.groundY,
+                    stageWidth: GameArenaScene.stageWidth,
+                    offset: CGPoint(x: sx * px, y: sy * px),
+                    px: px,
+                    t: scene.t
+                )
+            }
+            if !scene.tuningParticles.isEmpty, let particleAgent = activeCast?.agentId ?? activeWeaponId {
+                TuningStageRenderer.drawArenaParticles(
+                    context: context,
+                    atlas: atlas,
+                    agentId: particleAgent,
+                    particles: scene.tuningParticles,
+                    offset: CGPoint(x: sx * px, y: sy * px),
+                    px: px
+                )
+            }
+
             let edgeColor = (atlas.palette("dummy")["o"]?.swiftUIColor) ?? tokens.background
             for callout in scene.callouts {
                 let alpha = callout.age > 0.6 ? max(0, (callout.life - callout.age) / 0.3) : 1.0
@@ -480,8 +565,8 @@ enum GameArenaRenderer {
             )
         }
 
-        // Ultimate / phase / stageClear banner.
-        if !still, let ult = scene.ult {
+        // Ultimate / adept callout / phase / stageClear banner.
+        if !still, let ult = scene.ult, (scene.tuningCallout == nil || ult.age < 0.65) {
             let k = min(1.0, ult.age / 0.18)
             let label = ult.perfect ? "SHIP IT! X1.5" : "SHIP IT!"
             let fontPx: CGFloat = compact ? 1.5 : 2.0
@@ -499,6 +584,17 @@ enum GameArenaRenderer {
             }()
             let edge = (atlas.palette("dummy")["o"]?.swiftUIColor) ?? tokens.background
             drawPixelText(label, at: CGPoint(x: startX, y: startY), pixelSize: fontPx, fill: fill, edge: edge, in: &context)
+        } else if !still, let callout = scene.tuningCallout, let wid = activeCast?.agentId ?? activeWeaponId {
+            TuningStageRenderer.drawArenaCallout(
+                context: context,
+                atlas: atlas,
+                agentId: wid,
+                callout: callout,
+                stageWidth: GameArenaScene.stageWidth,
+                offset: CGPoint(x: sx * px, y: sy * px),
+                px: px,
+                tokens: tokens
+            )
         } else if let banner = scene.banner {
             context.draw(
                 Text(bannerText(banner.kind, l10n: l10n))
@@ -617,30 +713,408 @@ enum GameArenaRenderer {
     ) {
         guard !bolts.isEmpty else { return }
         var buckets: [BoltBucketKey: CGMutablePath] = [:]
+        var glitchCyanPath: CGMutablePath?
+        var glitchCoralPath: CGMutablePath?
+        var whiteCorePath: CGMutablePath?
+
+        func addRect(_ tone: GameArenaScene.BarrageTone, seg: Int, rect: CGRect) {
+            let key = BoltBucketKey(tone: tone, seg: seg)
+            let path = buckets[key] ?? {
+                let p = CGMutablePath()
+                buckets[key] = p
+                return p
+            }()
+            path.addRect(rect)
+        }
+
         for bolt in bolts where bolt.delay <= 0 {
             let speedMag = max(1, hypot(bolt.vx, bolt.vy))
             let ux = bolt.vx / speedMag
             let uy = bolt.vy / speedMag
-            let side: CGFloat = (bolt.thick ? 1.75 : 1.35) * px
-            for seg in 0..<bolt.tailLength {
-                let bx = round(bolt.x - ux * CGFloat(seg) * 2.1)
-                let by = round(bolt.y - uy * CGFloat(seg) * 2.1)
-                guard bx >= GameArenaScene.heroX + 12, bx <= GameArenaScene.targetCenterX + 4,
-                      by >= 1, by < GameArenaScene.groundY
-                else { continue }
-                let key = BoltBucketKey(tone: bolt.tone, seg: seg)
-                let path = buckets[key] ?? {
-                    let p = CGMutablePath()
-                    buckets[key] = p
-                    return p
+
+            switch bolt.shape {
+            case .zigzag:
+                let side = 1.5 * px
+                for seg in 0..<bolt.tailLength {
+                    let jitter: CGFloat = (seg % 2 == 0) ? -1.4 : 1.4
+                    let bx = round(bolt.x - ux * CGFloat(seg) * 2.4)
+                    let by = round(bolt.y - uy * CGFloat(seg) * 2.4 + (seg == 0 ? 0 : jitter))
+                    guard bx >= GameArenaScene.heroX + 12, bx <= GameArenaScene.targetCenterX + 4,
+                          by >= 1, by < GameArenaScene.groundY
+                    else { continue }
+                    addRect(bolt.tone, seg: seg, rect: CGRect(x: (sx + bx) * px, y: (sy + by) * px, width: side, height: side))
+                    if seg == 0 {
+                        let p = whiteCorePath ?? { let m = CGMutablePath(); whiteCorePath = m; return m }()
+                        p.addRect(CGRect(x: (sx + bx) * px, y: (sy + by) * px, width: px, height: px))
+                    }
+                }
+            case .diamond:
+                let bx0 = round(bolt.x)
+                let by0 = round(bolt.y)
+                if bx0 >= GameArenaScene.heroX + 12, bx0 <= GameArenaScene.targetCenterX + 4,
+                   by0 >= 2, by0 < GameArenaScene.groundY - 1
+                {
+                    // Crisp 3x3 pixel diamond head
+                    addRect(bolt.tone, seg: 0, rect: CGRect(x: (sx + bx0) * px, y: (sy + by0 - 1) * px, width: px, height: 3 * px))
+                    addRect(bolt.tone, seg: 0, rect: CGRect(x: (sx + bx0 - 1) * px, y: (sy + by0) * px, width: 3 * px, height: px))
+                    let p = whiteCorePath ?? { let m = CGMutablePath(); whiteCorePath = m; return m }()
+                    p.addRect(CGRect(x: (sx + bx0) * px, y: (sy + by0) * px, width: px, height: px))
+                }
+                for seg in 1..<bolt.tailLength {
+                    let bx = round(bolt.x - ux * CGFloat(seg) * 2.3)
+                    let by = round(bolt.y - uy * CGFloat(seg) * 2.3)
+                    guard bx >= GameArenaScene.heroX + 12, bx <= GameArenaScene.targetCenterX + 4,
+                          by >= 1, by < GameArenaScene.groundY
+                    else { continue }
+                    addRect(bolt.tone, seg: seg, rect: CGRect(x: (sx + bx) * px, y: (sy + by) * px, width: px, height: px))
+                }
+            case .petal:
+                let bx0 = round(bolt.x)
+                let by0 = round(bolt.y)
+                if bx0 >= GameArenaScene.heroX + 12, bx0 <= GameArenaScene.targetCenterX + 4,
+                   by0 >= 2, by0 < GameArenaScene.groundY - 1
+                {
+                    let flip = Int(floor(bolt.age * 10)) % 2 == 0
+                    addRect(bolt.tone, seg: 0, rect: CGRect(x: (sx + bx0) * px, y: (sy + by0) * px, width: 2 * px, height: px))
+                    addRect(bolt.tone, seg: 0, rect: CGRect(x: (sx + bx0 + (flip ? 1 : 0)) * px, y: (sy + by0 + (flip ? -1 : 1)) * px, width: px, height: px))
+                }
+                for seg in 1..<bolt.tailLength {
+                    let bx = round(bolt.x - ux * CGFloat(seg) * 2.5)
+                    let by = round(bolt.y - uy * CGFloat(seg) * 2.5)
+                    guard bx >= GameArenaScene.heroX + 12, bx <= GameArenaScene.targetCenterX + 4,
+                          by >= 1, by < GameArenaScene.groundY
+                    else { continue }
+                    addRect(bolt.tone, seg: min(3, seg + 1), rect: CGRect(x: (sx + bx) * px, y: (sy + by) * px, width: px, height: px))
+                }
+            case .matrix:
+                for seg in 0..<bolt.tailLength {
+                    let bx = round(bolt.x - ux * CGFloat(seg) * 2.4)
+                    let by = round(bolt.y - uy * CGFloat(seg) * 2.4)
+                    guard bx >= GameArenaScene.heroX + 12, bx <= GameArenaScene.targetCenterX + 4,
+                          by >= 1, by < GameArenaScene.groundY - 1
+                    else { continue }
+                    let h: CGFloat = (seg == 0 || seg % 2 == 0) ? 2.0 * px : 1.0 * px
+                    addRect(bolt.tone, seg: seg, rect: CGRect(x: (sx + bx) * px, y: (sy + by) * px, width: px, height: h))
+                }
+            case .spear:
+                for seg in 0..<bolt.tailLength {
+                    let bx = round(bolt.x - ux * CGFloat(seg) * 2.0)
+                    let by = round(bolt.y - uy * CGFloat(seg) * 2.0)
+                    guard bx >= GameArenaScene.heroX + 12, bx <= GameArenaScene.targetCenterX + 4,
+                          by >= 1, by < GameArenaScene.groundY
+                    else { continue }
+                    let w: CGFloat = (seg == 0 ? 3.0 : 2.0) * px
+                    let h: CGFloat = (seg == 0 ? 1.5 : 1.1) * px
+                    addRect(bolt.tone, seg: seg, rect: CGRect(x: (sx + bx) * px, y: (sy + by) * px, width: w, height: h))
+                    if seg == 0 {
+                        let p = whiteCorePath ?? { let m = CGMutablePath(); whiteCorePath = m; return m }()
+                        p.addRect(CGRect(x: (sx + bx + 1) * px, y: (sy + by) * px, width: 1.5 * px, height: px))
+                    }
+                }
+            case .ribbon:
+                for seg in 0..<bolt.tailLength {
+                    let waveDy = round(sin(CGFloat(bolt.age) * 13 + bolt.phase - CGFloat(seg) * 0.7) * 1.6)
+                    let bx = round(bolt.x - ux * CGFloat(seg) * 2.0)
+                    let by = round(bolt.y - uy * CGFloat(seg) * 2.0 + waveDy)
+                    guard bx >= GameArenaScene.heroX + 12, bx <= GameArenaScene.targetCenterX + 4,
+                          by >= 1, by < GameArenaScene.groundY
+                    else { continue }
+                    let h: CGFloat = (seg < 2 ? 2.0 : 1.4) * px
+                    addRect(bolt.tone, seg: min(3, seg), rect: CGRect(x: (sx + bx) * px, y: (sy + by) * px, width: 2.0 * px, height: h))
+                }
+            case .glitch:
+                let bx0 = round(bolt.x)
+                let by0 = round(bolt.y)
+                if bx0 >= GameArenaScene.heroX + 12, bx0 <= GameArenaScene.targetCenterX + 4,
+                   by0 >= 1, by0 < GameArenaScene.groundY
+                {
+                    let cPath = glitchCyanPath ?? { let m = CGMutablePath(); glitchCyanPath = m; return m }()
+                    let rPath = glitchCoralPath ?? { let m = CGMutablePath(); glitchCoralPath = m; return m }()
+                    let wPath = whiteCorePath ?? { let m = CGMutablePath(); whiteCorePath = m; return m }()
+                    cPath.addRect(CGRect(x: (sx + bx0 - 2) * px, y: (sy + by0 - 0.5) * px, width: 2.2 * px, height: 1.3 * px))
+                    rPath.addRect(CGRect(x: (sx + bx0 + 2) * px, y: (sy + by0 + 0.5) * px, width: 2.2 * px, height: 1.3 * px))
+                    wPath.addRect(CGRect(x: (sx + bx0) * px, y: (sy + by0) * px, width: 2.0 * px, height: 1.3 * px))
+                }
+                for seg in 1..<bolt.tailLength {
+                    let bx = round(bolt.x - ux * CGFloat(seg) * 2.6)
+                    let by = round(bolt.y - uy * CGFloat(seg) * 2.6 + (seg % 2 == 0 ? 1 : -1))
+                    guard bx >= GameArenaScene.heroX + 12, bx <= GameArenaScene.targetCenterX + 4,
+                          by >= 1, by < GameArenaScene.groundY
+                    else { continue }
+                    addRect(bolt.tone, seg: seg, rect: CGRect(x: (sx + bx) * px, y: (sy + by) * px, width: 2.2 * px, height: px))
+                }
+            case .helix:
+                for seg in 0..<bolt.tailLength {
+                    let bx = round(bolt.x - ux * CGFloat(seg) * 2.1)
+                    let by = round(bolt.y - uy * CGFloat(seg) * 2.1)
+                    guard bx >= GameArenaScene.heroX + 12, bx <= GameArenaScene.targetCenterX + 4,
+                          by >= 1, by < GameArenaScene.groundY
+                    else { continue }
+                    let side: CGFloat = (seg == 0 ? 2.0 : 1.35) * px
+                    addRect(bolt.tone, seg: seg, rect: CGRect(x: (sx + bx) * px, y: (sy + by) * px, width: side, height: side))
+                    if seg == 0 {
+                        let echoY = by + (sin(CGFloat(bolt.age) * 19 + bolt.phase) >= 0 ? -2 : 2)
+                        addRect(.coral, seg: 2, rect: CGRect(x: (sx + bx - 1) * px, y: (sy + echoY) * px, width: px, height: px))
+                    }
+                }
+            case .meteor, .beam, .confetti, .pixel:
+                let side: CGFloat = {
+                    switch bolt.shape {
+                    case .meteor: return 2.1 * px
+                    case .beam: return 1.85 * px
+                    default: return (bolt.thick ? 1.75 : 1.35) * px
+                    }
                 }()
-                path.addRect(CGRect(x: (sx + bx) * px, y: (sy + by) * px, width: side, height: side))
+                for seg in 0..<bolt.tailLength {
+                    let bx = round(bolt.x - ux * CGFloat(seg) * 2.1)
+                    let by = round(bolt.y - uy * CGFloat(seg) * 2.1)
+                    guard bx >= GameArenaScene.heroX + 12, bx <= GameArenaScene.targetCenterX + 4,
+                          by >= 1, by < GameArenaScene.groundY
+                    else { continue }
+                    let w: CGFloat = (bolt.shape == .beam) ? side * 1.5 : side
+                    addRect(bolt.tone, seg: seg, rect: CGRect(x: (sx + bx) * px, y: (sy + by) * px, width: w, height: side))
+                }
             }
         }
         for (key, path) in buckets {
             let alpha = max(0.22, 1.0 - Double(key.seg) * 0.22)
             context.fill(Path(path), with: .color(resolveBarrageTone(key.tone, tokens: tokens).opacity(alpha)))
         }
+        if let cPath = glitchCyanPath {
+            context.fill(Path(cPath), with: .color(tokens.prismCobalt.opacity(0.85)))
+        }
+        if let rPath = glitchCoralPath {
+            context.fill(Path(rPath), with: .color(tokens.danger.opacity(0.85)))
+        }
+        if let wPath = whiteCorePath {
+            context.fill(Path(wPath), with: .color(tokens.foreground.opacity(0.92)))
+        }
+    }
+
+    // MARK: - Arena Stage Themes (6 Pixel-Art Worlds)
+
+    private static func drawArenaThemeBackdrop(
+        _ theme: GameArenaThemeId,
+        virtualW: CGFloat,
+        virtualH: CGFloat,
+        groundY: CGFloat,
+        px: CGFloat,
+        t: Double,
+        compact: Bool,
+        size: CGSize,
+        tokens: PrismTokens,
+        in context: inout GraphicsContext
+    ) {
+        switch theme {
+        case .classicTerminal:
+            return
+        case .neonArcade:
+            // Subtle twilight gradient wash + parallax skyline silhouettes & glowing pixel windows
+            context.fill(
+                Path(CGRect(origin: .zero, size: size)),
+                with: .linearGradient(
+                    Gradient(colors: [tokens.prismIris.opacity(0.11), tokens.prismCobalt.opacity(0.05), .clear]),
+                    startPoint: .zero,
+                    endPoint: CGPoint(x: 0, y: size.height)
+                )
+            )
+            let bldgPath = CGMutablePath()
+            let winCobalt = CGMutablePath()
+            let winAmber = CGMutablePath()
+            let scroll = Int(floor(t * 2.5)) % 48
+            let heights: [Int] = [14, 22, 10, 19, 13, 25, 11, 17]
+            var bx = -scroll
+            var idx = 0
+            while CGFloat(bx) < virtualW + 16 {
+                let h = CGFloat(compact ? max(6, heights[idx % heights.count] / 2) : heights[idx % heights.count])
+                let w: CGFloat = 10
+                let topY = groundY - h
+                bldgPath.addRect(CGRect(x: CGFloat(bx) * px, y: topY * px, width: w * px, height: h * px))
+                if !compact {
+                    var wy = topY + 2
+                    while wy < groundY - 3 {
+                        for wxOff in [2, 6] {
+                            let target = ((idx + Int(wy) + wxOff) % 3 == 0) ? winAmber : winCobalt
+                            target.addRect(CGRect(x: (CGFloat(bx + wxOff)) * px, y: wy * px, width: px, height: px))
+                        }
+                        wy += 3
+                    }
+                }
+                bx += 12
+                idx += 1
+            }
+            context.fill(Path(bldgPath), with: .color(tokens.prismCobalt.opacity(0.10)))
+            if !compact {
+                context.fill(Path(winCobalt), with: .color(tokens.prismCobalt.opacity(0.32)))
+                context.fill(Path(winAmber), with: .color(tokens.prismAmber.opacity(0.30)))
+            }
+        case .cyberMatrix:
+            context.fill(
+                Path(CGRect(origin: .zero, size: size)),
+                with: .color(tokens.success.opacity(0.05))
+            )
+            let brightPath = CGMutablePath()
+            let dimPath = CGMutablePath()
+            let stepX: Int = compact ? 14 : 9
+            var col = 4
+            var seed = 1
+            while CGFloat(col) < virtualW - 2 {
+                let speed = 5.0 + Double((seed * 7) % 9)
+                let span = max(12.0, Double(groundY - 2))
+                let headY = floor((t * speed + Double((seed * 17) % 31)).truncatingRemainder(dividingBy: span))
+                brightPath.addRect(CGRect(x: CGFloat(col) * px, y: CGFloat(headY) * px, width: px, height: px))
+                for tail in 1...(compact ? 2 : 4) {
+                    let ty = headY - Double(tail * 2)
+                    if ty >= 1 {
+                        dimPath.addRect(CGRect(x: CGFloat(col) * px, y: CGFloat(ty) * px, width: px, height: px))
+                    }
+                }
+                col += stepX
+                seed += 1
+            }
+            context.fill(Path(dimPath), with: .color(tokens.success.opacity(0.16)))
+            context.fill(Path(brightPath), with: .color(tokens.success.opacity(0.40)))
+        case .starlightObservatory:
+            context.fill(
+                Path(CGRect(origin: .zero, size: size)),
+                with: .linearGradient(
+                    Gradient(colors: [tokens.prismCobalt.opacity(0.11), tokens.prismIris.opacity(0.07), .clear]),
+                    startPoint: .zero,
+                    endPoint: CGPoint(x: 0, y: size.height)
+                )
+            )
+            let starDim = CGMutablePath()
+            let starBright = CGMutablePath()
+            let starCount = compact ? 14 : 28
+            for i in 0..<starCount {
+                let rawX = Double((i * 37 + 11) % max(20, Int(virtualW))) - t * (i % 2 == 0 ? 1.8 : 0.9)
+                let x = floor(((rawX.truncatingRemainder(dividingBy: Double(max(20, virtualW)))) + Double(max(20, virtualW))).truncatingRemainder(dividingBy: Double(max(20, virtualW))))
+                let y = CGFloat(3 + ((i * 19 + 5) % max(8, Int(groundY - 8))))
+                let twinkle = sin(t * 2.6 + Double(i) * 1.3) > 0.35
+                let target = twinkle ? starBright : starDim
+                target.addRect(CGRect(x: CGFloat(x) * px, y: y * px, width: px, height: px))
+                if !compact && twinkle && i % 5 == 0 {
+                    starDim.addRect(CGRect(x: CGFloat(x - 1) * px, y: y * px, width: 3 * px, height: px))
+                    starDim.addRect(CGRect(x: CGFloat(x) * px, y: (y - 1) * px, width: px, height: 3 * px))
+                }
+            }
+            context.fill(Path(starDim), with: .color(tokens.prismCobalt.opacity(0.25)))
+            context.fill(Path(starBright), with: .color(tokens.foreground.opacity(0.50)))
+            // Pixel crescent moon
+            if !compact {
+                let mx = floor(virtualW * 0.78)
+                let my: CGFloat = 6
+                let moon = CGMutablePath()
+                moon.addRect(CGRect(x: mx * px, y: my * px, width: 3 * px, height: px))
+                moon.addRect(CGRect(x: (mx - 1) * px, y: (my + 1) * px, width: 2 * px, height: 3 * px))
+                moon.addRect(CGRect(x: mx * px, y: (my + 4) * px, width: 3 * px, height: px))
+                context.fill(Path(moon), with: .color(tokens.prismAmber.opacity(0.45)))
+            }
+        case .sakuraShrine:
+            context.fill(
+                Path(CGRect(origin: .zero, size: size)),
+                with: .linearGradient(
+                    Gradient(colors: [tokens.prismCoral.opacity(0.10), tokens.prismAmber.opacity(0.05), .clear]),
+                    startPoint: .zero,
+                    endPoint: CGPoint(x: 0, y: size.height)
+                )
+            )
+            // Distant pixel torii gate silhouette in center-back
+            if !compact {
+                let tx = floor(virtualW * 0.52)
+                let ty = groundY - 18
+                let torii = CGMutablePath()
+                torii.addRect(CGRect(x: (tx - 10) * px, y: ty * px, width: 20 * px, height: 2 * px))
+                torii.addRect(CGRect(x: (tx - 8) * px, y: (ty + 4) * px, width: 16 * px, height: px))
+                torii.addRect(CGRect(x: (tx - 6) * px, y: (ty + 2) * px, width: 2 * px, height: 16 * px))
+                torii.addRect(CGRect(x: (tx + 4) * px, y: (ty + 2) * px, width: 2 * px, height: 16 * px))
+                context.fill(Path(torii), with: .color(tokens.prismCoral.opacity(0.16)))
+            }
+            // Gently drifting sakura petals
+            let petals = CGMutablePath()
+            let count = compact ? 10 : 20
+            let wSpan = Double(max(24, virtualW))
+            let hSpan = Double(max(12, groundY - 2))
+            for i in 0..<count {
+                let rx = (Double(i * 29 + 7) - t * (5.5 + Double(i % 3))) .truncatingRemainder(dividingBy: wSpan)
+                let x = floor((rx + wSpan).truncatingRemainder(dividingBy: wSpan))
+                let ry = (Double(i * 13 + 3) + t * (3.2 + Double(i % 2) * 1.4)).truncatingRemainder(dividingBy: hSpan)
+                let sway = round(sin(t * 2.2 + Double(i)) * 1.5)
+                petals.addRect(CGRect(x: CGFloat(x + sway) * px, y: CGFloat(floor(ry)) * px, width: (i % 3 == 0 ? 2 : 1) * px, height: px))
+            }
+            context.fill(Path(petals), with: .color(tokens.prismCoral.opacity(0.45)))
+        case .singularityHorizon:
+            context.fill(
+                Path(CGRect(origin: .zero, size: size)),
+                with: .linearGradient(
+                    Gradient(colors: [tokens.prismIris.opacity(0.14), tokens.prismAmber.opacity(0.06), .clear]),
+                    startPoint: .zero,
+                    endPoint: CGPoint(x: 0, y: size.height)
+                )
+            )
+            // Pixel event horizon & golden accretion ring behind arena midpoint
+            let cx = floor(virtualW * 0.5)
+            let cy = floor(groundY * 0.45)
+            let r: CGFloat = compact ? 7 : 13
+            let ringIris = CGMutablePath()
+            let ringAmber = CGMutablePath()
+            let segments = compact ? 16 : 28
+            for i in 0..<segments {
+                let ang = (Double(i) / Double(segments)) * .pi * 2 + t * 0.55
+                let ox = round(cx + CGFloat(cos(ang)) * r * 1.45)
+                let oy = round(cy + CGFloat(sin(ang)) * r * 0.48)
+                guard oy >= 1 && oy < groundY - 1 else { continue }
+                let target = (i % 2 == 0) ? ringAmber : ringIris
+                target.addRect(CGRect(x: ox * px, y: oy * px, width: (compact ? 1 : 2) * px, height: px))
+            }
+            context.fill(Path(ringIris), with: .color(tokens.prismIris.opacity(0.32)))
+            context.fill(Path(ringAmber), with: .color(tokens.prismAmber.opacity(0.38)))
+        }
+    }
+
+    private static func drawArenaThemeGround(
+        _ theme: GameArenaThemeId,
+        virtualW: CGFloat,
+        groundY: CGFloat,
+        px: CGFloat,
+        t: Double,
+        size: CGSize,
+        tokens: PrismTokens,
+        in context: inout GraphicsContext
+    ) {
+        let groundPtY = groundY * px
+        let lineColor: Color = {
+            switch theme {
+            case .classicTerminal: tokens.border
+            case .neonArcade: tokens.prismCobalt.opacity(0.55)
+            case .cyberMatrix: tokens.success.opacity(0.50)
+            case .starlightObservatory: tokens.prismIris.opacity(0.48)
+            case .sakuraShrine: tokens.prismCoral.opacity(0.45)
+            case .singularityHorizon: tokens.prismAmber.opacity(0.55)
+            }
+        }()
+        let dashColor: Color = {
+            switch theme {
+            case .classicTerminal: tokens.borderEtched
+            case .neonArcade: tokens.prismIris.opacity(0.35)
+            case .cyberMatrix: tokens.success.opacity(0.28)
+            case .starlightObservatory: tokens.prismCobalt.opacity(0.32)
+            case .sakuraShrine: tokens.prismAmber.opacity(0.30)
+            case .singularityHorizon: tokens.prismIris.opacity(0.36)
+            }
+        }()
+        context.fill(
+            Path(CGRect(x: 0, y: groundPtY, width: size.width, height: px)),
+            with: .color(lineColor)
+        )
+        let dashOffset = (6 - (Int(floor(t * 12)) % 6)) % 6
+        let dashPath = CGMutablePath()
+        var dx = dashOffset
+        while CGFloat(dx) < virtualW {
+            dashPath.addRect(CGRect(x: CGFloat(dx) * px, y: (groundY + 3) * px, width: 3 * px, height: px))
+            dx += 6
+        }
+        context.fill(Path(dashPath), with: .color(dashColor))
     }
 
     private enum ParticleToneKey: Hashable {

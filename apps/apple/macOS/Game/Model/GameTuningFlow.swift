@@ -140,12 +140,6 @@ final class GameTuningFlow {
     @ObservationIgnored private var pillTask: Task<Void, Never>?
     @ObservationIgnored private var titleTask: Task<Void, Never>?
 
-    /// Plays a finisher on the stage.
-    func preview() {
-        guard !charging else { return }
-        stageEvent = .preview(id: takeID())
-    }
-
     /// Runs one attempt for `harness`. `motionMode` matches `TuningStageView` so charge, sequence
     /// and title-card timings stay synchronized across full, subtle and still settings.
     func attempt(store: GameStore, harness: String, motionMode: TuningVFX.MotionMode) async {
@@ -259,7 +253,7 @@ final class GameTuningFlow {
         guard roll.success else {
             stageEvent = .miss(id: takeID())
             let full = after.pity >= after.pityTarget
-            showPill(full ? .pityFull : .miss(pity: after.pity, target: after.pityTarget), multiplier: nil, hold: 1.8)
+            showPill(full ? .pityFull : .miss(pity: after.pity, target: after.pityTarget), multiplier: nil, hold: 2.8)
             return
         }
         stageEvent = .success(id: takeID(), fromLevel: roll.fromLevel, toLevel: roll.level)
@@ -272,7 +266,7 @@ final class GameTuningFlow {
         } else {
             kind = .star(lit: roll.stars, of: max(1, before.starsRequired))
         }
-        showPill(kind, multiplier: after.multiplier, hold: newLook ? 2.8 : 1.8)
+        showPill(kind, multiplier: after.multiplier, hold: newLook ? 3.6 : 2.8)
 
         guard newLook, toTier == TuningVFX.tierLevels.count - 1 else { return }
         let id = GameSpriteAtlas.canonicalHarness(harness) ?? harness

@@ -408,6 +408,17 @@ enum TuningStageRenderer {
             // +5 / +7: a soft ground glow under the agent.
             p.ring(ax, f.floorY, 10 * s, 0.22, .fx, 0.35)
         }
+        if ti == 3 {
+            // +7 Dust Trail: drifting dust motes lifting off the floor underfoot.
+            for k in 0..<3 {
+                let phase = (t * (1.1 + Double(k) * 0.25) * spin + Double(k) * 0.37).truncatingRemainder(dividingBy: 1)
+                let spread = (Double(k) - 1) * 5.5 * s - phase * 4 * s
+                let rise = phase * 5.5 * s
+                let alpha = sin(phase * .pi) * 0.72
+                let tone: TuningTone = k == 1 ? .light : .fx
+                p.dot(ax + spread, f.floorY - rise, tone, alpha)
+            }
+        }
         if m == 1 {
             p.ring(ax, ay, (12 + sin(t * 4)) * s, 0.9, ring, 0.6)
         }
@@ -506,8 +517,8 @@ enum TuningStageRenderer {
         return min(1, (ti >= 4 ? 0.45 : 0.3) + shimmer + charging * 0.5)
     }
 
-    /// The battle arena's quiet version of the aura around its agent at home: no sequences and no
-    /// afterimages, smaller radii, softer colors and slower orbits.
+    /// The battle arena's version of the aura around its agent at home: smaller radii, softer
+    /// spin, plus high-tier afterimages (`+18`/`+20`) right behind the sprite outline.
     static func drawArenaAura(
         context: GraphicsContext,
         atlas: GameSpriteAtlas,
@@ -525,7 +536,7 @@ enum TuningStageRenderer {
         guard tier > 0, let style = TuningVFX.styles[agentId], let sprite = atlas.sprite(spriteKey) else { return }
         let painter = TuningPixelPainter(
             context: context, originX: offset.x, originY: offset.y, px: px, atlas: atlas,
-            look: TuningLookCache.shared.look(for: style, atlas: atlas), alphaScale: 0.8
+            look: TuningLookCache.shared.look(for: style, atlas: atlas), alphaScale: 0.88
         )
         let w = Double(sprite.width)
         let h = Double(sprite.height)
@@ -540,6 +551,11 @@ enum TuningStageRenderer {
             drawAura(painter, tier: tier, frame: frame, t: t, spin: 0.6, showCrown: true)
             drawOrbs(painter, agentId: agentId, tier: tier, frame: frame, t: t, spin: 0.6)
         case .outline:
+            let ti = TuningVFX.clampedTier(tier)
+            if TuningVFX.major(ofTier: ti) >= 5 {
+                painter.sprite(spriteKey, Double(topLeft.x) - 4, Double(topLeft.y), alpha: 0.3, tint: .deep)
+                painter.sprite(spriteKey, Double(topLeft.x) - 2, Double(topLeft.y), alpha: 0.4, tint: .light)
+            }
             painter.outline(
                 spriteKey, Double(topLeft.x), Double(topLeft.y), tint: .fx,
                 alpha: outlineAlpha(tier: tier, t: t, charging: 0)
@@ -547,10 +563,143 @@ enum TuningStageRenderer {
         }
     }
 
+    /// Draws the agent's 5 × 5 master emblem on the battle arena floor under the agent.
+    static func drawArenaEmblem(
+        context: GraphicsContext,
+        atlas: GameSpriteAtlas,
+        agentId: String,
+        centerX: CGFloat,
+        groundY: CGFloat,
+        offset: CGPoint,
+        px: CGFloat
+    ) {
+        guard let style = TuningVFX.styles[agentId] else { return }
+        let painter = TuningPixelPainter(
+            context: context, originX: offset.x, originY: offset.y, px: px, atlas: atlas,
+            look: TuningLookCache.shared.look(for: style, atlas: atlas), alphaScale: 0.9
+        )
+        drawEmblem(painter, style: style, cx: Double(centerX), top: Double(groundY) + 0.5)
+    }
+
+    /// Draws an active tuning-scaled attack or finisher on the battle arena (Dynamic Island and right rail).
+    static func drawArenaAttack(
+        context: GraphicsContext,
+        atlas: GameSpriteAtlas,
+        cast: GameArenaScene.TuningArenaCast,
+        spriteKey: String,
+        agentCenter: CGPoint,
+        targetCenter: CGPoint,
+        groundY: CGFloat,
+        stageWidth: CGFloat,
+        offset: CGPoint,
+        px: CGFloat,
+        t: Double
+    ) {
+        guard let style = TuningVFX.styles[cast.agentId] else { return }
+        let painter = TuningPixelPainter(
+            context: context, originX: offset.x, originY: offset.y, px: px, atlas: atlas,
+            look: TuningLookCache.shared.look(for: style, atlas: atlas)
+        )
+        let ax = Double(agentCenter.x)
+        let ay = Double(agentCenter.y)
+        if cast.isWinding {
+            let k = cast.windup > 0 ? max(0, min(1, cast.age / cast.windup)) : 1
+            let tone: TuningTone = style.rainbow ? .rainbow(Int((k * 8).rounded(.down))) : .light
+            painter.ring(ax, ay, 14 - k * 8, 0.85, tone, 0.4 + k * 0.5, dash: 2)
+            return
+        }
+        let resolvedKey = atlas.sprite(spriteKey) != nil ? spriteKey : cast.agentId
+        let (sw, sh) = painter.spriteSize(resolvedKey)
+        let attackCtx = AttackContext(
+            p: painter,
+            agentId: cast.agentId,
+            hits: cast.hits,
+            m: cast.major,
+            big: cast.big,
+            progress: cast.progress,
+            t: t,
+            ax: ax,
+            ay: ay,
+            tx: Double(targetCenter.x),
+            ty: Double(targetCenter.y),
+            ground: Double(groundY),
+            stageWidth: Double(stageWidth),
+            key: resolvedKey,
+            sw: sw,
+            sh: sh,
+            reduced: false
+        )
+        drawAttack(attackCtx)
+    }
+
+    /// Draws the battle arena's tuning hit particles using the active agent's palette.
+    static func drawArenaParticles(
+        context: GraphicsContext,
+        atlas: GameSpriteAtlas,
+        agentId: String,
+        particles: [TuningStageScene.Particle],
+        offset: CGPoint,
+        px: CGFloat
+    ) {
+        guard !particles.isEmpty, let style = TuningVFX.styles[agentId] else { return }
+        let painter = TuningPixelPainter(
+            context: context, originX: offset.x, originY: offset.y, px: px, atlas: atlas,
+            look: TuningLookCache.shared.look(for: style, atlas: atlas)
+        )
+        drawParticles(painter, particles)
+    }
+
+    /// Draws the adept / high-tier finisher pixel callout centered near the top of the battle arena.
+    static func drawArenaCallout(
+        context: GraphicsContext,
+        atlas: GameSpriteAtlas,
+        agentId: String,
+        callout: TuningStageScene.PixelText,
+        stageWidth: CGFloat,
+        offset: CGPoint,
+        px: CGFloat,
+        tokens: PrismTokens
+    ) {
+        guard let style = TuningVFX.styles[agentId] else { return }
+        let painter = TuningPixelPainter(
+            context: context, originX: offset.x, originY: offset.y, px: px, atlas: atlas,
+            look: TuningLookCache.shared.look(for: style, atlas: atlas)
+        )
+        let shadow = atlas.palette("dummy")["o"]?.swiftUIColor ?? tokens.background
+        let a = min(1, max(0, 1 - (callout.age - callout.life * 0.6) / max(0.01, callout.life * 0.4)))
+        let w = TuningPixelPainter.textWidth(callout.text)
+        painter.text(
+            callout.text,
+            Double(TuningPixelPainter.round((Double(stageWidth) - w) / 2)),
+            2,
+            callout.tone,
+            a,
+            shadow: shadow
+        )
+    }
+
+    /// Shared Antigravity target levitation curve so live monsters lift in sync with the rainbow waves.
+    static func antigravityTargetLift(major m: Int, big: Bool, progress: Double, arenaScale: Double = 1.0) -> Double {
+        let maxLift: Double = (big ? (m >= 4 ? 22 : 16) : (m >= 1 ? 13 : 9)) * arenaScale
+        if m >= 5 && big {
+            if progress > 0.14 && progress < 0.48 {
+                return Double(TuningPixelPainter.round(sin(((progress - 0.14) / 0.34) * .pi) * maxLift))
+            } else if progress >= 0.52 && progress < 0.80 {
+                return Double(TuningPixelPainter.round(sin(((progress - 0.52) / 0.28) * .pi) * (maxLift + 3 * arenaScale)))
+            }
+            return 0
+        }
+        guard progress > 0.16 && progress < 0.72 else { return 0 }
+        let k = (progress - 0.16) / 0.56
+        return k < 0.75
+            ? Double(TuningPixelPainter.round(min(1, k / 0.3) * maxLift))
+            : Double(TuningPixelPainter.round((1 - (k - 0.75) / 0.25) * maxLift))
+    }
+
     enum ArenaAuraLayer {
         /// Rings, crown, halo and orbs, drawn before the hero so it stays in front.
         case behind
-        /// The outline, drawn right before the agent's sprite.
+        /// The outline and high-tier afterimages, drawn right before the agent's sprite.
         case outline
     }
 
@@ -662,22 +811,9 @@ enum TuningStageRenderer {
         }
 
         // The target dummy, lifted by Antigravity.
-        var lift = 0.0
-        if casting && !winding && id == "antigravity" {
-            let maxLift: Double = big ? (m >= 4 ? 22 : 16) : (m >= 1 ? 13 : 9)
-            if m >= 5 && big {
-                if progress > 0.14 && progress < 0.48 {
-                    lift = Double(TuningPixelPainter.round(sin(((progress - 0.14) / 0.34) * .pi) * maxLift))
-                } else if progress >= 0.52 && progress < 0.80 {
-                    lift = Double(TuningPixelPainter.round(sin(((progress - 0.52) / 0.28) * .pi) * (maxLift + 3)))
-                }
-            } else if progress > 0.16 && progress < 0.72 {
-                let k = (progress - 0.16) / 0.56
-                lift = k < 0.75
-                    ? Double(TuningPixelPainter.round(min(1, k / 0.3) * maxLift))
-                    : Double(TuningPixelPainter.round((1 - (k - 0.75) / 0.25) * maxLift))
-            }
-        }
+        let lift = casting && !winding && id == "antigravity"
+            ? antigravityTargetLift(major: m, big: big, progress: progress)
+            : 0.0
         let knock: Double = scene.hitFlash > 0 && !reduced ? 3 : 0
         let dBob = Double(TuningPixelPainter.round(sin(t * 3.1) * 0.8))
         let dx = S.targetX - 9 + knock
@@ -701,7 +837,8 @@ enum TuningStageRenderer {
             }
             if casting && !winding {
                 let ctx = AttackContext(
-                    p: p, scene: scene, m: m, big: big, progress: progress, t: t, ax: ax, ay: ay,
+                    p: p, agentId: id, hits: scene.hits, m: m, big: big, progress: progress, t: t,
+                    ax: ax, ay: ay, tx: S.targetX, ty: S.targetY, ground: S.ground, stageWidth: S.width,
                     key: key, sw: sw, sh: sh, reduced: reduced
                 )
                 drawAttack(ctx)
@@ -830,13 +967,18 @@ enum TuningStageRenderer {
 
     private struct AttackContext {
         let p: TuningPixelPainter
-        let scene: TuningStageScene
+        let agentId: String
+        let hits: [S.Hit]
         let m: Int
         let big: Bool
         let progress: Double
         let t: Double
         let ax: Double
         let ay: Double
+        let tx: Double
+        let ty: Double
+        let ground: Double
+        let stageWidth: Double
         /// The agent's current sprite frame and its size.
         let key: String
         let sw: Double
@@ -844,21 +986,20 @@ enum TuningStageRenderer {
         let reduced: Bool
 
         var hot: TuningTone { m >= 3 ? .white : .light }
-        var hits: [S.Hit] { scene.hits }
-        var lastHit: Double { scene.hits.last?.p ?? 0.5 }
-        var firstHit: Double { scene.hits.first?.p ?? 0.5 }
+        var lastHit: Double { hits.last?.p ?? 0.5 }
+        var firstHit: Double { hits.first?.p ?? 0.5 }
 
         /// The shared finisher: from +15 one gold ring, from +18 it spans the whole stage.
         func finisher(_ atP: Double) {
             guard big, m >= 4, progress >= atP else { return }
             let rk = min(1, (progress - atP) / 0.3)
-            p.ring(S.targetX, S.ground - 1, 4 + rk * (m >= 5 ? 100 : 34), 0.3, .gold, 1 - rk)
-            if m >= 5 { p.ring(S.targetX, S.targetY - 4, 4 + rk * 70, 0.55, .light, (1 - rk) * 0.8) }
+            p.ring(tx, ground - 1, 4 + rk * (m >= 5 ? 100 : 34), 0.3, .gold, 1 - rk)
+            if m >= 5 { p.ring(tx, ty - 4, 4 + rk * 70, 0.55, .light, (1 - rk) * 0.8) }
         }
     }
 
     private static func drawAttack(_ c: AttackContext) {
-        switch c.scene.agentId {
+        switch c.agentId {
         case "claude-code": drawClaude(c)
         case "codex": drawCodex(c)
         case "antigravity": drawAntigravity(c)
@@ -872,12 +1013,8 @@ enum TuningStageRenderer {
         }
     }
 
-    private static let tx = S.targetX
-    private static let ty = S.targetY
-    private static let ground = S.ground
-
     private static func drawClaude(_ c: AttackContext) {
-        let p = c.p, m = c.m, pr = c.progress, ax = c.ax, ay = c.ay
+        let p = c.p, m = c.m, pr = c.progress, ax = c.ax, ay = c.ay, tx = c.tx, ty = c.ty, ground = c.ground
         if !c.big {
             let n = m >= 1 ? 4 : 3
             for i in 0..<n {
@@ -931,7 +1068,7 @@ enum TuningStageRenderer {
     }
 
     private static func drawCodex(_ c: AttackContext) {
-        let p = c.p, m = c.m, pr = c.progress, ax = c.ax, ay = c.ay
+        let p = c.p, m = c.m, pr = c.progress, ax = c.ax, ay = c.ay, tx = c.tx, ty = c.ty, ground = c.ground
         if !c.big {
             let n = m >= 1 ? 3 : 2
             for i in 0..<n {
@@ -962,7 +1099,7 @@ enum TuningStageRenderer {
         let rainN = [7, 9, 10, 12, 16, 22, 22][min(m, 6)]
         let cloudY = pr < 0.18 ? -10 + (pr / 0.18) * 14 : 4
         p.sprite("codex", tx - 9, cloudY)
-        let spread = m >= 5 ? 150 : (m >= 4 ? 42 : 24)
+        let spread = m >= 5 ? max(42, Int(c.stageWidth) - 18) : (m >= 4 ? 42 : 24)
         for i in 0..<rainN {
             let k = pr * 1.85 - Double(i % 7) * 0.09
             guard k > 0 && k < 1 else { continue }
@@ -975,7 +1112,7 @@ enum TuningStageRenderer {
     }
 
     private static func drawAntigravity(_ c: AttackContext) {
-        let p = c.p, m = c.m, pr = c.progress, ax = c.ax, ay = c.ay, t = c.t
+        let p = c.p, m = c.m, pr = c.progress, ax = c.ax, ay = c.ay, tx = c.tx, ty = c.ty, ground = c.ground, t = c.t
         func rc(_ i: Int) -> TuningTone { .rainbow(i) }
         if c.big {
             let hx = pr < 0.22 ? ax + (tx - 9 - ax) * (pr / 0.22)
@@ -1012,7 +1149,7 @@ enum TuningStageRenderer {
     }
 
     private static func drawDeepSeek(_ c: AttackContext) {
-        let p = c.p, m = c.m, pr = c.progress, ax = c.ax, ay = c.ay, t = c.t
+        let p = c.p, m = c.m, pr = c.progress, ax = c.ax, ay = c.ay, tx = c.tx, ty = c.ty, ground = c.ground, t = c.t
         let c5: TuningTone = .role("5")
         let c4: TuningTone = .role("4")
         if !c.big {
@@ -1079,8 +1216,9 @@ enum TuningStageRenderer {
         }
         if m >= 4 && pr >= c.firstHit {
             let wk = min(1, (pr - c.firstHit) / 0.4)
+            let span = max(135, c.stageWidth - 26)
             for w in 0..<3 {
-                let wx = 18 + wk * 135 - Double(w) * 14
+                let wx = 18 + wk * span - Double(w) * 14
                 p.arc(wx, ground - 4, 9 + Double(w) * 2, -2.2, 0.3, 1.1, w == 0 ? .white : c5, 0.85 * (1 - wk * 0.5))
             }
         }
@@ -1088,7 +1226,7 @@ enum TuningStageRenderer {
     }
 
     private static func drawOpenCode(_ c: AttackContext) {
-        let p = c.p, m = c.m, pr = c.progress, ax = c.ax, ay = c.ay
+        let p = c.p, m = c.m, pr = c.progress, ax = c.ax, ay = c.ay, tx = c.tx, ty = c.ty, ground = c.ground
         if !c.big {
             let n = m >= 1 ? 4 : 3
             for i in 0..<n {
@@ -1126,7 +1264,7 @@ enum TuningStageRenderer {
     }
 
     private static func drawPi(_ c: AttackContext) {
-        let p = c.p, m = c.m, pr = c.progress, big = c.big, sw = c.sw, sh = c.sh
+        let p = c.p, m = c.m, pr = c.progress, big = c.big, sw = c.sw, sh = c.sh, tx = c.tx, ground = c.ground
         let n = big ? (m >= 4 ? 4 : 3) : (m >= 1 ? 2 : 1)
         for i in 0..<n {
             let start = Double(i) * (big ? 0.14 : 0.22)
@@ -1152,14 +1290,14 @@ enum TuningStageRenderer {
             let bands = m >= 5 ? 3 : (m >= 4 ? 2 : 1)
             for b in 0..<bands {
                 let tone: TuningTone = b == 0 ? .white : (b == 1 ? .light : .fx)
-                p.rect(0, ground - 4 - Double(b) * 5, S.width, 3, tone, max(0, 1 - lk))
+                p.rect(0, ground - 4 - Double(b) * 5, c.stageWidth, 3, tone, max(0, 1 - lk))
             }
             c.finisher(c.lastHit)
         }
     }
 
     private static func drawQwen(_ c: AttackContext) {
-        let p = c.p, m = c.m, pr = c.progress, ax = c.ax, ay = c.ay
+        let p = c.p, m = c.m, pr = c.progress, ax = c.ax, ay = c.ay, tx = c.tx, ty = c.ty
         let go = pr < 0.5 ? pr / 0.5 : 1 - (pr - 0.5) / 0.5
         let x = ax + (tx - 10 - ax) * go
         let y = ay - sin(go * .pi) * (pr < 0.5 ? 12 : -8)
@@ -1199,7 +1337,7 @@ enum TuningStageRenderer {
     }
 
     private static func drawGoose(_ c: AttackContext) {
-        let p = c.p, m = c.m, pr = c.progress, ax = c.ax, ay = c.ay
+        let p = c.p, m = c.m, pr = c.progress, ax = c.ax, ay = c.ay, tx = c.tx, ty = c.ty
         if !c.big {
             let n = m >= 1 ? 4 : 3
             for i in 0..<n {
@@ -1251,9 +1389,10 @@ enum TuningStageRenderer {
         }
         if m >= 4 && pr > 0.22 && pr < 0.88 {
             let k = (pr - 0.22) / 0.66
+            let reach = max(115, tx - ax + 18)
             for s in 0..<5 {
                 let sd = Double(s)
-                p.arc(ax + 16 + k * 115 - sd * 10, ty - 6, 6 + sd * 2, -1.1, 1.1, 1, s % 2 == 1 ? .light : .white, max(0, 1 - k))
+                p.arc(ax + 16 + k * reach - sd * 10, ty - 6, 6 + sd * 2, -1.1, 1.1, 1, s % 2 == 1 ? .light : .white, max(0, 1 - k))
             }
         }
         if m >= 5 && pr > c.lastHit {
@@ -1265,7 +1404,7 @@ enum TuningStageRenderer {
     }
 
     private static func drawCline(_ c: AttackContext) {
-        let p = c.p, m = c.m, pr = c.progress, ax = c.ax, ay = c.ay, t = c.t
+        let p = c.p, m = c.m, pr = c.progress, ax = c.ax, ay = c.ay, tx = c.tx, ty = c.ty, ground = c.ground, t = c.t
         let eyes = [(ax + 2, ay - 1), (ax + 6, ay - 1)]
         if m >= 2 && pr < 0.22 {
             p.square(tx, ty - 4, 11 - pr * 20, .light, 0.9)

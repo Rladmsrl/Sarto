@@ -5,10 +5,10 @@ import SwiftUI
 /// Contrast-safe ink helpers for spectrum fills (`prismAmber`, `prismCobalt`, `danger`, `prismIris`, `success`)
 /// so text stays legible across all 4 palettes (Obsidian, Warm, Crystal, Alabaster) × 6 accents.
 enum GameInk {
-    /// Crisp ink over saturated mid-dark fills (`prismCobalt`, `danger`, `prismIris`, gradients into `danger`/`prismIris`).
+    /// High-contrast ink over saturated fills (`prismCobalt`, `prismIris`, gradients): dark ink on
+    /// bright accents in dark palettes (>= 5.1:1), white on deep accents in light palettes (>= 4.6:1).
     static func onSolid(_ tokens: PrismTokens) -> Color {
-        _ = tokens
-        return .white
+        tokens.palette.isDark ? tokens.background : .white
     }
 
     /// High-contrast ink over `prismAmber` fills: >= 10.3:1 on Obsidian/Warm, 6.59:1 on Crystal,
@@ -279,6 +279,21 @@ enum GameFormatting {
         l10n.lookup("game.arcade.env.\(envId)") ?? fallback
     }
 
+    static func canonicalAgentDisplayName(_ raw: String) -> String {
+        switch raw.lowercased() {
+        case "claude", "claude-code": "Claude Code"
+        case "codex": "Codex"
+        case "antigravity", "agy": "Antigravity"
+        case "deepseek": "DeepSeek"
+        case "opencode": "OpenCode"
+        case "pi": "Pi"
+        case "qwen", "qwen-code": "Qwen"
+        case "goose": "Goose"
+        case "cline": "Cline"
+        default: raw
+        }
+    }
+
     static func titleDisplayName(_ title: String, l10n: PrismL10n) -> String {
         if let hit = l10n.lookup("game.title.\(title)") { return hit }
         if title.hasPrefix("chapter-"), title.hasSuffix("-clear") {
@@ -286,33 +301,19 @@ enum GameFormatting {
             return l10n.tr("game.title.chapterClear", String(num))
         }
         if title.hasSuffix("-ascended") {
-            let agent = String(title.dropLast("-ascended".count))
+            let agent = canonicalAgentDisplayName(String(title.dropLast("-ascended".count)))
             return l10n.tr("game.title.weaponAscended", agent)
         }
         if title.hasSuffix("-master") {
-            let agent = String(title.dropLast("-master".count))
+            let agent = canonicalAgentDisplayName(String(title.dropLast("-master".count)))
             return l10n.tr("game.title.weaponMaster", agent)
         }
         if title.hasSuffix("-adept") {
-            let agent = String(title.dropLast("-adept".count))
+            let agent = canonicalAgentDisplayName(String(title.dropLast("-adept".count)))
             return l10n.tr("game.title.weaponAdept", agent)
         }
         return title
     }
-
-    struct AttackVfxEntry: Identifiable {
-        let id: String
-        let requiredPlans: Int
-    }
-
-    static let attackVfxCatalog: [AttackVfxEntry] = [
-        AttackVfxEntry(id: "default", requiredPlans: 0),
-        AttackVfxEntry(id: "prism-beam", requiredPlans: 1),
-        AttackVfxEntry(id: "meteor-rain", requiredPlans: 3),
-        AttackVfxEntry(id: "cyber-lightning", requiredPlans: 6),
-        AttackVfxEntry(id: "void-nova", requiredPlans: 12),
-        AttackVfxEntry(id: "pixel-confetti", requiredPlans: 20),
-    ]
 
     static func attackVfxName(_ id: String, l10n: PrismL10n) -> String {
         l10n.lookup("game.vfx.\(id).name") ?? id
@@ -329,7 +330,88 @@ enum GameFormatting {
         case "cyber-lightning": tokens.prismCobalt
         case "void-nova": tokens.prismCoral
         case "pixel-confetti": tokens.success
+        case "sakura-blade": tokens.prismCoral
+        case "frost-shard": tokens.prismCobalt
+        case "binary-matrix": tokens.success
+        case "solar-flare": tokens.prismAmber
+        case "aurora-ribbon": tokens.prismIris
+        case "chrono-glitch": tokens.danger
         default: tokens.secondaryForeground
+        }
+    }
+
+    static func attackVfxSwatches(_ id: String, tokens: PrismTokens) -> [Color] {
+        switch id {
+        case "prism-beam": [tokens.prismCobalt, tokens.prismIris, tokens.prismAmber]
+        case "meteor-rain": [tokens.prismAmber, tokens.prismCoral, tokens.danger]
+        case "cyber-lightning": [tokens.prismCobalt, tokens.prismIris, tokens.success]
+        case "void-nova": [tokens.prismIris, tokens.prismCobalt, tokens.prismCoral]
+        case "pixel-confetti": [tokens.success, tokens.prismAmber, tokens.prismCoral, tokens.prismIris]
+        case "sakura-blade": [tokens.prismCoral, tokens.prismIris, tokens.foreground]
+        case "frost-shard": [tokens.prismCobalt, tokens.foreground, tokens.prismIris]
+        case "binary-matrix": [tokens.success, tokens.prismCobalt, tokens.foreground]
+        case "solar-flare": [tokens.prismAmber, tokens.prismCoral, tokens.foreground]
+        case "aurora-ribbon": [tokens.success, tokens.prismCobalt, tokens.prismIris]
+        case "chrono-glitch": [tokens.prismCobalt, tokens.danger, tokens.foreground]
+        default: [tokens.secondaryForeground, tokens.prismCobalt, tokens.prismAmber]
+        }
+    }
+
+    static func arenaThemeName(_ id: GameArenaThemeId, l10n: PrismL10n) -> String {
+        l10n.tr("game.theme.\(id.rawValue).name")
+    }
+
+    static func arenaThemeDesc(_ id: GameArenaThemeId, l10n: PrismL10n) -> String {
+        l10n.tr("game.theme.\(id.rawValue).desc")
+    }
+
+    static func arenaThemeAccent(_ id: GameArenaThemeId, tokens: PrismTokens) -> Color {
+        switch id {
+        case .classicTerminal: tokens.secondaryForeground
+        case .neonArcade: tokens.prismCobalt
+        case .cyberMatrix: tokens.success
+        case .starlightObservatory: tokens.prismIris
+        case .sakuraShrine: tokens.prismCoral
+        case .singularityHorizon: tokens.prismAmber
+        }
+    }
+
+    static func heroSkinName(_ id: GameHeroSkinId, l10n: PrismL10n) -> String {
+        l10n.tr("game.heroSkin.\(id.rawValue).name")
+    }
+
+    static func heroSkinDesc(_ id: GameHeroSkinId, l10n: PrismL10n) -> String {
+        l10n.tr("game.heroSkin.\(id.rawValue).desc")
+    }
+
+    static func achievementRarityColor(_ rarity: GameAchievementRarity, tokens: PrismTokens) -> Color {
+        switch rarity {
+        case .common: tokens.secondaryForeground
+        case .rare: tokens.prismCobalt
+        case .epic: tokens.prismIris
+        case .legendary: tokens.prismAmberInk
+        case .secret: tokens.prismCoral
+        }
+    }
+
+    static func achievementRarityLabel(_ rarity: GameAchievementRarity, l10n: PrismL10n) -> String {
+        switch rarity {
+        case .common: l10n.tr("game.ach.rarity.common")
+        case .rare: l10n.tr("game.ach.rarity.rare")
+        case .epic: l10n.tr("game.ach.rarity.epic")
+        case .legendary: l10n.tr("game.ach.rarity.legendary")
+        case .secret: l10n.tr("game.ach.rarity.secret")
+        }
+    }
+
+    static func achievementCategoryLabel(_ cat: GameAchievementCategory, l10n: PrismL10n) -> String {
+        switch cat {
+        case .all: l10n.tr("game.ach.cat.all")
+        case .bosses: l10n.tr("game.ach.cat.bosses")
+        case .plans: l10n.tr("game.ach.cat.plans")
+        case .fleet: l10n.tr("game.ach.cat.fleet")
+        case .wingmen: l10n.tr("game.ach.cat.wingmen")
+        case .eggs: l10n.tr("game.ach.cat.eggs")
         }
     }
 
@@ -665,7 +747,7 @@ enum GameFormatting {
 
     static func packSymbol(_ packId: String) -> String {
         switch packId {
-        case "core": "shippingbox.fill"
+        case "core": "cube.box.fill"
         case "synergy": "bolt.fill"
         case "econ": "scope"
         default: "sparkles"

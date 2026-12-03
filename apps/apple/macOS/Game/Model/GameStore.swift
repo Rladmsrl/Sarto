@@ -716,7 +716,7 @@ final class GameStore {
         let activeLane = lane
         var display = displays[activeLane] ?? Display()
         display.scene.syncWeapon(state?.mainWeapon)
-        display.scene.syncAttackVfx(state?.cosmetics.attackVfx ?? "default")
+        display.scene.syncAttackVfx(GameCosmeticStore.shared.effectiveAttackVfx(for: state))
         display.scene.triggerTodoNodeSpectacle(
             done: done,
             total: total,
@@ -745,6 +745,31 @@ final class GameStore {
         if planCompleted {
             onTodoPlanCompleted?()
         }
+    }
+
+    /// Equips any of the 12 Attack Barrage VFX: syncs the original 6 to the server and stores
+    /// client-extended VFX in `GameCosmeticStore` so they work immediately across all surfaces.
+    func equipAttackVfx(_ entry: GameAttackVfxEntry) async {
+        guard let st = state, GameCosmeticsCatalog.isVfxUnlocked(entry, state: st) else { return }
+        if entry.serverSynced || st.cosmetics.unlockedAttackVfx.contains(entry.id) {
+            GameCosmeticStore.shared.localAttackVfx = nil
+            await send("equipAttackVfx", args: ["vfx": .string(entry.id)])
+        } else {
+            GameCosmeticStore.shared.localAttackVfx = entry.id
+        }
+        applyCosmeticRefresh()
+    }
+
+    /// Immediately propagates cosmetic changes (VFX, Arena Theme, Hero Skin) to all live battle lanes.
+    func applyCosmeticRefresh() {
+        let vfx = GameCosmeticStore.shared.effectiveAttackVfx(for: state)
+        for key in Array(displays.keys) {
+            if var d = displays[key] {
+                d.scene.syncAttackVfx(vfx)
+                displays[key] = d
+            }
+        }
+        frameRevision &+= 1
     }
 
     func triggerCoinBurst(_ delta: Int) {
@@ -961,10 +986,13 @@ final class GameStore {
             }
         }
         let tuningTier = TuningVFX.tierIndex(forLevel: next.tuning?.level ?? 0)
+        let tuningMarks = GameTuning.marks(for: GameTuning.activeHarness(in: next), in: next)
+        let effectiveVfx = GameCosmeticStore.shared.effectiveAttackVfx(for: next)
         var main = displays["main"] ?? Display()
         main.scene.syncWeapon(next.mainWeapon)
-        main.scene.syncAttackVfx(next.cosmetics.attackVfx)
+        main.scene.syncAttackVfx(effectiveVfx)
         main.scene.tuningTier = tuningTier
+        main.scene.tuningMarks = tuningMarks
         if let prev = previous, next.heroRegistered, prev.heroRegistered {
             if next.compute - prev.compute >= 15 {
                 triggerCoinBurst(next.compute - prev.compute)
@@ -989,8 +1017,9 @@ final class GameStore {
 
         var run = displays["run"] ?? Display()
         run.scene.syncWeapon(next.mainWeapon)
-        run.scene.syncAttackVfx(next.cosmetics.attackVfx)
+        run.scene.syncAttackVfx(effectiveVfx)
         run.scene.tuningTier = tuningTier
+        run.scene.tuningMarks = tuningMarks
         if !pending.contains(where: { $0.lane == "run" }) || run.target == nil {
             run.target = next.runTarget
         }
@@ -1044,6 +1073,9 @@ final class GameStore {
         var display = displays[name] ?? Display()
         display.scene.syncWeapon(state?.mainWeapon)
         display.scene.tuningTier = TuningVFX.tierIndex(forLevel: state?.tuning?.level ?? 0)
+        display.scene.tuningMarks = state.map {
+            GameTuning.marks(for: GameTuning.activeHarness(in: $0), in: $0)
+        } ?? TuningAgentMarks(adept: false, master: false)
         display.scene.step(to: date, still: still)
         displays[name] = display
         return display

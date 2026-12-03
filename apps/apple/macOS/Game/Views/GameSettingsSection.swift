@@ -236,7 +236,7 @@ struct GameSettingsSection: View {
         SettingsGroupSection(l10n.tr("game.settings.sectionProfile")) {
             if let gs = store.state, gs.heroRegistered {
                 HStack(spacing: 14) {
-                    GameHeroSpriteView(avatar: gs.heroAvatar, boxSize: 54)
+                    GameHeroSpriteView(avatar: gs.heroAvatar, boxSize: 54, respectEquippedSkin: false)
                         .frame(width: 64, height: 68)
                         .background(RoundedRectangle(cornerRadius: tokens.rSM, style: .continuous).fill(tokens.surface2))
                         .overlay(RoundedRectangle(cornerRadius: tokens.rSM, style: .continuous).strokeBorder(tokens.borderEtched, lineWidth: 1))

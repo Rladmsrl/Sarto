@@ -16,8 +16,13 @@ struct GameArenaScene {
     var popups: [GameStore.Popup] = []
     var banner: GameStore.Banner?
     /// Weapon tuning's looks tier (0...9, `TuningVFX.tierIndex(forLevel:)` of the tuning level),
-    /// drawn as a quiet idle aura around the agent.
+    /// driving both the agent's aura and its live attack/finisher VFX.
     var tuningTier: Int = 0
+    /// Cosmetic proficiency marks of the active weapon (adept finisher callout, master floor emblem).
+    var tuningMarks = TuningAgentMarks(adept: false, master: false)
+    var tuningCast: TuningArenaCast?
+    var tuningParticles: [TuningStageScene.Particle] = []
+    var tuningCallout: TuningStageScene.PixelText?
 
     var shots: [Projectile] = []
     var barrageBolts: [BarrageBolt] = []
@@ -277,6 +282,9 @@ struct GameArenaScene {
             popups.removeAll { now.timeIntervalSince($0.born) > 0.9 }
             if let b = banner, now.timeIntervalSince(b.born) > 1.8 { banner = nil }
             ult = nil
+            tuningCast = nil
+            tuningParticles.removeAll()
+            tuningCallout = nil
             barrageBolts.removeAll()
             barrageWaves.removeAll()
             effects.removeAll()
@@ -387,12 +395,21 @@ struct GameArenaScene {
                 survivingBolts.append(bolt)
                 continue
             }
+            bolt.age += dt
             bolt.vy += bolt.gravity * CGFloat(dt)
             bolt.x += bolt.vx * CGFloat(dt)
-            bolt.y += bolt.vy * CGFloat(dt)
+            let waveStep: CGFloat = bolt.waveAmp > 0
+                ? cos(CGFloat(bolt.age) * bolt.waveFreq + bolt.phase) * bolt.waveAmp * bolt.waveFreq * CGFloat(dt)
+                : 0
+            bolt.y += bolt.vy * CGFloat(dt) + waveStep
             if bolt.x >= bolt.targetX {
                 if target != nil && dead <= 0 {
-                    emitBarrageImpactSparks(at: CGPoint(x: bolt.targetX, y: bolt.y), tone: bolt.tone, thick: bolt.thick)
+                    emitBarrageImpactSparks(
+                        at: CGPoint(x: bolt.targetX, y: bolt.y),
+                        tone: bolt.tone,
+                        thick: bolt.thick,
+                        shape: bolt.shape
+                    )
                 }
             } else if bolt.x > -8 && bolt.x < Self.stageWidth + 12 && bolt.y > -12 && bolt.y < Self.stageHeight + 8 {
                 survivingBolts.append(bolt)
@@ -468,8 +485,205 @@ struct GameArenaScene {
         }
         fallingCrates = survivingCrates
 
+        stepTuningEffects(dt: dt, now: now)
+
         popups.removeAll { now.timeIntervalSince($0.born) > 0.9 }
         if let b = banner, now.timeIntervalSince(b.born) > 1.8 { banner = nil }
+    }
+
+    // MARK: - Tuning Attack Simulation
+
+    mutating func launchTuningAttack(agentId: String, big: Bool, payload: ImpactPayload, now: Date) {
+        // Flush any undelivered impact from an interrupted prior cast so HP and kills stay exact.
+        if let prior = tuningCast, !prior.payloadDelivered, let oldPayload = prior.payload {
+            applyImpact(oldPayload, now: now, still: false)
+        }
+        let tier = TuningVFX.clampedTier(tuningTier)
+        let major = TuningVFX.major(ofTier: tier)
+        let windup = big ? 0.0 : 0.0
+        let dur: Double = big
+            ? (major >= 5 ? 1.38 : (major >= 4 ? 1.22 : 1.05))
+            : (major >= 3 ? 0.78 : 0.68)
+        let hits = TuningStageScene.hitTimes(agentId: agentId, major: major, big: big)
+        let deliveryIdx = hits.lastIndex(where: \.main) ?? max(0, hits.count - 1)
+        tuningCast = TuningArenaCast(
+            agentId: agentId,
+            tier: tier,
+            major: major,
+            big: big,
+            age: 0,
+            windup: windup,
+            dur: dur,
+            hits: hits,
+            hitIdx: 0,
+            deliveryHitIdx: deliveryIdx,
+            payload: payload,
+            payloadDelivered: false
+        )
+        if agentId == "claude-code" && !big {
+            hop = max(hop, 0.28)
+        } else if agentId == "cline" {
+            lit = max(lit, dur)
+        } else if !big {
+            lunge = max(lunge, 0.16)
+        }
+    }
+
+    private mutating func stepTuningEffects(dt: Double, now: Date) {
+        if var c = tuningCallout {
+            c.age += dt
+            tuningCallout = c.age >= c.life ? nil : c
+        }
+
+        if !tuningParticles.isEmpty {
+            var kept = 0
+            let floorY = Double(Self.groundY)
+            for i in tuningParticles.indices {
+                var p = tuningParticles[i]
+                p.age += dt
+                guard p.age < p.life else { continue }
+                p.vy += p.g * dt
+                p.x += p.vx * dt
+                p.y += p.vy * dt
+                if p.g > 0 && p.y > floorY {
+                    p.y = floorY
+                    p.vy *= -0.35
+                    p.vx *= 0.65
+                }
+                tuningParticles[kept] = p
+                kept += 1
+            }
+            if kept < tuningParticles.count {
+                tuningParticles.removeLast(tuningParticles.count - kept)
+            }
+        }
+
+        guard var cast = tuningCast else { return }
+        cast.age += dt
+        let p = cast.progress
+        while cast.hitIdx < cast.hits.count && p >= cast.hits[cast.hitIdx].p {
+            let idx = cast.hitIdx
+            let hit = cast.hits[idx]
+            cast.hitIdx += 1
+            let shouldDeliver = !cast.payloadDelivered && idx == cast.deliveryHitIdx
+            let deliveryPayload: ImpactPayload?
+            if shouldDeliver {
+                deliveryPayload = cast.payload
+                cast.payload = nil
+                cast.payloadDelivered = true
+            } else {
+                deliveryPayload = nil
+            }
+            // Write back before applyImpact so any reads stay coherent.
+            tuningCast = cast
+            fireTuningHit(hit, cast: cast, deliveryPayload: deliveryPayload, now: now)
+            // Reload in case future logic modifies cast.
+            if let current = tuningCast { cast = current }
+        }
+        if cast.isFinished {
+            if !cast.payloadDelivered, let leftover = cast.payload {
+                cast.payload = nil
+                cast.payloadDelivered = true
+                tuningCast = nil
+                applyImpact(leftover, now: now, still: false)
+            } else {
+                tuningCast = nil
+            }
+        } else {
+            tuningCast = cast
+        }
+    }
+
+    private mutating func fireTuningHit(
+        _ hit: TuningStageScene.Hit,
+        cast: TuningArenaCast,
+        deliveryPayload: ImpactPayload?,
+        now: Date
+    ) {
+        let m = cast.major
+        let heavy = cast.big && hit.main
+        flash = max(flash, heavy ? 0.14 : (hit.main ? 0.09 : 0.06))
+        knock = max(knock, heavy ? 0.2 : (hit.main ? 0.12 : 0.07))
+        if heavy && m >= 3 {
+            shake = max(shake, m >= 5 ? 0.28 : 0.18)
+        }
+
+        let style = TuningVFX.styles[cast.agentId]
+        var tones: [TuningTone] = style?.rainbow == true
+            ? [.rainbow(0), .rainbow(1), .rainbow(2), .rainbow(3), .white]
+            : [.fx, .light, .white]
+        if heavy && hit.final && m >= 4 { tones.append(.gold) }
+        let count = (hit.main ? (cast.big ? 12 : 6) : 3) + m * (cast.big ? 2 : 1)
+        let sprite: String? = cast.agentId == "goose" ? "feather" : (cast.agentId == "pi" ? "cell" : nil)
+        let feather = sprite == "feather"
+        spawnTuningParticles(
+            x: Double(Self.targetCenterX),
+            y: Double(Self.targetCenterY) - 4,
+            count: count,
+            tones: tones,
+            speed: cast.big ? 48 : 30,
+            gravity: feather ? 18 : 105,
+            life: feather ? 0.95 : 0.5,
+            sprite: sprite
+        )
+
+        if let payload = deliveryPayload {
+            applyImpact(payload, now: now, still: false)
+        }
+
+        if cast.big && hit.final {
+            let text: String?
+            if tuningMarks.adept, let style {
+                text = style.signatureCallout(major: m)
+            } else if m >= 6 {
+                text = "GA RELEASE"
+            } else if m >= 5 {
+                text = "SINGULARITY"
+            } else if m >= 4 {
+                text = "LTS RELEASE"
+            } else {
+                text = nil
+            }
+            if let text {
+                tuningCallout = TuningStageScene.PixelText(
+                    text: text,
+                    tone: m >= 4 ? .goldLight : .light,
+                    life: 0.95
+                )
+            }
+        }
+    }
+
+    private mutating func spawnTuningParticles(
+        x: Double,
+        y: Double,
+        count: Int,
+        tones: [TuningTone],
+        speed: Double,
+        gravity: Double,
+        life: Double,
+        sprite: String?
+    ) {
+        guard !tones.isEmpty else { return }
+        for i in 0..<count {
+            let a = rand() * .pi * 2
+            let s = speed * (0.4 + rand() * 0.8)
+            let size = rand() < 0.3 ? 2 : 1
+            tuningParticles.append(TuningStageScene.Particle(
+                x: x,
+                y: y,
+                vx: cos(a) * s,
+                vy: sin(a) * s - speed * 0.35,
+                g: gravity,
+                tone: tones[i % tones.count],
+                sprite: sprite,
+                size: size,
+                life: life * (0.7 + rand() * 0.5)
+            ))
+        }
+        if tuningParticles.count > TuningStageScene.particleCap {
+            tuningParticles.removeFirst(tuningParticles.count - TuningStageScene.particleCap)
+        }
     }
 
     // MARK: - Event Playback
@@ -482,9 +696,13 @@ struct GameArenaScene {
 
         switch event.kind {
         case "spawn", "bossStart":
-            if let candidate = lastLethalCandidateId,
-               let idx = shots.firstIndex(where: { $0.id == candidate }),
-               shots[idx].payload?.killed == true
+            if var cast = tuningCast, cast.payload?.killed == true {
+                cast.payload?.killed = false
+                tuningCast = cast
+                emitTargetDeathBurst()
+            } else if let candidate = lastLethalCandidateId,
+                      let idx = shots.firstIndex(where: { $0.id == candidate }),
+                      shots[idx].payload?.killed == true
             {
                 shots[idx].payload?.killed = false
                 emitTargetDeathBurst()
@@ -600,6 +818,10 @@ struct GameArenaScene {
                 p.killed = true
                 activeUlt.pendingPayload = p
                 ult = activeUlt
+            } else if var cast = tuningCast, !cast.payloadDelivered, var p = cast.payload {
+                p.killed = true
+                cast.payload = p
+                tuningCast = cast
             } else if var land = pendingLand, var p = land.payload {
                 p.killed = true
                 land.payload = p
@@ -686,6 +908,12 @@ struct GameArenaScene {
             ult?.pendingPayload = nil
             applyImpact(pending, now: now, still: true)
         }
+        if let cast = tuningCast, !cast.payloadDelivered, let p = cast.payload {
+            tuningCast = nil
+            applyImpact(p, now: now, still: true)
+        } else {
+            tuningCast = nil
+        }
         if let land = pendingLand {
             pendingLand = nil
             if let p = land.payload {
@@ -741,6 +969,18 @@ struct GameArenaScene {
             return [.iris, .cobalt, .iris, .coral]
         case "pixel-confetti":
             return [.success, .amber, .cobalt, .iris, .coral]
+        case "sakura-blade":
+            return [.coral, .iris, .coral, .amber]
+        case "frost-shard":
+            return [.cobalt, .iris, .cobalt]
+        case "binary-matrix":
+            return [.success, .success, .cobalt]
+        case "solar-flare":
+            return [.amber, .amber, .coral]
+        case "aurora-ribbon":
+            return [.success, .cobalt, .iris]
+        case "chrono-glitch":
+            return [.cobalt, .coral, .iris]
         default:
             break
         }
@@ -765,40 +1005,158 @@ struct GameArenaScene {
         return tones
     }
 
+    private static func barrageShape(for attackVfx: String) -> BarrageShape {
+        switch attackVfx {
+        case "prism-beam": .beam
+        case "meteor-rain": .meteor
+        case "cyber-lightning": .zigzag
+        case "void-nova": .helix
+        case "pixel-confetti": .confetti
+        case "sakura-blade": .petal
+        case "frost-shard": .diamond
+        case "binary-matrix": .matrix
+        case "solar-flare": .spear
+        case "aurora-ribbon": .ribbon
+        case "chrono-glitch": .glitch
+        default: .pixel
+        }
+    }
+
     private mutating func spawnAmbientBarrageBolt() {
         guard barrageBolts.count < 30 else { return }
         barrageCounter &+= 1
         let origins = barrageOrigin()
         let tones = cachedBarrageTones
         let tone = tones[barrageCounter % tones.count]
+        let shape = Self.barrageShape(for: activeAttackVfx)
         let destX = Self.targetCenterX - 2
         let destY = Self.targetCenterY - 2 + CGFloat(rand() * 10 - 5)
-        let isMeteor = activeAttackVfx == "meteor-rain"
-        let isLightning = activeAttackVfx == "cyber-lightning"
-        let isPrism = activeAttackVfx == "prism-beam" || activeAttackVfx == "void-nova" || activeAttackVfx == "pixel-confetti"
 
-        if barrageCounter % 4 == 0 || isMeteor {
-            let from = CGPoint(x: origins.hero.x, y: origins.hero.y - 2)
-            let speed = CGFloat((isMeteor ? 210 : 240) + rand() * 45)
+        switch shape {
+        case .meteor:
+            let from = CGPoint(x: origins.hero.x, y: origins.hero.y - 3)
+            let speed = CGFloat(205 + rand() * 45)
             let flight = max(0.12, (destX - from.x) / speed)
-            let gravity: CGFloat = isMeteor ? 340 : 240
+            let gravity: CGFloat = 350
             let vy = ((destY - from.y) - 0.5 * gravity * flight * flight) / flight
             barrageBolts.append(BarrageBolt(
                 x: from.x, y: from.y, vx: speed, vy: vy, gravity: gravity,
-                targetX: destX, tone: isMeteor ? tone : (isPrism ? tone : .cobalt),
-                tailLength: isMeteor ? 5 : (isPrism ? 4 : 3), thick: isMeteor || isPrism, delay: 0
+                targetX: destX, tone: tone, tailLength: 5, thick: true, delay: 0, shape: .meteor
             ))
-        } else {
+        case .zigzag:
             let from = CGPoint(x: origins.agent.x, y: origins.agent.y + CGFloat(rand() * 6 - 3))
-            let speed = CGFloat((isLightning ? 380 : 290) + rand() * 75)
+            let speed = CGFloat(390 + rand() * 75)
+            let flight = max(0.09, (destX - from.x) / speed)
+            let vy = (destY - from.y) / flight
+            barrageBolts.append(BarrageBolt(
+                x: from.x, y: from.y, vx: speed, vy: vy, gravity: 0,
+                targetX: destX, tone: tone, tailLength: 6, thick: true, delay: 0, shape: .zigzag
+            ))
+        case .helix:
+            let from = CGPoint(x: origins.agent.x, y: origins.agent.y)
+            let speed = CGFloat(250 + rand() * 45)
+            let flight = max(0.12, (destX - from.x) / speed)
+            let vy = (destY - from.y) / flight
+            let phase: CGFloat = (barrageCounter % 2 == 0) ? 0 : .pi
+            barrageBolts.append(BarrageBolt(
+                x: from.x, y: from.y, vx: speed, vy: vy, gravity: 0,
+                targetX: destX, tone: tone, tailLength: 4, thick: true, delay: 0,
+                shape: .helix, waveAmp: 3.4, waveFreq: 19, phase: phase
+            ))
+        case .petal:
+            let from = CGPoint(x: origins.agent.x, y: origins.agent.y + CGFloat(rand() * 8 - 5))
+            let speed = CGFloat(195 + rand() * 50)
+            let flight = max(0.14, (destX - from.x) / speed)
+            let vy = (destY - from.y) / flight
+            barrageBolts.append(BarrageBolt(
+                x: from.x, y: from.y, vx: speed, vy: vy, gravity: 0,
+                targetX: destX, tone: tone, tailLength: 3, thick: false, delay: 0,
+                shape: .petal, waveAmp: 4.0, waveFreq: 11, phase: CGFloat(rand() * .pi * 2)
+            ))
+        case .diamond:
+            let from = CGPoint(x: origins.agent.x, y: origins.agent.y + CGFloat(rand() * 6 - 3))
+            let speed = CGFloat(345 + rand() * 65)
             let flight = max(0.10, (destX - from.x) / speed)
             let vy = (destY - from.y) / flight
             barrageBolts.append(BarrageBolt(
                 x: from.x, y: from.y, vx: speed, vy: vy, gravity: 0,
-                targetX: destX, tone: tone,
-                tailLength: isLightning ? 5 : (isPrism ? 4 : 3),
-                thick: isLightning || barrageCounter % 6 == 0, delay: 0
+                targetX: destX, tone: tone, tailLength: 4, thick: true, delay: 0, shape: .diamond
             ))
+        case .matrix:
+            let from = CGPoint(x: origins.agent.x, y: origins.agent.y + CGFloat(rand() * 8 - 4))
+            let speed = CGFloat(310 + rand() * 60)
+            let flight = max(0.10, (destX - from.x) / speed)
+            let vy = (destY - from.y) / flight
+            barrageBolts.append(BarrageBolt(
+                x: from.x, y: from.y, vx: speed, vy: vy, gravity: 0,
+                targetX: destX, tone: tone, tailLength: 5, thick: false, delay: 0, shape: .matrix
+            ))
+        case .spear:
+            let offsets: [CGFloat] = [-2.5, 2.5]
+            let speed = CGFloat(355 + rand() * 55)
+            for (idx, dy) in offsets.enumerated() where barrageBolts.count < 30 {
+                let from = CGPoint(x: origins.agent.x, y: origins.agent.y + dy)
+                let flight = max(0.10, (destX - from.x) / speed)
+                let vy = (destY + dy * 0.5 - from.y) / flight
+                barrageBolts.append(BarrageBolt(
+                    x: from.x, y: from.y, vx: speed, vy: vy, gravity: 0,
+                    targetX: destX, tone: idx == 0 ? .amber : tone,
+                    tailLength: 5, thick: true, delay: Double(idx) * 0.03, shape: .spear
+                ))
+            }
+        case .ribbon:
+            let from = CGPoint(x: origins.agent.x, y: origins.agent.y)
+            let speed = CGFloat(235 + rand() * 45)
+            let flight = max(0.12, (destX - from.x) / speed)
+            let vy = (destY - from.y) / flight
+            barrageBolts.append(BarrageBolt(
+                x: from.x, y: from.y, vx: speed, vy: vy, gravity: 0,
+                targetX: destX, tone: tone, tailLength: 6, thick: true, delay: 0,
+                shape: .ribbon, waveAmp: 3.6, waveFreq: 13, phase: CGFloat(barrageCounter) * 0.9
+            ))
+        case .glitch:
+            let from = CGPoint(x: origins.agent.x, y: origins.agent.y + CGFloat(rand() * 8 - 4))
+            let speed = CGFloat(365 + rand() * 80)
+            let flight = max(0.09, (destX - from.x) / speed)
+            let vy = (destY - from.y) / flight
+            barrageBolts.append(BarrageBolt(
+                x: from.x, y: from.y, vx: speed, vy: vy, gravity: 0,
+                targetX: destX, tone: tone, tailLength: 4, thick: true, delay: 0, shape: .glitch
+            ))
+        case .confetti:
+            let from = CGPoint(x: origins.hero.x, y: origins.hero.y - 2)
+            let speed = CGFloat(220 + rand() * 55)
+            let flight = max(0.12, (destX - from.x) / speed)
+            let gravity: CGFloat = 220
+            let vy = ((destY - from.y) - 0.5 * gravity * flight * flight) / flight
+            barrageBolts.append(BarrageBolt(
+                x: from.x, y: from.y, vx: speed, vy: vy, gravity: gravity,
+                targetX: destX, tone: tone, tailLength: 4, thick: true, delay: 0, shape: .confetti
+            ))
+        case .beam, .pixel:
+            if barrageCounter % 4 == 0 {
+                let from = CGPoint(x: origins.hero.x, y: origins.hero.y - 2)
+                let speed = CGFloat(240 + rand() * 45)
+                let flight = max(0.12, (destX - from.x) / speed)
+                let gravity: CGFloat = 240
+                let vy = ((destY - from.y) - 0.5 * gravity * flight * flight) / flight
+                barrageBolts.append(BarrageBolt(
+                    x: from.x, y: from.y, vx: speed, vy: vy, gravity: gravity,
+                    targetX: destX, tone: shape == .beam ? tone : .cobalt,
+                    tailLength: shape == .beam ? 5 : 3, thick: shape == .beam, delay: 0, shape: shape
+                ))
+            } else {
+                let from = CGPoint(x: origins.agent.x, y: origins.agent.y + CGFloat(rand() * 6 - 3))
+                let speed = CGFloat(290 + rand() * 75)
+                let flight = max(0.10, (destX - from.x) / speed)
+                let vy = (destY - from.y) / flight
+                barrageBolts.append(BarrageBolt(
+                    x: from.x, y: from.y, vx: speed, vy: vy, gravity: 0,
+                    targetX: destX, tone: tone,
+                    tailLength: shape == .beam ? 5 : 3,
+                    thick: shape == .beam || barrageCounter % 6 == 0, delay: 0, shape: shape
+                ))
+            }
         }
     }
 
@@ -810,6 +1168,7 @@ struct GameArenaScene {
     ) {
         let origins = barrageOrigin()
         let tones = cachedBarrageTones
+        let shape = Self.barrageShape(for: activeAttackVfx)
         let destX = Self.targetCenterX - 1
 
         for i in 0..<count {
@@ -821,13 +1180,18 @@ struct GameArenaScene {
             let destY = Self.targetCenterY - 3 + CGFloat(rand() * 12 - 6)
             let speed = CGFloat((heavy ? 340 : 300) + rand() * 70)
             let flight = max(0.10, (destX - from.x) / speed)
-            let gravity: CGFloat = fromHero ? 210 : 0
+            let gravity: CGFloat = (fromHero || shape == .meteor || shape == .confetti) ? 210 : 0
             let vy = ((destY - from.y) - 0.5 * gravity * flight * flight) / flight
             let tone = (heavy && i == 0) ? .amber : tones[barrageCounter % tones.count]
+            let wavy = (shape == .helix || shape == .petal || shape == .ribbon)
             barrageBolts.append(BarrageBolt(
                 x: from.x, y: from.y, vx: speed, vy: vy, gravity: gravity,
-                targetX: destX, tone: tone, tailLength: heavy ? 4 : 3,
-                thick: heavy || i % 2 == 0, delay: Double(i) * 0.035
+                targetX: destX, tone: tone, tailLength: heavy ? 5 : 4,
+                thick: heavy || i % 2 == 0, delay: Double(i) * 0.035,
+                shape: shape,
+                waveAmp: wavy ? 3.2 : 0,
+                waveFreq: wavy ? 14 : 0,
+                phase: CGFloat(i) * 1.1
             ))
         }
 
@@ -853,7 +1217,12 @@ struct GameArenaScene {
         ))
     }
 
-    private mutating func emitBarrageImpactSparks(at pos: CGPoint, tone: BarrageTone, thick: Bool) {
+    private mutating func emitBarrageImpactSparks(
+        at pos: CGPoint,
+        tone: BarrageTone,
+        thick: Bool,
+        shape: BarrageShape = .pixel
+    ) {
         guard particles.count < 110 else { return }
         let spriteColor: SpriteRGBA? = {
             if case .sprite(let c) = tone { return c }
@@ -863,18 +1232,58 @@ struct GameArenaScene {
             if case .success = tone { return true }
             return false
         }()
-        let sparkCount = thick ? 3 : 1
+        let useCobalt = {
+            if case .cobalt = tone { return true }
+            return false
+        }()
+        let useIris = {
+            if case .iris = tone { return true }
+            return false
+        }()
+        let useAmber = {
+            if case .amber = tone { return true }
+            return false
+        }()
+        let sparkCount: Int = {
+            switch shape {
+            case .confetti, .meteor, .spear: return thick ? 4 : 2
+            case .petal, .diamond, .matrix, .glitch, .ribbon: return thick ? 3 : 2
+            default: return thick ? 3 : 1
+            }
+        }()
         for _ in 0..<sparkCount where particles.count < 110 {
+            let (vx, vy, grav, life, sz): (CGFloat, CGFloat, CGFloat, Double, CGFloat) = {
+                switch shape {
+                case .petal:
+                    return (-CGFloat(12 + rand() * 28), CGFloat(rand() * 24 - 18), 18, 0.34 + rand() * 0.20, 1.2)
+                case .matrix:
+                    return (CGFloat(rand() * 14 - 7), CGFloat(14 + rand() * 34), 70, 0.24 + rand() * 0.16, 1.0)
+                case .diamond:
+                    return (-CGFloat(32 + rand() * 48), CGFloat(rand() * 46 - 24), 40, 0.22 + rand() * 0.14, 1.4)
+                case .ribbon:
+                    return (-CGFloat(16 + rand() * 26), -CGFloat(10 + rand() * 26), 12, 0.30 + rand() * 0.18, 1.2)
+                case .glitch:
+                    return (CGFloat(rand() * 90 - 45), CGFloat(rand() * 26 - 13), 0, 0.12 + rand() * 0.10, 1.6)
+                case .confetti:
+                    return (-CGFloat(18 + rand() * 44), -CGFloat(22 + rand() * 34), 95, 0.28 + rand() * 0.18, 1.5)
+                default:
+                    return (-CGFloat(26 + rand() * 52), CGFloat(rand() * 54 - 34), 110, 0.16 + rand() * 0.14, thick ? 1.5 : 1.0)
+                }
+            }()
             particles.append(Particle(
                 x: pos.x - 1,
                 y: pos.y,
-                vx: -CGFloat(26 + rand() * 52),
-                vy: CGFloat(rand() * 54 - 34),
-                gravity: 110,
-                life: 0.16 + rand() * 0.14,
+                vx: vx,
+                vy: vy,
+                gravity: grav,
+                life: life,
                 color: spriteColor,
                 useSuccessToken: useSuccess,
-                size: thick ? 1.5 : 1.0
+                useAmberToken: useAmber,
+                useCobaltToken: useCobalt,
+                useIrisToken: useIris,
+                size: sz,
+                sway: shape == .petal ? 14 : 0
             ))
         }
     }

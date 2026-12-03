@@ -2,14 +2,17 @@ import PrismDesign
 import SartoProtocol
 import SwiftUI
 
-/// Native macOS Pixel Arcade Build & Gear window (v2.0):
-/// Live battle animation lives in the Dynamic Island and Running Rail; this window stays a crisp,
-/// zero-canvas Obsidian Prism console focused on 2 tabs (Build & Shop | Wingmen), with a front-and-center
-/// Idle Vault Harvest celebration modal and a 3-Pick-1 Ace Todo Airdrop choice sheet.
+/// Native macOS Pixel Arcade Build & Gear window (v3.0 — Arcade Deck sidebar architecture):
+/// Live battle animation lives in the Dynamic Island and Running Rail; this window uses a
+/// persistent 216pt left dashboard sidebar (Hero, full Power formula, Coins, 4-page nav, and the
+/// single canonical Idle Vault) paired with 4 focused single-screen views on the right.
 struct ExpeditionWindowView: View {
     enum SectionTab: String, CaseIterable, Identifiable {
-        case loadout
-        case armory
+        case build
+        case packs
+        case tuning
+        case looks
+        case achievements
 
         var id: String { rawValue }
     }
@@ -31,13 +34,14 @@ struct ExpeditionWindowView: View {
 
     @Environment(\.dismissWindow) private var dismissWindow
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var tab: SectionTab = .loadout
+    @State private var tab: SectionTab = .build
     @State private var onScreen = false
     @State private var animator = BalatroScoringAnimator()
     @State private var activeSheet: ActiveSheet? = nil
     @State private var confirmModal: GameConfirmModal? = nil
     @State private var actionVfx: GameActionVfxEvent? = nil
     @State private var actionVfxCounter: Int = 0
+    @State private var noticeDismissTask: Task<Void, Never>? = nil
 
     private var tokens: PrismTokens { appState.tokens }
     private var l10n: PrismL10n { appState.l10n }
@@ -56,7 +60,7 @@ struct ExpeditionWindowView: View {
                 emptyView
             }
         }
-        .frame(minWidth: 800, minHeight: 500)
+        .frame(minWidth: 820, minHeight: 520)
         .background(tokens.background)
         .preferredColorScheme(appState.palette.colorScheme)
         .environment(\.prismTokens, tokens)
@@ -74,12 +78,25 @@ struct ExpeditionWindowView: View {
                 confirmModal = nil
                 actionVfx = nil
             }
+            if next?.todoCrate.pending == 0, store.lastNoticeKey == "notice.todoCrate" {
+                store.clearNotice()
+            }
             animator.sync(
                 state: next,
                 l10n: l10n,
                 motionTier: appState.motionTier,
                 reduceMotion: reduceMotion
             )
+        }
+        .onChange(of: resolvedNoticeText) { _, next in
+            noticeDismissTask?.cancel()
+            noticeDismissTask = nil
+            guard next != nil else { return }
+            noticeDismissTask = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(5))
+                guard !Task.isCancelled else { return }
+                store.clearNotice()
+            }
         }
         .onChange(of: tab) { _, _ in
             confirmModal = nil
@@ -92,6 +109,8 @@ struct ExpeditionWindowView: View {
             }
         }
         .onDisappear {
+            noticeDismissTask?.cancel()
+            noticeDismissTask = nil
             animator.cancel()
         }
         .sheet(item: $activeSheet, onDismiss: {
@@ -205,8 +224,8 @@ struct ExpeditionWindowView: View {
         let snappy = PrismSpringSpec.snappy.animation(tier: appState.motionTier, reduceMotion: reduceMotion)
 
         return ZStack {
-            VStack(spacing: 0) {
-                ExpeditionTopHeroBar(
+            HStack(spacing: 0) {
+                ExpeditionSidebarView(
                     store: store,
                     state: state,
                     animator: animator,
@@ -214,54 +233,100 @@ struct ExpeditionWindowView: View {
                     onHarvestVault: { harvestVault() }
                 )
                 .zIndex(5)
-                if let err = store.lastCommandError {
-                    errorBanner(err)
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                }
-                if let notice = resolvedNoticeText {
-                    noticeBanner(notice)
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                }
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 11) {
-                        if tab == .loadout {
-                            ExpeditionArenaSection(
-                                store: store,
-                                state: state,
-                                onOpenCrate: { openTodoSupply() }
-                            )
-                        }
 
-                        if let offer = state.offers.first {
-                            offerCard(offer, pendingCount: state.offers.count)
-                        }
-
-                        switch tab {
-                        case .loadout:
-                            BalatroLoadoutSection(
-                                store: store,
-                                state: state,
-                                animator: animator,
-                                onRequestConfirm: { modal in
-                                    withAnimation(snappy) {
-                                        confirmModal = modal
-                                    }
-                                },
-                                onActionVfx: { kind in
-                                    triggerActionVfx(kind)
-                                }
-                            )
-                        case .armory:
-                            WeaponsReportSectionView(
-                                store: store,
-                                state: state,
-                                onHarvestVault: { harvestVault() },
-                                harnessName: { appState.agentDisplayName(for: $0) }
-                            )
-                        }
+                VStack(spacing: 0) {
+                    if let err = store.lastCommandError {
+                        errorBanner(err)
+                            .transition(.move(edge: .top).combined(with: .opacity))
                     }
-                    .padding(14)
+                    if let notice = resolvedNoticeText {
+                        noticeBanner(notice)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 12) {
+                            switch tab {
+                            case .build:
+                                ExpeditionArenaSection(
+                                    store: store,
+                                    state: state,
+                                    onOpenCrate: { openTodoSupply() }
+                                )
+
+                                if let offer = state.offers.first {
+                                    offerCard(offer, pendingCount: state.offers.count)
+                                }
+
+                                BalatroLoadoutSection(
+                                    store: store,
+                                    state: state,
+                                    animator: animator,
+                                    onRequestConfirm: { modal in
+                                        withAnimation(snappy) {
+                                            confirmModal = modal
+                                        }
+                                    },
+                                    onActionVfx: { kind in
+                                        triggerActionVfx(kind)
+                                    },
+                                    onNavigateToPacks: {
+                                        tab = .packs
+                                    }
+                                )
+
+                            case .packs:
+                                if !state.packShop.packs.isEmpty {
+                                    ChipPackShopSection(
+                                        store: store,
+                                        state: state,
+                                        onActionVfx: { kind in
+                                            triggerActionVfx(kind)
+                                        }
+                                    )
+                                }
+
+                                if !state.codex.entries.isEmpty {
+                                    GameSectionCard {
+                                        VStack(alignment: .leading, spacing: 10) {
+                                            HStack(spacing: 6) {
+                                                Image(systemName: "book.closed.fill")
+                                                    .font(.system(size: 12, weight: .bold))
+                                                    .foregroundStyle(tokens.prismIris)
+                                                Text(l10n.tr("game.codex.sectionTitle"))
+                                                    .font(.system(size: 13, weight: .bold))
+                                                    .foregroundStyle(tokens.foreground)
+                                                Spacer()
+                                            }
+                                            CodexFogPanel(codex: state.codex, embeddedInScroll: false)
+                                        }
+                                    }
+                                }
+
+                            case .tuning:
+                                TuningSection(
+                                    store: store,
+                                    state: state,
+                                    harnessName: { appState.agentDisplayName(for: $0) }
+                                )
+
+                            case .looks:
+                                WeaponsReportSectionView(
+                                    store: store,
+                                    state: state,
+                                    harnessName: { appState.agentDisplayName(for: $0) },
+                                    onOpenAchievements: {
+                                        withAnimation(snappy) { tab = .achievements }
+                                    }
+                                )
+
+                            case .achievements:
+                                AchievementHandbookView(state: state)
+                            }
+                        }
+                        .padding(14)
+                    }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .animation(snappy, value: store.lastCommandError)
             .animation(snappy, value: resolvedNoticeText)

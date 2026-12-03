@@ -54,6 +54,13 @@ extension GameArenaScene {
             return
         }
 
+        // Play the unified tier-scaled choreography shared with the Weapon Tuning stage so the
+        // Dynamic Island and right-hand rail show the exact upgraded attacks and finishers.
+        if TuningVFX.styles[wid] != nil {
+            launchTuningAttack(agentId: wid, big: big, payload: payload, now: now)
+            return
+        }
+
         let home = weaponHome(for: spec)
         let spriteSize = atlas.sprite(wid)?.size ?? CGSize(width: 16, height: 16)
         let sw = spriteSize.width
