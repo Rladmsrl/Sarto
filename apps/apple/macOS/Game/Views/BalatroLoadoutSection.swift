@@ -113,7 +113,7 @@ struct BalatroLoadoutSection: View {
 
                 // Blind 4-Pack Chip Shop (falls back to legacy 3-slot shelf on older servers)
                 if !state.packShop.packs.isEmpty {
-                    ChipPackShopSection(store: store, state: state)
+                    ChipPackShopSection(store: store, state: state, onActionVfx: onActionVfx)
                 } else if !state.shop.items.isEmpty {
                     chipShopTray(shopEntries: analysis.shopEntries)
                 }

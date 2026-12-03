@@ -12,6 +12,7 @@ struct ChipPackShopSection: View {
 
     var store: GameStore
     let state: GameStateInfo
+    let onActionVfx: (GameActionVfxEvent.Kind) -> Void
 
     @State private var inspectedPack: GamePackOfferInfo? = nil
     @State private var shopWidth: CGFloat = 0
@@ -41,11 +42,9 @@ struct ChipPackShopSection: View {
 
                 Spacer(minLength: 4)
 
-                Text(
-                    pityReady
-                        ? "\(Image(systemName: "sparkles")) \(l10n.tr("game.packShop.acePityReady", "\(GameFormatting.patchMaxTier(in: state))"))"
-                        : l10n.tr("game.packShop.acePity", "\(packShop.acePity)", "\(packShop.acePityTarget)")
-                )
+                (pityReady
+                    ? Text("\(Image(systemName: "sparkles")) \(l10n.tr("game.packShop.acePityReady", "\(GameFormatting.patchMaxTier(in: state))"))")
+                    : Text(l10n.tr("game.packShop.acePity", "\(packShop.acePity)", "\(packShop.acePityTarget)")))
                 .font(.system(size: 9.5, weight: .bold))
                 .foregroundStyle(pityReady ? GameInk.onAmber(tokens) : tokens.prismIris)
                 .monospacedDigit()
@@ -64,7 +63,7 @@ struct ChipPackShopSection: View {
             }
 
             if let pending = packShop.pendingPack {
-                PendingPackRevealStage(store: store, state: state, pending: pending)
+                PendingPackRevealStage(store: store, state: state, pending: pending, onActionVfx: onActionVfx)
             } else {
                 LazyVGrid(columns: gridColumns, alignment: .leading, spacing: 8) {
                     ForEach(packShop.packs) { pack in
@@ -335,6 +334,7 @@ private struct PendingPackRevealStage: View {
     var store: GameStore
     let state: GameStateInfo
     let pending: GamePendingPackInfo
+    let onActionVfx: (GameActionVfxEvent.Kind) -> Void
 
     var body: some View {
         let packName = GameFormatting.packName(pending.packId, l10n: l10n)
@@ -390,14 +390,16 @@ private struct PendingPackRevealStage: View {
                     .buttonStyle(GamePressableButtonStyle())
                     .disabled(store.busy)
                 } else {
+                    let dustTarget = GamePackDustTarget.predict(pending: pending, state: state)
                     Button {
-                        Task { await store.send("dustPack") }
+                        dust(predicted: dustTarget)
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "sparkles")
                                 .font(.system(size: 9.5, weight: .bold))
-                            Text(l10n.tr("game.packReveal.dustAll"))
+                            Text(dustLabel(dustTarget))
                                 .font(.system(size: 10.5, weight: .bold))
+                                .lineLimit(1)
                         }
                         .foregroundStyle(tokens.prismIris)
                         .padding(.horizontal, 9)
@@ -410,6 +412,8 @@ private struct PendingPackRevealStage: View {
                     }
                     .buttonStyle(GamePressableButtonStyle())
                     .disabled(store.busy)
+                    .help(dustHelp(dustTarget))
+                    .layoutPriority(1)
                 }
             }
 
@@ -457,6 +461,46 @@ private struct PendingPackRevealStage: View {
                     lineWidth: 1
                 )
         )
+    }
+
+    private func dustLabel(_ target: GamePackDustTarget) -> String {
+        switch target {
+        case .shards(let defId, let stars, let shards, let need, _):
+            let name = GameFormatting.cardDefName(defId, l10n: l10n)
+            if shards + GamePackDustTarget.bonusShards >= need {
+                return l10n.tr("game.packReveal.dustToStarUp", name, "\(stars + 1)")
+            }
+            return l10n.tr("game.packReveal.dustTo", name, "\(GamePackDustTarget.bonusShards)")
+        case .refund(let coins):
+            guard coins > 0 else { return l10n.tr("game.packReveal.dustAll") }
+            return l10n.tr("game.packReveal.dustRefund", GameFormatting.formatCompact(coins))
+        }
+    }
+
+    private func dustHelp(_ target: GamePackDustTarget) -> String {
+        switch target {
+        case .shards(let defId, let stars, let shards, let need, let fromPack):
+            let name = GameFormatting.cardDefName(defId, l10n: l10n)
+            let gain = "\(GamePackDustTarget.bonusShards)"
+            let who = l10n.tr(fromPack ? "game.packReveal.dustHelpPack" : "game.packReveal.dustHelpCodex", name, gain)
+            let after = shards + GamePackDustTarget.bonusShards
+            let progress = after >= need
+                ? l10n.tr("game.packReveal.dustHelpStarUp", "\(stars + 1)")
+                : l10n.tr("game.packReveal.dustHelpProgress", "\(shards)", "\(need)", "\(after)", "\(need)")
+            return "\(who)\n\(progress)"
+        case .refund(let coins):
+            return l10n.tr("game.packReveal.dustHelpRefund", GameFormatting.formatCompact(coins))
+        }
+    }
+
+    private func dust(predicted: GamePackDustTarget) {
+        let before = state
+        Task {
+            guard await store.send("dustPack"), let after = store.state,
+                  let result = GamePackDustResult.diff(before: before, after: after, predicted: predicted)
+            else { return }
+            onActionVfx(.packDust(result))
+        }
     }
 }
 

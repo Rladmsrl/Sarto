@@ -2658,3 +2658,114 @@ struct GamePerkChoiceButton: View {
         }
     }
 }
+
+// MARK: - Blind Pack "Dust All" Target
+
+/// Where the `dustPack` command's consolation goes, worked out the way the game server picks it, so
+/// the button can say which chip gains shards before the player gives up the pack.
+enum GamePackDustTarget: Equatable {
+    /// Bonus Codex shards for one chip; `fromPack` is false when all three pulled chips were already
+    /// five-star and the server falls back to the whole Codex.
+    case shards(defId: String, stars: Int, shards: Int, shardsNeeded: Int, fromPack: Bool)
+    /// The whole Codex is five-star, so the server refunds a few coins instead.
+    case refund(coins: Int)
+
+    static let bonusShards = 2
+    static let maxStars = 5
+
+    static func predict(pending: GamePendingPackInfo, state: GameStateInfo) -> GamePackDustTarget {
+        let entries = state.packShopCodexEntriesById
+        struct Candidate {
+            let defId: String
+            let stars: Int
+            let shards: Int
+            let need: Int
+            let rank: Int
+            let order: Int
+        }
+        func best(_ candidates: [Candidate]) -> Candidate? {
+            // Server: fewest shards left to the next star, then the rarer chip, then its own order.
+            candidates.min { a, b in
+                let ra = max(0, a.need - a.shards)
+                let rb = max(0, b.need - b.shards)
+                if ra != rb { return ra < rb }
+                if a.rank != b.rank { return a.rank > b.rank }
+                return a.order < b.order
+            }
+        }
+
+        let pulled: [Candidate] = pending.slots.enumerated().compactMap { order, slot in
+            guard let card = slot.card, let defId = card.def else { return nil }
+            let entry = entries[defId]
+            let stars = entry?.stars ?? slot.newStars
+            guard stars < maxStars else { return nil }
+            return Candidate(
+                defId: defId,
+                stars: stars,
+                shards: entry?.shards ?? slot.newShards,
+                need: entry?.shardsNeeded ?? slot.shardsNeeded,
+                rank: GameFormatting.cardRarityRank(slot.rarity ?? GameFormatting.resolvedRarity(for: card)),
+                order: order
+            )
+        }
+        if let hit = best(pulled) {
+            return .shards(defId: hit.defId, stars: hit.stars, shards: hit.shards, shardsNeeded: hit.need, fromPack: true)
+        }
+
+        let codex: [Candidate] = state.codex.entries.enumerated().compactMap { order, entry in
+            guard entry.discovered, let defId = entry.def, entry.stars < maxStars else { return nil }
+            return Candidate(
+                defId: defId,
+                stars: entry.stars,
+                shards: entry.shards,
+                need: entry.shardsNeeded,
+                rank: GameFormatting.cardRarityRank(entry.rarity),
+                order: order
+            )
+        }
+        if let hit = best(codex) {
+            return .shards(defId: hit.defId, stars: hit.stars, shards: hit.shards, shardsNeeded: hit.need, fromPack: false)
+        }
+
+        let corePrice = state.packShop.packs.first(where: { $0.id == "core" })?.price ?? 0
+        return .refund(coins: min(50, corePrice / 4))
+    }
+}
+
+/// What a finished `dustPack` actually did, read from the Codex before and after it.
+enum GamePackDustResult: Equatable {
+    case shards(defId: String, stars: Int, starUps: Int, shards: Int, shardsNeeded: Int)
+    case refund(coins: Int)
+
+    static func diff(before: GameStateInfo, after: GameStateInfo, predicted: GamePackDustTarget) -> GamePackDustResult? {
+        let old = before.packShopCodexEntriesById
+        for entry in after.codex.entries {
+            guard entry.discovered, let defId = entry.def, let prev = old[defId] else { continue }
+            guard entry.stars != prev.stars || entry.shards != prev.shards else { continue }
+            return .shards(
+                defId: defId,
+                stars: entry.stars,
+                starUps: max(0, entry.stars - prev.stars),
+                shards: entry.shards,
+                shardsNeeded: entry.shardsNeeded
+            )
+        }
+        switch predicted {
+        case .refund(let coins):
+            return coins > 0 ? .refund(coins: coins) : nil
+        case .shards:
+            return nil
+        }
+    }
+}
+
+extension GameStateInfo {
+    /// Discovered Codex entries keyed by chip definition id.
+    var packShopCodexEntriesById: [String: GameCodexEntryInfo] {
+        var map: [String: GameCodexEntryInfo] = [:]
+        for entry in codex.entries where entry.discovered {
+            if let def = entry.def { map[def] = entry }
+        }
+        return map
+    }
+}

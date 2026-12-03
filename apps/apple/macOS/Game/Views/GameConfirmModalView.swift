@@ -16,6 +16,8 @@ struct GameActionVfxEvent: Equatable {
         /// The chapter's boss fell and the account moved on to the next chapter.
         case chapterClear(chapter: Int)
         case levelUp(level: Int)
+        /// A blind pack was given up for Codex shards (or, with a full Codex, a few coins).
+        case packDust(GamePackDustResult)
     }
 
     /// Milestones hold the toast longer than the feedback for a click.
@@ -23,6 +25,7 @@ struct GameActionVfxEvent: Equatable {
         switch kind {
         case .chapterClear: 2_200_000_000
         case .levelUp: 1_500_000_000
+        case .packDust: 1_600_000_000
         case .salvage, .merge: 1_150_000_000
         }
     }
@@ -1314,7 +1317,8 @@ struct GameActionVfxOverlay: View {
     private var isBigBurst: Bool {
         switch event.kind {
         case .merge, .chapterClear: true
-        case .salvage, .levelUp: false
+        case .packDust(.shards(_, _, let starUps, _, _)): starUps > 0
+        case .salvage, .levelUp, .packDust: false
         }
     }
 
@@ -1324,6 +1328,8 @@ struct GameActionVfxOverlay: View {
         case .merge: tokens.prismIris
         case .chapterClear: tokens.success
         case .levelUp: tokens.prismCobalt
+        case .packDust(.refund): tokens.prismAmber
+        case .packDust: tokens.prismIris
         }
     }
 
@@ -1333,6 +1339,8 @@ struct GameActionVfxOverlay: View {
         case .merge: [tokens.prismIris, tokens.prismAmber, tokens.prismCobalt, tokens.prismCoral]
         case .chapterClear: [tokens.success, tokens.prismAmber, tokens.prismCobalt, tokens.prismIris, tokens.prismCoral]
         case .levelUp: [tokens.prismCobalt, tokens.prismIris, tokens.success, tokens.prismCobalt]
+        case .packDust(.refund): [tokens.prismAmber, tokens.success, tokens.prismAmber, tokens.prismCoral]
+        case .packDust: [tokens.prismIris, tokens.prismCobalt, tokens.prismAmber, tokens.prismIris]
         }
     }
 
@@ -1378,6 +1386,27 @@ struct GameActionVfxOverlay: View {
                     .font(.system(size: 12, weight: .bold))
                     .foregroundStyle(tokens.prismCobalt)
                 Text(l10n.tr("game.vfx.levelUpToast", "\(level)"))
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(tokens.foreground)
+                    .monospacedDigit()
+            case .packDust(.shards(let defId, let stars, let starUps, let shards, let need)):
+                let name = GameFormatting.cardDefName(defId, l10n: l10n)
+                Image(systemName: starUps > 0 ? "star.fill" : "sparkles")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(starUps > 0 ? tokens.prismAmberInk : tokens.prismIris)
+                Text(
+                    starUps > 0
+                        ? l10n.tr("game.vfx.dustStarToast", name, "\(stars)")
+                        : l10n.tr("game.vfx.dustShardToast", name, "\(GamePackDustTarget.bonusShards)", "\(shards)", "\(need)")
+                )
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(tokens.foreground)
+                .monospacedDigit()
+            case .packDust(.refund(let coins)):
+                Image(systemName: "checkmark.seal.fill")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(tokens.prismAmberInk)
+                Text(l10n.tr("game.vfx.dustRefundToast", GameFormatting.formatCompact(coins)))
                     .font(.system(size: 12, weight: .bold))
                     .foregroundStyle(tokens.foreground)
                     .monospacedDigit()
