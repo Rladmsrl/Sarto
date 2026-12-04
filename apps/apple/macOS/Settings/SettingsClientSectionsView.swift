@@ -1739,10 +1739,19 @@ private struct NotificationsSettingsBody: View {
                     title: l10n.tr("settings.notifications.sound"),
                     subtitle: l10n.tr("settings.notifications.soundSub")
                 ) {
-                    Toggle("", isOn: $state.notificationPrefs.soundEnabled)
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
+                    HStack(spacing: 10) {
+                        SettingsPillButton(
+                            l10n.tr("settings.sound.preview"),
+                            icon: "speaker.wave.2.fill",
+                            disabled: !state.notificationPrefs.soundEnabled
+                        ) {
+                            SartoSoundManager.shared.preview(.turnCompleted)
+                        }
+                        Toggle("", isOn: $state.notificationPrefs.soundEnabled)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                    }
                 }
 
                 SettingsRowDivider()

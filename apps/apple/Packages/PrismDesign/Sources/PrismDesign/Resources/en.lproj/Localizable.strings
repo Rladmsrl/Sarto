@@ -1018,7 +1018,8 @@
 "settings.notifications.inAppPill.all" = "All";
 "settings.notifications.inAppPill.off" = "Off";
 "settings.notifications.sound" = "Notification Sound";
-"settings.notifications.soundSub" = "Play macOS Glass alert sound on background notifications";
+"settings.notifications.soundSub" = "Play distinct alert sounds for approvals, completed turns, errors, and low quota";
+"settings.sound.preview" = "Test";
 "settings.notifications.badge" = "Dock Icon Badge";
 "settings.notifications.badgeSub" = "Show pending approval and unread count on the Dock icon";
 
@@ -2321,6 +2322,9 @@
 "game.settings.showInIslandSub" = "Add an Arcade tab to the expanded Dynamic Island and show Todo airdrop notifications.";
 "game.settings.showArcadeWhenIdle" = "Mini Arcade in Collapsed Island When Idle";
 "game.settings.showArcadeWhenIdleSub" = "When no tasks are running and quotas are healthy, show a live mini pixel battlefield in the collapsed island.";
+"game.settings.sectionAudio" = "Sound";
+"game.settings.soundEnabled" = "Game Sound Effects";
+"game.settings.soundEnabledSub" = "Play sound effects for Todo supply crates, cleared plans, tuning, and reward claims.";
 "game.reg.requiredTitle" = "Create Your Pixel Hero";
 "game.reg.requiredSubtitle" = "Pick a nickname (a unique #xxxx tag is assigned automatically) and design your 16×22 pixel hero before the arcade starts.";
 "game.reg.createAction" = "Create Character";

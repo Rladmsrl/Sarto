@@ -137,6 +137,10 @@ final class PrismDynamicIslandCoordinator: IslandActionSink {
         NumFont.register()
         Fmt.symbol = "$"
         IslandMarkImageCache.warmUp()
+        SartoSoundManager.shared.configure(
+            notificationSoundEnabled: { [weak state] in state?.notificationPrefs.soundEnabled ?? true },
+            gameSoundEnabled: { [weak gameStore] in gameStore?.soundEnabled ?? true }
+        )
         systemAlerts.install()
         systemAlerts.onOpenSession = { [weak self] sessionId in
             self?.islandOpenApp(sessionId: sessionId)
@@ -367,7 +371,7 @@ final class PrismDynamicIslandCoordinator: IslandActionSink {
                             title: provider.name,
                             body: body,
                             sessionId: nil,
-                            sound: self.appState?.notificationPrefs.soundEnabled ?? true
+                            soundCue: .quotaLow
                         )])
                         return
                     }
@@ -384,6 +388,7 @@ final class PrismDynamicIslandCoordinator: IslandActionSink {
                         ),
                         percent: usedPct
                     )
+                    SartoSoundManager.shared.play(.quotaLow)
                 }
             }
             .store(in: &cancellables)
@@ -586,15 +591,6 @@ final class PrismDynamicIslandCoordinator: IslandActionSink {
                 title: l10n.tr("game.crate.popTitle"),
                 body: l10n.tr("game.crate.popBody", "\(pending)")
             )
-            if self.appState?.notificationPrefs.soundEnabled ?? true {
-                NSSound(named: NSSound.Name("Glass"))?.play()
-            }
-        }
-        gameStore.onTodoPlanCompleted = { [weak self] in
-            guard let self, self.isEnabled, self.gameStore.visible else { return }
-            if self.appState?.notificationPrefs.soundEnabled ?? true {
-                NSSound(named: NSSound.Name("Hero"))?.play()
-            }
         }
     }
 
@@ -943,14 +939,13 @@ final class PrismDynamicIslandCoordinator: IslandActionSink {
 
         // With the island off, the same events arrive as macOS notifications instead.
         guard isEnabled else {
-            let sound = state.notificationPrefs.soundEnabled
             var alerts = newRequests.map { req in
                 SystemAlertNotifier.Alert(
                     id: SystemAlertNotifier.requestID(req.key),
                     title: req.title,
                     body: req.lines.first ?? "",
                     sessionId: req.sessionId,
-                    sound: sound
+                    soundCue: .approvalNeeded
                 )
             }
             for pop in popsToEmit {
@@ -960,7 +955,7 @@ final class PrismDynamicIslandCoordinator: IslandActionSink {
                     title: pop.title,
                     body: pop.body,
                     sessionId: sessionId,
-                    sound: sound
+                    soundCue: SartoSoundCue.forIslandPopKind(pop.kind)
                 ))
             }
             systemAlerts.post(alerts)
@@ -968,7 +963,7 @@ final class PrismDynamicIslandCoordinator: IslandActionSink {
         }
 
         // The island opens to the approval card for the first new request; the card lists the rest.
-        var didNotify = false
+        var soundCues: [SartoSoundCue] = []
         if let firstNew = newRequests.first {
             model.pushPop(
                 rowKey: firstNew.rowKey,
@@ -976,17 +971,17 @@ final class PrismDynamicIslandCoordinator: IslandActionSink {
                 title: firstNew.title,
                 body: firstNew.lines.first ?? ""
             )
-            didNotify = true
+            soundCues.append(.approvalNeeded)
         }
 
         for pop in popsToEmit {
             model.pushPop(rowKey: pop.rowKey, kind: pop.kind, title: pop.title, body: pop.body)
-            didNotify = true
+            if let cue = SartoSoundCue.forIslandPopKind(pop.kind) {
+                soundCues.append(cue)
+            }
         }
 
-        if didNotify, state.notificationPrefs.soundEnabled {
-            NSSound(named: NSSound.Name("Glass"))?.play()
-        }
+        SartoSoundManager.shared.playHighestPriority(soundCues)
     }
 
     private func sessionTitle(
@@ -1158,6 +1153,7 @@ final class PrismDynamicIslandCoordinator: IslandActionSink {
             body: model.strings.text("pop.turnEndedBody"),
             agent: lead?.agent
         )
+        SartoSoundManager.shared.play(.turnCompleted)
     }
 
     func islandTriggerDemoApproval() {
@@ -1183,6 +1179,7 @@ final class PrismDynamicIslandCoordinator: IslandActionSink {
         model.demoRequest = demo
         model.refresh(visible: true)
         model.expand(by: .request)
+        SartoSoundManager.shared.play(.approvalNeeded)
     }
 
     /// Settings' previews; they show only while the island is on, and never turn it on.

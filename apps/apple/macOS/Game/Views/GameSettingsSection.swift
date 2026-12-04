@@ -166,6 +166,34 @@ struct GameSettingsSection: View {
                         }
                     }
                 }
+
+                // 3b. Unified Sound Effects Toggle (covers Todo drops, cleared plans & expedition actions)
+                SettingsGroupSection(l10n.tr("game.settings.sectionAudio")) {
+                    SettingsRowView(
+                        id: "game.soundEnabled",
+                        highlightedID: highlightedID,
+                        title: l10n.tr("game.settings.soundEnabled"),
+                        subtitle: l10n.tr("game.settings.soundEnabledSub")
+                    ) {
+                        HStack(spacing: 10) {
+                            SettingsPillButton(
+                                l10n.tr("settings.sound.preview"),
+                                icon: "speaker.wave.2.fill",
+                                disabled: !store.soundEnabled
+                            ) {
+                                SartoSoundManager.shared.preview(.gamePlanCompleted)
+                            }
+                            Toggle("", isOn: Binding(
+                                get: { store.soundEnabled },
+                                set: { store.soundEnabled = $0 }
+                            ))
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .labelsHidden()
+                            .accessibilityLabel(l10n.tr("game.settings.soundEnabled"))
+                        }
+                    }
+                }
             }
 
             // 4. Data & Transparency (always reachable when opted in or unlocked)

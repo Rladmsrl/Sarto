@@ -1018,7 +1018,8 @@
 "settings.notifications.inAppPill.all" = "全部";
 "settings.notifications.inAppPill.off" = "关闭";
 "settings.notifications.sound" = "提示音";
-"settings.notifications.soundSub" = "后台触发通知时播放系统提示音";
+"settings.notifications.soundSub" = "在需要审批、回合完成、出错或配额过低时播放区分提示音";
+"settings.sound.preview" = "试听";
 "settings.notifications.badge" = "Dock 图标徽标";
 "settings.notifications.badgeSub" = "在程序坞图标上显示待审批与未读会话总数";
 
@@ -2321,6 +2322,9 @@
 "game.settings.showInIslandSub" = "在灵动岛展开面板显示独立「街机」标签页，并在掉落 3-Todo 空投箱时弹出提醒。";
 "game.settings.showArcadeWhenIdle" = "闲置时折叠态显示迷你街机";
 "game.settings.showArcadeWhenIdleSub" = "无运行任务且配额健康时，折叠态灵动岛展示跨刘海迷你挂机战场与空投提醒。";
+"game.settings.sectionAudio" = "音效";
+"game.settings.soundEnabled" = "游戏音效";
+"game.settings.soundEnabledSub" = "在掉落 Todo 补给箱、清空任务计划、武器调校及领取奖励时播放提示音。";
 "game.reg.requiredTitle" = "创建你的像素主角";
 "game.reg.requiredSubtitle" = "先取一个昵称（系统会自动附加唯一 #xxxx 四位编号）并组合你的 16×22 像素形象，完成后即可开启像素街机。";
 "game.reg.createAction" = "前往创建角色";

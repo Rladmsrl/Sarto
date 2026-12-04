@@ -11,7 +11,7 @@ final class SystemAlertNotifier: NSObject, UNUserNotificationCenterDelegate {
         let title: String
         let body: String
         let sessionId: String?
-        let sound: Bool
+        let soundCue: SartoSoundCue?
     }
 
     private nonisolated static let sessionKey = "sessionId"
@@ -40,7 +40,11 @@ final class SystemAlertNotifier: NSObject, UNUserNotificationCenterDelegate {
                 let content = UNMutableNotificationContent()
                 content.title = alert.title
                 content.body = alert.body
-                if alert.sound { content.sound = .default }
+                if let cue = alert.soundCue,
+                   let sound = SartoSoundManager.shared.notificationSound(for: cue)
+                {
+                    content.sound = sound
+                }
                 if let sessionId = alert.sessionId {
                     content.userInfo = [Self.sessionKey: sessionId]
                     content.threadIdentifier = sessionId

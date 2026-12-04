@@ -252,12 +252,14 @@ final class GameTuningFlow {
         let toTier = TuningVFX.tierIndex(forLevel: roll.level)
         guard roll.success else {
             stageEvent = .miss(id: takeID())
+            SartoSoundManager.shared.play(.gameTuningMiss)
             let full = after.pity >= after.pityTarget
             showPill(full ? .pityFull : .miss(pity: after.pity, target: after.pityTarget), multiplier: nil, hold: 2.8)
             return
         }
         stageEvent = .success(id: takeID(), fromLevel: roll.fromLevel, toLevel: roll.level)
         let newLook = toTier > fromTier
+        SartoSoundManager.shared.play(newLook ? .gameTuningBreakthrough : .gameTuningSuccess)
         let kind: Pill.Kind
         if newLook {
             kind = .newLook(level: roll.level, tier: toTier)

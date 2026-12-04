@@ -51,12 +51,14 @@ final class GameStore {
     var showArcadeWhenIdle: Bool {
         didSet { UserDefaults.standard.set(showArcadeWhenIdle, forKey: Self.showArcadeWhenIdleKey) }
     }
+    var soundEnabled: Bool {
+        didSet { UserDefaults.standard.set(soundEnabled, forKey: Self.soundEnabledKey) }
+    }
 
     @ObservationIgnored var onWatchChanged: ((Bool) -> Void)?
     @ObservationIgnored var onSendCommand: ((String, [String: JSONValue], Int?) async -> GameCommandOutcome)?
     @ObservationIgnored var onOpenExpedition: (() -> Void)?
     @ObservationIgnored var onTodoCrateDropped: ((Int) -> Void)?
-    @ObservationIgnored var onTodoPlanCompleted: (() -> Void)?
     /// Asks the daemon to turn the game on or off; its new status, or nil when it could not be asked.
     @ObservationIgnored var onSetEnabled: ((Bool) async -> GameLinkStatusInfo?)?
     /// Requests a short-lived browser registration URL from the daemon.
@@ -65,6 +67,7 @@ final class GameStore {
     private static let showInRailKey = "sarto.game.showInRail"
     private static let showInIslandKey = "sarto.game.showInIsland"
     private static let showArcadeWhenIdleKey = "sarto.game.showArcadeWhenIdle"
+    private static let soundEnabledKey = "sarto.game.soundEnabled"
 
     /// Commands whose card/slot/choice inputs depend on the current server revision.
     private static let revisionGuardedCommands: Set<String> = [
@@ -76,11 +79,18 @@ final class GameStore {
         "tune",
     ]
 
+    /// Deliberate player reward-claim actions that play the harvest/reward cue on success.
+    private static let rewardClaimCommands: Set<String> = [
+        "claim", "claimBounty", "pickTodoCrate", "openTodoCrate",
+        "pickPackCard", "dustPack", "merge",
+    ]
+
     init() {
         let defaults = UserDefaults.standard
         self.showInRail = defaults.object(forKey: Self.showInRailKey) as? Bool ?? true
         self.showInIsland = defaults.object(forKey: Self.showInIslandKey) as? Bool ?? true
         self.showArcadeWhenIdle = defaults.object(forKey: Self.showArcadeWhenIdleKey) as? Bool ?? true
+        self.soundEnabled = defaults.object(forKey: Self.soundEnabledKey) as? Bool ?? true
         GameSpriteAtlas.preloadIfNeeded()
     }
 
@@ -750,7 +760,7 @@ final class GameStore {
             self?.todoPulsePlanClear = false
         }
         if planCompleted {
-            onTodoPlanCompleted?()
+            SartoSoundManager.shared.play(.gamePlanCompleted)
         }
     }
 
@@ -881,6 +891,8 @@ final class GameStore {
         }
         if !outcome.ok {
             lastCommandError = outcome.error ?? ""
+        } else if Self.rewardClaimCommands.contains(type) {
+            SartoSoundManager.shared.play(.gameRewardClaim)
         }
         return outcome.ok
     }
@@ -1015,6 +1027,9 @@ final class GameStore {
                 main.scene.triggerPowerUp(delta: delta, big: big)
             }
             if next.todoCrate.pending > prev.todoCrate.pending {
+                if visible {
+                    SartoSoundManager.shared.play(.gameCrateDropped)
+                }
                 onTodoCrateDropped?(next.todoCrate.pending)
             }
         }
