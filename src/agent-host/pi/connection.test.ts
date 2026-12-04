@@ -8,7 +8,7 @@ import { mkdir, mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   applyPatches,
   threadEntries,
@@ -912,5 +912,59 @@ describe("Sarto's own commands for pi", () => {
       'agent',
       'agent',
     ])
+  })
+
+  it('aborts a hanging hidden suggest fork via signal, skips extension, and isolates hidden events from parent', async () => {
+    const setup = await connect({
+      script: (pi, index) => {
+        if (index === 0) {
+          pi.state = { ...pi.state, sessionId: 'pi-parent' }
+          return
+        }
+        if (index === 1) {
+          // Second spawned process (hidden suggest fork) never answers get_state.
+          pi.handlers.get_state = () => {
+            throw new Error('silent')
+          }
+          pi.send = () => {}
+          return
+        }
+        // Third spawned process simulates a buggy fork returning the parent's sessionId.
+        pi.state = {
+          ...pi.state,
+          sessionId: 'pi-parent',
+          sessionFile: path.join(setup.agentDir, 'sessions', 'x', 't_dup.jsonl'),
+        }
+      },
+    })
+    const { connection, spawned, cwd, providers } = setup
+    const source = await sessionFile(setup, 'pi-parent')
+    await connection.resumeSession('pi-parent', cwd)
+    const seenParent = watch()
+    connection.register('pi-parent', seenParent.target)
+    const providerUpdatesBefore = providers.length
+
+    const controller = new AbortController()
+    const forking = connection.forkSession('pi-parent', cwd, {
+      hidden: 'suggest',
+      signal: controller.signal,
+    })
+    await vi.waitFor(() => expect(spawned).toHaveLength(2))
+    expect(spawned[1]!.options.args).toContain('--fork')
+    expect(spawned[1]!.options.args).toContain(source)
+    expect(spawned[1]!.options.args).not.toContain('-e')
+
+    controller.abort(new Error('cancelled suggestion'))
+    await expect(forking).rejects.toThrow('cancelled suggestion')
+    await tick()
+    expect(spawned[1]!.exitCode).toBe(0)
+    expect(providers).toHaveLength(providerUpdatesBefore)
+    expect(seenParent.entries()).toEqual([])
+    expect(seenParent.effects).toEqual([])
+
+    // A fork that reuses an active session id is rejected without touching the parent.
+    await expect(connection.forkSession('pi-parent', cwd, { hidden: 'suggest' })).rejects.toThrow(
+      /reused an active session id/i,
+    )
   })
 })

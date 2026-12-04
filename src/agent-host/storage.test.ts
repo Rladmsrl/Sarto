@@ -707,6 +707,33 @@ describe('the host files', () => {
     }
   })
 
+  it('keeps persisted session config values and drops malformed entries', () => {
+    const saved = {
+      ...session,
+      config: { mode: 'auto', model: 'opus', effort: 'high', fast: true },
+    }
+    expect(parseSessionsFile({ sessions: [saved] })).toEqual({ version: 1, sessions: [saved] })
+    expect(
+      parseSessionsFile({
+        sessions: [
+          {
+            ...session,
+            config: { mode: 'auto', fast: false, '': 'empty', badNum: 3, badObj: { x: 1 } },
+          },
+        ],
+      }),
+    ).toEqual({
+      version: 1,
+      sessions: [{ ...session, config: { mode: 'auto', fast: false } }],
+    })
+    for (const config of [null, 'auto', ['auto'], {}, { bad: 1 }]) {
+      expect(parseSessionsFile({ sessions: [{ ...session, config }] })).toEqual({
+        version: 1,
+        sessions: [session],
+      })
+    }
+  })
+
   it("keeps a project's worktree settings key by key", () => {
     const project = { path: '/repo', name: 'repo', addedAt: 1, lastOpenedAt: 2 }
     const worktree = {
@@ -765,6 +792,8 @@ describe('the host files', () => {
         lastOpenedAt: 2,
         pinnedAt: null,
         order: null,
+        sessionSort: 'activity',
+        defaultModel: null,
       },
     ])
     first.pin(first.match('/repo'), true)
@@ -870,17 +899,34 @@ describe('the host files', () => {
 
     const first = registry(3)
     await first.load()
-    expect(first.noProject()).toEqual({ pinnedAt: null })
+    expect(first.noProject()).toEqual({
+      pinnedAt: null,
+      sessionSort: 'activity',
+      pinnedSessionSort: 'pin',
+      pinnedProjectOrder: null,
+    })
     const heard: unknown[] = []
     first.onChange((_, noProject) => heard.push(noProject))
     first.pinNoProject(true)
     first.pinNoProject(true)
-    expect(heard).toEqual([{ pinnedAt: 3 }])
+    expect(heard).toEqual([
+      {
+        pinnedAt: 3,
+        sessionSort: 'activity',
+        pinnedSessionSort: 'pin',
+        pinnedProjectOrder: null,
+      },
+    ])
     await first.flush()
 
     const next = registry(4)
     await next.load()
-    expect(next.noProject()).toEqual({ pinnedAt: 3 })
+    expect(next.noProject()).toEqual({
+      pinnedAt: 3,
+      sessionSort: 'activity',
+      pinnedSessionSort: 'pin',
+      pinnedProjectOrder: null,
+    })
     expect(next.list()[0]).toMatchObject({ path: '/repo', pinnedAt: null })
     next.pinNoProject(false)
     await next.flush()
@@ -888,6 +934,108 @@ describe('the host files', () => {
     expect(parseProjectsFile({ projects: [], noProjectPinnedAt: 'soon' })).toEqual({
       version: 1,
       projects: [],
+    })
+  })
+
+  it('persists per-project, No project, and Pinned session sorts, custom orders, pinned project order, and per-project default model', async () => {
+    const at = (name: string) => ({ path: `/${name}`, name, addedAt: 1, lastOpenedAt: 2 })
+    const file = projectsFile(dir, log)
+    file.save({ version: 1, projects: [at('a'), at('b'), at('c')] })
+    await file.flush()
+    let time = 10
+    const makeRegistry = (platform: 'linux' | 'win32' = 'linux') =>
+      new Projects({
+        file: projectsFile(dir, log),
+        platform,
+        now: () => time++,
+        isDirectory: async () => true,
+      })
+
+    const first = makeRegistry()
+    await first.load()
+    const recA = first.match('/a')
+    first.setSessionSort(recA, 'custom', ['s3', 's1', 's2', 's1'])
+    first.setNoProjectSessionSort('created', ['np2', 'np1'])
+    first.setPinnedSessionSort('custom', ['p2', 'p1'])
+    first.setDefaultModel(recA, { agentId: 'claude-code', model: 'claude-opus-4-6' })
+
+    first.pin(recA, true)
+    first.pin(first.match('/b'), true)
+    first.setPinnedProjectOrder(['/b', '/a', '/b'])
+    first.pin(first.match('/c'), true)
+    first.pinNoProject(true)
+    expect(first.noProject().pinnedProjectOrder).toEqual(['/b', '/a', '/c', 'no-project'])
+
+    first.pin(first.match('/a'), false)
+    first.remove(first.match('/c'))
+    expect(first.noProject().pinnedProjectOrder).toEqual(['/b', 'no-project'])
+    await first.flush()
+
+    const reloaded = makeRegistry()
+    await reloaded.load()
+    expect(reloaded.list().find((p) => p.path === '/a')).toMatchObject({
+      path: '/a',
+      sessionSort: 'custom',
+      sessionOrder: ['s3', 's1', 's2'],
+      defaultModel: { agentId: 'claude-code', model: 'claude-opus-4-6' },
+    })
+    expect(reloaded.defaultModel('/a')).toEqual({
+      agentId: 'claude-code',
+      model: 'claude-opus-4-6',
+    })
+    expect(reloaded.noProject()).toEqual({
+      pinnedAt: expect.any(Number),
+      sessionSort: 'created',
+      sessionOrder: ['np2', 'np1'],
+      pinnedSessionSort: 'custom',
+      pinnedSessionOrder: ['p2', 'p1'],
+      pinnedProjectOrder: ['/b', 'no-project'],
+    })
+
+    // Clearing defaultModel removes it cleanly while keeping saved custom session order across sort switches.
+    reloaded.setDefaultModel(reloaded.match('/a'), null)
+    reloaded.setSessionSort(reloaded.match('/a'), 'activity')
+    reloaded.setPinnedSessionSort('pin')
+    await reloaded.flush()
+
+    const third = makeRegistry()
+    await third.load()
+    expect(third.list().find((p) => p.path === '/a')).toMatchObject({
+      sessionSort: 'activity',
+      sessionOrder: ['s3', 's1', 's2'],
+      defaultModel: null,
+    })
+    expect(third.noProject()).toMatchObject({
+      pinnedSessionSort: 'pin',
+      pinnedSessionOrder: ['p2', 'p1'],
+    })
+
+    // Malformed sort/order/defaultModel entries are dropped safely during parseProjectsFile.
+    expect(
+      parseProjectsFile({
+        projects: [
+          {
+            ...at('a'),
+            sessionSort: 'pin',
+            sessionOrder: ['x', '', 123, 's\0bad', 'z'.repeat(201), 'x', 'y'],
+            defaultModel: { agentId: 'claude-code', model: '' },
+          },
+          {
+            ...at('b'),
+            defaultModel: { agentId: 'codex', model: 'gpt-5.4' },
+          },
+        ],
+        noProjectSessionSort: 'unknown',
+        pinnedSessionSort: 'bogus',
+        pinnedProjectOrder: ['/b', '', 42, '/a\0/bad', `/${'p'.repeat(4_096)}`, '/b', 'no-project'],
+      }),
+    ).toEqual({
+      version: 1,
+      projects: [
+        { ...at('a'), sessionOrder: ['x', 'y'] },
+        { ...at('b'), defaultModel: { agentId: 'codex', model: 'gpt-5.4' } },
+      ],
+      pinnedProjectOrder: ['/b', 'no-project'],
     })
   })
 

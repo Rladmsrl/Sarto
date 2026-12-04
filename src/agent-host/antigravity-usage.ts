@@ -1,6 +1,8 @@
-// Google Antigravity's plan limits and G1 credits, read with the user's own `agy`, whose print mode
-// answers `/usage` and `/credits` itself with its own sign-in (see vendor-usage/antigravity.ts).
-// Signed out, agy answers them by opening a browser to sign in, so a read stops it at once.
+// Google Antigravity's plan limits and G1 credits, read with the user's own `agy`. agy 1.5.22+
+// exposes a standalone `agy usage --json` subcommand; older versions fall back to print mode
+// `agy -p "/usage" --output-format json` (see vendor-usage/antigravity.ts). Signed out, older agy
+// print mode opens a browser to sign in while `agy usage --json` prints a sign-in error, so any
+// auth prompt aborts the process immediately and surfaces `auth_required`.
 
 import type { Platform } from '@shared/platform'
 import { runProgram, type ProgramOptions, type ProgramRun } from './adapter-install'
@@ -9,16 +11,25 @@ import type { Env } from './find-command'
 import { t } from './i18n'
 import type { VendorUsage } from './vendor-usage/common'
 import {
+  ANTIGRAVITY_USAGE_SUBCOMMAND_VERSION,
   parseAntigravityCredits,
   parseAntigravityUsage,
   replyError,
 } from './vendor-usage/antigravity'
+import { versionAtLeast } from './versions'
 
-/** The line agy 1.5.9 prints as it opens its browser sign-in. */
-const SIGN_IN_PROMPT = /Authentication required/i
+/** Lines agy prints when signed out (`-p` browser flow or `agy usage --json` error). */
+const SIGN_IN_PROMPT = /Authentication required|Please sign in to view account usage/i
+
+/** Errors older agy builds emit when the standalone `usage` subcommand or `--json` is missing. */
+const UNSUPPORTED_USAGE_SUBCOMMAND =
+  /unexpected argument\s+["']?usage["']?|unknown (?:sub)?command|unknown flag|flags? provided but not defined|unrecognized (?:sub)?command|unrecognized (?:option|flag)/i
+
+const USAGE_SUBCOMMAND_ARGS = ['usage', '--json'] as const
+const PRINT_USAGE_ARGS = ['-p', '/usage', '--output-format', 'json'] as const
 
 /**
- * agy's print mode spawns a detached `--bg-updater` every 15 minutes; agy checks this variable for
+ * agy spawns a detached `--bg-updater` every 15 minutes; agy checks this variable for
  * the exact value `'true'` (not `'1'`), so silent background polls always disable it.
  */
 const DISABLE_AUTO_UPDATE = 'AGY_CLI_DISABLE_AUTO_UPDATE'
@@ -38,7 +49,7 @@ export interface AntigravityUsageDeps {
   name: string
   /** The user's `agy`. */
   program: string
-  /** What goes before the print mode's arguments. */
+  /** What goes before the usage/print flags. */
   args: readonly string[]
   /** The agent's environment. */
   env: Env
@@ -46,17 +57,38 @@ export interface AntigravityUsageDeps {
   cwd: string
   platform: Platform
   timeoutMs: number
+  /** Detected `agy` CLI version, when known; versions below 1.5.22 skip `agy usage --json`. */
+  version?: string | null
   /** Runs the program; tests pass their own. */
   run?: (options: ProgramOptions) => Promise<ProgramRun>
 }
 
-/** agy's JSON reply to one print-mode command. */
-async function ask(deps: AntigravityUsageDeps, command: 'usage' | 'credits'): Promise<unknown> {
+function shouldPreferUsageSubcommand(version?: string | null): boolean {
+  if (version && !versionAtLeast(version, ANTIGRAVITY_USAGE_SUBCOMMAND_VERSION)) return false
+  return true
+}
+
+function cliErrorLine(output: string): string | null {
+  for (const raw of output.split(/\r?\n/)) {
+    const match = /^error:\s*(.+)$/i.exec(raw.trim())
+    if (match?.[1]) return match[1].trim()
+  }
+  return null
+}
+
+type UsageAttempt = { ok: true; payload: unknown } | { ok: false; fallback: true }
+
+async function runInvocation(
+  deps: AntigravityUsageDeps,
+  command: 'usage' | 'credits',
+  invocationArgs: readonly string[],
+  allowSubcommandFallback: boolean,
+): Promise<UsageAttempt> {
   const abort = new AbortController()
   let signIn = false
   const run = await (deps.run ?? runProgram)({
     program: deps.program,
-    args: [...deps.args, '-p', `/${command}`, '--output-format', 'json'],
+    args: [...deps.args, ...invocationArgs],
     cwd: deps.cwd,
     env: pollEnv(deps.env, deps.platform),
     platform: deps.platform,
@@ -68,7 +100,8 @@ async function ask(deps: AntigravityUsageDeps, command: 'usage' | 'credits'): Pr
       abort.abort()
     },
   })
-  if (signIn) {
+  const outputText = run.output.toString()
+  if (signIn || SIGN_IN_PROMPT.test(outputText)) {
     throw new AgentRequestError(
       'auth_required',
       t('agent.antigravitySignedOut', { agent: deps.name }),
@@ -79,15 +112,48 @@ async function ask(deps: AntigravityUsageDeps, command: 'usage' | 'credits'): Pr
   }
   if (run.error) throw new Error(t('agent.program.notStarted', { name: 'agy', error: run.error }))
   try {
-    return JSON.parse(run.stdout) as unknown
+    return { ok: true, payload: JSON.parse(run.stdout) as unknown }
   } catch {
+    if (allowSubcommandFallback && UNSUPPORTED_USAGE_SUBCOMMAND.test(outputText)) {
+      return { ok: false, fallback: true }
+    }
+    const cliError = cliErrorLine(outputText)
+    if (cliError) {
+      throw new Error(t('agent.antigravityLimitsFailed', { agent: deps.name, error: cliError }))
+    }
     throw new Error(t('agent.antigravity.noJson', { command, code: String(run.code) }))
   }
 }
 
+/** agy's JSON reply to `usage` (preferring `agy usage --json` on 1.5.22+) or `/credits`. */
+async function ask(deps: AntigravityUsageDeps, command: 'usage' | 'credits'): Promise<unknown> {
+  if (command === 'usage') {
+    if (shouldPreferUsageSubcommand(deps.version)) {
+      const attempt = await runInvocation(deps, 'usage', USAGE_SUBCOMMAND_ARGS, true)
+      if (attempt.ok) return attempt.payload
+    }
+    const fallback = await runInvocation(deps, 'usage', PRINT_USAGE_ARGS, false)
+    if (!fallback.ok) {
+      throw new Error(t('agent.antigravity.noJson', { command: 'usage', code: 'null' }))
+    }
+    return fallback.payload
+  }
+  const credits = await runInvocation(
+    deps,
+    'credits',
+    ['-p', '/credits', '--output-format', 'json'],
+    false,
+  )
+  if (!credits.ok) {
+    throw new Error(t('agent.antigravity.noJson', { command: 'credits', code: 'null' }))
+  }
+  return credits.payload
+}
+
 /**
- * Reads the account's quota groups with `agy -p "/usage"`, then its G1 credits with `/credits`;
- * only for a Google or Gemini Enterprise sign-in. Credits that cannot be read leave the limits.
+ * Reads the account's quota groups with `agy usage --json` (falling back to `agy -p "/usage"` on
+ * older versions), then its G1 credits with `/credits`; only for a Google or Gemini Enterprise
+ * sign-in. Credits that cannot be read leave the limits.
  */
 export async function readAntigravityUsage(
   deps: AntigravityUsageDeps,

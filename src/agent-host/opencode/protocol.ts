@@ -56,6 +56,13 @@ export interface AgentInfo {
 export interface CommandInfo {
   name: string
   description?: string
+  source?: string
+}
+
+export interface SkillInfo {
+  id: string
+  name?: string
+  description?: string
 }
 
 export interface ServerInfo {
@@ -261,6 +268,7 @@ export interface EventData {
   'form.replied': OfSession & { id: string }
   'form.cancelled': { id: string; sessionID?: string }
   'command.updated': Record<string, unknown>
+  'skill.updated': Record<string, unknown>
   'model.updated': Record<string, unknown>
   'agent.updated': Record<string, unknown>
 }

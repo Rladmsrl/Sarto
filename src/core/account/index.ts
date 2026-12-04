@@ -274,15 +274,18 @@ export class Account {
   }
 
   /**
-   * An access token to send to Sarto's services and when to stop using it, refreshed when needed;
-   * null while signed out, or when none can be had now, as without the network. A sign-in the
-   * service ended signs out here, which `changed` reports.
+   * An access token to send to Sarto's services and when to stop using it, refreshed when needed
+   * (or when `refused` matches the cached access token); null while signed out, or when none can
+   * be had now, as without the network. A sign-in the service ended signs out here, which
+   * `changed` reports.
    */
-  async currentToken(): Promise<{ token: string; expiresAt: number } | null> {
+  async currentToken(
+    refused?: string | null,
+  ): Promise<{ token: string; expiresAt: number } | null> {
     if (!this.stored || this.signingIn || !this.options.cloud()) return null
     const generation = this.generation
     try {
-      const token = await this.accessToken(null)
+      const token = await this.accessToken(refused ?? null)
       const access = this.access
       return access?.token === token ? { token, expiresAt: access.expiresAt } : null
     } catch (error) {

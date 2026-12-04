@@ -171,4 +171,14 @@ describe('game wire command parser', () => {
       args: {},
     })
   })
+
+  it('parses retryPush with empty args', () => {
+    expect(parseCommand({ v: 1, actionId: 'r1', actor: 'player', type: 'retryPush' })).toEqual({
+      v: 1,
+      actionId: 'r1',
+      actor: 'player',
+      type: 'retryPush',
+      args: {},
+    })
+  })
 })

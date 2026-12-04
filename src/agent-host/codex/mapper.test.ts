@@ -628,6 +628,15 @@ describe('inter-session notifications', () => {
       { replaying: true },
     )
     expect(renamed.thread.session.title).toBe('Sarto: worker finished')
+    expect(renamed.effects).toEqual([{ kind: 'title', title: 'Sarto: worker finished' }])
+
+    const liveRenamed = run([
+      ['thread/name/updated', { threadId: 't1', threadName: 'Explicit Codex title' }],
+    ])
+    expect(liveRenamed.thread.session.title).toBe('Explicit Codex title')
+    expect(liveRenamed.effects).toEqual([
+      { kind: 'title', title: 'Explicit Codex title', explicit: true },
+    ])
   })
 
   it('hides rowless built-in MCP calls under a renamed server while still showing failed memory writes', () => {

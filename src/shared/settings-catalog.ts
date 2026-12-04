@@ -6,7 +6,12 @@ import { isFullAccessMode } from './agents'
 import { takesAutoCompact } from './auto-compact'
 import { IDLE_RELEASE_MODES } from './idle-release'
 import type { Platform } from './platform'
-import { type SettingsFile, type SettingsPatch } from './settings'
+import {
+  isSessionTitleConstraints,
+  MAX_SESSION_TITLE_CONSTRAINTS_CHARS,
+  type SettingsFile,
+  type SettingsPatch,
+} from './settings'
 import type { AgentId, HarnessId } from './thread'
 
 export const SETTINGS_SECTIONS = [
@@ -213,6 +218,36 @@ const ENTRIES = {
     keywords: 'general.lightModel.keywords',
     part: 'host',
     kind: 'info',
+  },
+  'general.localize-upstream-titles': {
+    section: 'general',
+    row: 'localize-upstream-titles',
+    group: 'general.groups.sessions',
+    name: 'general.localizeUpstreamTitles.name',
+    description: 'general.localizeUpstreamTitles.description',
+    keywords: 'general.localizeUpstreamTitles.keywords',
+    part: 'host',
+    access: 'change',
+    ...flag('general', 'localizeUpstreamTitles', (file) => file.general.localizeUpstreamTitles),
+  },
+  'general.session-title-constraints': {
+    section: 'general',
+    row: 'session-title-constraints',
+    group: 'general.groups.sessions',
+    name: 'general.sessionTitleConstraints.name',
+    description: 'general.sessionTitleConstraints.description',
+    keywords: 'general.sessionTitleConstraints.keywords',
+    part: 'host',
+    access: 'change',
+    kind: 'text',
+    chars: MAX_SESSION_TITLE_CONSTRAINTS_CHARS,
+    check: (value) => isSessionTitleConstraints(value),
+    get: (file) => file.general.sessionTitleConstraints,
+    patch: (value) => ({
+      general: {
+        sessionTitleConstraints: value === null ? '' : String(value),
+      },
+    }),
   },
 
   // ---- Appearance

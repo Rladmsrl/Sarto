@@ -86,3 +86,121 @@ describe('the host on the relay', () => {
     host.stop()
   })
 })
+
+describe('RelayHost auth refusal and resume recovery', () => {
+  const cleanups: (() => void)[] = []
+
+  afterEach(() => {
+    for (const cleanup of cleanups.splice(0).reverse()) cleanup()
+    vi.useRealTimers()
+  })
+
+  it('reports unauthorized (4401) and reconnects immediately when a fresh token is supplied', async () => {
+    const relays = new FakeRelays()
+    const key = await importRelayKey(await newRelaySeed())
+    const id = await relayHostId(key.publicKey)
+    const unauthorized: Array<{ region: string; token: string }> = []
+
+    const host = new RelayHost({
+      main: MAIN,
+      id,
+      key,
+      openSocket: relays.openSocket,
+      fetchInfo: relays.fetchInfo,
+      accepted: () => {},
+      changed: () => {},
+      unauthorized: (region, token) => unauthorized.push({ region: region.id, token }),
+      log: () => {},
+      timings: { refusedMs: 60_000 },
+    })
+    cleanups.push(() => host.stop())
+
+    host.start()
+    host.setToken('stale-token')
+
+    await expect.poll(() => unauthorized).toEqual([{ region: 'main', token: 'stale-token' }])
+    expect(host.status[0]?.connection).toEqual({ state: 'refused', error: 'unauthorized' })
+
+    relays.accounts.set('fresh-token', 'account-1')
+    host.setToken('fresh-token')
+
+    await expect.poll(() => host.status[0]?.connection.state).toBe('connected')
+    expect(relays.relay(MAIN).hosts.has(id)).toBe(true)
+  })
+
+  it('immediately retries without reporting unauthorized when a newer token arrived while 4401 was in flight', async () => {
+    const relays = new FakeRelays()
+    relays.accounts.set('fresh-token', 'account-1')
+    const key = await importRelayKey(await newRelaySeed())
+    const id = await relayHostId(key.publicKey)
+    const unauthorized: string[] = []
+
+    let interceptedFirst = false
+    const openSocket = (url: string, pin?: string): WebSocket => {
+      const socket = relays.openSocket(url, pin)
+      if (!interceptedFirst) {
+        interceptedFirst = true
+        const origSend = socket.send.bind(socket)
+        socket.send = (data: Parameters<WebSocket['send']>[0]): void => {
+          host.setToken('fresh-token')
+          origSend(data)
+        }
+      }
+      return socket
+    }
+
+    const host = new RelayHost({
+      main: MAIN,
+      id,
+      key,
+      openSocket,
+      fetchInfo: relays.fetchInfo,
+      accepted: () => {},
+      changed: () => {},
+      unauthorized: (_region, token) => unauthorized.push(token),
+      log: () => {},
+      timings: { refusedMs: 60_000 },
+    })
+    cleanups.push(() => host.stop())
+
+    host.start()
+    host.setToken('stale-token')
+
+    await expect.poll(() => host.status[0]?.connection.state).toBe('connected')
+    expect(unauthorized).toEqual([])
+  })
+
+  it('probes half-open connected sockets on resume() and retries waiting sockets immediately', async () => {
+    const relays = new FakeRelays()
+    relays.accounts.set('token-1', 'account-1')
+    const key = await importRelayKey(await newRelaySeed())
+    const id = await relayHostId(key.publicKey)
+    const relay = relays.relay(MAIN)
+
+    const host = new RelayHost({
+      main: MAIN,
+      id,
+      key,
+      openSocket: relays.openSocket,
+      fetchInfo: relays.fetchInfo,
+      accepted: () => {},
+      changed: () => {},
+      log: () => {},
+      timings: { pingMs: 60_000, pongMs: 40, retryMs: 20, maxRetryMs: 60_000 },
+    })
+    cleanups.push(() => host.stop())
+
+    host.start()
+    host.setToken('token-1')
+    await expect.poll(() => host.status[0]?.connection.state).toBe('connected')
+
+    relay.pongs = false
+    host.resume()
+
+    await expect.poll(() => host.status[0]?.connection.state, { timeout: 2_000 }).toBe('retrying')
+
+    relay.pongs = true
+    host.resume()
+    await expect.poll(() => host.status[0]?.connection.state, { timeout: 2_000 }).toBe('connected')
+  })
+})

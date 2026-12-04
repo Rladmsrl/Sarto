@@ -178,6 +178,8 @@ export interface RelayClient {
   token(): string | null
   /** Opens a socket to a relay, through the pin of a region at an IP address. */
   openSocket(url: string, pin?: string): WebSocket
+  /** An official relay refused the active credential (4401); `token` is the credential refused. */
+  unauthorized?(token: string): void
   /**
    * Reads JSON from a relay's URL, with the access token as a bearer token when given; rejects
    * when the relay cannot be reached. Without it the account's hosts cannot be listed.
@@ -1852,6 +1854,9 @@ export class HostClient {
         case 'aborted':
           throw new Error('Dialing is over')
         default:
+          if (result.kind === 'refused' && result.reason === 'unauthorized' && token) {
+            client.unauthorized?.(token)
+          }
           throw new RelayMissed('unreachable')
       }
     }
@@ -1941,7 +1946,11 @@ export class HostClient {
       }),
     )
     if (!answers.some(Array.isArray)) {
-      return answers.includes('unauthorized') ? { state: 'signed_out' } : { state: 'unavailable' }
+      if (answers.includes('unauthorized')) {
+        client.unauthorized?.(token)
+        return { state: 'signed_out' }
+      }
+      return { state: 'unavailable' }
     }
     const paired = new Set(
       this.options.hosts
@@ -2086,6 +2095,11 @@ export class HostClient {
   resume(): void {
     this.network = networkPrint()
     for (const link of this.links.values()) link.wake()
+  }
+
+  /** Retries hosts that are not currently connected, e.g. after a fresh relay token arrives. */
+  retryOffline(): void {
+    for (const link of this.links.values()) link.retry()
   }
 
   async stop(): Promise<void> {

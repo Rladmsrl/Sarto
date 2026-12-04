@@ -28,6 +28,7 @@ import type { RemoteStatus } from '@shared/remote/status'
 import type { SettingsFile, SettingsPatch } from '@shared/settings'
 import type { ThemeInstallResult } from '@shared/themes'
 import { isHarnessId } from '@shared/thread'
+import { isDesktopAppBinary } from '../agent-host/desktop-app-binary'
 import { isAbsolutePath } from '../agent-host/paths'
 import type { AgentFolders } from './agent-folders'
 import { isExecutableFile } from './executable'
@@ -70,9 +71,15 @@ export function deviceName(value: unknown): string {
 }
 
 /** A program the host may run, as a dialog picked it or a device typed it; refused otherwise. */
-export async function runnableProgram(file: string): Promise<string> {
-  if (!(await isExecutableFile(file))) {
+export async function runnableProgram(
+  file: string,
+  platform: Platform = process.platform as Platform,
+): Promise<string> {
+  if (!(await isExecutableFile(file, platform))) {
     throw invalid(t('hostAdmin.notProgram', { path: file }))
+  }
+  if (await isDesktopAppBinary(file, platform)) {
+    throw invalid(t('hostAdmin.desktopAppProgram', { path: file }))
   }
   return file
 }
@@ -343,7 +350,7 @@ export class HostAdmin {
         }
         const { harnessId, path: file } = fields(params)
         if (!isHarnessId(harnessId)) throw invalid(`Unknown harness "${String(harnessId)}"`)
-        const program = await runnableProgram(typedPath(file, 'path', platform))
+        const program = await runnableProgram(typedPath(file, 'path', platform), platform)
         settings.setAgentBinary(harnessId, program)
         return this.hostPart()
       }
@@ -354,7 +361,7 @@ export class HostAdmin {
           )
         }
         const { path: file } = fields(params)
-        settings.setShellPath(await runnableProgram(typedPath(file, 'path', platform)))
+        settings.setShellPath(await runnableProgram(typedPath(file, 'path', platform), platform))
         return this.hostPart()
       }
       case 'marketplace.setKeys':

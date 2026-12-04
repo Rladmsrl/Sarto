@@ -40,6 +40,7 @@ import { clientInfo } from '../core/account/service'
 import { locale as currentLocale, setLocale, t } from '../core/i18n'
 import { createLogger } from '../core/log'
 import { MarketKeys, marketKeysFile } from '../core/market-keys'
+import { watchClockJump } from '../core/clock-jump'
 import { RelayFeatures, RelayToken, readRelayFeatures } from '../core/relay-token'
 import { computerName, nodeSystemReleaseForRun } from '../core/system-name'
 import { resolveSystemLocale } from '../core/system-locale'
@@ -899,6 +900,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       admin
         ? admin.answer(deviceId, method, params)
         : { error: { code: 'unavailable', message: t('hostAdmin.starting') } },
+    relayUnauthorized: (token) => relayToken?.unauthorized(token),
     ...(selfUpdater
       ? {
           daemonUpdate: {
@@ -913,7 +915,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     let mainRelay = new RelayFeatures(() => readRelayFeatures(relayUrl))
     let relayOrigin = relayUrl
     relayToken = new RelayToken({
-      current: () => signedInCloud.account().currentToken(),
+      current: (refused) => signedInCloud.account().currentToken(refused),
       exchange: async () => {
         // Signing in to another server moves the relay and push gateway with it.
         const origin = rawRelayUrl ? relayUrl : signedInCloud.origin()
@@ -1172,6 +1174,11 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
   })
   priceUpdates.start()
   relayToken?.update()
+  const clockJump = watchClockJump((jumpMs) => {
+    log.info(`Wall clock jumped forward by ${Math.round(jumpMs / 1000)}s; resuming connections`)
+    relayToken?.resume()
+    running.resume()
+  })
   const buildDetails = formatDaemonBuildDetails(daemonMetadata)
   log.info(
     `Sarto daemon ${options.version}${buildDetails ? ` (${buildDetails})` : ''} running (pid ${process.pid}), data in ${options.dataPath}`,
@@ -1236,6 +1243,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         if (remoteSyncTimer) clearTimeout(remoteSyncTimer)
         if (verboseTimer) clearTimeout(verboseTimer)
         log.info('Stopping')
+        clockJump.stop()
         relayToken?.stop()
         cloudTheme?.stop()
         cloud?.stop()

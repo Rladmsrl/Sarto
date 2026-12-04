@@ -23,6 +23,9 @@ export const ANTIGRAVITY_TIER_VERSION = '1.5.9'
 /** The version agy's `/usage` and `/credits` replies were checked on; later ones keep them. */
 export const ANTIGRAVITY_USAGE_VERSION = '1.5.9'
 
+/** The version that added the standalone `agy usage --json` subcommand. */
+export const ANTIGRAVITY_USAGE_SUBCOMMAND_VERSION = '1.5.22'
+
 const answerTier = (meta: unknown) => object(object(object(meta)?.antigravity)?.tier)
 
 /** The plan's name in an answer's `_meta`, or null when it names none. */

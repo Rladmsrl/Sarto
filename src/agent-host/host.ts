@@ -3027,6 +3027,27 @@ export class AgentHost {
         path === null ? projects.pinNoProject(pinned) : projects.pin(projects.match(path), pinned),
       'projects.move': ({ path, before }) =>
         projects.move(projects.match(path), before === null ? null : projects.match(before)),
+      'projects.setPinnedOrder': ({ order }) => projects.setPinnedProjectOrder(order),
+      'projects.setSessionSort': ({ path, pinned, sort, order }) => {
+        if (pinned) {
+          projects.setPinnedSessionSort(sort, order)
+          return
+        }
+        if (sort === 'pin') {
+          throw new HostError('invalid_params', 'pin sort is only valid for the pinned group')
+        }
+        if (path === null || path === undefined) {
+          projects.setNoProjectSessionSort(sort, order)
+          return
+        }
+        projects.setSessionSort(projects.match(path), sort, order)
+      },
+      'projects.setDefaultModel': ({ path, defaultModel }) => {
+        if (defaultModel !== null && !agents.has(defaultModel.agentId)) {
+          throw new HostError('invalid_params', t('agent.unknown', { agent: defaultModel.agentId }))
+        }
+        projects.setDefaultModel(projects.match(path), defaultModel)
+      },
       'projects.noProject': () => projects.noProject(),
       'projects.worktreeSettings': ({ path }) =>
         projects.worktreeSettings(projects.match(path).path),

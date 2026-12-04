@@ -11,11 +11,13 @@ import {
   nextAgentColor,
   isFontFamilyName,
   isLinkSite,
+  isSessionTitleConstraints,
   isSidebarPage,
   readSidebarOrder,
   readSidebarPages,
   LIGHT_MODEL_CHARS,
   MAX_LINK_SITES,
+  MAX_SESSION_TITLE_CONSTRAINTS_CHARS,
   NEW_SESSION_LISTS,
   ONBOARDING_STEPS,
   SIDEBAR_PAGES,
@@ -213,6 +215,11 @@ function isWorktreeRoot(value: unknown, path: string): string | null {
   )
 }
 
+const isSessionTitleConstraintsValue: Check = (value, path) =>
+  isSessionTitleConstraints(value)
+    ? null
+    : `"${path}" must be a single-line trimmed string of at most ${MAX_SESSION_TITLE_CONSTRAINTS_CHARS} characters without control characters`
+
 const SECTION_FIELDS = {
   general: {
     language: oneOf(...LANGUAGE_SETTINGS),
@@ -228,6 +235,8 @@ const SECTION_FIELDS = {
     continueAfterLimit: isBoolean,
     agentPasswords: isBoolean,
     lightModel: isLightModel,
+    localizeUpstreamTitles: isBoolean,
+    sessionTitleConstraints: isSessionTitleConstraintsValue,
   },
   thread: {
     outlineSummaries: isBoolean,
@@ -1754,6 +1763,8 @@ export function hostSettings(settings: SettingsFile, systemLocale: Locale): Host
     continueAfterLimit: settings.general.continueAfterLimit,
     agentPasswords: settings.general.agentPasswords,
     lightModel: structuredClone(settings.general.lightModel),
+    localizeUpstreamTitles: settings.general.localizeUpstreamTitles,
+    sessionTitleConstraints: settings.general.sessionTitleConstraints,
     defaultAgent: settings.general.defaultAgent,
     computerUse: structuredClone(settings.computerUse),
     remoteTerminal: settings.remote.terminal,

@@ -399,19 +399,36 @@ export class PiConnection implements AgentConnection {
   }
 
   /** Starts a session's process and takes the session in, once pi named it and has a model. */
-  private async open(session: Session, start: Start): Promise<void> {
+  private async open(session: Session, start: Start, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted()
     const proc = await this.launch(session, start)
     session.proc = proc
+    const abort = (): void => void this.stop(session, proc)
+    signal?.addEventListener('abort', abort, { once: true })
     try {
-      await proc.ready
+      if (signal?.aborted) {
+        abort()
+        signal.throwIfAborted()
+      }
+      await raceAbort(proc.ready, signal)
+      signal?.throwIfAborted()
       if (session.models.length === 0 && !hasModel(session.model)) {
         throw new AgentRequestError('auth_required', t('pi.auth.required'))
       }
     } catch (error) {
       if (session.proc === proc) session.proc = null
-      const failure = this.startError(error, proc)
+      const failure = signal?.aborted
+        ? (signal.reason ?? new Error('Aborted'))
+        : this.startError(error, proc)
       void this.stop(session, proc)
+      if (start.kind === 'fork' && session.file && session.file !== start.file) {
+        const file = session.file
+        session.file = null
+        void removeSessionFile(file).catch(() => {})
+      }
       throw failure
+    } finally {
+      signal?.removeEventListener('abort', abort)
     }
     this.sessions.set(session.id, session)
     if (!session.hidden) this.announceCommands(session, proc)
@@ -420,7 +437,7 @@ export class PiConnection implements AgentConnection {
   async newSession(cwd: string, options: SessionOptions = {}): Promise<OpenedSession> {
     this.assertOpen()
     const session = this.blank(cwd, options)
-    await this.open(session, { kind: 'new' })
+    await this.open(session, { kind: 'new' }, options.signal)
     return { sessionId: session.id, config: this.config(session), ...this.harness() }
   }
 
@@ -474,7 +491,7 @@ export class PiConnection implements AgentConnection {
     const session = this.blank(cwd, options)
     session.id = sessionId
     session.undelivered = existing?.undelivered ?? []
-    await this.open(session, { kind: 'resume', file })
+    await this.open(session, { kind: 'resume', file }, options.signal)
     return session
   }
 
@@ -485,10 +502,15 @@ export class PiConnection implements AgentConnection {
     point?: ForkPoint,
   ): Promise<OpenedSession> {
     this.assertOpen()
+    options.signal?.throwIfAborted()
     const source = await this.fileOf(sessionId, this.sessions.get(sessionId)?.cwd ?? cwd)
     const session = this.blank(cwd, options)
     // A session pi wrote no file for holds nothing, so its fork is a new session.
-    await this.open(session, source ? { kind: 'fork', file: source } : { kind: 'new' })
+    await this.open(
+      session,
+      source ? { kind: 'fork', file: source } : { kind: 'new' },
+      options.signal,
+    )
     if (point && source) {
       try {
         await this.cutAt(session, point)
@@ -643,7 +665,7 @@ export class PiConnection implements AgentConnection {
     const command = (await this.context.currentCli?.(this.cli)) ?? this.cli
     const args = [...spec.args, '--no-themes']
     const extra: Record<string, string> = {}
-    if (this.extension) {
+    if (this.extension && session.options.hidden !== 'suggest') {
       args.push('-e', this.extension)
       extra[SCOPE_VARIABLE] = '1'
       const servers = piServers(session.options.mcpServers ?? [])
@@ -655,6 +677,7 @@ export class PiConnection implements AgentConnection {
       // Without a file pi was never prompted in it, and takes the id for a session it starts.
       args.push(...(start.file ? ['--session', start.file] : ['--session-id', session.id]))
     }
+    session.options.signal?.throwIfAborted()
     const stop = new AbortController()
     const child = this.context.spawn({
       command,
@@ -689,6 +712,12 @@ export class PiConnection implements AgentConnection {
 
   private async handshake(session: Session, proc: Proc, start: Start): Promise<void> {
     const state = await proc.rpc.request<PiState>({ type: 'get_state' }, START_TIMEOUT_MS)
+    if (proc.stopping) {
+      if (start.kind === 'fork' && state.sessionFile && state.sessionFile !== start.file) {
+        void removeSessionFile(state.sessionFile).catch(() => {})
+      }
+      throw new PiClosed()
+    }
     if (start.kind === 'resume' && state.sessionId !== session.id) {
       // Pi opened a file as a session of another id, so this is not the session asked for.
       throw new AgentRequestError(
@@ -697,16 +726,22 @@ export class PiConnection implements AgentConnection {
         RESOURCE_NOT_FOUND,
       )
     }
+    if (start.kind === 'fork' && this.sessions.has(state.sessionId)) {
+      if (state.sessionFile && state.sessionFile !== start.file) {
+        void removeSessionFile(state.sessionFile).catch(() => {})
+      }
+      throw new AgentRequestError('agent_error', 'Pi fork reused an active session id')
+    }
     this.named(session, state)
     const [models, levels] = await Promise.all([
-      proc.rpc.request<{ models?: PiModel[] }>({ type: 'get_available_models' }),
+      proc.rpc.request<{ models?: PiModel[] }>({ type: 'get_available_models' }, START_TIMEOUT_MS),
       proc.rpc
-        .request<{ levels?: string[] }>({ type: 'get_available_thinking_levels' })
+        .request<{ levels?: string[] }>({ type: 'get_available_thinking_levels' }, START_TIMEOUT_MS)
         .catch(() => ({ levels: [] as string[] })),
     ])
     session.models = Array.isArray(models?.models) ? models.models : []
     session.levels = Array.isArray(levels?.levels) ? levels.levels : []
-    this.hooks.modelProviders?.(modelProviders(session.models))
+    if (!session.hidden) this.hooks.modelProviders?.(modelProviders(session.models))
     this.took(session, state)
   }
 
@@ -1090,6 +1125,7 @@ export class PiConnection implements AgentConnection {
       session.turn.started = true
       return
     }
+    if (session.hidden) return
     // A run pi starts by itself, as for a message an extension sent, is a turn of its own.
     const turn = this.newTurn(
       session,
@@ -1438,6 +1474,7 @@ export class PiConnection implements AgentConnection {
    * Without a target yet, the mapping waits for one.
    */
   private deliver(sessionId: string, map: Deferred): boolean | null {
+    if (this.sessions.get(sessionId)?.hidden) return null
     const target = this.targets.get(sessionId)
     if (!target) {
       this.hold(sessionId, map)
@@ -1495,6 +1532,25 @@ const QUIET: ReadonlySet<string> = new Set([
   'entry_appended',
   'bash_execution_update',
 ])
+
+function raceAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.reject(signal.reason ?? new Error('Aborted'))
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => reject(signal.reason ?? new Error('Aborted'))
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(error)
+      },
+    )
+  })
+}
 
 async function isFile(file: string): Promise<boolean> {
   return (await stat(file).catch(() => null))?.isFile() ?? false

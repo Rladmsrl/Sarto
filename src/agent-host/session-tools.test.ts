@@ -1,8 +1,12 @@
+import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv'
+import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { describe, expect, it, vi } from 'vitest'
 import type { AgentOptions, AgentStatus, RunningWork } from '@shared/agent-host'
 import type { ConfigOption } from '@shared/thread'
+import type { RenderedTurn } from './carried-context'
 import type { Caller } from './mcp-common'
 import {
+  SESSION_TOOLS,
   SessionTools,
   type SessionToolsDeps,
   type ToolDelivery,
@@ -500,5 +504,118 @@ describe('null optional arguments', () => {
     const out = await t.call(caller, 'start_session', { prompt: null })
     expect(out.isError).toBe(true)
     expect(start).not.toHaveBeenCalled()
+  })
+})
+
+describe('SESSION_TOOLS outputSchema validation', () => {
+  const schemaValidator = new AjvJsonSchemaValidator()
+  const validators = new Map(
+    SESSION_TOOLS.map((tool) => [
+      tool.name,
+      schemaValidator.getValidator(tool.outputSchema as Record<string, unknown>),
+    ]),
+  )
+
+  function expectValidOutput(toolName: string, out: CallToolResult): void {
+    const validate = validators.get(toolName)
+    expect(validate, `missing outputSchema validator for ${toolName}`).toBeDefined()
+    expect(out.structuredContent, `missing structuredContent for ${toolName}`).toBeDefined()
+    const check = validate!(out.structuredContent)
+    expect(check.errorMessage, `${toolName}: ${check.errorMessage}`).toBeUndefined()
+    expect(check.valid).toBe(true)
+  }
+
+  it('validates send_message structured output for sent, steered, interrupted, queued, and errors', async () => {
+    for (const [delivery, now] of [
+      [{ delivered: 'sent' }, false],
+      [{ delivered: 'steered' }, true],
+      [{ delivered: 'interrupted' }, true],
+      [{ delivered: 'queued' }, false],
+      [{ delivered: 'queued', reason: 'its turn was ending' }, true],
+    ] as [ToolDelivery, boolean][]) {
+      const { tools: t } = tools(delivery)
+      const out = await t.call(caller, 'send_message', { id: 'started', text: 'hello', now })
+      expect(out.isError).toBeUndefined()
+      expectValidOutput('send_message', out)
+    }
+
+    const { tools: t } = tools()
+    const selfErr = await t.call(caller, 'send_message', { id: 'starter', text: 'loop' })
+    expect(selfErr.isError).toBe(true)
+    expectValidOutput('send_message', selfErr)
+  })
+
+  it('validates all remaining SESSION_TOOLS structured outputs against their declared outputSchemas', async () => {
+    const startedChild: ToolSession = { ...session('child-1', 'starter'), status: 'ready' }
+    const allSessions: ToolSession[] = [session('starter', null), startedChild]
+    const lastReplies = new Map<string, string | null>([
+      ['starter', null],
+      ['child-1', 'short reply'],
+    ])
+    const t = new SessionTools({
+      info: (id: string) => allSessions.find((s) => s.id === id) ?? null,
+      list: () => allSessions,
+      lastReply: async (id: string) => lastReplies.get(id) ?? null,
+      history: async (): Promise<RenderedTurn[]> => [
+        {
+          number: 1,
+          agentId: 'codex',
+          user: 'hello',
+          assistant: 'world',
+        },
+      ],
+      rename: (id: string, nextTitle: string) => {
+        const target = allSessions.find((s) => s.id === id)
+        if (target) target.title = nextTitle
+      },
+      work: (): RunningWork[] => [],
+      archiveAfterTurn: () => {},
+      archiveNow: async () => {},
+      start: async () => 'child-1',
+      started: () => [],
+      limits: () => ({ maxSessions: 10, maxDepth: 3, maxRunning: 4 }),
+      carried: () => ({}),
+      agentOptions: (): AgentOptions | null => null,
+      readOptions: async () => {},
+      choices: async () => ({ model: { id: 'gpt-5.4', name: 'GPT-5.4' }, effort: null }),
+      held: () => false,
+      name: () => 'Starter',
+      agentName: () => 'Codex',
+      agentLabel: () => 'Codex',
+      agents: () => [
+        {
+          id: 'codex',
+          name: 'Codex',
+          harnessId: 'codex',
+          harnessName: 'Codex',
+          state: 'ready',
+          signIn: 'signed-in',
+        } as unknown as AgentStatus,
+      ],
+      mode: async (): Promise<ToolMode | null> => ({
+        id: 'agent-full-access',
+        name: 'Full access',
+      }),
+      starterRank: () => 4,
+      offersFullAccess: () => true,
+      startMode: () => undefined,
+      now: () => 1_700_000_000_000,
+    } as unknown as SessionToolsDeps)
+
+    expectValidOutput('list_agents', await t.call(caller, 'list_agents', {}))
+    expectValidOutput('list_sessions', await t.call(caller, 'list_sessions', {}))
+    expectValidOutput('get_session', await t.call(caller, 'get_session', { id: 'starter' }))
+    expectValidOutput('get_session', await t.call(caller, 'get_session', { id: 'child-1' }))
+    expectValidOutput(
+      'rename_session',
+      await t.call(caller, 'rename_session', { id: 'child-1', title: 'Renamed child' }),
+    )
+    expectValidOutput('archive_session', await t.call(caller, 'archive_session', {}))
+    expectValidOutput('archive_session', await t.call(caller, 'archive_session', { id: 'child-1' }))
+    expectValidOutput('start_session', await t.call(caller, 'start_session', { prompt: 'work' }))
+    expectValidOutput(
+      'read_session_history',
+      await t.call(caller, 'read_session_history', { id: 'child-1' }),
+    )
   })
 })

@@ -425,6 +425,12 @@ export function mcpServers(servers: readonly McpServer[] | undefined): AcpMcpSer
 const AGY_SERVER_RESTART_NOTICE =
   /All your subagents and background tasks have been stopped due to server restart\./i
 
+const AGY_PROGRESS_UPDATES = new Set<string>([
+  'agent_thought_chunk',
+  'tool_call',
+  'tool_call_update',
+])
+
 /** Matches Antigravity's server-restart notice emitted when a fresh process resumes a session. */
 export function isAgyServerRestartNotice(text: string): boolean {
   return AGY_SERVER_RESTART_NOTICE.test(text)
@@ -478,6 +484,10 @@ export class AcpConnection implements AgentConnection {
   private readonly chains = new Map<string, PromptChain>()
   /** agy sessions resumed right after Sarto's own clean idle release, cleared after the first prompt. */
   private readonly agyCleanResumes = new Set<string>()
+  /** Trailing error notice observed during the current agy prompt. */
+  private readonly agyTurnNotice = new Map<string, { id: string | null; message: string }>()
+  /** agy sessions whose current prompt or steered segment is a `/compact` awaiting completion. */
+  private readonly agyPendingCompact = new Set<string>()
   /** Suppressed restart message ids per session for the active clean-resume window. */
   private readonly agySuppressedMessages = new Map<string, Set<string>>()
   /** agy's commands, by session: the turn's, and those that outlived theirs. */
@@ -865,6 +875,30 @@ export class AcpConnection implements AgentConnection {
       this.countChunk(sessionId, update, replaying)
       const out = this.withAccess(sessionId, this.map(update, ctx))
       target.apply(out)
+      if (!replaying && this.agy) {
+        if (
+          (update.sessionUpdate === 'agent_message_chunk' &&
+            update.content.type === 'text' &&
+            update.content.text !== '') ||
+          AGY_PROGRESS_UPDATES.has(update.sessionUpdate)
+        ) {
+          this.agyTurnNotice.delete(sessionId)
+        } else if (this.prompting.has(sessionId)) {
+          const raw = update as unknown as Record<string, unknown>
+          if (raw.sessionUpdate === 'notice' && raw.severity === 'error') {
+            const added = out.patches.find(
+              (patch): patch is Extract<typeof patch, { op: 'entry.add' }> =>
+                patch.op === 'entry.add' && patch.entry.kind === 'notice',
+            )
+            const title = typeof raw.title === 'string' ? raw.title : ''
+            const description = typeof raw.description === 'string' ? raw.description : ''
+            const message = description ? `${title}: ${description}` : title
+            if (message.trim()) {
+              this.agyTurnNotice.set(sessionId, { id: added?.entry.id ?? null, message })
+            }
+          }
+        }
+      }
       this.noteCommand(sessionId, update, target)
       this.subagents?.noted(sessionId, update, replaying)
       if (
@@ -946,6 +980,8 @@ export class AcpConnection implements AgentConnection {
     this.agyPlans.delete(sessionId)
     this.agyBuildModes.delete(sessionId)
     this.agyCommands.delete(sessionId)
+    this.agyTurnNotice.delete(sessionId)
+    this.agyPendingCompact.delete(sessionId)
     this.clearAgyCleanResume(sessionId)
     this.unregistered.add(sessionId)
     if (this.unregistered.size > CLOSED_SESSIONS) {
@@ -979,6 +1015,8 @@ export class AcpConnection implements AgentConnection {
   close(): void {
     this.configQueues.clear()
     this.agyCleanResumes.clear()
+    this.agyTurnNotice.clear()
+    this.agyPendingCompact.clear()
     this.agySuppressedMessages.clear()
     this.connection.close()
     this.transport.close()
@@ -1397,25 +1435,42 @@ export class AcpConnection implements AgentConnection {
   }
 
   async closeSession(sessionId: string): Promise<void> {
-    await this.call(() => this.connection.agent.request(methods.agent.session.close, { sessionId }))
-    this.forgetSession(sessionId)
+    try {
+      await this.call(() =>
+        this.connection.agent.request(methods.agent.session.close, { sessionId }),
+      )
+    } finally {
+      this.forgetSession(sessionId)
+    }
   }
 
   async deleteSession(sessionId: string): Promise<void> {
-    await this.call(() =>
-      this.connection.agent.request(methods.agent.session.delete, { sessionId }),
-    )
-    this.forgetSession(sessionId)
+    try {
+      await this.call(() =>
+        this.connection.agent.request(methods.agent.session.delete, { sessionId }),
+      )
+    } finally {
+      this.forgetSession(sessionId)
+    }
   }
 
   private forgetSession(sessionId: string): void {
+    this.pending.delete(sessionId)
+    this.prompting.delete(sessionId)
+    this.unprompted.delete(sessionId)
+    this.muted.delete(sessionId)
     this.autoAllowed.delete(sessionId)
     this.chunkUsage.delete(sessionId)
     this.gooseCalls.delete(sessionId)
     this.agyAccess.delete(sessionId)
+    this.agyPlans.delete(sessionId)
+    this.agyBuildModes.delete(sessionId)
     this.configQueues.delete(sessionId)
     this.agyCommands.delete(sessionId)
     this.agyOpened.delete(sessionId)
+    this.agyTurnNotice.delete(sessionId)
+    this.agyPendingCompact.delete(sessionId)
+    this.agySuppressedMessages.delete(sessionId)
     this.clearAgyCleanResume(sessionId)
     this.subagentParents.delete(sessionId)
     this.subagents?.forget(sessionId)
@@ -1462,8 +1517,14 @@ export class AcpConnection implements AgentConnection {
     this.prompting.add(sessionId)
     this.chunkUsage.delete(sessionId)
     this.gooseCalls.delete(sessionId)
+    if (this.agy) {
+      this.agyTurnNotice.delete(sessionId)
+      if (sentCompact(prompt)) this.agyPendingCompact.add(sessionId)
+      else this.agyPendingCompact.delete(sessionId)
+    }
     let answer: ChainAnswer | null = null
     let failed = false
+    let ranCompact: boolean
     let chunked: TokenTotals | null
     let called: TokenTotals | null
     try {
@@ -1484,10 +1545,28 @@ export class AcpConnection implements AgentConnection {
           models: mapModelUsage(response._meta),
         }
       }
+      if (this.agy) {
+        const resolvedStop = isStopReason(answer.response.stopReason)
+          ? answer.response.stopReason
+          : 'end_turn'
+        const trailingNotice = this.agyTurnNotice.get(sessionId) ?? null
+        this.agyTurnNotice.delete(sessionId)
+        if (resolvedStop === 'end_turn' && trailingNotice) {
+          throw new AgentRequestError(
+            'agent_error',
+            trailingNotice.message,
+            null,
+            undefined,
+            trailingNotice.id,
+          )
+        }
+      }
     } catch (error) {
       failed = true
       throw error
     } finally {
+      ranCompact = this.agyPendingCompact.delete(sessionId)
+      this.agyTurnNotice.delete(sessionId)
       chunked = this.chunkUsage.get(sessionId) ?? null
       this.chunkUsage.delete(sessionId)
       called = this.gooseCalls.get(sessionId)?.tokens ?? null
@@ -1510,7 +1589,7 @@ export class AcpConnection implements AgentConnection {
     }
     if (planning && result.stopReason === 'end_turn') await this.showPlan(sessionId)
     if (this.agy && result.stopReason === 'end_turn' && compactsAgy(this.version)) {
-      if (sentCompact(prompt)) this.showCompaction(sessionId)
+      if (ranCompact) this.showCompaction(sessionId)
     }
     return result
   }
@@ -1726,7 +1805,44 @@ export class AcpConnection implements AgentConnection {
     if (this.agy && steersAgy(this.version)) {
       // agy takes the message as a prompt of its own, which ends the one before it.
       const chain = this.chains.get(sessionId)
-      return chain ? chain.steer(() => this.sendPrompt(sessionId, prompt)) : 'promptRequired'
+      if (!chain) return 'promptRequired'
+      let prevNotice: { id: string | null; message: string } | undefined
+      let hadPendingCompact = false
+      let completedPriorCompact = false
+      let attempted = false
+      const restoreState = (): void => {
+        if (!attempted || !this.prompting.has(sessionId)) return
+        if (prevNotice !== undefined && !this.agyTurnNotice.has(sessionId)) {
+          this.agyTurnNotice.set(sessionId, prevNotice)
+        }
+        if (hadPendingCompact) this.agyPendingCompact.add(sessionId)
+        else this.agyPendingCompact.delete(sessionId)
+      }
+      try {
+        const outcome = await chain.steer(() => {
+          attempted = true
+          prevNotice = this.agyTurnNotice.get(sessionId)
+          hadPendingCompact = this.agyPendingCompact.has(sessionId)
+          this.agyTurnNotice.delete(sessionId)
+          if (sentCompact(prompt)) {
+            this.agyPendingCompact.add(sessionId)
+          } else if (this.agyPendingCompact.delete(sessionId)) {
+            completedPriorCompact = true
+          }
+          return this.sendPrompt(sessionId, prompt)
+        })
+        if (outcome === 'injected') {
+          if (completedPriorCompact && compactsAgy(this.version)) {
+            this.showCompaction(sessionId)
+          }
+        } else {
+          restoreState()
+        }
+        return outcome
+      } catch (error) {
+        restoreState()
+        throw error
+      }
     }
     const response = await this.call(() =>
       this.connection.agent.request<{ outcome?: unknown }>('_session/steering', {
@@ -1745,6 +1861,7 @@ export class AcpConnection implements AgentConnection {
   }
 
   async cancel(sessionId: string): Promise<void> {
+    if (this.agy) this.agyPendingCompact.delete(sessionId)
     await this.call(() => this.connection.agent.notify(methods.agent.session.cancel, { sessionId }))
   }
 

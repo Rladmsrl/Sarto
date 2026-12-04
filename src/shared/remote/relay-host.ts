@@ -111,6 +111,8 @@ export interface RelayHostOptions {
   profile?(): RelayHostProfile | null
   /** A relay's state or the list changed. */
   changed(): void
+  /** A relay refused the active credential (4401); `token` is the credential that was refused. */
+  unauthorized?(region: RelayRegion, token: string): void
   log(level: 'info' | 'warn' | 'error', message: string): void
   /** The regions a run before read, until the main relay answers. */
   regions?: RelayRegion[]
@@ -152,6 +154,10 @@ class Control {
   private sentProfile: string | null = null
   /** Whether the socket now open has signed in. */
   private ready = false
+  /** The credential last sent on the current socket (sign-in or token renewal). */
+  private sentToken: string | null = null
+  /** Wall-clock timestamp (ms) when the current socket started opening. */
+  private openedAt = 0
   /** When the ping waiting for its `pong` went out. */
   private pingAt: number | null = null
   private readonly rtts: number[] = []
@@ -192,8 +198,31 @@ class Control {
 
   /** A fresh access token: sent to a relay signed in, or the reason to sign in now. */
   renewed(token: string): void {
-    if (this.connection.state === 'connected') this.sendJson({ type: 'token', token })
-    else if (!this.socket && this.connection.state !== 'conflict') this.retry()
+    if (this.connection.state === 'connected') {
+      this.sentToken = token
+      this.sendJson({ type: 'token', token })
+    } else if (!this.socket && this.connection.state !== 'conflict') {
+      this.retry()
+    }
+  }
+
+  /**
+   * The system woke from sleep or the wall clock jumped: retry sockets waiting in backoff now,
+   * probe connected sockets so half-open links fail fast, and drop stale pre-suspend handshakes.
+   */
+  resume(): void {
+    if (this.closed || !this.host.token || this.connection.state === 'conflict') return
+    if (!this.socket) {
+      this.retry()
+      return
+    }
+    if (this.connection.state === 'connected') {
+      this.probe()
+      return
+    }
+    if (this.host.now() - this.openedAt >= SIGN_IN_TIMEOUT_MS) {
+      this.dropped(this.socket, 'no_answer')
+    }
   }
 
   /** The host's leg: the median of the last round trips timed, null before the first. */
@@ -250,6 +279,7 @@ class Control {
     const socket = this.socket
     this.socket = null
     this.sentProfile = null
+    this.sentToken = null
     this.ready = false
     if (socket) closeSocket(socket, 1000)
   }
@@ -258,6 +288,8 @@ class Control {
     const url = relaySocketUrl(this.region.url, hostSocketPath(this.options.id))
     let socket: WebSocket
     this.ready = false
+    this.sentToken = null
+    this.openedAt = this.host.now()
     try {
       socket = this.options.openSocket(url, this.region.pin)
     } catch (error) {
@@ -313,12 +345,14 @@ class Control {
     })
     socket.addEventListener('close', (event) => {
       if (this.socket !== socket) return
+      const refusedToken = this.sentToken ?? this.host.token
       this.socket = null
       this.sentProfile = null
+      this.sentToken = null
       this.clearTimer()
       this.stopPings()
       const code = (event as CloseEvent).code
-      this.ended(opened ? (relayRefusal(code) ?? 'closed') : 'unreachable', code)
+      this.ended(opened ? (relayRefusal(code) ?? 'closed') : 'unreachable', code, refusedToken)
     })
   }
 
@@ -327,6 +361,8 @@ class Control {
     if (this.pingAt === null) return
     const rtt = Math.max(0, Math.round(this.host.now() - this.pingAt))
     this.pingAt = null
+    // Discard implausible RTTs (e.g. a wall-clock jump during an in-flight ping).
+    if (rtt > MAX_VALID_RTT_MS) return
     this.rtts.push(rtt)
     if (this.rtts.length > this.timings.rttSamples) this.rtts.shift()
   }
@@ -369,7 +405,10 @@ class Control {
         nonce,
         token,
       )
-      if (this.socket === socket) this.sendJson(message)
+      if (this.socket === socket) {
+        this.sentToken = token
+        this.sendJson(message)
+      }
     } catch (error) {
       this.options.log('error', `Cannot sign in to the relay: ${(error as Error).message}`)
       this.dropped(socket, 'closed')
@@ -404,7 +443,7 @@ class Control {
     socket.addEventListener('close', failed, { once: true })
   }
 
-  private ended(error: RelayHostError, code: number): void {
+  private ended(error: RelayHostError, code: number, refusedToken: string | null): void {
     this.ready = false
     if (this.closed || !this.host.token) return
     // A region left behind is not signed in to again.
@@ -420,7 +459,13 @@ class Control {
       }
       return this.wait({ state: 'retrying', error }, this.timings.refusedMs)
     }
-    if (code === RELAY_CLOSE.unauthorized || code === RELAY_CLOSE.tooMany) {
+    if (code === RELAY_CLOSE.unauthorized) {
+      // A newer token arrived while this attempt was in flight: retry now with it.
+      if (refusedToken && this.host.token !== refusedToken) return this.retry()
+      if (refusedToken) this.options.unauthorized?.(this.region, refusedToken)
+      return this.wait({ state: 'refused', error }, this.timings.refusedMs)
+    }
+    if (code === RELAY_CLOSE.tooMany) {
       return this.wait({ state: 'refused', error }, this.timings.refusedMs)
     }
     this.failed(error)
@@ -454,6 +499,7 @@ class Control {
     if (this.socket !== socket) return
     this.socket = null
     this.sentProfile = null
+    this.sentToken = null
     this.ready = false
     this.clearTimer()
     this.stopPings()
@@ -467,15 +513,18 @@ class Control {
     this.sendText(PING)
   }
 
+  private probe(): void {
+    const socket = this.socket
+    if (!socket) return
+    if (this.pingTimer) clearTimeout(this.pingTimer)
+    this.sendPing()
+    this.pingTimer = setTimeout(() => this.dropped(socket, 'no_answer'), this.timings.pongMs)
+  }
+
   private schedulePing(): void {
     // A ping in flight keeps its time: its pong still counts.
     if (this.pingTimer) clearTimeout(this.pingTimer)
-    this.pingTimer = setTimeout(() => {
-      const socket = this.socket
-      if (!socket) return
-      this.sendPing()
-      this.pingTimer = setTimeout(() => this.dropped(socket, 'no_answer'), this.timings.pongMs)
-    }, this.timings.pingMs)
+    this.pingTimer = setTimeout(() => this.probe(), this.timings.pingMs)
   }
 
   /** Anything from the relay answers a ping. */
@@ -589,6 +638,12 @@ export class RelayHost {
   /** Tries every relay now, as Retry does after a conflict or an error. */
   retry(): void {
     for (const control of this.controls) control.retry()
+  }
+
+  /** The system resumed from sleep or the wall clock jumped: probe or retry every relay now. */
+  resume(): void {
+    if (this.stopped) return
+    for (const control of this.controls) control.resume()
   }
 
   stop(): void {
@@ -714,6 +769,8 @@ const ERRORS: readonly string[] = [
   'closed',
   'no_answer',
 ]
+
+const MAX_VALID_RTT_MS = 60_000
 
 /** The relays as the remote host reports them, checked where they cross a process; null if not. */
 export function parseRelayStatuses(value: unknown): RelayStatus[] | null {

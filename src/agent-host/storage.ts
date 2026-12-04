@@ -2,12 +2,22 @@
 
 import { mkdir, open, readFile, rename, rm } from 'node:fs/promises'
 import path from 'node:path'
-import type {
-  AgentAccount,
-  AgentUpdate,
-  LastTurn,
-  PlanLimit,
-  VersionMoveReason,
+import {
+  isPinnedSessionSortMode,
+  isSessionSortMode,
+  MAX_PINNED_PROJECT_KEY_CHARS,
+  MAX_PINNED_PROJECT_ORDER,
+  MAX_SESSION_ID_CHARS,
+  MAX_SESSION_ORDER,
+  PROJECT_DEFAULT_MODEL_CHARS,
+  type AgentAccount,
+  type AgentUpdate,
+  type LastTurn,
+  type PinnedSessionSortMode,
+  type PlanLimit,
+  type ProjectDefaultModel,
+  type SessionSortMode,
+  type VersionMoveReason,
 } from '@shared/agent-host'
 import { isStoredAgentId } from '@shared/agents'
 import { GITHUB_PULL_REQUEST_URL, type ProjectWorktreeSettings } from '@shared/git'
@@ -335,6 +345,9 @@ export interface ProjectRecord {
   lastOpenedAt: number
   pinnedAt?: number
   order?: number // its place once the user moved a project on this host; earlier ones come first
+  sessionSort?: SessionSortMode
+  sessionOrder?: string[]
+  defaultModel?: ProjectDefaultModel
   worktree?: Partial<ProjectWorktreeSettings> // only what differs from the defaults
 }
 
@@ -355,6 +368,11 @@ export interface ProjectsFile {
   version: 1
   projects: ProjectRecord[]
   noProjectPinnedAt?: number // when the user pinned the No project group
+  noProjectSessionSort?: SessionSortMode
+  noProjectSessionOrder?: string[]
+  pinnedSessionSort?: PinnedSessionSortMode
+  pinnedSessionOrder?: string[]
+  pinnedProjectOrder?: string[]
 }
 
 /** How many opened pull requests a session keeps; the oldest go first. */
@@ -383,6 +401,8 @@ export interface SessionRecord {
   customTitle?: string // the user's own title, which wins over the agent's
   cache?: PromptCache // the main thread's prompt cache as its last turn left it, for the sidebar
   model?: string // the model option as its last turn left it, which an estimate of the cache needs
+  /** Last known config option values (mode, model, effort, etc.), kept across wakes without a stored thread. */
+  config?: Record<string, string | boolean>
   pinnedAt?: number // when the user pinned it, which orders the Pinned group
   archivedAt?: number // when the user archived it; off the sidebar while set
   /** Archived alone: the sub-sessions it left in the list, which restoring it puts back under it. */
@@ -705,6 +725,7 @@ export function parseProjectsFile(data: Record<string, unknown>): ProjectsFile |
     ) {
       return `project ${index} is malformed`
     }
+    const sessionOrder = parseSessionOrder(item.sessionOrder)
     projects.push({
       path: item.path,
       name: item.name,
@@ -714,14 +735,92 @@ export function parseProjectsFile(data: Record<string, unknown>): ProjectsFile |
       ...(Number.isSafeInteger(item.order) && (item.order as number) >= 0
         ? { order: item.order as number }
         : {}),
+      ...(isSessionSortMode(item.sessionSort) && item.sessionSort !== 'activity'
+        ? { sessionSort: item.sessionSort }
+        : {}),
+      ...(sessionOrder.length > 0 ? { sessionOrder } : {}),
+      ...parseProjectDefaultModel(item.defaultModel),
       ...projectWorktreeOf(item.worktree),
     })
   }
+  const noProjectSessionOrder = parseSessionOrder(data.noProjectSessionOrder)
+  const pinnedSessionOrder = parseSessionOrder(data.pinnedSessionOrder)
+  const pinnedProjectOrder = parsePinnedProjectOrder(data.pinnedProjectOrder)
   return {
     version: 1,
     projects,
     ...(isTime(data.noProjectPinnedAt) ? { noProjectPinnedAt: data.noProjectPinnedAt } : {}),
+    ...(isSessionSortMode(data.noProjectSessionSort) && data.noProjectSessionSort !== 'activity'
+      ? { noProjectSessionSort: data.noProjectSessionSort }
+      : {}),
+    ...(noProjectSessionOrder.length > 0 ? { noProjectSessionOrder } : {}),
+    ...(isPinnedSessionSortMode(data.pinnedSessionSort) && data.pinnedSessionSort !== 'pin'
+      ? { pinnedSessionSort: data.pinnedSessionSort }
+      : {}),
+    ...(pinnedSessionOrder.length > 0 ? { pinnedSessionOrder } : {}),
+    ...(pinnedProjectOrder.length > 0 ? { pinnedProjectOrder } : {}),
   }
+}
+
+function parsePinnedProjectOrder(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const entry of value) {
+    if (
+      !isString(entry) ||
+      entry === '' ||
+      entry.length > MAX_PINNED_PROJECT_KEY_CHARS ||
+      entry.includes('\0') ||
+      seen.has(entry)
+    ) {
+      continue
+    }
+    seen.add(entry)
+    out.push(entry)
+    if (out.length >= MAX_PINNED_PROJECT_ORDER) break
+  }
+  return out
+}
+
+function parseSessionOrder(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const entry of value) {
+    if (
+      !isString(entry) ||
+      entry === '' ||
+      entry.length > MAX_SESSION_ID_CHARS ||
+      entry.includes('\0') ||
+      seen.has(entry)
+    ) {
+      continue
+    }
+    seen.add(entry)
+    out.push(entry)
+    if (out.length >= MAX_SESSION_ORDER) break
+  }
+  return out
+}
+
+function parseProjectDefaultModel(
+  value: unknown,
+): { defaultModel: ProjectDefaultModel } | Record<string, never> {
+  if (!isRecord(value)) return {}
+  const agentId = value.agentId
+  const model = value.model
+  if (
+    !isAgentId(agentId) ||
+    !isString(model) ||
+    model.trim() !== model ||
+    model.length === 0 ||
+    model.length > PROJECT_DEFAULT_MODEL_CHARS ||
+    model.includes('\0')
+  ) {
+    return {}
+  }
+  return { defaultModel: { agentId, model } }
 }
 
 // A queue that does not parse is dropped rather than failing the whole index.
@@ -1002,6 +1101,17 @@ function agentWorktreeOf(value: unknown): { agentWorktree?: SessionRecord['agent
   }
 }
 
+function configValuesOf(value: unknown): { config?: Record<string, string | boolean> } {
+  if (!isRecord(value)) return {}
+  const config = Object.fromEntries(
+    Object.entries(value).filter(
+      (entry): entry is [string, string | boolean] =>
+        entry[0] !== '' && (typeof entry[1] === 'string' || typeof entry[1] === 'boolean'),
+    ),
+  )
+  return Object.keys(config).length > 0 ? { config } : {}
+}
+
 export function parseSessionsFile(data: Record<string, unknown>): SessionsFile | string {
   if (!Array.isArray(data.sessions)) return 'sessions is not a list'
   const sessions: SessionRecord[] = []
@@ -1050,6 +1160,7 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
       ...(isString(item.customTitle) ? { customTitle: item.customTitle } : {}),
       ...cacheOf(item.cache),
       ...(isString(item.model) ? { model: item.model } : {}),
+      ...configValuesOf(item.config),
       ...(isTime(item.pinnedAt) ? { pinnedAt: item.pinnedAt } : {}),
       ...(isTime(item.archivedAt) ? { archivedAt: item.archivedAt } : {}),
       ...leftSubSessionsOf(item.leftSubSessions),

@@ -371,6 +371,7 @@ export interface SlashCommand {
   name: string
   description: string
   inputHint?: string
+  kind?: 'skill'
 }
 
 export type ThreadEntry =

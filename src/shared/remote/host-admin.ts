@@ -32,7 +32,14 @@ export interface AppInfo {
  * keeps the rest, which only changes the window showing them.
  */
 export const HOST_SETTING_KEYS = {
-  general: ['sessionTitles', 'promptSuggestions', 'agentPasswords', 'lightModel'],
+  general: [
+    'sessionTitles',
+    'promptSuggestions',
+    'agentPasswords',
+    'lightModel',
+    'localizeUpstreamTitles',
+    'sessionTitleConstraints',
+  ],
   agents: 'all',
   addedAgents: 'all',
   disabledAgents: 'all',
@@ -74,7 +81,12 @@ export interface HostSettingsPart {
   general: Pick<
     SettingsFile['general'],
     'sessionTitles' | 'promptSuggestions' | 'agentPasswords' | 'lightModel'
-  >
+  > & {
+    /** Whether to localize upstream English titles for non-English UI; absent from older hosts. */
+    localizeUpstreamTitles?: SettingsFile['general']['localizeUpstreamTitles']
+    /** Optional custom naming constraints appended to session title prompts; absent from older hosts. */
+    sessionTitleConstraints?: SettingsFile['general']['sessionTitleConstraints']
+  }
   agents: SettingsFile['agents']
   addedAgents: SettingsFile['addedAgents']
   disabledAgents: SettingsFile['disabledAgents']
@@ -120,9 +132,22 @@ export function withHostSettings(file: SettingsFile, part: HostSettingsPart): Se
       next[section] = structuredClone(value === undefined ? fallback : value)
       continue
     }
-    // A key the host's part leaves out is unset there, as an unpicked shell is.
+    // A key the host's part leaves out is unset there, as an unpicked shell is; new general keys
+    // absent from an older host fall back to DEFAULT_SETTINGS.
     const own = pick(next[section] as object, keys, false)
-    next[section] = { ...own, ...(value as object) }
+    if (section === 'general') {
+      const hostGeneral = (value ?? {}) as Partial<SettingsFile['general']>
+      next[section] = {
+        ...own,
+        ...hostGeneral,
+        localizeUpstreamTitles:
+          hostGeneral.localizeUpstreamTitles ?? DEFAULT_SETTINGS.general.localizeUpstreamTitles,
+        sessionTitleConstraints:
+          hostGeneral.sessionTitleConstraints ?? DEFAULT_SETTINGS.general.sessionTitleConstraints,
+      }
+    } else {
+      next[section] = { ...own, ...(value as object) }
+    }
   }
   return next as unknown as SettingsFile
 }

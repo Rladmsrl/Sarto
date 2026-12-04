@@ -218,6 +218,8 @@ import {
   type TargetRelease,
   type VersionChoice,
 } from './harness-versions'
+import { isDesktopAppBinary } from './desktop-app-binary'
+import { isInside } from './paths'
 import { HostedRun, type HostedRunHooks } from './hosted-run'
 import { t } from './i18n'
 import {
@@ -441,6 +443,8 @@ export interface AgentManagerDeps extends DriverOverrides {
   runProgram?(options: ProgramOptions): Promise<ProgramRun>
   /** Asks the user's own Claude Code or Codex its version, in place of `cliVersions`. */
   probeCli?: CliProbe
+  /** Identifies desktop GUI app binaries without spawning them; defaults to static file checks. */
+  isDesktopApp?(file: string): Promise<boolean>
   /** Where the versions of the user's CLIs are asked and kept; one of its own by default. */
   cliVersions?: CliVersions
   timings?: Partial<AgentTimings>
@@ -592,6 +596,8 @@ class Slot {
   /** The account, limits and capabilities as last remembered, so only a change is written. */
   remembered = ''
   limitsRun: Promise<void> | null = null
+  /** Whether the in-flight `limitsRun` already probes Antigravity's plan tier. */
+  limitsRunProbesPlan = false
   limitsReadAt = 0
   /** When a background limits read may run again after reads that failed. */
   limitsNextReadAt = 0
@@ -1016,7 +1022,17 @@ export class AgentManager {
       )
     }
     this.bundledManifest = bundledManifest?.ok ? bundledManifest.manifest : null
-    this.cliVersions = deps.cliVersions ?? new CliVersions({ platform: deps.platform })
+    this.cliVersions =
+      deps.cliVersions ??
+      new CliVersions({
+        platform: deps.platform,
+        isDesktopApp: async (candidate) =>
+          isInside(candidate, deps.adaptersDir, deps.platform)
+            ? false
+            : deps.isDesktopApp
+              ? deps.isDesktopApp(candidate)
+              : isDesktopAppBinary(candidate, deps.platform),
+      })
     for (const def of deps.catalog) {
       const h = new Harness(def)
       this.harnesses.set(def.id, h)
@@ -1131,27 +1147,24 @@ export class AgentManager {
     const env = this.deps.env.agentEnv(h.def.id)
     const node = this.deps.env.nodeProbe()
     const isExecutable = (file: string): Promise<boolean> => isExecutableFile(file, platform)
-    const detection = await (this.deps.detect ?? detectAgent)(h.def, {
-      platform,
-      env,
-      nodeRuntime: this.deps.nodeRuntime,
-      binaryOverride: harnessSettings?.binaryPath ?? null,
-      node,
-      adaptersDir: this.deps.adaptersDir,
-      sessionRouterPath: this.deps.sessionRouterPath ?? null,
-      versions: this.versionChoice(h),
-      manifestRule: this.rule(h),
-      isExecutable,
-      probeCli: (program, cliEnv, words) => this.askVersion(h, program, cliEnv, words),
-    })
-    const adapter = detection.state === 'available' ? detection.adapter : null
-    const running = adapter?.current ?? adapter?.fallback
-    const log = (level: 'info' | 'warn' | 'error', message: string): void =>
-      this.deps.diagnostics.log(level, message)
-    const [installedCli, plans, route] = await Promise.all([
-      running ? readCliVersion(h.def.id, running.dir, log) : null,
-      h.def.installs
-        ? installPlans(h.def.installs, {
+    const uninstalled = harnessSettings?.uninstalled === true
+    let effective: Detection
+    let installedCli: string | null = null
+    let plans: InstallPlan[]
+    let route: { method: ProgramMethod | null; global: GlobalInstall | null } = {
+      method: null,
+      global: null,
+    }
+    if (uninstalled) {
+      // Never probe or execute binaries for an uninstalled harness, even if a stale binaryPath
+      // remains in settings.json; only compute filesystem-only install plans.
+      effective = {
+        state: 'not-installed',
+        detail: t('detect.uninstalled', { agent: h.def.name }),
+        reason: { kind: 'not-installed' },
+      }
+      plans = h.def.installs
+        ? await installPlans(h.def.installs, {
             platform,
             archive: this.archiveToInstall(h),
             env,
@@ -1160,16 +1173,43 @@ export class AgentManager {
             agentId: h.def.id,
             isExecutable,
           })
-        : [],
-      this.cliMethod(h, detection),
-    ])
-    const effective: Detection = harnessSettings?.uninstalled
-      ? {
-          state: 'not-installed',
-          detail: t('detect.uninstalled', { agent: h.def.name }),
-          reason: { kind: 'not-installed' },
-        }
-      : detection
+        : []
+    } else {
+      const detection = await (this.deps.detect ?? detectAgent)(h.def, {
+        platform,
+        env,
+        nodeRuntime: this.deps.nodeRuntime,
+        binaryOverride: harnessSettings?.binaryPath ?? null,
+        node,
+        adaptersDir: this.deps.adaptersDir,
+        sessionRouterPath: this.deps.sessionRouterPath ?? null,
+        versions: this.versionChoice(h),
+        manifestRule: this.rule(h),
+        isExecutable,
+        ...(this.deps.isDesktopApp ? { isDesktopApp: this.deps.isDesktopApp } : {}),
+        probeCli: (program, cliEnv, words) => this.askVersion(h, program, cliEnv, words),
+      })
+      const adapter = detection.state === 'available' ? detection.adapter : null
+      const running = adapter?.current ?? adapter?.fallback
+      const log = (level: 'info' | 'warn' | 'error', message: string): void =>
+        this.deps.diagnostics.log(level, message)
+      ;[installedCli, plans, route] = await Promise.all([
+        running ? readCliVersion(h.def.id, running.dir, log) : null,
+        h.def.installs
+          ? installPlans(h.def.installs, {
+              platform,
+              archive: this.archiveToInstall(h),
+              env,
+              npm: node.npmPath,
+              root: this.deps.adaptersDir,
+              agentId: h.def.id,
+              isExecutable,
+            })
+          : [],
+        this.cliMethod(h, detection),
+      ])
+      effective = detection
+    }
     h.detection = effective
     h.installedCli = installedCli
     h.installPlans = plans
@@ -1188,9 +1228,12 @@ export class AgentManager {
       h.binaryVersionAsked = null
       h.binaryVersionToken++
     }
-    if (program && effective.cli?.version) {
-      h.binaryVersion = effective.cli.version
+    const alreadyProbedVersion =
+      !!program && effective.cli?.path === program && !!effective.cli.version
+    if (alreadyProbedVersion) {
+      h.binaryVersion = effective.cli!.version
       h.binaryVersionFailure = null
+      h.binaryVersionAsked = null
     }
     for (const slot of this.agentsOf(h)) {
       // A running, installing, failed or recovering agent keeps its lifecycle state.
@@ -1201,7 +1244,7 @@ export class AgentManager {
       }
     }
     this.emit(this.home(h))
-    if (program) {
+    if (program && !alreadyProbedVersion) {
       const token = ++h.binaryVersionToken
       h.binaryVersionAsked = this.askBinaryVersion(h, program, env, token)
     }
@@ -1885,9 +1928,10 @@ export class AgentManager {
         }
         this.emitProcesses()
       },
-      exited: (child, info) => {
+      exited: (child, info, aborted) => {
         if (
           !slot.intentionalStop &&
+          !aborted &&
           (info.code !== 0 || info.signal !== null || info.error !== undefined)
         ) {
           slot.lastChildExit = { at: Date.now(), info }
@@ -3491,6 +3535,25 @@ export class AgentManager {
     const timeoutMs = this.timings.installMs
     if (plan.manifest) {
       const { spec, targetPath } = plan.manifest
+      if (
+        await (this.deps.isDesktopApp
+          ? this.deps.isDesktopApp(targetPath)
+          : isDesktopAppBinary(targetPath, platform))
+      ) {
+        const { launch } = h.def
+        const command =
+          h.def.cli?.command ??
+          (launch.kind === 'binary' || launch.kind === 'package' ? launch.command : null)
+        throw invalidParams(
+          command
+            ? t('detect.programDesktopAppCommand', {
+                agent: h.def.name,
+                path: targetPath,
+                command,
+              })
+            : t('detect.programDesktopApp', { agent: h.def.name, path: targetPath }),
+        )
+      }
       await this.runTask(
         h,
         'update',
@@ -4448,7 +4511,7 @@ export class AgentManager {
         : { ...carried, label: before.label }
     const same =
       before?.kind === named.kind && before.label === named.label && before.email === named.email
-    slot.account = same && before.tier ? { ...named, tier: before.tier } : named
+    slot.account = same && before.tier && !named.tier ? { ...named, tier: before.tier } : named
     // A gateway has no plan: windows kept from a sign-in before it would show as its limits.
     if (named.kind === 'gateway') slot.limits.clear()
     slot.signIn = named.kind === 'none' ? 'required' : 'signed-in'
@@ -4586,7 +4649,10 @@ export class AgentManager {
    * most once a minute, starting the agent if needed; the windows arrive in its status. Rate-limit
    * events report a window only when it changes, so without this most windows would stay unknown.
    */
-  async refreshLimits(agentId: AgentId, options?: { force?: boolean }): Promise<void> {
+  async refreshLimits(
+    agentId: AgentId,
+    options?: { force?: boolean; probePlan?: boolean },
+  ): Promise<void> {
     if (!this.has(agentId) || this.isDisabled(agentId)) return
     const slot = this.slot(agentId)
     if (slot.def.id === 'opencode') return this.refreshProviders(slot, options?.force === true)
@@ -4594,6 +4660,7 @@ export class AgentManager {
     if (!this.hasLimits(agentId)) return
     await this.detectAll()
     const force = options?.force === true
+    const probePlan = options?.probePlan ?? force
     if (force) this.resetLimitsBackoff(slot)
     // A forced read is how a finished sign-in clears "required": the last failure must not stick.
     if (!slot.runtime && slot.h.detection?.state !== 'available') return
@@ -4601,13 +4668,40 @@ export class AgentManager {
       slot.limitsDeferred = false
       return
     }
-    if (slot.limitsRun) {
-      if (!force) return slot.limitsRun
-      slot.limitsForceRequested = true
-      await slot.limitsRun
-      if (!slot.limitsDeferred) return
-      // The in-flight non-forced read deferred before seeing force; run the forced read now.
-      return this.refreshLimits(agentId, options)
+    const inFlight = slot.limitsRun
+    if (inFlight) {
+      const coveredPlan = slot.limitsRunProbesPlan
+      if (!force) {
+        await inFlight.catch(() => {})
+        if (this.stopped || !this.has(agentId) || this.isDisabled(agentId)) return
+        if (slot.limitsRun !== null) {
+          await slot.limitsRun.catch(() => {})
+          return
+        }
+        if (!slot.limitsDeferred) return
+      } else {
+        slot.limitsForceRequested = true
+        if (slot.def.id !== 'antigravity' || !probePlan || coveredPlan) {
+          let inFlightError: unknown
+          let failed = false
+          try {
+            await inFlight
+          } catch (error) {
+            failed = true
+            inFlightError = error
+          }
+          if (this.stopped || !this.has(agentId) || this.isDisabled(agentId)) return
+          if (slot.limitsDeferred) {
+            // The in-flight non-forced read deferred before seeing force; run the forced read now.
+            return this.refreshLimits(agentId, options)
+          }
+          if (failed) throw inFlightError
+          return
+        }
+        await inFlight.catch(() => {})
+        if (this.stopped || !this.has(agentId) || this.isDisabled(agentId)) return
+        if (slot.limitsRun !== null) return this.refreshLimits(agentId, options)
+      }
     }
     const now = Date.now()
     if (!force && (slot.limitsUnsupported || now < slot.limitsNextReadAt)) return
@@ -4621,8 +4715,10 @@ export class AgentManager {
     }
     slot.limitsDeferred = false
     slot.limitsForceRequested = force
+    const probesPlan = slot.def.id === 'antigravity' && probePlan
+    slot.limitsRunProbesPlan = probesPlan
     slot.limitsRun = this.afterOpenings(slot)
-      .then(() => this.limitedRead(slot, this.readLimits(slot, force)))
+      .then(() => this.limitedRead(slot, this.readLimits(slot, force, probesPlan)))
       .then(
         (outcome) => {
           // A read that found sessions at work read nothing: it neither succeeded nor failed.
@@ -4644,6 +4740,7 @@ export class AgentManager {
       )
       .finally(() => {
         slot.limitsRun = null
+        slot.limitsRunProbesPlan = false
         slot.limitsForceRequested = false
         if (slot.limitsDeferred) this.sessionActivityChanged(slot.id)
       })
@@ -4795,7 +4892,11 @@ export class AgentManager {
   }
 
   /** The limits from the connection when it reads them, else from the agent's report. */
-  private async readLimits(slot: Slot, force = false): Promise<'ok' | 'unsupported'> {
+  private async readLimits(
+    slot: Slot,
+    force = false,
+    probePlan = false,
+  ): Promise<'ok' | 'unsupported'> {
     if (throughGateway(slot)) {
       slot.limitsReadAt = Date.now()
       slot.limitsError = null
@@ -4813,7 +4914,7 @@ export class AgentManager {
       return 'ok'
     }
     if (slot.def.id === 'antigravity') {
-      await this.readAntigravityLimits(slot, force)
+      await this.readAntigravityLimits(slot, force, probePlan)
       return 'ok'
     }
     const runtime = await this.ensureReady(slot.id)
@@ -5075,14 +5176,18 @@ export class AgentManager {
   }
 
   /**
-   * Google Antigravity's quota groups and G1 credits, from the user's `agy`, which needs no agy
-   * process running: only on a Google or Gemini Enterprise sign-in, since a signed-out agy answers
-   * by opening a browser to sign in. A sign-in Sarto does not know yet it asks agy for first.
+   * Google Antigravity's quota groups and G1 credits, read via `agy usage --json` (1.5.22+) with
+   * automatic fallback to `agy -p "/usage" --output-format json` on older CLI versions: only on a
+   * Google or Gemini Enterprise sign-in, since a signed-out older agy answers by opening a browser.
+   * Non-forced reads stay deferred while sessions are busy (`antigravity-cli#1884`).
    */
-  private async readAntigravityLimits(slot: Slot, force = false): Promise<void> {
+  private async readAntigravityLimits(slot: Slot, force = false, probePlan = false): Promise<void> {
+    await slot.h.binaryVersionAsked
     let method = await this.readSignInMethod(slot)
+    let signInProbed = false
     if ((method === null && !slot.signInAnswered) || slot.signIn === 'required') {
       method = await this.askAntigravitySignIn(slot)
+      signInProbed = true
     }
     const read = antigravityLimitsRead(method)
     if (read === 'none') return
@@ -5115,6 +5220,7 @@ export class AgentManager {
           cwd: this.deps.reportsDir,
           platform: this.deps.platform,
           timeoutMs: 30_000,
+          version,
           ...(this.deps.runProgram ? { run: this.deps.runProgram } : {}),
         },
         now,
@@ -5122,7 +5228,76 @@ export class AgentManager {
     } catch (error) {
       throw this.limitsError(slot, error)
     }
+    if (probePlan && !signInProbed) {
+      await this.probeAntigravityPlan(slot, { restartIdle: true })
+    }
+    // Apply freshly read limits after the plan probe so a tier change on the same email does not
+    // wipe out the new buckets.
     this.applyVendorUsage(slot, usage, now)
+  }
+
+  private antigravityInUse(slot: Slot): boolean {
+    return (
+      this.liveCount(slot.id) > 0 ||
+      this.antigravityBusy(slot) ||
+      slot.openings.size > 0 ||
+      slot.hiddenReads > 0 ||
+      slot.starting !== null ||
+      Boolean(slot.signInAbort)
+    )
+  }
+
+  /**
+   * Re-probes Google Antigravity's plan tier through a hidden ACP session (restarting an idle
+   * `agy acp` process when `restartIdle` is set so in-place tier upgrades/downgrades are seen).
+   * Never interrupts live or busy sessions and never leaves the agent stuck in `failed`.
+   */
+  private async probeAntigravityPlan(
+    slot: Slot,
+    options?: { restartIdle?: boolean },
+  ): Promise<boolean> {
+    if (slot.def.id !== 'antigravity' || this.isDisabled(slot.id)) return false
+    if (slot.runtime?.init.capabilities.authStatus) return false
+    await this.detectAll()
+    if (!slot.runtime && (slot.h.detection?.state !== 'available' || !slot.h.detection.spec)) {
+      return false
+    }
+    if (this.antigravityInUse(slot)) return false
+    if (antigravityLimitsRead(slot.signInMethod) === 'none') return false
+    if (slot.runtime && !slot.runtime.connection.unpromptedSessions) return false
+    if (options?.restartIdle && slot.runtime) {
+      // A long-lived idle `agy acp` process keeps pre-upgrade tier metadata cached; restart it
+      // while idle so the hidden probe reads the current tier without disturbing live sessions.
+      await this.stopProcess(slot)
+      if (this.antigravityInUse(slot)) return false
+    }
+    const log = (message: string): void =>
+      this.deps.diagnostics.log('warn', `${slot.name}: ${message}`)
+    const prevState = slot.state
+    const prevDetail = slot.detail
+    const prevFailures = [...slot.failures]
+    try {
+      const runtime = await this.ensureReady(slot.id)
+      if (!runtime.connection.unpromptedSessions) return false
+      const read = await this.readInHiddenSession(slot, runtime, log, undefined)
+      if (read === null) return false
+      return true
+    } catch (error) {
+      if (error instanceof AgentRequestError && error.kind === 'auth_required') {
+        this.authRequired(slot.id)
+        return false
+      }
+      // A failed best-effort plan probe must not leave the agent wedged in `failed` when cached
+      // account metadata and `/usage` readings should stay usable.
+      if (!slot.runtime && prevState !== 'failed' && slot.state === 'failed') {
+        slot.failures = prevFailures
+        slot.state = slot.h.detection?.state ?? 'available'
+        slot.detail = prevDetail
+        this.emit(slot)
+      }
+      log(`could not refresh its plan tier: ${agentError(error).message}`)
+      return false
+    }
   }
 
   /**
@@ -5581,9 +5756,39 @@ export class AgentManager {
     if (!slot.def.reportsAccount) {
       if (slot.def.id === 'antigravity') {
         await this.readSignInMethod(slot)
+        let planProbed = false
         if (force && wasRequired && slot.signIn === 'required') {
           await this.checkSignIn(slot)
           await this.readSignInMethod(slot)
+          planProbed = true
+        }
+        const canReadLimits =
+          slot.signIn !== 'required' && antigravityLimitsRead(slot.signInMethod) === 'read'
+        if (force && canReadLimits) {
+          const shouldProbe = !planProbed
+          let limitsFailed = false
+          await this.refreshLimits(agentId, {
+            force: true,
+            probePlan: shouldProbe,
+          }).catch((error: unknown) => {
+            limitsFailed = true
+            this.deps.diagnostics.log(
+              'warn',
+              `${slot.name}: the plan limits read failed: ${agentError(error).message}`,
+            )
+          })
+          // If `/usage` failed before `readAntigravityLimits` could probe the plan tier, still
+          // refresh the plan badge on an explicit forced account refresh when idle.
+          if (limitsFailed && shouldProbe && slot.signIn !== 'required') {
+            await this.probeAntigravityPlan(slot, { restartIdle: true })
+          }
+        } else if (
+          force &&
+          !planProbed &&
+          slot.signIn !== 'required' &&
+          antigravityLimitsRead(slot.signInMethod) !== 'none'
+        ) {
+          await this.probeAntigravityPlan(slot, { restartIdle: true })
         }
         return
       }
@@ -5914,7 +6119,7 @@ export class AgentManager {
         this.hooks.signedIn(slot.id)
         void this.readSignInMethod(slot)
         // The plan and limits shown were read under the method agy refused.
-        this.refreshLimits(slot.id, { force: true }).catch((error: unknown) => {
+        this.refreshLimits(slot.id, { force: true, probePlan: false }).catch((error: unknown) => {
           log('warn', `the plan limits read failed: ${agentError(error).message}`)
         })
         return

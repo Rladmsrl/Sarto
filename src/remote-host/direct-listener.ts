@@ -212,6 +212,11 @@ export class DirectListener {
     return this.applying
   }
 
+  /** Re-reads local network interfaces immediately, such as after the computer wakes. */
+  checkAddresses(): void {
+    this.refresh(false)
+  }
+
   private async applyNow(next: DirectSettings): Promise<void> {
     if (this.stopped) return
     const previous = this.settings

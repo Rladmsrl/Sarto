@@ -372,6 +372,8 @@ export async function startTestHost(options: TestHostOptions = {}): Promise<Test
       continueAfterLimit: true,
       agentPasswords: false,
       lightModel: { mode: 'small' },
+      localizeUpstreamTitles: DEFAULT_SETTINGS.general.localizeUpstreamTitles,
+      sessionTitleConstraints: DEFAULT_SETTINGS.general.sessionTitleConstraints,
       initialSetupDone: true,
       defaultAgent: null,
       computerUse: DEFAULT_SETTINGS.computerUse,

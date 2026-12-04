@@ -2,10 +2,19 @@
 // params object with only the known fields, or throws `invalid_params` before anything runs.
 
 import {
+  isPinnedSessionSortMode,
+  isSessionSortMode,
   MAX_PINNED_MODELS,
+  MAX_PINNED_PROJECT_KEY_CHARS,
+  MAX_PINNED_PROJECT_ORDER,
+  MAX_SESSION_ID_CHARS,
+  MAX_SESSION_ORDER,
+  PINNED_NO_PROJECT_KEY,
+  PROJECT_DEFAULT_MODEL_CHARS,
   type AgentInstallMethod,
   type HostMethod,
   type HostParams,
+  type PinnedSessionSortMode,
 } from '@shared/agent-host'
 import { MAX_TERMINAL_COMMAND, replyCommandProblem } from '@shared/terminal-agent'
 import { longer } from '@shared/strings'
@@ -1173,6 +1182,102 @@ export function createValidators(platform: Platform): Validators {
         path: absolutePath(o, 'path', platform),
         before: o.before === null ? null : absolutePath(o, 'before', platform),
       }
+    },
+    'projects.setPinnedOrder': (params) => {
+      const o = fields(params)
+      if (!Array.isArray(o.order) || o.order.length > MAX_PINNED_PROJECT_ORDER) {
+        throw invalidParams(`order must be an array of at most ${MAX_PINNED_PROJECT_ORDER} entries`)
+      }
+      const seen = new Set<string>()
+      const order: string[] = []
+      for (const entry of o.order) {
+        if (
+          typeof entry !== 'string' ||
+          entry.length === 0 ||
+          entry.length > MAX_PINNED_PROJECT_KEY_CHARS ||
+          entry.includes('\0')
+        ) {
+          throw invalidParams('each order entry must be a valid pinned project key')
+        }
+        const valid =
+          entry === PINNED_NO_PROJECT_KEY ||
+          /^no-project:[0-9a-f]{32}$/.test(entry) ||
+          /^sarto-host:[0-9a-f]{32}:[\s\S]+$/.test(entry) ||
+          isAbsolutePath(entry, platform)
+        if (!valid) {
+          throw invalidParams('each order entry must be an absolute path or pinned folder key')
+        }
+        if (!seen.has(entry)) {
+          seen.add(entry)
+          order.push(entry)
+        }
+      }
+      return { order }
+    },
+    'projects.setSessionSort': (params) => {
+      const o = fields(params)
+      const pinned = o.pinned === undefined ? undefined : flag(o, 'pinned')
+      const rawSort = o.sort
+      let sort: PinnedSessionSortMode
+      let path: string | null | undefined
+      if (pinned === true) {
+        if (o.path !== undefined) throw invalidParams('path must be omitted when pinned is true')
+        if (!isPinnedSessionSortMode(rawSort)) {
+          throw invalidParams('sort must be one of pin, activity, created, name, custom')
+        }
+        sort = rawSort
+      } else {
+        if (!isSessionSortMode(rawSort)) {
+          throw invalidParams('sort must be one of activity, created, name, custom')
+        }
+        sort = rawSort
+        path = o.path === null ? null : absolutePath(o, 'path', platform)
+      }
+      let order: string[] | undefined
+      if (o.order !== undefined) {
+        if (!Array.isArray(o.order) || o.order.length > MAX_SESSION_ORDER) {
+          throw invalidParams(`order must be an array of at most ${MAX_SESSION_ORDER} ids`)
+        }
+        const seen = new Set<string>()
+        order = []
+        for (const entry of o.order) {
+          if (
+            typeof entry !== 'string' ||
+            entry.length === 0 ||
+            entry.length > MAX_SESSION_ID_CHARS ||
+            entry.includes('\0')
+          ) {
+            throw invalidParams(
+              `each order entry must be a non-empty string up to ${MAX_SESSION_ID_CHARS} chars`,
+            )
+          }
+          if (!seen.has(entry)) {
+            seen.add(entry)
+            order.push(entry)
+          }
+        }
+      }
+      return {
+        ...(path !== undefined ? { path } : {}),
+        ...(pinned !== undefined ? { pinned } : {}),
+        sort,
+        ...(order !== undefined ? { order } : {}),
+      }
+    },
+    'projects.setDefaultModel': (params) => {
+      const o = fields(params)
+      const pathValue = absolutePath(o, 'path', platform)
+      if (o.defaultModel === null) {
+        return { path: pathValue, defaultModel: null }
+      }
+      const dm = fields(o.defaultModel)
+      const aid = agentId(dm)
+      const rawModel = string(dm, 'model', PROJECT_DEFAULT_MODEL_CHARS)
+      const model = rawModel.trim()
+      if (model.length === 0 || model.includes('\0')) {
+        throw invalidParams('defaultModel.model must be a non-empty model id')
+      }
+      return { path: pathValue, defaultModel: { agentId: aid, model } }
     },
     'projects.noProject': none,
     'projects.worktreeSettings': folder,

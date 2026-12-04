@@ -18,6 +18,7 @@ import {
   type ThreadState,
 } from '@shared/thread'
 import {
+  AgentRequestError,
   optionAnswer,
   type ConnectionHooks,
   type PermissionAnswer,
@@ -1800,6 +1801,236 @@ describe("agy's commands that outlive their turn", () => {
     connection.register('s-unreg', t4.target)
     await connection.loadSession('s-unreg', '/repo')
     await vi.waitFor(() => expect(t4.entries().filter((e) => e.kind === 'notice')).toHaveLength(1))
+
+    connection.close()
+  })
+})
+
+describe("agy's steered /compact and error notices", () => {
+  it('emits a compaction divider once when /compact is steered into an open prompt', async () => {
+    interface OpenPrompt {
+      text: string
+      client: AgentContext
+      sessionId: string
+      resolve: (reason: 'end_turn' | 'cancelled') => void
+    }
+    const prompts: OpenPrompt[] = []
+    let active: OpenPrompt | null = null
+    const app = agent({ name: 'agy-steered-compact' })
+      .onRequest(methods.agent.initialize, () => ({
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, close: {} } },
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.18' },
+        authMethods: [],
+      }))
+      .onRequest(methods.agent.session.new, () => ({ sessionId: 's-compact-1' }))
+      .onRequest(methods.agent.session.close, () => ({}))
+      .onRequest(methods.agent.session.prompt, async (ctx) => {
+        const promptText = ctx.params.prompt
+          .map((block) => (block.type === 'text' ? block.text : ''))
+          .join('\n')
+        active?.resolve('end_turn')
+        const stopReason = await new Promise<'end_turn' | 'cancelled'>((resolve) => {
+          const entry: OpenPrompt = {
+            text: promptText,
+            client: ctx.client,
+            sessionId: ctx.params.sessionId,
+            resolve,
+          }
+          active = entry
+          prompts.push(entry)
+        })
+        return { stopReason }
+      })
+
+    const connection = AcpConnection.connect(inProcessTransport(app), {
+      traffic: () => {},
+      account: () => {},
+      ignored: () => {},
+      log: () => {},
+      agentId: 'antigravity',
+      name: 'Google Antigravity',
+    })
+
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo')
+    const base = threadTarget()
+    connection.register(sessionId, base.target)
+
+    // Case 1: steered /compact followed by another steered prompt emits divider once,
+    // and resolving the chain later does not emit a duplicate divider.
+    const turn1 = connection.prompt(sessionId, text('run work'))
+    await vi.waitFor(() => expect(prompts).toHaveLength(1))
+    await prompts[0]!.client.notify(
+      methods.client.session.update,
+      update(sessionId, {
+        sessionUpdate: 'usage_update',
+        used: 1_050_000,
+        size: 1_048_576,
+      }),
+    )
+    expect(await connection.steer(sessionId, text('/compact'))).toBe('injected')
+    await vi.waitFor(() => expect(prompts).toHaveLength(2))
+    expect(prompts[1]!.text).toBe('/compact')
+    await prompts[1]!.client.notify(
+      methods.client.session.update,
+      update(sessionId, {
+        sessionUpdate: 'usage_update',
+        used: 31_366,
+        size: 1_048_576,
+      }),
+    )
+    expect(await connection.steer(sessionId, text('follow up'))).toBe('injected')
+    await vi.waitFor(() => expect(prompts).toHaveLength(3))
+    expect(base.entries().filter((entry) => entry.kind === 'compaction')).toHaveLength(1)
+    expect(base.usage()).toMatchObject({ used: 31_366, size: 1_048_576 })
+
+    active!.resolve('end_turn')
+    await turn1
+    expect(base.entries().filter((entry) => entry.kind === 'compaction')).toHaveLength(1)
+
+    // Case 2: steered /compact ends the prompt chain directly -> divider emitted on end_turn.
+    const turn2 = connection.prompt(sessionId, text('second turn'))
+    await vi.waitFor(() => expect(prompts).toHaveLength(4))
+    expect(await connection.steer(sessionId, text('/compact'))).toBe('injected')
+    await vi.waitFor(() => expect(prompts).toHaveLength(5))
+    await prompts[4]!.client.notify(
+      methods.client.session.update,
+      update(sessionId, {
+        sessionUpdate: 'usage_update',
+        used: 18_000,
+        size: 1_048_576,
+      }),
+    )
+    active!.resolve('end_turn')
+    await turn2
+    expect(base.entries().filter((entry) => entry.kind === 'compaction')).toHaveLength(2)
+    expect(base.usage()).toMatchObject({ used: 18_000, size: 1_048_576 })
+    connection.close()
+  })
+
+  it('rejects an agy prompt ending on an error notice and clears it if real progress follows', async () => {
+    let call = 0
+    const { connection } = connect('1.5.18', async (client, sessionId) => {
+      call++
+      await client.notify(
+        methods.client.session.update,
+        update(sessionId, {
+          sessionUpdate: 'notice',
+          severity: 'error',
+          title: 'Context window exceeded',
+          description: 'The input token count exceeds the maximum number of tokens allowed.',
+        }),
+      )
+      if (call === 2) {
+        await client.notify(
+          methods.client.session.update,
+          update(sessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'Recovered and finished.' },
+          }),
+        )
+      }
+    })
+
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo')
+    const base = threadTarget()
+    connection.register(sessionId, base.target)
+
+    const failure = await connection
+      .prompt(sessionId, text('too large'))
+      .catch((err: unknown) => err)
+    expect(failure).toBeInstanceOf(AgentRequestError)
+    const notice = base.entries().find((entry) => entry.kind === 'notice')
+    expect(notice).toMatchObject({ kind: 'notice', severity: 'error' })
+    expect((failure as AgentRequestError).noticeId).toBe(notice?.id)
+    expect((failure as AgentRequestError).message).toContain('Context window exceeded')
+
+    // When real agent output follows an error notice, the turn completes normally.
+    const recovered = await connection.prompt(sessionId, text('retry'))
+    expect(recovered.stopReason).toBe('end_turn')
+    connection.close()
+  })
+
+  it('updates agyPendingCompact and agyTurnNotice synchronously when steering so immediate responses never race', async () => {
+    let promptCount = 0
+    let resolveFirst!: () => void
+    const app = agent({ name: 'agy-steer-sync-race' })
+      .onRequest(methods.agent.initialize, () => ({
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, close: {} } },
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.18' },
+        authMethods: [],
+      }))
+      .onRequest(methods.agent.session.new, () => ({ sessionId: 's-race-1' }))
+      .onRequest(methods.agent.session.close, () => ({}))
+      .onRequest(methods.agent.session.prompt, async (ctx) => {
+        const idx = ++promptCount
+        const promptText = ctx.params.prompt
+          .map((block) => (block.type === 'text' ? block.text : ''))
+          .join('\n')
+        if (idx === 1) {
+          await new Promise<void>((resolve) => {
+            resolveFirst = resolve
+          })
+          return { stopReason: 'end_turn' as const }
+        }
+        // Steered /compact resolves in the exact same turn as resolving the prior prompt!
+        if (promptText === '/compact') {
+          resolveFirst()
+          return { stopReason: 'end_turn' as const }
+        }
+        if (idx === 3) {
+          await new Promise<void>((resolve) => {
+            resolveFirst = resolve
+          })
+          return { stopReason: 'end_turn' as const }
+        }
+        // Steered prompt emits an immediate error notice before the prior prompt resolves;
+        // steer() resuming must NOT wipe out the new prompt's notice!
+        await ctx.client.notify(
+          methods.client.session.update,
+          update(ctx.params.sessionId, {
+            sessionUpdate: 'notice',
+            severity: 'error',
+            title: 'Context window exceeded',
+            description: 'Too many tokens.',
+          }),
+        )
+        resolveFirst()
+        return { stopReason: 'end_turn' as const }
+      })
+
+    const connection = AcpConnection.connect(inProcessTransport(app), {
+      traffic: () => {},
+      account: () => {},
+      ignored: () => {},
+      log: () => {},
+      agentId: 'antigravity',
+      name: 'Google Antigravity',
+    })
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo')
+    const base = threadTarget()
+    connection.register(sessionId, base.target)
+
+    // 1. Immediate steered /compact emits compaction divider and leaves no leaked pending flag.
+    const turn1 = connection.prompt(sessionId, text('first'))
+    await vi.waitFor(() => expect(promptCount).toBe(1))
+    expect(await connection.steer(sessionId, text('/compact'))).toBe('injected')
+    await turn1
+    expect(base.entries().filter((entry) => entry.kind === 'compaction')).toHaveLength(1)
+
+    // 2. Next turn starting + steered prompt emitting a fast error notice rejects turn2 cleanly
+    //    and does not emit a bogus duplicate compaction divider.
+    const turn2 = connection.prompt(sessionId, text('third'))
+    await vi.waitFor(() => expect(promptCount).toBe(3))
+    expect(await connection.steer(sessionId, text('trigger fast error'))).toBe('injected')
+    const err = await turn2.catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(AgentRequestError)
+    expect((err as AgentRequestError).message).toContain('Context window exceeded')
+    expect(base.entries().filter((entry) => entry.kind === 'compaction')).toHaveLength(1)
 
     connection.close()
   })

@@ -288,7 +288,7 @@ describe('Google Antigravity refusing a session though agy holds a Google sign-i
     expect(opened).toEqual([root, root])
     expect(runs).toHaveLength(1)
     expect(runs[0]!.hasExited).toBe(false)
-    expect(limits.mock.calls).toEqual([['antigravity', { force: true }]])
+    expect(limits.mock.calls).toEqual([['antigravity', { force: true, probePlan: false }]])
     // The window's next ask takes the one opened for it.
     const again = await sessions.prepare({ agentId: 'antigravity', projectPath: root }, 'window')
     expect(again.id).toBe(ready()[0]!.id)

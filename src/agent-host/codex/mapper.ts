@@ -931,6 +931,11 @@ export class ThreadMapper {
 
   private title(ctx: MapperContext, out: MapperOutput, raw: string | null): void {
     const title = raw === null ? null : unwrapSubagentNotification(raw)
+    if (!ctx.replaying) {
+      out.patches.push({ op: 'session.update', changes: { title, updatedAt: ctx.now } })
+      out.effects.push({ kind: 'title', title, explicit: true })
+      return
+    }
     // A repeat of the first message is no title: the cut first line stays until a real one comes.
     if (title !== null && repeatsFirstMessage(title, firstUserMessage(ctx.thread))) return
     out.patches.push({ op: 'session.update', changes: { title, updatedAt: ctx.now } })

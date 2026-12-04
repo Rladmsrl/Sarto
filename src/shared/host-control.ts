@@ -773,6 +773,9 @@ export type RemoteHostToMain =
       method: HostAdminMethod
       params: unknown
     }
+  // An official relay refused the active credential (4401); parent refreshes if still current.
+  // Never logged.
+  | { type: 'remote-host:relay-unauthorized'; token: string }
   | { type: 'remote-host:reset'; requestId: number }
   | { type: 'remote-host:stop-serving'; requestId: number }
   | { type: 'remote-host:stopped' }

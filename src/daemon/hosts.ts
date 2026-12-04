@@ -290,6 +290,8 @@ export interface HostsOptions {
   timings?: HostTimings
   /** Answers an owner's call beyond its sessions, which a device made through the remote host. */
   admin?(deviceId: unknown, method: unknown, params: unknown): Promise<AdminAnswer>
+  /** An official relay refused the active credential (4401); parent refreshes if still current. */
+  relayUnauthorized?(token: string): void
   /** The port the last run took channels from SSH on, or null for any free one. */
   sshPort: number | null
   /** The remote host listens for SSH on another port, to keep for the next run. */
@@ -747,6 +749,11 @@ export class Hosts {
     this.remote.post({ type: 'remote-host:relay-retry' })
   }
 
+  /** The computer woke from sleep or the wall clock jumped: wakes relay and host connections. */
+  resume(): void {
+    this.remote.post({ type: 'remote-host:resume' })
+  }
+
   /** Calls `listener` whenever the remote host reports, or goes; returns how to stop. */
   onRemoteChanged(listener: () => void): () => void {
     this.statusListeners.add(listener)
@@ -868,7 +875,8 @@ export class Hosts {
   /** Passes a change of the settings to the hosts that read it, as main does. */
   settingsChanged(changed: ReadonlySet<SettingsSection>): void {
     const settings = this.settings()
-    // The agent host reads `general.sessionTitles`, `general.lightModel` and the language, which
+    // The agent host reads `general.sessionTitles`, `general.lightModel`,
+    // `general.localizeUpstreamTitles`, `general.sessionTitleConstraints` and the language, which
     // `reachesHost` leaves.
     if (reachesHost(changed) || changed.has('general')) {
       this.agent.post({
@@ -1314,6 +1322,15 @@ export class Hosts {
       }
       case 'remote-host:admin-call':
         void this.answerAdmin(message)
+        break
+      case 'remote-host:relay-unauthorized':
+        if (
+          typeof message.token === 'string' &&
+          message.token.length > 0 &&
+          message.token.length <= 8192
+        ) {
+          this.options.relayUnauthorized?.(message.token)
+        }
         break
       default:
         log.warn(`Ignored unknown message "${(message as { type: string }).type}"`)

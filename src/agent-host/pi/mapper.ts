@@ -384,7 +384,7 @@ export class SessionMapper {
       case 'session_info_changed': {
         const title = event.name?.trim() || null
         out.patches.push({ op: 'session.update', changes: { title, updatedAt: ctx.now } })
-        out.effects.push({ kind: 'title', title })
+        out.effects.push({ kind: 'title', title, ...(!ctx.replaying ? { explicit: true } : {}) })
         break
       }
       case 'extension_error':

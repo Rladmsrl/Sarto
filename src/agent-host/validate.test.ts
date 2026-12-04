@@ -421,6 +421,68 @@ describe('createValidators', () => {
     rejects(() => windows['projects.move']({ path: '/a', before: null }))
   })
 
+  it('validates pinned project order, session sort modes, and per-project default model', () => {
+    const setPinnedOrder = posix['projects.setPinnedOrder']
+    const remoteHost = '0123456789abcdef0123456789abcdef'
+    expect(setPinnedOrder({ order: [] })).toEqual({ order: [] })
+    expect(
+      setPinnedOrder({
+        order: [
+          '/b',
+          'no-project',
+          `sarto-host:${remoteHost}:/srv/app`,
+          `no-project:${remoteHost}`,
+          '/b',
+        ],
+      }),
+    ).toEqual({
+      order: ['/b', 'no-project', `sarto-host:${remoteHost}:/srv/app`, `no-project:${remoteHost}`],
+    })
+    rejects(() => setPinnedOrder({ order: 'not-an-array' }))
+    rejects(() => setPinnedOrder({ order: ['relative/path'] }))
+    rejects(() => setPinnedOrder({ order: [`sarto-host:${remoteHost}:`] }))
+    rejects(() => setPinnedOrder({ order: [`/${'a'.repeat(4_096)}`] }))
+    rejects(() => setPinnedOrder({ order: ['/repo\0bad'] }))
+    expect(setPinnedOrder({ order: [`/${'a'.repeat(4_095)}`] }).order).toHaveLength(1)
+
+    const setSort = posix['projects.setSessionSort']
+    expect(setSort({ path: '/repo', sort: 'created' })).toEqual({ path: '/repo', sort: 'created' })
+    expect(setSort({ path: '/repo', sort: 'custom', order: ['s2', 's1', 's2'] })).toEqual({
+      path: '/repo',
+      sort: 'custom',
+      order: ['s2', 's1'],
+    })
+    expect(setSort({ path: null, sort: 'name' })).toEqual({ path: null, sort: 'name' })
+    expect(setSort({ pinned: true, sort: 'pin' })).toEqual({ pinned: true, sort: 'pin' })
+    rejects(() => setSort({ path: '/repo', sort: 'pin' }))
+    rejects(() => setSort({ pinned: true, path: '/repo', sort: 'custom' }))
+    rejects(() => setSort({ path: '/repo', sort: 'invalid' }))
+    rejects(() => setSort({ path: '/repo', sort: 'custom', order: ['s'.repeat(201)] }))
+    rejects(() => setSort({ path: '/repo', sort: 'custom', order: ['s1\0bad'] }))
+
+    const setDefaultModel = posix['projects.setDefaultModel']
+    expect(
+      setDefaultModel({
+        path: '/repo',
+        defaultModel: { agentId: 'claude-code', model: '  claude-opus-4-6  ' },
+      }),
+    ).toEqual({
+      path: '/repo',
+      defaultModel: { agentId: 'claude-code', model: 'claude-opus-4-6' },
+    })
+    expect(setDefaultModel({ path: '/repo', defaultModel: null })).toEqual({
+      path: '/repo',
+      defaultModel: null,
+    })
+    rejects(() => setDefaultModel({ path: 'relative', defaultModel: null }))
+    rejects(() =>
+      setDefaultModel({ path: '/repo', defaultModel: { agentId: 'claude-code', model: '   ' } }),
+    )
+    rejects(() =>
+      setDefaultModel({ path: '/repo', defaultModel: { agentId: 'bad agent!', model: 'opus' } }),
+    )
+  })
+
   it('keeps optional fields out when absent', () => {
     expect(
       posix['sessions.create']({ agentId: 'codex', projectPath: '/p', parentId: undefined }),

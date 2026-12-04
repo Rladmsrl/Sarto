@@ -823,3 +823,418 @@ it('defers Antigravity limits reads while busy, flushes without a live runtime o
     homedirSpy.mockRestore()
   }
 })
+
+it('re-probes Antigravity plan tier on forced refresh when idle, uses agy usage --json on 1.5.22+, and never breaks on probe failure', async () => {
+  const root = await tempFolder('sarto-agy-plan-probe-')
+  const binDir = path.join(root, 'bin')
+  await mkdir(binDir, { recursive: true })
+  const agyPath = path.join(binDir, 'agy')
+  await writeFile(agyPath, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  const stateDir = path.join(root, '.gemini', 'antigravity-cli', 'cache')
+  await mkdir(stateDir, { recursive: true })
+  await writeFile(
+    path.join(stateDir, 'acp-auth-state.json'),
+    JSON.stringify({ methodId: 'oauth-personal' }),
+  )
+
+  const homedirSpy = vi.spyOn(os, 'homedir').mockReturnValue(root)
+  try {
+    const platform =
+      process.platform === 'win32' ? 'win32' : process.platform === 'darwin' ? 'darwin' : 'linux'
+    const nodeRuntime = { command: process.execPath, env: {} }
+    const settings: HostSettings = {
+      locale: 'en',
+      initialSetupDone: true,
+      agents: { antigravity: { enabled: true } },
+      addedAgents: [],
+      disabledAgents: [],
+      proxy: DEFAULT_SETTINGS.proxy,
+      git: DEFAULT_SETTINGS.git,
+      mcp: DEFAULT_SETTINGS.mcp,
+      marketplace: DEFAULT_SETTINGS.marketplace,
+      startModes: DEFAULT_SETTINGS.startModes,
+      idleSessions: DEFAULT_SETTINGS.idleSessions,
+      usage: { fromComputer: false },
+      sessionTitles: true,
+      promptSuggestions: true,
+      continueAfterLimit: true,
+      agentPasswords: false,
+      lightModel: { mode: 'small' },
+      defaultAgent: null,
+      computerUse: DEFAULT_SETTINGS.computerUse,
+      downloadService: false,
+    }
+
+    let currentPlan = 'Antigravity Starter Quota'
+    let failLaunch = false
+    let starts = 0
+    let live = 0
+    const usageCalls: string[][] = []
+
+    const driver: ProcessDriver = {
+      kind: 'process',
+      connect: (_transport, ctx) => {
+        const boundPlan = currentPlan
+        starts++
+        const conn = {
+          unpromptedSessions: true,
+          isClosed: false,
+          closed: new Promise<void>(() => {}),
+          initialize: async () => ({
+            name: 'Google Antigravity',
+            version: '1.5.23',
+            protocolVersion: 1,
+            authMethods: [],
+            capabilities: {
+              loadSession: false,
+              resumeSession: false,
+              closeSession: false,
+              deleteSession: false,
+              forkSession: false,
+              forkAtMessage: false,
+              listSessions: false,
+              ownTitles: null,
+              logout: false,
+              authStatus: false,
+              steering: false,
+              mcpHttp: false,
+              mcpSse: false,
+              mcpStdio: false,
+              prompt: { image: false, audio: false, embeddedContext: false },
+            },
+            raw: {},
+          }),
+          authenticate: async () => {},
+          logout: async () => {},
+          newSession: async () => {
+            ctx.hooks.account?.({ kind: 'account', label: boundPlan, email: 'same@example.com' })
+            return { sessionId: `probe-${starts}`, config: [], commands: [] }
+          },
+          loadSession: async () => {
+            throw new Error('unused')
+          },
+          prompt: async () => ({ stopReason: 'end_turn', tokens: null, models: [] }),
+          cancel: async () => {},
+          setConfigOption: async () => [],
+          closeSession: async () => {},
+          removeHidden: async () => {},
+          register: () => {},
+          unregister: () => {},
+          close: () => {},
+        } as unknown as AgentConnection
+        return conn
+      },
+    }
+
+    const agents = new AgentManager({
+      catalog: [ANTIGRAVITY],
+      platform,
+      nodeRuntime,
+      appVersion: '0.1.9',
+      env: new EnvironmentService({
+        platform,
+        nodeRuntime,
+        baseEnv: { PATH: binDir, HOME: root },
+        resolve: async ({ baseEnv }) => ({
+          env: baseEnv,
+          source: 'inherited',
+          shell: null,
+          durationMs: 0,
+          warning: null,
+        }),
+        probe: async () => ({ nodeVersion: '24.0.0', npmPath: null, nodePath: null }),
+      }),
+      diagnostics: new Diagnostics(),
+      drivers: { acp: driver },
+      launcher: {
+        launch: () => {
+          if (failLaunch) throw new Error('agy acp failed to launch')
+          return mockRun()
+        },
+      },
+      probeCli: async () => ({ version: '1.5.23' }),
+      runProgram: async ({ args }) => {
+        usageCalls.push([...args])
+        return {
+          code: 0,
+          signal: null,
+          timedOut: false,
+          aborted: false,
+          output: new TextRing(64),
+          stdout: JSON.stringify(args[0] === 'usage' ? agyUsage : agyCredits),
+        }
+      },
+      settings: () => settings,
+      reportsDir: path.join(root, 'reports'),
+      adaptersDir: root,
+      status: () => {},
+      processes: () => {},
+      authCommands: () => {},
+    })
+
+    agents.hooks = {
+      liveSessions: () => live,
+      busySessions: () => 0,
+      agentExited: () => {},
+      signedIn: () => {},
+      accountChanged: () => {},
+      optionsKnown: () => true,
+      optionsSeen: () => {},
+      configChanged: () => {},
+    }
+
+    await agents.ensureReady('antigravity')
+    expect(starts).toBe(1)
+
+    // Upgrade plan while a live session is active: forced refresh uses `agy usage --json` and does not restart ACP.
+    currentPlan = 'Google AI Ultra'
+    live = 1
+    await agents.refreshLimits('antigravity', { force: true })
+    expect(starts).toBe(1)
+    expect(usageCalls[0]).toEqual(['usage', '--json'])
+    expect(agents.status('antigravity').limits.length).toBeGreaterThan(0)
+
+    // Once idle, forced refresh restarts the idle ACP process, probes the new plan, and keeps the freshly read limits.
+    live = 0
+    await agents.refreshLimits('antigravity', { force: true })
+    expect(starts).toBe(2)
+    expect(agents.status('antigravity').account?.label).toBe('Google AI Ultra')
+    expect(agents.status('antigravity').limits.length).toBeGreaterThan(0)
+
+    // A failing plan probe leaves the agent usable (not `failed`) and still applies limits.
+    failLaunch = true
+    await agents.refreshLimits('antigravity', { force: true })
+    expect(agents.status('antigravity').state).not.toBe('failed')
+    expect(agents.status('antigravity').account?.label).toBe('Google AI Ultra')
+    expect(agents.status('antigravity').limits.length).toBeGreaterThan(0)
+  } finally {
+    homedirSpy.mockRestore()
+  }
+})
+
+it('guards probeAntigravityPlan against external liveSources/hiddenReads and handles concurrent refreshLimits cleanly', async () => {
+  const root = await tempFolder('sarto-agy-concurrency-')
+  const binDir = path.join(root, 'bin')
+  await mkdir(binDir, { recursive: true })
+  const agyPath = path.join(binDir, 'agy')
+  await writeFile(agyPath, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  const stateDir = path.join(root, '.gemini', 'antigravity-cli', 'cache')
+  await mkdir(stateDir, { recursive: true })
+  await writeFile(
+    path.join(stateDir, 'acp-auth-state.json'),
+    JSON.stringify({ methodId: 'oauth-personal' }),
+  )
+
+  const homedirSpy = vi.spyOn(os, 'homedir').mockReturnValue(root)
+  try {
+    const platform =
+      process.platform === 'win32' ? 'win32' : process.platform === 'darwin' ? 'darwin' : 'linux'
+    const nodeRuntime = { command: process.execPath, env: {} }
+    const settings: HostSettings = {
+      locale: 'en',
+      initialSetupDone: true,
+      agents: { antigravity: { enabled: true } },
+      addedAgents: [],
+      disabledAgents: [],
+      proxy: DEFAULT_SETTINGS.proxy,
+      git: DEFAULT_SETTINGS.git,
+      mcp: DEFAULT_SETTINGS.mcp,
+      marketplace: DEFAULT_SETTINGS.marketplace,
+      startModes: DEFAULT_SETTINGS.startModes,
+      idleSessions: DEFAULT_SETTINGS.idleSessions,
+      usage: { fromComputer: false },
+      sessionTitles: true,
+      promptSuggestions: true,
+      continueAfterLimit: true,
+      agentPasswords: false,
+      lightModel: { mode: 'small' },
+      defaultAgent: null,
+      computerUse: DEFAULT_SETTINGS.computerUse,
+      downloadService: false,
+    }
+
+    let starts = 0
+    let failUsage = false
+    let holdUsage: (() => Promise<void>) | null = null
+    let holdOptionsSession: (() => Promise<void>) | null = null
+    const usageCalls: string[][] = []
+
+    const driver: ProcessDriver = {
+      kind: 'process',
+      connect: (_transport, ctx) => {
+        starts++
+        return {
+          unpromptedSessions: true,
+          isClosed: false,
+          closed: new Promise<void>(() => {}),
+          initialize: async () => ({
+            name: 'Google Antigravity',
+            version: '1.5.23',
+            protocolVersion: 1,
+            authMethods: [],
+            capabilities: {
+              loadSession: false,
+              resumeSession: false,
+              closeSession: false,
+              deleteSession: false,
+              forkSession: false,
+              forkAtMessage: false,
+              listSessions: false,
+              ownTitles: null,
+              logout: false,
+              authStatus: false,
+              steering: false,
+              mcpHttp: false,
+              mcpSse: false,
+              mcpStdio: false,
+              prompt: { image: false, audio: false, embeddedContext: false },
+            },
+            raw: {},
+          }),
+          authenticate: async () => {},
+          logout: async () => {},
+          newSession: async () => {
+            if (holdOptionsSession) await holdOptionsSession()
+            ctx.hooks.account?.({
+              kind: 'account',
+              label: `Plan-${starts}`,
+              email: 'same@example.com',
+            })
+            return { sessionId: `probe-${starts}`, config: [], commands: [] }
+          },
+          loadSession: async () => {
+            throw new Error('unused')
+          },
+          prompt: async () => ({ stopReason: 'end_turn', tokens: null, models: [] }),
+          cancel: async () => {},
+          setConfigOption: async () => [],
+          closeSession: async () => {},
+          removeHidden: async () => {},
+          register: () => {},
+          unregister: () => {},
+          close: () => {},
+        } as unknown as AgentConnection
+      },
+    }
+
+    const agents = new AgentManager({
+      catalog: [ANTIGRAVITY],
+      platform,
+      nodeRuntime,
+      appVersion: '0.1.9',
+      env: new EnvironmentService({
+        platform,
+        nodeRuntime,
+        baseEnv: { PATH: binDir, HOME: root },
+        resolve: async ({ baseEnv }) => ({
+          env: baseEnv,
+          source: 'inherited',
+          shell: null,
+          durationMs: 0,
+          warning: null,
+        }),
+        probe: async () => ({ nodeVersion: '24.0.0', npmPath: null, nodePath: null }),
+      }),
+      diagnostics: new Diagnostics(),
+      drivers: { acp: driver },
+      launcher: { launch: () => mockRun() },
+      probeCli: async () => ({ version: '1.5.23' }),
+      runProgram: async ({ args }) => {
+        usageCalls.push([...args])
+        if (holdUsage) await holdUsage()
+        if (failUsage) {
+          return {
+            code: 1,
+            signal: null,
+            timedOut: false,
+            aborted: false,
+            output: new TextRing(64),
+            stdout: 'usage error',
+          }
+        }
+        return {
+          code: 0,
+          signal: null,
+          timedOut: false,
+          aborted: false,
+          output: new TextRing(64),
+          stdout: JSON.stringify(args[0] === 'usage' ? agyUsage : agyCredits),
+        }
+      },
+      settings: () => settings,
+      reportsDir: path.join(root, 'reports'),
+      adaptersDir: root,
+      status: () => {},
+      processes: () => {},
+      authCommands: () => {},
+    })
+
+    agents.hooks = {
+      liveSessions: () => 0,
+      busySessions: () => 0,
+      agentExited: () => {},
+      signedIn: () => {},
+      accountChanged: () => {},
+      optionsKnown: () => true,
+      optionsSeen: () => {},
+      configChanged: () => {},
+    }
+
+    await agents.ensureReady('antigravity')
+    expect(starts).toBe(1)
+
+    // 1. An active external liveSource (e.g. remote/hosted run) keeps probeAntigravityPlan from stopping the process.
+    let externalLive = 1
+    agents.addLiveSessions(() => externalLive)
+    await agents.refreshLimits('antigravity', { force: true })
+    expect(starts).toBe(1)
+    externalLive = 0
+
+    // 2. An in-flight hidden options read (`hiddenReads > 0`) also keeps probeAntigravityPlan from killing the runtime.
+    let releaseOptions!: () => void
+    holdOptionsSession = () => new Promise<void>((resolve) => (releaseOptions = resolve))
+    const optionsReading = agents.readOptions('antigravity')
+    await vi.waitFor(() => expect(holdOptionsSession).not.toBeNull())
+    // Give `readOptions` a microtask to enter `hiddenReads += 1` + `newSession`.
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    await agents.refreshLimits('antigravity', { force: true })
+    expect(starts).toBe(1)
+    holdOptionsSession = null
+    releaseOptions()
+    await optionsReading
+
+    // 3. Concurrent forced `refreshLimits` calls coalesce into one plan-probing run, and both reject when it fails.
+    usageCalls.length = 0
+    failUsage = true
+    let releaseUsage!: () => void
+    holdUsage = () => new Promise<void>((resolve) => (releaseUsage = resolve))
+    const forced1 = agents.refreshLimits('antigravity', { force: true })
+    await vi.waitFor(() => expect(usageCalls).toHaveLength(1))
+    const forced2 = agents.refreshLimits('antigravity', { force: true })
+    releaseUsage()
+    await expect(forced1).rejects.toThrow()
+    await expect(forced2).rejects.toThrow()
+    expect(usageCalls).toHaveLength(1)
+
+    // 4. A forced refresh arriving while a non-plan-probing refresh is in flight upgrades to run plan probing afterward.
+    failUsage = false
+    usageCalls.length = 0
+    let releaseNonProbe!: () => void
+    let gated = true
+    holdUsage = async () => {
+      if (!gated) return
+      gated = false
+      await new Promise<void>((resolve) => (releaseNonProbe = resolve))
+    }
+    const nonProbe = agents.refreshLimits('antigravity', { force: true, probePlan: false })
+    await vi.waitFor(() => expect(usageCalls).toHaveLength(1))
+    const upgraded = agents.refreshLimits('antigravity', { force: true, probePlan: true })
+    releaseNonProbe()
+    await nonProbe
+    await upgraded
+    expect(starts).toBe(2)
+    expect(agents.status('antigravity').account?.label).toBe('Plan-2')
+  } finally {
+    homedirSpy.mockRestore()
+  }
+})

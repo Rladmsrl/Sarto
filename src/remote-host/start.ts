@@ -152,6 +152,11 @@ export function startRemoteHost(
   /** What the relays get: the relay token, or the access token where they take no other. */
   const relayCredential = (): string | null =>
     relayToken === null ? null : (relayOnlyToken ?? relayToken)
+  /** Tells the parent when an official relay refuses the current credential (4401). */
+  const reportRelayUnauthorized = (token: string): void => {
+    if (token.length === 0 || token !== relayCredential()) return
+    send({ type: 'remote-host:relay-unauthorized', token })
+  }
   // What serves devices now.
   let live: Serving | null = null
   // The push gateway, what waits for the user now and whether they are at the desktop app, which
@@ -287,6 +292,7 @@ export function startRemoteHost(
             ? hostProfile(staticKey.publicKey, server.options.host.name, platform)
             : null,
         changed,
+        unauthorized: (_region, token) => reportRelayUnauthorized(token),
         log,
       })
       return host
@@ -360,6 +366,7 @@ export function startRemoteHost(
               token: relayCredential,
               openSocket: openRelaySocket,
               fetchJson: fetchRelayJson,
+              unauthorized: reportRelayUnauthorized,
             },
           }
         : {}),
@@ -556,8 +563,9 @@ export function startRemoteHost(
           current.relay.current?.setToken(relayEnabled ? now : null)
           applyDiscovery(current)
         })
-        // Hosts not reached for want of a sign-in are tried now.
+        // Hosts not reached for want of a sign-in (or after a stale token was refused) are tried now.
         if (!had && now) withRunning(() => client?.resume())
+        else if (had && now && now !== had) withRunning(() => client?.retryOffline())
         // Without a token the relay may not be used, so links through it end too.
         if (had && !now) withRunning(() => client?.leaveRelay())
         break
@@ -608,6 +616,10 @@ export function startRemoteHost(
         break
       }
       case 'remote-host:resume':
+        withServing(({ direct, relay }) => {
+          direct.checkAddresses()
+          relay.current?.resume()
+        })
         withRunning(() => client?.resume())
         break
       case 'remote-host:rename-device':

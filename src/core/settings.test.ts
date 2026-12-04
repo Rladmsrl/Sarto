@@ -716,3 +716,28 @@ describe('direct connections', () => {
     expect((await SettingsStore.load(dir)).get().remote.direct).toEqual(direct)
   })
 })
+
+describe('session title localization and naming constraints settings', () => {
+  it('validates, merges, and forwards localizeUpstreamTitles and sessionTitleConstraints to hostSettings', () => {
+    const patch = validateSettingsPatch({
+      general: {
+        localizeUpstreamTitles: false,
+        sessionTitleConstraints: 'Always use Simplified Chinese, max 12 chars',
+      },
+    })
+    const merged = mergeSettings(DEFAULT_SETTINGS, patch)
+    expect(merged.general.localizeUpstreamTitles).toBe(false)
+    expect(merged.general.sessionTitleConstraints).toBe(
+      'Always use Simplified Chinese, max 12 chars',
+    )
+    const host = hostSettings(merged, 'zh-CN')
+    expect(host.localizeUpstreamTitles).toBe(false)
+    expect(host.sessionTitleConstraints).toBe('Always use Simplified Chinese, max 12 chars')
+  })
+
+  it('rejects untrimmed, multiline, control-character, or overlong sessionTitleConstraints', () => {
+    for (const bad of [' leading', 'line1\nline2', 'bad\u0007bell', 'a'.repeat(501), 123]) {
+      expect(() => validateSettingsPatch({ general: { sessionTitleConstraints: bad } })).toThrow()
+    }
+  })
+})

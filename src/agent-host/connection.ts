@@ -201,6 +201,7 @@ export class AgentRequestError extends Error {
     message: string,
     readonly code: number | null = null,
     readonly data?: unknown,
+    readonly noticeId: string | null = null,
   ) {
     super(message)
     this.name = 'AgentRequestError'
@@ -419,6 +420,8 @@ export interface SessionOptions {
    * subagents running) so adapters can distinguish an expected idle recycle from a crash.
    */
   afterCleanIdleRelease?: boolean
+  /** Aborts starting or forking a session before it finishes opening, such as a hidden fork. */
+  signal?: AbortSignal
 }
 
 /** Overrides applied when Claude Code runs on a remote host for another computer of the account. */

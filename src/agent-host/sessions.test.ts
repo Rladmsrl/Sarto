@@ -83,6 +83,7 @@ function manager(
     folderDeclared?: SessionManagerDeps['folderDeclared']
     idleRelease?: IdleRelease
     usage?: SessionManagerDeps['usage']
+    remoteClaude?: SessionManagerDeps['remoteClaude']
   } = {},
 ) {
   const added: string[] = []
@@ -130,6 +131,7 @@ function manager(
     ...(extra.folderDeclared ? { folderDeclared: extra.folderDeclared } : {}),
     ...(extra.idleRelease ? { idleRelease: extra.idleRelease } : {}),
     ...(extra.usage ? { usage: extra.usage } : {}),
+    ...(extra.remoteClaude ? { remoteClaude: extra.remoteClaude } : {}),
   } satisfies ConstructorParameters<typeof SessionManager>[0]
   const sessions = new SessionManager(deps)
   managers.push(sessions)
@@ -1598,6 +1600,102 @@ describe('agent-given session titles', () => {
     await reloaded.sessions.open(startedId)
     expect(reloaded.sessions.summary(startedId).title).toBe('Persisted title')
     await reloaded.sessions.flush()
+  })
+
+  it('allows explicit live /name and /rename title updates to replace written or given titles, but not during replay, and localizes upstream titles on modelHost sessions', async () => {
+    // 1. Live explicit title replaces Sarto's written title and updates a given title, while replay does not.
+    const written = titleAgent({ ownTitles: null, writtenTitle: 'Auto written title' })
+    const { sessions: s1 } = manager({}, { agents: written.agents, settings: titleSettings })
+    await s1.load()
+    const created = await s1.create({ agentId: 'claude-code', projectPath: '/repo' })
+    await s1.queue(created.id, [{ type: 'text', text: 'First prompt for auto-title' }])
+    await vi.waitFor(() => expect(s1.summary(created.id).title).toBe('Auto written title'))
+
+    const target1 = written.targets.get('acp-1')!
+    // Non-explicit agent title is still ignored over 'written'.
+    target1.apply({
+      patches: [{ op: 'session.update', changes: { title: 'Ignored background title' } }],
+      effects: [{ kind: 'title', title: 'Ignored background title' }],
+    })
+    expect(s1.summary(created.id).title).toBe('Auto written title')
+
+    // Explicit live command (/name or /rename) updates both session title and persisted titleSource = 'given'.
+    target1.apply({
+      patches: [{ op: 'session.update', changes: { title: 'User /name title' } }],
+      effects: [{ kind: 'title', title: 'User /name title', explicit: true }],
+    })
+    expect(s1.summary(created.id).title).toBe('User /name title')
+
+    // Subsequent explicit live /rename updates the 'given' title again.
+    target1.apply({
+      patches: [{ op: 'session.update', changes: { title: 'Second /rename title' } }],
+      effects: [{ kind: 'title', title: 'Second /rename title', explicit: true }],
+    })
+    expect(s1.summary(created.id).title).toBe('Second /rename title')
+    await s1.flush()
+    const savedRecord = (await index())?.sessions.find((r) => r.id === created.id)
+    expect(savedRecord).toMatchObject({ title: 'Second /rename title', titleSource: 'given' })
+
+    // Replaying on reload must NOT overwrite the persisted 'given' title even if an effect sets explicit: true.
+    const replayExplicit = titleAgent({
+      ownTitles: null,
+      onLoad: (_id, target) => {
+        target.apply({
+          patches: [{ op: 'session.update', changes: { title: 'Stale replayed name' } }],
+          effects: [{ kind: 'title', title: 'Stale replayed name', explicit: true }],
+        })
+      },
+    })
+    const sReload = manager({}, { agents: replayExplicit.agents, settings: titleSettings })
+    await sReload.sessions.load()
+    await sReload.sessions.open(created.id)
+    expect(sReload.sessions.summary(created.id).title).toBe('Second /rename title')
+    await sReload.sessions.flush()
+
+    // 2. Remote `modelHost` session localizes an upstream English title even when local `agents.runtime()` is null.
+    const remoteAgent = titleAgent({
+      ownTitles: 'sent',
+      writtenTitle: '修复登录重试逻辑',
+      onPrompt: (_id, target) => {
+        target.apply({
+          patches: [{ op: 'session.update', changes: { title: 'Fix login retry logic' } }],
+          effects: [{ kind: 'title', title: 'Fix login retry logic' }],
+        })
+      },
+    })
+    const localOfflineAgents = {
+      ...remoteAgent.agents,
+      has: () => true,
+      isDisabled: () => false,
+      runtime: () => null,
+    }
+    const remoteRuntime = await remoteAgent.agents.ensureReady()
+    const remoteClaude = {
+      hostName: () => 'Mac Studio',
+      ensureReady: vi.fn(async () => remoteRuntime),
+    }
+    const { sessions: sRemote } = manager(
+      {},
+      {
+        agents: localOfflineAgents as never,
+        remoteClaude: remoteClaude as never,
+        settings: {
+          ...titleSettings,
+          locale: 'zh-CN',
+          localizeUpstreamTitles: true,
+        },
+      },
+    )
+    await sRemote.load()
+    const hosted = await sRemote.create({
+      agentId: 'claude-code',
+      projectPath: '/repo',
+      modelHostId: '0123456789abcdef0123456789abcdef',
+    })
+    await sRemote.queue(hosted.id, [{ type: 'text', text: '请检查登录重试逻辑' }])
+    await vi.waitFor(() => expect(sRemote.summary(hosted.id).title).toBe('修复登录重试逻辑'))
+    expect(remoteClaude.ensureReady).toHaveBeenCalled()
+    await sRemote.flush()
   })
 
   it('keeps an explicit start_session title on a real Claude Code connection', async () => {

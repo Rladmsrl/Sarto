@@ -37,6 +37,39 @@ export type LightModel =
 /** A pinned model's id at most, in characters. */
 export const LIGHT_MODEL_CHARS = 200
 
+/** Max characters for optional custom session title naming constraints. */
+export const MAX_SESSION_TITLE_CONSTRAINTS_CHARS = 500
+
+/**
+ * Normalizes custom session title naming constraints for storage and prompt building: converts
+ * line breaks and tabs to spaces, strips control characters, collapses repeated whitespace, trims,
+ * and caps length at `MAX_SESSION_TITLE_CONSTRAINTS_CHARS` on Unicode code-point boundaries.
+ */
+export function normalizeSessionTitleConstraints(value: string): string {
+  const singleLine = value
+    .replace(/[\r\n\t\u2028\u2029]+/g, ' ')
+    .replace(/\p{Cc}+/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (singleLine.length <= MAX_SESSION_TITLE_CONSTRAINTS_CHARS) return singleLine
+  let out = ''
+  for (const ch of singleLine) {
+    if (out.length + ch.length > MAX_SESSION_TITLE_CONSTRAINTS_CHARS) break
+    out += ch
+  }
+  return out.trim()
+}
+
+/** Whether `value` is a valid stored session title constraint string (empty or clean single line). */
+export function isSessionTitleConstraints(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length <= MAX_SESSION_TITLE_CONSTRAINTS_CHARS &&
+    value === value.trim() &&
+    !/[\p{Cc}\u2028\u2029]/u.test(value)
+  )
+}
+
 export interface SettingsFile {
   version: 1
   agentRegistrationVersion?: 1
@@ -57,6 +90,8 @@ export interface SettingsFile {
     continueAfterLimit: boolean // a session carries on when the window that stopped it resets
     agentPasswords: boolean // agents type passwords and codes the user gave them or the project holds
     lightModel: LightModel // replaced whole
+    localizeUpstreamTitles: boolean // localize upstream English session titles for non-English UI
+    sessionTitleConstraints: string // optional custom naming constraints appended to session title prompts
   }
   thread: {
     outlineSummaries: boolean // a small model titles the outline's messages
@@ -269,6 +304,8 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     continueAfterLimit: true,
     agentPasswords: false,
     lightModel: { mode: 'small' },
+    localizeUpstreamTitles: true,
+    sessionTitleConstraints: '',
   },
   thread: { outlineSummaries: true, confirmLinks: true, openLinksIn: 'browser', alwaysOpenIn: {} },
   appearance: {
@@ -417,6 +454,8 @@ export interface HostSettings {
   continueAfterLimit: boolean // carry a session on when the window that stopped it resets
   agentPasswords: boolean // agents may type passwords and codes, at a terminal's password prompt too
   lightModel: LightModel // which model Sarto's own requests ask
+  localizeUpstreamTitles?: boolean // localize upstream English session titles for non-English UI
+  sessionTitleConstraints?: string // optional custom naming constraints appended to session title prompts
   defaultAgent: AgentId | null // the agent new sessions start with, which answers artifacts' questions
   computerUse: ComputerUseSettings
   // `remote.terminal`: paired devices may run commands or set worktree setup commands.

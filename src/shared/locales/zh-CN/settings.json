@@ -45,6 +45,17 @@
       "description": "用来写标题、分支名、提交信息和问题报告草稿，用掉这个智能体的套餐额度。",
       "keywords": "模型 小模型 标题 分支 大纲 提交信息 问题报告 额度 model small title branch outline commit"
     },
+    "localizeUpstreamTitles": {
+      "name": "自动翻译上游英文标题",
+      "description": "中文界面下，对 Antigravity / Claude Code / OpenCode 等推送的英文会话标题按需调用轻量模型本地化，不覆盖用户手动重命名。",
+      "keywords": "标题 本地化 翻译 英文 上游 会话 轻量模型 Antigravity Claude Code OpenCode title localize translate upstream English session"
+    },
+    "sessionTitleConstraints": {
+      "name": "会话标题命名约束（可选）",
+      "description": "留空时保持默认提示词不变；填写后附加到轻量模型的标题提示词中，统一作用于新会话自动命名与上游标题本地化。",
+      "placeholder": "始终使用简体中文，12 字以内，保留英文技术词",
+      "keywords": "标题 会话 命名 提示词 约束 风格 语言 格式 自定义 轻量模型 title session naming prompt constraint style language format light model"
+    },
     "groups": {
       "sessions": "会话"
     }

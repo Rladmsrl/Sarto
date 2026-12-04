@@ -545,11 +545,14 @@ export const SESSION_TOOLS: Tool[] = [
       'Sends a prompt to a session you started, or queues it while that session works; with now, ' +
       'it goes into the running turn instead. Sarto tells you when the turn it begins ends.',
     inputSchema: object({ id: ID, text: TEXT, report: REPORT, now: NOW }, ['id', 'text']),
-    outputSchema: output({
-      id: ID,
-      delivered: { type: 'string', enum: ['sent', 'queued', 'steered', 'interrupted'] },
-      reason: { type: 'string' },
-    }),
+    outputSchema: output(
+      {
+        id: ID,
+        delivered: { type: 'string', enum: ['sent', 'queued', 'steered', 'interrupted'] },
+        reason: { type: 'string' },
+      },
+      ['id', 'delivered'],
+    ),
     annotations: { destructiveHint: false, openWorldHint: true },
   },
 ]

@@ -391,7 +391,7 @@ describe('other events', () => {
       },
     ])
     expect(thread.session.title).toBe('Refactor auth')
-    expect(effects).toEqual([{ kind: 'title', title: 'Refactor auth' }])
+    expect(effects).toEqual([{ kind: 'title', title: 'Refactor auth', explicit: true }])
   })
 
   it("leave what belongs to the run or to pi's terminal UI to the connection", () => {
