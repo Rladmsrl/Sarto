@@ -49,6 +49,7 @@ struct TodoAirdropChoiceSheet: View {
                             if state.todoCrate.pending > 0 {
                                 Text(l10n.tr("game.supply.remaining", "\(state.todoCrate.pending)"))
                                     .font(.system(size: 10, weight: .bold))
+                                    .monospacedDigit()
                                     .foregroundStyle(GameInk.onAmber(tokens))
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 2)
@@ -62,6 +63,7 @@ struct TodoAirdropChoiceSheet: View {
                             if let baseCoins = offer?.baseCoins, baseCoins > 0 {
                                 Text(l10n.tr("game.supply.baseCoins", GameFormatting.formatCompact(baseCoins)))
                                     .font(.system(size: 10, weight: .bold))
+                                    .monospacedDigit()
                                     .foregroundStyle(tokens.prismAmberInk)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 1.5)
@@ -115,6 +117,7 @@ struct TodoAirdropChoiceSheet: View {
             if let grantStamp {
                 Label(grantStamp, systemImage: "checkmark.circle.fill")
                     .font(.system(size: 12, weight: .bold))
+                    .monospacedDigit()
                     .foregroundStyle(GameInk.onSuccess(tokens))
                     .padding(.horizontal, 12)
                     .padding(.vertical, 5)
@@ -323,6 +326,7 @@ struct TodoAirdropChoiceSheet: View {
             if choice.powerGain > 0 {
                 Text("+\(GameFormatting.formatCompact(choice.powerGain)) \(l10n.tr("game.stat.power"))")
                     .font(.system(size: 11.5, weight: .bold))
+                    .monospacedDigit()
                     .foregroundStyle(tokens.success)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 3)
@@ -340,6 +344,7 @@ struct TodoAirdropChoiceSheet: View {
                 ? l10n.tr("game.supply.perkOwned", "\(ownedCount)")
                 : l10n.tr("game.supply.perkPermanent"))
                 .font(.system(size: 10))
+                .monospacedDigit()
                 .foregroundStyle(tokens.mutedForeground)
 
             Spacer(minLength: 6)
@@ -347,10 +352,28 @@ struct TodoAirdropChoiceSheet: View {
             Button {
                 select(option: choice.index, perk: perk)
             } label: {
-                let usesAmberFill = perk.rarity == "legendary" || (perk.rarity == "common" && perk.school == "review")
+                let buttonInk: Color = {
+                    switch perk.rarity {
+                    case "legendary":
+                        return GameInk.onAmber(tokens)
+                    case "rare":
+                        return GameInk.onSolid(tokens)
+                    default:
+                        switch perk.school {
+                        case "review":
+                            return GameInk.onAmber(tokens)
+                        case "rewrite":
+                            return GameInk.onDanger(tokens)
+                        case "test":
+                            return GameInk.onSuccess(tokens)
+                        default:
+                            return GameInk.onSolid(tokens)
+                        }
+                    }
+                }()
                 Text(l10n.tr("game.supply.pickPerk"))
                     .font(.system(size: 11.5, weight: .bold))
-                    .foregroundStyle(usesAmberFill ? GameInk.onAmber(tokens) : GameInk.onSolid(tokens))
+                    .foregroundStyle(buttonInk)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 8)
                     .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(accent.fill))
@@ -443,6 +466,7 @@ struct TodoAirdropChoiceSheet: View {
                     : GameFormatting.formatCompact(sim.delta)
                 Text("\(deltaText) \(l10n.tr("game.stat.power"))")
                     .font(.system(size: 11, weight: .bold))
+                    .monospacedDigit()
                     .foregroundStyle(sim.delta > 0 ? tokens.success : tokens.mutedForeground)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 3)
@@ -460,6 +484,7 @@ struct TodoAirdropChoiceSheet: View {
                 } label: {
                     Text(primaryLabel)
                         .font(.system(size: 11.5, weight: .bold))
+                        .monospacedDigit()
                         .foregroundStyle(canAutoEquip ? GameInk.onSuccess(tokens) : tokens.onPrimary)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
@@ -540,6 +565,7 @@ struct TodoAirdropChoiceSheet: View {
                 if empower.savedCoins > 0 {
                     Text(l10n.tr("game.supply.saveCoins", GameFormatting.formatCompact(empower.savedCoins)))
                         .font(.system(size: 9.5, weight: .bold))
+                        .monospacedDigit()
                         .foregroundStyle(tokens.prismAmberInk)
                 }
             }
@@ -563,6 +589,7 @@ struct TodoAirdropChoiceSheet: View {
             if powerGain > 0 {
                 Text("+\(GameFormatting.formatCompact(powerGain)) \(l10n.tr("game.stat.power"))")
                     .font(.system(size: 11.5, weight: .bold))
+                    .monospacedDigit()
                     .foregroundStyle(tokens.success)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 3)
@@ -623,10 +650,12 @@ struct TodoAirdropChoiceSheet: View {
                     .foregroundStyle(tokens.prismAmberInk)
                 Text(l10n.tr("game.supply.jackpotTitle", GameFormatting.formatCompact(choice.coins)))
                     .font(.system(size: 17, weight: .black))
+                    .monospacedDigit()
                     .foregroundStyle(tokens.prismAmberInk)
                 if choice.freeRerolls > 0 {
                     Text(l10n.tr("game.supply.jackpotRerolls", "\(choice.freeRerolls)"))
                         .font(.system(size: 11, weight: .bold))
+                        .monospacedDigit()
                         .foregroundStyle(tokens.prismCobalt)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)

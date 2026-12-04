@@ -1,7 +1,9 @@
 import AppKit
+import Observation
 import SartoProtocol
 import PrismDesign
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - Hover Preview Payload
 
@@ -76,6 +78,150 @@ private struct SidebarPinnedProjectItem: Identifiable {
     var id: String { "\(host.id)::\(project?.path ?? "__no_project__")" }
 }
 
+private struct SidebarDragPayload: Equatable {
+    let groupKey: String
+    let itemID: String
+}
+
+private struct SidebarDropIndicator: Equatable {
+    let groupKey: String
+    let targetID: String
+    let placeAfter: Bool
+}
+
+private struct SidebarFolderDragConfig {
+    let groupKey: String
+    let itemID: String
+    let onReorder: (_ movedID: String, _ targetID: String, _ placeAfter: Bool) -> Void
+}
+
+private struct SidebarDefaultModelChoice: Identifiable, Equatable {
+    let value: String
+    let shownAs: String?
+    let label: String
+    var id: String { value }
+
+    func matches(_ configuredModel: String) -> Bool {
+        configuredModel == value || (shownAs != nil && configuredModel == shownAs)
+    }
+}
+
+private struct SidebarDefaultModelAgentGroup: Identifiable, Equatable {
+    let agentId: String
+    let agentName: String
+    let models: [SidebarDefaultModelChoice]
+    var id: String { agentId }
+}
+
+/// Isolated drag-and-drop state stored outside `MacSidebarView`'s value state so moving across
+/// rows or finishing a drop re-renders ONLY the 1–2 affected `SidebarDropIndicatorOverlay` leaves
+/// instead of invalidating the entire sidebar tree.
+@MainActor
+@Observable
+private final class SidebarDragState {
+    @ObservationIgnored var activeDrag: SidebarDragPayload? = nil
+    var dropIndicator: SidebarDropIndicator? = nil
+}
+
+/// Tiny leaf view that observes ONLY `dragState.dropIndicator` so drop-line updates never redraw
+/// surrounding sidebar rows.
+private struct SidebarDropIndicatorOverlay: View {
+    @Environment(\.prismTokens) private var tokens
+    let dragState: SidebarDragState
+    let groupKey: String
+    let targetID: String
+
+    var body: some View {
+        if let indicator = dragState.dropIndicator,
+           indicator.groupKey == groupKey,
+           indicator.targetID == targetID {
+            VStack(spacing: 0) {
+                if indicator.placeAfter { Spacer(minLength: 0) }
+                HStack(spacing: 0) {
+                    Circle()
+                        .fill(tokens.primary)
+                        .frame(width: 5, height: 5)
+                    Rectangle()
+                        .fill(tokens.primary)
+                        .frame(height: 1.5)
+                }
+                .padding(.horizontal, 4)
+                if !indicator.placeAfter { Spacer(minLength: 0) }
+            }
+            .allowsHitTesting(false)
+        }
+    }
+}
+
+private struct SidebarReorderDropDelegate: DropDelegate {
+    let groupKey: String
+    let targetID: String
+    let rowHeight: CGFloat
+    let dragState: SidebarDragState
+    let onReorder: (_ movedID: String, _ targetID: String, _ placeAfter: Bool) -> Void
+
+    private func shouldPlaceAfter(_ info: DropInfo) -> Bool {
+        info.location.y >= rowHeight * 0.5
+    }
+
+    func validateDrop(info: DropInfo) -> Bool {
+        guard let drag = dragState.activeDrag else { return false }
+        return drag.groupKey == groupKey && drag.itemID != targetID
+    }
+
+    func dropEntered(info: DropInfo) {
+        guard validateDrop(info: info) else { return }
+        let next = SidebarDropIndicator(
+            groupKey: groupKey,
+            targetID: targetID,
+            placeAfter: shouldPlaceAfter(info)
+        )
+        if dragState.dropIndicator != next {
+            dragState.dropIndicator = next
+        }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        guard validateDrop(info: info) else {
+            if dragState.dropIndicator?.groupKey == groupKey && dragState.dropIndicator?.targetID == targetID {
+                dragState.dropIndicator = nil
+            }
+            return DropProposal(operation: .cancel)
+        }
+        let next = SidebarDropIndicator(
+            groupKey: groupKey,
+            targetID: targetID,
+            placeAfter: shouldPlaceAfter(info)
+        )
+        if dragState.dropIndicator != next {
+            dragState.dropIndicator = next
+        }
+        return DropProposal(operation: .move)
+    }
+
+    func dropExited(info: DropInfo) {
+        if dragState.dropIndicator?.groupKey == groupKey && dragState.dropIndicator?.targetID == targetID {
+            dragState.dropIndicator = nil
+        }
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        guard let drag = dragState.activeDrag,
+              drag.groupKey == groupKey,
+              drag.itemID != targetID
+        else {
+            dragState.activeDrag = nil
+            dragState.dropIndicator = nil
+            return false
+        }
+        let after = shouldPlaceAfter(info)
+        dragState.activeDrag = nil
+        dragState.dropIndicator = nil
+        onReorder(drag.itemID, targetID, after)
+        return true
+    }
+}
+
 // MARK: - Main macOS Sidebar
 
 /// Obsidian Prism left sidebar for macOS:
@@ -89,7 +235,7 @@ private struct SidebarPinnedProjectItem: Identifiable {
 /// - Parent/child session trees with `TreeLine` connectors; agent subagents folded into compact
 ///   row badges with interactive popover lists
 /// - Compact single-line rows with Agent brand mark (desaturated when prompt cache expired),
-///   priority status slot, inline double-click rename, full right-click actions, and floating hover card
+///   priority status slot, inline rename via context menu, full right-click actions, and floating hover card
 struct MacSidebarView: View {
     @Environment(\.prismTokens) private var tokens
     @Environment(\.prismL10n) private var l10n
@@ -120,6 +266,8 @@ struct MacSidebarView: View {
     @State private var pendingRemoveTarget: (hostId: String, project: ProjectInfo)? = nil
     @State private var addProjectHovered = false
     @State private var activeHeaderHovered = false
+    @State private var pinnedHeaderHovered = false
+    @State private var dragState = SidebarDragState()
     @State private var indexCachePool = MultiHostSidebarIndexCache()
 
     private static let collapsedHostsDefaultsKey = "sarto.sidebar.collapsedHosts"
@@ -370,12 +518,35 @@ struct MacSidebarView: View {
                 )
             }
 
+            let knownProjectPaths = Set(host.projects.map(\.path))
+            let draggableRegularPaths = regularProjects.filter { knownProjectPaths.contains($0.path) }.map(\.path)
             ForEach(regularProjects) { project in
+                let folderDrag: SidebarFolderDragConfig? = knownProjectPaths.contains(project.path)
+                    ? SidebarFolderDragConfig(
+                        groupKey: "regproj::\(host.id)",
+                        itemID: project.path,
+                        onReorder: { movedPath, targetPath, placeAfter in
+                            guard let nextOrder = SidebarTreeBuilder.reorderRowIDs(
+                                draggableRegularPaths,
+                                movedID: movedPath,
+                                targetID: targetPath,
+                                placeAfter: placeAfter
+                            ),
+                                  let idx = nextOrder.firstIndex(of: movedPath)
+                            else { return }
+                            let beforePath: String? = (idx + 1 < nextOrder.count) ? nextOrder[idx + 1] : nil
+                            withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion)) {
+                                state.reorderProject(path: movedPath, before: beforePath, onHost: host.id)
+                            }
+                        }
+                    )
+                    : nil
                 projectFolderSection(
                     host: host,
                     project: project,
                     hint: nameHints[project.path],
                     nodes: index.nodes(forProject: project.path),
+                    folderDrag: folderDrag,
                     nowMs: nowMs
                 )
             }
@@ -490,12 +661,35 @@ struct MacSidebarView: View {
                     )
                 }
 
+                let knownProjectPaths = Set(host.projects.map(\.path))
+                let draggableRegularPaths = regularProjects.filter { knownProjectPaths.contains($0.path) }.map(\.path)
                 ForEach(regularProjects, id: \.path) { project in
+                    let folderDrag: SidebarFolderDragConfig? = knownProjectPaths.contains(project.path)
+                        ? SidebarFolderDragConfig(
+                            groupKey: "regproj::\(host.id)",
+                            itemID: project.path,
+                            onReorder: { movedPath, targetPath, placeAfter in
+                                guard let nextOrder = SidebarTreeBuilder.reorderRowIDs(
+                                    draggableRegularPaths,
+                                    movedID: movedPath,
+                                    targetID: targetPath,
+                                    placeAfter: placeAfter
+                                ),
+                                      let idx = nextOrder.firstIndex(of: movedPath)
+                                else { return }
+                                let beforePath: String? = (idx + 1 < nextOrder.count) ? nextOrder[idx + 1] : nil
+                                withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion)) {
+                                    state.reorderProject(path: movedPath, before: beforePath, onHost: host.id)
+                                }
+                            }
+                        )
+                        : nil
                     projectFolderSection(
                         host: host,
                         project: project,
                         hint: nameHints[project.path],
                         nodes: index.nodes(forProject: project.path),
+                        folderDrag: folderDrag,
                         nowMs: nowMs
                     )
                     .id("\(host.id)::proj::\(project.path)")
@@ -728,101 +922,200 @@ struct MacSidebarView: View {
         showHostBadges: Bool,
         nowMs: Double
     ) -> some View {
-        let collected: (projects: [SidebarPinnedProjectItem], sessions: [SidebarScopedSessionItem]) = {
-            var projects: [SidebarPinnedProjectItem] = []
-            var sessions: [SidebarScopedSessionItem] = []
-            for host in hosts {
-                let idx = indexCachePool.index(for: host.id, sessions: host.sessions)
-                let allProjects = host.projects + idx.orphanProjects(knownProjects: host.projects)
-                let nameHints = SidebarTreeBuilder.projectNameHints(for: allProjects)
+        if hosts.count == 1, let singleHost = hosts.first {
+            let idx = indexCachePool.index(for: singleHost.id, sessions: singleHost.sessions)
+            let allProjects = singleHost.projects + idx.orphanProjects(knownProjects: singleHost.projects)
+            let nameHints = SidebarTreeBuilder.projectNameHints(for: allProjects)
+            let hasNoProject = idx.hasNoProject
+            let noProjectPinned = singleHost.noProjectInfo.pinnedAt != nil
+            let pinnedProjects = allProjects.filter(\.isPinned)
+            let hasPinnedContent = !pinnedProjects.isEmpty || (noProjectPinned && hasNoProject) || !idx.pinned.isEmpty
+            if hasPinnedContent {
+                pinnedSectionView(
+                    host: singleHost,
+                    index: idx,
+                    pinnedProjects: pinnedProjects,
+                    noProjectPinned: noProjectPinned && hasNoProject,
+                    nameHints: nameHints,
+                    nowMs: nowMs
+                )
+            }
+        } else {
+            let prefsHost = state.sidebarHostSnapshot(SartoState.localHostID) ?? hosts.first
+            let prefsHostId = prefsHost?.id ?? state.activeHostID
+            let pinnedSort = prefsHost?.noProjectInfo.pinnedSessionSort ?? .pin
+            let savedPinnedSessionOrder = prefsHost?.noProjectInfo.pinnedSessionOrder
+            let savedPinnedProjectOrder = prefsHost?.noProjectInfo.pinnedProjectOrder
+            let untitledLabel = l10n.tr("sidebar.untitled")
 
-                if let scratchPin = host.noProjectInfo.pinnedAt, idx.hasNoProject {
-                    projects.append(
-                        SidebarPinnedProjectItem(
-                            host: host,
-                            project: nil,
-                            hint: nil,
-                            nodes: idx.scratch,
-                            pinnedAt: scratchPin
+            let collected: (projects: [SidebarPinnedProjectItem], sessions: [SidebarScopedSessionItem]) = {
+                var rawProjects: [SidebarPinnedProjectItem] = []
+                var rawSessions: [SidebarScopedSessionItem] = []
+                for host in hosts {
+                    let idx = indexCachePool.index(for: host.id, sessions: host.sessions)
+                    let allProjects = host.projects + idx.orphanProjects(knownProjects: host.projects)
+                    let nameHints = SidebarTreeBuilder.projectNameHints(for: allProjects)
+
+                    if let scratchPin = host.noProjectInfo.pinnedAt, idx.hasNoProject {
+                        rawProjects.append(
+                            SidebarPinnedProjectItem(
+                                host: host,
+                                project: nil,
+                                hint: nil,
+                                nodes: idx.scratch,
+                                pinnedAt: scratchPin
+                            )
                         )
-                    )
-                }
-                for project in allProjects where project.isPinned {
-                    projects.append(
-                        SidebarPinnedProjectItem(
-                            host: host,
-                            project: project,
-                            hint: nameHints[project.path],
-                            nodes: idx.nodes(forProject: project.path),
-                            pinnedAt: project.pinnedAt ?? 0
+                    }
+                    for project in allProjects where project.isPinned {
+                        rawProjects.append(
+                            SidebarPinnedProjectItem(
+                                host: host,
+                                project: project,
+                                hint: nameHints[project.path],
+                                nodes: idx.nodes(forProject: project.path),
+                                pinnedAt: project.pinnedAt ?? 0
+                            )
                         )
-                    )
+                    }
+                    for node in idx.pinned {
+                        rawSessions.append(SidebarScopedSessionItem(host: host, node: node))
+                    }
                 }
-                for node in idx.pinned {
-                    sessions.append(SidebarScopedSessionItem(host: host, node: node))
-                }
-            }
-            projects.sort { lhs, rhs in
-                if lhs.pinnedAt != rhs.pinnedAt { return lhs.pinnedAt < rhs.pinnedAt }
-                return lhs.id < rhs.id
-            }
-            sessions.sort { lhs, rhs in
-                let lp = lhs.node.summary.pinnedAt ?? 0
-                let rp = rhs.node.summary.pinnedAt ?? 0
-                if lp != rp { return lp < rp }
-                return lhs.id < rhs.id
-            }
-            return (projects, sessions)
-        }()
+                let sortedProjects = SidebarTreeBuilder.sortPinnedGroups(
+                    rawProjects,
+                    pinnedOrder: savedPinnedProjectOrder,
+                    keyOf: { pinnedProjectKey(host: $0.host, project: $0.project) },
+                    pinnedAtOf: { $0.pinnedAt }
+                )
 
-        if !collected.projects.isEmpty || !collected.sessions.isEmpty {
-            let isOpen = !collapsedGroups.contains(Self.pinnedGroupKey)
+                var sessionByKey: [String: SidebarScopedSessionItem] = [:]
+                sessionByKey.reserveCapacity(rawSessions.count)
+                var uniqueSessions: [SidebarScopedSessionItem] = []
+                uniqueSessions.reserveCapacity(rawSessions.count)
+                for item in rawSessions {
+                    let compositeKey = pinnedSessionKey(host: item.host, sessionID: item.node.id)
+                    if sessionByKey[compositeKey] == nil {
+                        sessionByKey[compositeKey] = item
+                        uniqueSessions.append(item)
+                    }
+                }
 
-            Button {
-                toggleGroup(Self.pinnedGroupKey)
-            } label: {
-                HStack(spacing: 5) {
-                    Text(l10n.tr("sidebar.pinnedSection"))
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .tracking(0.6)
-                        .foregroundStyle(tokens.placeholder)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 8, weight: .bold))
-                        .foregroundStyle(tokens.placeholder.opacity(0.8))
-                        .rotationEffect(.degrees(isOpen ? 90 : 0))
-                    Spacer()
-                }
-                .padding(.horizontal, 9)
-                .padding(.top, 4)
-                .padding(.bottom, 3)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
+                let sortedSessions = sortScopedPinnedSessions(
+                    uniqueSessions,
+                    sessionByKey: sessionByKey,
+                    mode: pinnedSort,
+                    customOrder: savedPinnedSessionOrder,
+                    untitledLabel: untitledLabel
+                )
+                return (sortedProjects, sortedSessions)
+            }()
 
-            if isOpen {
-                ForEach(collected.projects) { item in
-                    projectFolderSection(
-                        host: item.host,
-                        project: item.project,
-                        hint: item.hint,
-                        nodes: item.nodes,
-                        hostBadgeName: (showHostBadges && !item.host.isLocal) ? item.host.name : nil,
-                        nowMs: nowMs
-                    )
-                    .id("global-pinproj::\(item.id)")
+            if !collected.projects.isEmpty || !collected.sessions.isEmpty {
+                let isOpen = !collapsedGroups.contains(Self.pinnedGroupKey)
+                let allPinnedProjectKeys = collected.projects.map { pinnedProjectKey(host: $0.host, project: $0.project) }
+                let allPinnedSessionKeys = collected.sessions.map { pinnedSessionKey(host: $0.host, sessionID: $0.node.id) }
+
+                pinnedSectionHeaderRow(
+                    isOpen: isOpen,
+                    hasSessions: !collected.sessions.isEmpty,
+                    currentSort: pinnedSort,
+                    onToggle: { toggleGroup(Self.pinnedGroupKey) },
+                    onSelectSort: { mode in
+                        let initialOrder: [String]? = (mode == .custom && (savedPinnedSessionOrder?.isEmpty ?? true))
+                            ? allPinnedSessionKeys
+                            : nil
+                        withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion)) {
+                            state.reorderProjectSessions(
+                                path: nil,
+                                pinned: true,
+                                sort: mode,
+                                order: initialOrder,
+                                onHost: prefsHostId
+                            )
+                        }
+                    }
+                )
+
+                if isOpen {
+                    ForEach(collected.projects) { item in
+                        let itemKey = pinnedProjectKey(host: item.host, project: item.project)
+                        let drag = SidebarFolderDragConfig(
+                            groupKey: "global-pinproj",
+                            itemID: itemKey,
+                            onReorder: { movedID, targetID, placeAfter in
+                                guard let nextOrder = SidebarTreeBuilder.reorderFilteredRowIDs(
+                                    visibleIDs: allPinnedProjectKeys,
+                                    existingOrder: savedPinnedProjectOrder,
+                                    movedID: movedID,
+                                    targetID: targetID,
+                                    placeAfter: placeAfter
+                                ) else { return }
+                                withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion)) {
+                                    state.reorderPinnedProjects(nextOrder, onHost: prefsHostId)
+                                }
+                            }
+                        )
+                        projectFolderSection(
+                            host: item.host,
+                            project: item.project,
+                            hint: item.hint,
+                            nodes: item.nodes,
+                            hostBadgeName: (showHostBadges && !item.host.isLocal) ? item.host.name : nil,
+                            folderDrag: drag,
+                            nowMs: nowMs
+                        )
+                        .id("global-pinproj::\(item.id)")
+                    }
+                    ForEach(collected.sessions) { item in
+                        let sessionKey = pinnedSessionKey(host: item.host, sessionID: item.node.id)
+                        sessionTreeNodeView(
+                            host: item.host,
+                            node: item.node,
+                            indent: false,
+                            sectionTag: "pinned",
+                            hostBadgeName: (showHostBadges && !item.host.isLocal) ? item.host.name : nil,
+                            nowMs: nowMs
+                        )
+                        .onDrag {
+                            onHoverPreviewChanged(nil)
+                            dragState.activeDrag = SidebarDragPayload(groupKey: "global-pinsess", itemID: sessionKey)
+                            return NSItemProvider(object: sessionKey as NSString)
+                        }
+                        .onDrop(
+                            of: [.plainText],
+                            delegate: SidebarReorderDropDelegate(
+                                groupKey: "global-pinsess",
+                                targetID: sessionKey,
+                                rowHeight: 27,
+                                dragState: dragState,
+                                onReorder: { movedID, targetID, placeAfter in
+                                    guard let nextOrder = SidebarTreeBuilder.reorderFilteredRowIDs(
+                                        visibleIDs: allPinnedSessionKeys,
+                                        existingOrder: savedPinnedSessionOrder,
+                                        movedID: movedID,
+                                        targetID: targetID,
+                                        placeAfter: placeAfter
+                                    ) else { return }
+                                    withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion)) {
+                                        state.reorderProjectSessions(
+                                            path: nil,
+                                            pinned: true,
+                                            sort: .custom,
+                                            order: nextOrder,
+                                            onHost: prefsHostId
+                                        )
+                                    }
+                                }
+                            )
+                        )
+                        .overlay {
+                            SidebarDropIndicatorOverlay(dragState: dragState, groupKey: "global-pinsess", targetID: sessionKey)
+                        }
+                        .id("global-pinsess::\(item.id)")
+                    }
+                    Spacer().frame(height: 6)
                 }
-                ForEach(collected.sessions) { item in
-                    sessionTreeNodeView(
-                        host: item.host,
-                        node: item.node,
-                        indent: false,
-                        sectionTag: "pinned",
-                        hostBadgeName: (showHostBadges && !item.host.isLocal) ? item.host.name : nil,
-                        nowMs: nowMs
-                    )
-                    .id("global-pinsess::\(item.id)")
-                }
-                Spacer().frame(height: 6)
             }
         }
     }
@@ -838,47 +1131,223 @@ struct MacSidebarView: View {
     ) -> some View {
         let pinKey = scopedKey(hostId: host.id, Self.pinnedGroupKey)
         let isOpen = !collapsedGroups.contains(pinKey)
+        let pinnedSort = host.noProjectInfo.pinnedSessionSort ?? .pin
+        let savedPinnedSessionOrder = host.noProjectInfo.pinnedSessionOrder
+        let untitledLabel = l10n.tr("sidebar.untitled")
 
-        Button {
-            toggleGroup(pinKey)
-        } label: {
-            HStack(spacing: 5) {
-                Text(l10n.tr("sidebar.pinnedSection"))
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .tracking(0.6)
-                    .foregroundStyle(tokens.placeholder)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 8, weight: .bold))
-                    .foregroundStyle(tokens.placeholder.opacity(0.8))
-                    .rotationEffect(.degrees(isOpen ? 90 : 0))
-                Spacer()
+        let sortedPinnedProjects: [SidebarPinnedProjectItem] = {
+            var raw: [SidebarPinnedProjectItem] = []
+            if noProjectPinned {
+                raw.append(
+                    SidebarPinnedProjectItem(
+                        host: host,
+                        project: nil,
+                        hint: nil,
+                        nodes: index.scratch,
+                        pinnedAt: host.noProjectInfo.pinnedAt ?? 0
+                    )
+                )
             }
-            .padding(.horizontal, 9)
-            .padding(.top, 4)
-            .padding(.bottom, 3)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
+            for project in pinnedProjects {
+                raw.append(
+                    SidebarPinnedProjectItem(
+                        host: host,
+                        project: project,
+                        hint: nameHints[project.path],
+                        nodes: index.nodes(forProject: project.path),
+                        pinnedAt: project.pinnedAt ?? 0
+                    )
+                )
+            }
+            return SidebarTreeBuilder.sortPinnedGroups(
+                raw,
+                pinnedOrder: host.noProjectInfo.pinnedProjectOrder,
+                keyOf: { $0.project?.path ?? NoProjectInfo.pinnedKey },
+                pinnedAtOf: { $0.pinnedAt }
+            )
+        }()
+
+        let sortedPinnedSessions = SidebarTreeBuilder.sortPinnedNodes(
+            index.pinned,
+            mode: pinnedSort,
+            customOrder: savedPinnedSessionOrder,
+            unlistedPlacement: .bottom,
+            untitledLabel: untitledLabel
+        )
+        let allPinnedProjectKeys = sortedPinnedProjects.map { $0.project?.path ?? NoProjectInfo.pinnedKey }
+        let allPinnedSessionIDs = sortedPinnedSessions.map(\.id)
+
+        pinnedSectionHeaderRow(
+            isOpen: isOpen,
+            hasSessions: !sortedPinnedSessions.isEmpty,
+            currentSort: pinnedSort,
+            onToggle: { toggleGroup(pinKey) },
+            onSelectSort: { mode in
+                let initialOrder: [String]? = (mode == .custom && (savedPinnedSessionOrder?.isEmpty ?? true))
+                    ? allPinnedSessionIDs
+                    : nil
+                withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion)) {
+                    state.reorderProjectSessions(
+                        path: nil,
+                        pinned: true,
+                        sort: mode,
+                        order: initialOrder,
+                        onHost: host.id
+                    )
+                }
+            }
+        )
 
         if isOpen {
-            if noProjectPinned {
-                projectFolderSection(host: host, project: nil, hint: nil, nodes: index.scratch, nowMs: nowMs)
-            }
-            ForEach(pinnedProjects, id: \.path) { project in
+            ForEach(sortedPinnedProjects) { item in
+                let itemKey = item.project?.path ?? NoProjectInfo.pinnedKey
+                let drag = SidebarFolderDragConfig(
+                    groupKey: "pinproj::\(host.id)",
+                    itemID: itemKey,
+                    onReorder: { movedID, targetID, placeAfter in
+                        guard let nextOrder = SidebarTreeBuilder.reorderRowIDs(
+                            allPinnedProjectKeys,
+                            movedID: movedID,
+                            targetID: targetID,
+                            placeAfter: placeAfter
+                        ) else { return }
+                        withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion)) {
+                            state.reorderPinnedProjects(nextOrder, onHost: host.id)
+                        }
+                    }
+                )
                 projectFolderSection(
                     host: host,
-                    project: project,
-                    hint: nameHints[project.path],
-                    nodes: index.nodes(forProject: project.path),
+                    project: item.project,
+                    hint: item.hint,
+                    nodes: item.nodes,
+                    folderDrag: drag,
                     nowMs: nowMs
                 )
-                .id("\(host.id)::pinproj::\(project.path)")
+                .id("\(host.id)::pinproj::\(itemKey)")
             }
-            ForEach(index.pinned) { node in
+            ForEach(sortedPinnedSessions) { node in
                 sessionTreeNodeView(host: host, node: node, indent: false, sectionTag: "pinned", nowMs: nowMs)
+                    .onDrag {
+                        onHoverPreviewChanged(nil)
+                        dragState.activeDrag = SidebarDragPayload(groupKey: "pinsess::\(host.id)", itemID: node.id)
+                        return NSItemProvider(object: node.id as NSString)
+                    }
+                    .onDrop(
+                        of: [.plainText],
+                        delegate: SidebarReorderDropDelegate(
+                            groupKey: "pinsess::\(host.id)",
+                            targetID: node.id,
+                            rowHeight: 27,
+                            dragState: dragState,
+                            onReorder: { movedID, targetID, placeAfter in
+                                guard let nextOrder = SidebarTreeBuilder.reorderRowIDs(
+                                    allPinnedSessionIDs,
+                                    movedID: movedID,
+                                    targetID: targetID,
+                                    placeAfter: placeAfter
+                                ) else { return }
+                                withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion)) {
+                                    state.reorderProjectSessions(
+                                        path: nil,
+                                        pinned: true,
+                                        sort: .custom,
+                                        order: nextOrder,
+                                        onHost: host.id
+                                    )
+                                }
+                            }
+                        )
+                    )
+                    .overlay {
+                        SidebarDropIndicatorOverlay(dragState: dragState, groupKey: "pinsess::\(host.id)", targetID: node.id)
+                    }
                     .id("\(host.id)::pinsess::\(node.id)")
             }
             Spacer().frame(height: 6)
+        }
+    }
+
+    private func pinnedSectionHeaderRow(
+        isOpen: Bool,
+        hasSessions: Bool,
+        currentSort: PinnedSessionSortMode,
+        onToggle: @escaping () -> Void,
+        onSelectSort: @escaping (PinnedSessionSortMode) -> Void
+    ) -> some View {
+        let rightClickItems: [SidebarRowMenuItem] = hasSessions
+            ? [
+                SidebarRowMenuItem(
+                    title: l10n.tr("sidebar.sort.menu"),
+                    symbolName: "arrow.up.arrow.down",
+                    children: PinnedSessionSortMode.allCases.map { mode in
+                        SidebarRowMenuItem(
+                            title: pinnedSortLabel(for: mode),
+                            isChecked: mode == currentSort,
+                            action: { onSelectSort(mode) }
+                        )
+                    }
+                )
+            ]
+            : []
+
+        return HStack(spacing: 5) {
+            Button(action: onToggle) {
+                HStack(spacing: 5) {
+                    Text(l10n.tr("sidebar.pinnedSection"))
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .tracking(0.6)
+                        .foregroundStyle(tokens.placeholder)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(tokens.placeholder.opacity(0.8))
+                        .rotationEffect(.degrees(isOpen ? 90 : 0))
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if hasSessions && (pinnedHeaderHovered || currentSort != .pin) {
+                Menu {
+                    ForEach(PinnedSessionSortMode.allCases, id: \.self) { mode in
+                        Button {
+                            onSelectSort(mode)
+                        } label: {
+                            if mode == currentSort {
+                                Label(pinnedSortLabel(for: mode), systemImage: "checkmark")
+                            } else {
+                                Text(pinnedSortLabel(for: mode))
+                            }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "arrow.up.arrow.down")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(
+                            currentSort != .pin ? tokens.primary : tokens.mutedForeground
+                        )
+                        .frame(width: 18, height: 18)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(pinnedHeaderHovered ? tokens.hoverWash : Color.clear)
+                        )
+                        .contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("\(l10n.tr("sidebar.sort.menu")): \(pinnedSortLabel(for: currentSort))")
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.top, 4)
+        .padding(.bottom, 3)
+        .onHover { pinnedHeaderHovered = $0 }
+        .overlay {
+            if !rightClickItems.isEmpty {
+                SidebarRowRightClickOverlay(items: rightClickItems)
+            }
         }
     }
 
@@ -923,6 +1392,7 @@ struct MacSidebarView: View {
         hint: String?,
         nodes: [SidebarSessionNode],
         hostBadgeName: String? = nil,
+        folderDrag: SidebarFolderDragConfig? = nil,
         nowMs: Double
     ) -> some View {
         let rawGroupKey = project?.path ?? Self.noProjectGroupKey
@@ -930,16 +1400,35 @@ struct MacSidebarView: View {
         let isOpen = !collapsedGroups.contains(groupKey)
         let showAll = expandedAllGroups.contains(groupKey)
         let activeShownInHost: String? = (host.id == state.activeHostID) ? shownSessionID : nil
-        let limited = SidebarTreeBuilder.limitRows(nodes, showAll: showAll, shownSessionID: activeShownInHost)
+        let currentSort: ProjectSessionSortMode = project != nil
+            ? (project?.sessionSort ?? .activity)
+            : (host.noProjectInfo.sessionSort ?? .activity)
+        let savedOrder: [String]? = project != nil ? project?.sessionOrder : host.noProjectInfo.sessionOrder
+        let sortedNodes = SidebarTreeBuilder.sortNodes(
+            nodes,
+            mode: currentSort,
+            customOrder: savedOrder,
+            untitledLabel: l10n.tr("sidebar.untitled")
+        )
+        let allSortedIDs = sortedNodes.map(\.id)
+        let limited = SidebarTreeBuilder.limitRows(sortedNodes, showAll: showAll, shownSessionID: activeShownInHost)
         let isPinned = project?.isPinned ?? (host.noProjectInfo.pinnedAt != nil)
+        let isPersistedProject = project.map { proj in host.projects.contains(where: { $0.path == proj.path }) } ?? false
+        let modelLabel = isPersistedProject ? defaultModelDisplayLabel(for: host, project: project) : nil
+        let sessionDragGroup = "sess::\(host.id)::\(rawGroupKey)"
 
-        MacSidebarProjectHeaderRow(
+        let headerRow = MacSidebarProjectHeaderRow(
             project: project,
             hint: hint,
             hostBadgeName: hostBadgeName,
             isOpen: isOpen,
             isPinned: isPinned,
-            sessionCount: nodes.count,
+            sessionCount: sortedNodes.count,
+            sessionSort: currentSort,
+            defaultModelLabel: modelLabel,
+            defaultModelGroups: {
+                isPersistedProject ? defaultModelGroups(for: host, project: project) : []
+            },
             onToggle: { toggleGroup(groupKey) },
             onNewSession: {
                 onHoverPreviewChanged(nil)
@@ -951,6 +1440,28 @@ struct MacSidebarView: View {
             onTogglePin: {
                 Task { await state.pinProject(path: project?.path, pinned: !isPinned, onHost: host.id) }
             },
+            onSelectSessionSort: { mode in
+                let pinnedMode = PinnedSessionSortMode(rawValue: mode.rawValue) ?? .activity
+                let initialOrder: [String]? = (mode == .custom && (savedOrder?.isEmpty ?? true))
+                    ? allSortedIDs
+                    : nil
+                withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion)) {
+                    state.reorderProjectSessions(
+                        path: project?.path,
+                        pinned: false,
+                        sort: pinnedMode,
+                        order: initialOrder,
+                        onHost: host.id
+                    )
+                }
+            },
+            onSelectDefaultModel: (isPersistedProject && project != nil) ? { chosen in
+                guard let projPath = project?.path else { return }
+                Task { await state.setProjectDefaultModel(path: projPath, defaultModel: chosen, onHost: host.id) }
+            } : nil,
+            onPrepareDefaultModelMenu: (isPersistedProject && project != nil) ? {
+                prepareDefaultModelOptions(for: host, projectPath: project?.path)
+            } : nil,
             onRevealInFinder: host.isLocal ? project.map { proj in
                 {
                     NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: proj.path)
@@ -968,13 +1479,71 @@ struct MacSidebarView: View {
             }
         )
 
-        if isOpen && !nodes.isEmpty {
+        if let folderDrag {
+            headerRow
+                .onDrag {
+                    onHoverPreviewChanged(nil)
+                    dragState.activeDrag = SidebarDragPayload(groupKey: folderDrag.groupKey, itemID: folderDrag.itemID)
+                    return NSItemProvider(object: folderDrag.itemID as NSString)
+                }
+                .onDrop(
+                    of: [.plainText],
+                    delegate: SidebarReorderDropDelegate(
+                        groupKey: folderDrag.groupKey,
+                        targetID: folderDrag.itemID,
+                        rowHeight: 29,
+                        dragState: dragState,
+                        onReorder: folderDrag.onReorder
+                    )
+                )
+                .overlay {
+                    SidebarDropIndicatorOverlay(dragState: dragState, groupKey: folderDrag.groupKey, targetID: folderDrag.itemID)
+                }
+        } else {
+            headerRow
+        }
+
+        if isOpen && !sortedNodes.isEmpty {
             ForEach(limited.visible) { node in
                 sessionTreeNodeView(host: host, node: node, indent: true, sectionTag: "proj", nowMs: nowMs)
+                    .onDrag {
+                        onHoverPreviewChanged(nil)
+                        dragState.activeDrag = SidebarDragPayload(groupKey: sessionDragGroup, itemID: node.id)
+                        return NSItemProvider(object: node.id as NSString)
+                    }
+                    .onDrop(
+                        of: [.plainText],
+                        delegate: SidebarReorderDropDelegate(
+                            groupKey: sessionDragGroup,
+                            targetID: node.id,
+                            rowHeight: 27,
+                            dragState: dragState,
+                            onReorder: { movedID, targetID, placeAfter in
+                                guard let nextOrder = SidebarTreeBuilder.reorderRowIDs(
+                                    allSortedIDs,
+                                    movedID: movedID,
+                                    targetID: targetID,
+                                    placeAfter: placeAfter
+                                ) else { return }
+                                withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion)) {
+                                    state.reorderProjectSessions(
+                                        path: project?.path,
+                                        pinned: false,
+                                        sort: .custom,
+                                        order: nextOrder,
+                                        onHost: host.id
+                                    )
+                                }
+                            }
+                        )
+                    )
+                    .overlay {
+                        SidebarDropIndicatorOverlay(dragState: dragState, groupKey: sessionDragGroup, targetID: node.id)
+                    }
                     .id("\(host.id)::sess::\(node.id)")
             }
 
-            if limited.hiddenCount > 0 || (showAll && nodes.count > SidebarTreeBuilder.rowsShownPerProject) {
+            if limited.hiddenCount > 0 || (showAll && sortedNodes.count > SidebarTreeBuilder.rowsShownPerProject) {
                 Button {
                     withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion)) {
                         if showAll {
@@ -1004,6 +1573,196 @@ struct MacSidebarView: View {
         }
     }
 
+    // MARK: - Sorting, Drag-to-Reorder & Project Default Model Helpers
+
+    private func pinnedProjectKey(host: UnifiedHostSnapshot, project: ProjectInfo?) -> String {
+        if host.isLocal {
+            return project?.path ?? NoProjectInfo.pinnedKey
+        }
+        if let path = project?.path {
+            return "sarto-host:\(host.id):\(path)"
+        }
+        return "\(NoProjectInfo.pinnedKey):\(host.id)"
+    }
+
+    private func pinnedSessionKey(host: UnifiedHostSnapshot, sessionID: String) -> String {
+        host.isLocal ? sessionID : "sarto-host:\(host.id):\(sessionID)"
+    }
+
+    private func sortScopedPinnedSessions(
+        _ items: [SidebarScopedSessionItem],
+        sessionByKey: [String: SidebarScopedSessionItem],
+        mode: PinnedSessionSortMode,
+        customOrder: [String]?,
+        untitledLabel: String
+    ) -> [SidebarScopedSessionItem] {
+        guard items.count > 1 else { return items }
+
+        func compareNonCustom(_ lhs: SidebarScopedSessionItem, _ rhs: SidebarScopedSessionItem, sortMode: PinnedSessionSortMode) -> Bool {
+            let ls = lhs.node.summary
+            let rs = rhs.node.summary
+            switch sortMode {
+            case .pin, .custom:
+                let lp = ls.pinnedAt ?? 0
+                let rp = rs.pinnedAt ?? 0
+                if lp != rp { return lp > rp }
+                if ls.updatedAt != rs.updatedAt { return ls.updatedAt > rs.updatedAt }
+                return lhs.id < rhs.id
+            case .activity:
+                if ls.updatedAt != rs.updatedAt { return ls.updatedAt > rs.updatedAt }
+                return lhs.id < rhs.id
+            case .created:
+                if ls.createdAt != rs.createdAt { return ls.createdAt > rs.createdAt }
+                return lhs.id < rhs.id
+            case .name:
+                let lt = (ls.title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? untitledLabel
+                let rt = (rs.title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? untitledLabel
+                let cmp = lt.localizedStandardCompare(rt)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                if ls.updatedAt != rs.updatedAt { return ls.updatedAt > rs.updatedAt }
+                return lhs.id < rhs.id
+            }
+        }
+
+        if mode == .custom {
+            var orderIndex: [String: Int] = [:]
+            if let customOrder {
+                for (idx, key) in customOrder.enumerated() where orderIndex[key] == nil {
+                    orderIndex[key] = idx
+                }
+            }
+            var listed: [(rank: Int, item: SidebarScopedSessionItem)] = []
+            var unlisted: [SidebarScopedSessionItem] = []
+            for item in items {
+                let compositeKey = pinnedSessionKey(host: item.host, sessionID: item.node.id)
+                if let rank = orderIndex[compositeKey] ?? orderIndex[item.node.id] {
+                    listed.append((rank, item))
+                } else {
+                    unlisted.append(item)
+                }
+            }
+            listed.sort { lhs, rhs in
+                lhs.rank != rhs.rank ? lhs.rank < rhs.rank : lhs.item.id < rhs.item.id
+            }
+            unlisted.sort { compareNonCustom($0, $1, sortMode: .pin) }
+            return listed.map(\.item) + unlisted
+        }
+
+        // Fast path when all pinned session IDs across hosts are distinct: delegate to SidebarTreeBuilder.
+        var keyByRawID: [String: String] = [:]
+        keyByRawID.reserveCapacity(items.count)
+        var hasDuplicateRawID = false
+        for item in items {
+            let compositeKey = pinnedSessionKey(host: item.host, sessionID: item.node.id)
+            if keyByRawID.updateValue(compositeKey, forKey: item.node.id) != nil {
+                hasDuplicateRawID = true
+                break
+            }
+        }
+        if !hasDuplicateRawID {
+            let sortedNodes = SidebarTreeBuilder.sortPinnedNodes(
+                items.map(\.node),
+                mode: mode,
+                customOrder: nil,
+                unlistedPlacement: .bottom,
+                untitledLabel: untitledLabel
+            )
+            return sortedNodes.compactMap { node in
+                keyByRawID[node.id].flatMap { sessionByKey[$0] }
+            }
+        }
+
+        return items.sorted { compareNonCustom($0, $1, sortMode: mode) }
+    }
+
+    private func pinnedSortLabel(for mode: PinnedSessionSortMode) -> String {
+        switch mode {
+        case .pin: return l10n.tr("sidebar.sort.pin")
+        case .activity: return l10n.tr("sidebar.sort.activity")
+        case .created: return l10n.tr("sidebar.sort.created")
+        case .name: return l10n.tr("sidebar.sort.name")
+        case .custom: return l10n.tr("sidebar.sort.custom")
+        }
+    }
+
+    private func defaultModelGroups(
+        for host: UnifiedHostSnapshot,
+        project: ProjectInfo?
+    ) -> [SidebarDefaultModelAgentGroup] {
+        guard let project else { return [] }
+        let optionsByAgent = state.agentOptions(forHost: host.id)
+        let enabledAgents = PrismSettingsStore.visibleAgents(from: host.agents).filter { agent in
+            (agent.disabled ?? false) == false
+        }
+        var groups: [SidebarDefaultModelAgentGroup] = []
+        var seenAgentIds: Set<String> = []
+
+        for agent in enabledAgents {
+            let modelOption = optionsByAgent[agent.id]?.config.first { $0.category == "model" }
+            var models: [SidebarDefaultModelChoice] = (modelOption?.choices ?? []).map { choice in
+                SidebarDefaultModelChoice(
+                    value: choice.value,
+                    shownAs: choice.shownAs,
+                    label: choice.name.isEmpty ? choice.value : choice.name
+                )
+            }
+            if let configured = project.defaultModel,
+               configured.agentId == agent.id,
+               !models.contains(where: { $0.matches(configured.model) }) {
+                models.insert(
+                    SidebarDefaultModelChoice(value: configured.model, shownAs: nil, label: configured.model),
+                    at: 0
+                )
+            }
+            guard !models.isEmpty else { continue }
+            seenAgentIds.insert(agent.id)
+            groups.append(
+                SidebarDefaultModelAgentGroup(
+                    agentId: agent.id,
+                    agentName: agent.name,
+                    models: models
+                )
+            )
+        }
+
+        if let configured = project.defaultModel, !seenAgentIds.contains(configured.agentId) {
+            let agentName = host.agents.first(where: { $0.id == configured.agentId })?.name ?? configured.agentId
+            groups.append(
+                SidebarDefaultModelAgentGroup(
+                    agentId: configured.agentId,
+                    agentName: agentName,
+                    models: [
+                        SidebarDefaultModelChoice(value: configured.model, shownAs: nil, label: configured.model),
+                    ]
+                )
+            )
+        }
+        return groups
+    }
+
+    private func defaultModelDisplayLabel(
+        for host: UnifiedHostSnapshot,
+        project: ProjectInfo?
+    ) -> String? {
+        guard let configured = project?.defaultModel else { return nil }
+        let agentName = host.agents.first(where: { $0.id == configured.agentId })?.name ?? configured.agentId
+        let modelOption = state.agentOptions(forHost: host.id)[configured.agentId]?.config.first { $0.category == "model" }
+        let modelName = modelOption?.choices?.first {
+            $0.value == configured.model || ($0.shownAs != nil && $0.shownAs == configured.model)
+        }?.name
+        let resolvedModel = (modelName?.isEmpty == false) ? modelName! : configured.model
+        return "\(agentName) · \(resolvedModel)"
+    }
+
+    private func prepareDefaultModelOptions(for host: UnifiedHostSnapshot, projectPath: String?) {
+        let enabledAgents = PrismSettingsStore.visibleAgents(from: host.agents).filter { agent in
+            (agent.disabled ?? false) == false
+        }
+        for agent in enabledAgents {
+            state.ensureAgentOptionsLoaded(for: agent.id, onHost: host.id, projectPath: projectPath)
+        }
+    }
+
     // MARK: - Session Tree Node (Parent + Collapsible User Sub-Sessions)
 
     private func sessionTreeNodeView(
@@ -1013,50 +1772,48 @@ struct MacSidebarView: View {
         sectionTag: String = "proj",
         hostBadgeName: String? = nil,
         nowMs: Double
-    ) -> AnyView {
+    ) -> some View {
         let hasChildren = !node.children.isEmpty
         let childActive = node.children.contains { $0.activePriority != nil }
         let parentKey = "\(sectionTag)::\(scopedKey(hostId: host.id, node.id))"
         let isExpanded = hasChildren && (expandedParents[parentKey] ?? childActive)
 
-        return AnyView(
-            VStack(alignment: .leading, spacing: 1) {
-                singleSessionRow(
-                    host: host,
-                    node: node,
-                    indent: indent,
-                    branch: nil,
-                    hasChildren: hasChildren,
-                    isExpanded: isExpanded,
-                    sectionTag: sectionTag,
-                    hostBadgeName: hostBadgeName,
-                    onToggleExpand: hasChildren ? {
-                        withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion)) {
-                            expandedParents[parentKey] = !isExpanded
-                        }
-                    } : nil,
-                    nowMs: nowMs
-                )
-
-                if isExpanded {
-                    ForEach(Array(node.children.enumerated()), id: \.element.id) { idx, child in
-                        let branch: SidebarTreeBranch = (idx == node.children.count - 1) ? .last : .middle
-                        singleSessionRow(
-                            host: host,
-                            node: child,
-                            indent: indent,
-                            branch: branch,
-                            hasChildren: false,
-                            isExpanded: false,
-                            sectionTag: sectionTag,
-                            hostBadgeName: nil,
-                            onToggleExpand: nil,
-                            nowMs: nowMs
-                        )
+        return VStack(alignment: .leading, spacing: 1) {
+            singleSessionRow(
+                host: host,
+                node: node,
+                indent: indent,
+                branch: nil,
+                hasChildren: hasChildren,
+                isExpanded: isExpanded,
+                sectionTag: sectionTag,
+                hostBadgeName: hostBadgeName,
+                onToggleExpand: hasChildren ? {
+                    withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion)) {
+                        expandedParents[parentKey] = !isExpanded
                     }
+                } : nil,
+                nowMs: nowMs
+            )
+
+            if isExpanded {
+                ForEach(Array(node.children.enumerated()), id: \.element.id) { idx, child in
+                    let branch: SidebarTreeBranch = (idx == node.children.count - 1) ? .last : .middle
+                    singleSessionRow(
+                        host: host,
+                        node: child,
+                        indent: indent,
+                        branch: branch,
+                        hasChildren: false,
+                        isExpanded: false,
+                        sectionTag: sectionTag,
+                        hostBadgeName: nil,
+                        onToggleExpand: nil,
+                        nowMs: nowMs
+                    )
                 }
             }
-        )
+        }
     }
 
     private func singleSessionRow(
@@ -2269,9 +3026,15 @@ private struct MacSidebarProjectHeaderRow: View {
     let isOpen: Bool
     let isPinned: Bool
     let sessionCount: Int
+    let sessionSort: ProjectSessionSortMode
+    let defaultModelLabel: String?
+    let defaultModelGroups: () -> [SidebarDefaultModelAgentGroup]
     let onToggle: () -> Void
     let onNewSession: () -> Void
     let onTogglePin: () -> Void
+    let onSelectSessionSort: (ProjectSessionSortMode) -> Void
+    let onSelectDefaultModel: ((ProjectDefaultModel?) -> Void)?
+    let onPrepareDefaultModelMenu: (() -> Void)?
     let onRevealInFinder: (() -> Void)?
     let onOpenTerminal: (() -> Void)?
     let onRemove: (() -> Void)?
@@ -2284,6 +3047,23 @@ private struct MacSidebarProjectHeaderRow: View {
 
     private var isMissing: Bool {
         project?.isMissing == true
+    }
+
+    private func sortLabel(for mode: ProjectSessionSortMode) -> String {
+        switch mode {
+        case .activity: return l10n.tr("sidebar.sort.activity")
+        case .created: return l10n.tr("sidebar.sort.created")
+        case .name: return l10n.tr("sidebar.sort.name")
+        case .custom: return l10n.tr("sidebar.sort.custom")
+        }
+    }
+
+    private var tooltipText: String {
+        let base = project?.path ?? l10n.tr("sidebar.noProject")
+        if let defaultModelLabel, !defaultModelLabel.isEmpty {
+            return "\(base)\n\(l10n.tr("sidebar.projectDefaultModelBadge", defaultModelLabel))"
+        }
+        return base
     }
 
     private var menuItems: [SidebarRowMenuItem] {
@@ -2300,6 +3080,57 @@ private struct MacSidebarProjectHeaderRow: View {
             symbolName: isPinned ? "pin.slash" : "pin",
             action: onTogglePin
         ))
+        list.append(SidebarRowMenuItem(
+            title: l10n.tr("sidebar.sort.menu"),
+            symbolName: "arrow.up.arrow.down",
+            isSeparatorBefore: true,
+            children: ProjectSessionSortMode.allCases.map { mode in
+                SidebarRowMenuItem(
+                    title: sortLabel(for: mode),
+                    isChecked: mode == sessionSort,
+                    action: { onSelectSessionSort(mode) }
+                )
+            }
+        ))
+        if let onSelectDefaultModel, let project, !isMissing {
+            onPrepareDefaultModelMenu?()
+            let configured = project.defaultModel
+            var modelChildren: [SidebarRowMenuItem] = [
+                SidebarRowMenuItem(
+                    title: l10n.tr("sidebar.projectDefaultModelFollow"),
+                    isChecked: configured == nil,
+                    action: { onSelectDefaultModel(nil) }
+                )
+            ]
+            for (groupIdx, group) in defaultModelGroups().enumerated() {
+                let isAgentSelected = configured?.agentId == group.agentId
+                modelChildren.append(
+                    SidebarRowMenuItem(
+                        title: group.agentName,
+                        isSeparatorBefore: groupIdx == 0,
+                        isChecked: isAgentSelected,
+                        children: group.models.map { choice in
+                            let isChoiceSelected = isAgentSelected
+                                && configured.map { choice.matches($0.model) } == true
+                            return SidebarRowMenuItem(
+                                title: choice.label,
+                                isChecked: isChoiceSelected,
+                                action: {
+                                    onSelectDefaultModel(
+                                        ProjectDefaultModel(agentId: group.agentId, model: choice.value)
+                                    )
+                                }
+                            )
+                        }
+                    )
+                )
+            }
+            list.append(SidebarRowMenuItem(
+                title: l10n.tr("sidebar.projectDefaultModel"),
+                symbolName: configured != nil ? "star.fill" : "star",
+                children: modelChildren
+            ))
+        }
         if let onOpenTerminal, !isMissing {
             list.append(SidebarRowMenuItem(
                 title: l10n.tr("sidebar.projectOpenTerminal"),
@@ -2351,6 +3182,12 @@ private struct MacSidebarProjectHeaderRow: View {
                         .lineLimit(1)
                 }
 
+                if project?.defaultModel != nil && !isMissing {
+                    Image(systemName: "star.fill")
+                        .font(.system(size: 7.5, weight: .semibold))
+                        .foregroundStyle(tokens.primary.opacity(0.82))
+                }
+
                 if isMissing {
                     Text(l10n.tr("sidebar.projectMissing"))
                         .font(.system(size: 9.5, weight: .medium, design: .monospaced))
@@ -2379,6 +3216,74 @@ private struct MacSidebarProjectHeaderRow: View {
                                 isPinned ? l10n.tr("sidebar.projectUnpin") : l10n.tr("sidebar.projectPin"),
                                 systemImage: isPinned ? "pin.slash" : "pin"
                             )
+                        }
+                        Divider()
+                        Menu {
+                            ForEach(ProjectSessionSortMode.allCases, id: \.self) { mode in
+                                Button {
+                                    onSelectSessionSort(mode)
+                                } label: {
+                                    if mode == sessionSort {
+                                        Label(sortLabel(for: mode), systemImage: "checkmark")
+                                    } else {
+                                        Text(sortLabel(for: mode))
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label(l10n.tr("sidebar.sort.menu"), systemImage: "arrow.up.arrow.down")
+                        }
+                        if let onSelectDefaultModel, let project, !isMissing {
+                            let configured = project.defaultModel
+                            Menu {
+                                Button {
+                                    onSelectDefaultModel(nil)
+                                } label: {
+                                    if configured == nil {
+                                        Label(l10n.tr("sidebar.projectDefaultModelFollow"), systemImage: "checkmark")
+                                    } else {
+                                        Text(l10n.tr("sidebar.projectDefaultModelFollow"))
+                                    }
+                                }
+                                let groups = defaultModelGroups()
+                                if !groups.isEmpty {
+                                    Divider()
+                                    ForEach(groups) { group in
+                                        let isAgentSelected = configured?.agentId == group.agentId
+                                        Menu {
+                                            ForEach(group.models) { choice in
+                                                let isChoiceSelected = isAgentSelected
+                                                    && configured.map { choice.matches($0.model) } == true
+                                                Button {
+                                                    onSelectDefaultModel(
+                                                        ProjectDefaultModel(
+                                                            agentId: group.agentId,
+                                                            model: choice.value
+                                                        )
+                                                    )
+                                                } label: {
+                                                    if isChoiceSelected {
+                                                        Label(choice.label, systemImage: "checkmark")
+                                                    } else {
+                                                        Text(choice.label)
+                                                    }
+                                                }
+                                            }
+                                        } label: {
+                                            if isAgentSelected {
+                                                Label(group.agentName, systemImage: "checkmark")
+                                            } else {
+                                                Text(group.agentName)
+                                            }
+                                        }
+                                    }
+                                }
+                            } label: {
+                                Label(
+                                    l10n.tr("sidebar.projectDefaultModel"),
+                                    systemImage: configured != nil ? "star.fill" : "star"
+                                )
+                            }
                         }
                         if onOpenTerminal != nil || onRevealInFinder != nil {
                             Divider()
@@ -2450,11 +3355,13 @@ private struct MacSidebarProjectHeaderRow: View {
         )
         .contentShape(Rectangle())
         .onTapGesture { onToggle() }
-        .onHover { isHovered = $0 }
+        .onHover { hovered in
+            isHovered = hovered
+        }
         .overlay {
             SidebarRowRightClickOverlay(items: menuItems)
         }
-        .help(project?.path ?? l10n.tr("sidebar.noProject"))
+        .help(tooltipText)
     }
 }
 
@@ -2506,7 +3413,6 @@ private struct MacSidebarCompactSessionRow: View {
     @State private var isHovered = false
     @State private var rowGeometry = SidebarRowGeometry()
     @State private var hoverPreviewTask: Task<Void, Never>? = nil
-    @State private var lastClickAt: CFTimeInterval = 0
     @FocusState private var renameFocused: Bool
 
     private var summary: SessionSummary { node.summary }
@@ -2802,14 +3708,7 @@ private struct MacSidebarCompactSessionRow: View {
             .contentShape(Rectangle())
             .onTapGesture {
                 guard !isRenaming else { return }
-                let now = CACurrentMediaTime()
-                if isSelected && !isArchived && (now - lastClickAt) < 0.34 {
-                    lastClickAt = 0
-                    onStartInlineRename()
-                } else {
-                    lastClickAt = now
-                    onSelect()
-                }
+                onSelect()
             }
             .onHover { hovering in
                 isHovered = hovering
@@ -3539,28 +4438,53 @@ struct SidebarRowMenuItem {
     let symbolName: String
     var isDestructive: Bool = false
     var isSeparatorBefore: Bool = false
+    var isChecked: Bool = false
+    var children: [SidebarRowMenuItem] = []
     let action: () -> Void
+
+    init(
+        title: String,
+        symbolName: String = "",
+        isDestructive: Bool = false,
+        isSeparatorBefore: Bool = false,
+        isChecked: Bool = false,
+        children: [SidebarRowMenuItem] = [],
+        action: @escaping () -> Void = {}
+    ) {
+        self.title = title
+        self.symbolName = symbolName
+        self.isDestructive = isDestructive
+        self.isSeparatorBefore = isSeparatorBefore
+        self.isChecked = isChecked
+        self.children = children
+        self.action = action
+    }
 }
 
 /// Transparent AppKit hit-test overlay that claims ONLY right-click & Control-click events
 /// to present a native `NSMenu`, passing all left-clicks, hovers, and scroll events untouched to SwiftUI.
+/// Menu items are built lazily on demand when right-clicked so sidebar renders never allocate menus eagerly.
 struct SidebarRowRightClickOverlay: NSViewRepresentable {
-    let items: [SidebarRowMenuItem]
+    let itemsProvider: @MainActor () -> [SidebarRowMenuItem]
+
+    init(items: @MainActor @escaping @autoclosure () -> [SidebarRowMenuItem]) {
+        self.itemsProvider = items
+    }
 
     func makeNSView(context: Context) -> SidebarRightClickNSView {
         let view = SidebarRightClickNSView()
-        view.items = items
+        view.itemsProvider = itemsProvider
         return view
     }
 
     func updateNSView(_ nsView: SidebarRightClickNSView, context: Context) {
-        nsView.items = items
+        nsView.itemsProvider = itemsProvider
     }
 }
 
 @MainActor
 final class SidebarRightClickNSView: NSView {
-    var items: [SidebarRowMenuItem] = []
+    var itemsProvider: () -> [SidebarRowMenuItem] = { [] }
     private var actionHandlers: [() -> Void] = []
 
     override var isOpaque: Bool { false }
@@ -3598,11 +4522,34 @@ final class SidebarRightClickNSView: NSView {
         let menu = NSMenu()
         menu.autoenablesItems = false
         actionHandlers = []
+        populateMenu(menu, with: itemsProvider())
+        return menu
+    }
 
-        for spec in items {
+    private func populateMenu(_ menu: NSMenu, with specs: [SidebarRowMenuItem]) {
+        for spec in specs {
             if spec.isSeparatorBefore {
                 menu.addItem(.separator())
             }
+            if !spec.children.isEmpty {
+                let submenu = NSMenu(title: spec.title)
+                submenu.autoenablesItems = false
+                populateMenu(submenu, with: spec.children)
+
+                let parentItem = NSMenuItem(title: spec.title, action: nil, keyEquivalent: "")
+                parentItem.submenu = submenu
+                parentItem.isEnabled = true
+                if spec.isChecked {
+                    parentItem.state = .on
+                }
+                if !spec.symbolName.isEmpty,
+                   let baseImage = NSImage(systemSymbolName: spec.symbolName, accessibilityDescription: spec.title) {
+                    parentItem.image = baseImage
+                }
+                menu.addItem(parentItem)
+                continue
+            }
+
             let tagIndex = actionHandlers.count
             actionHandlers.append(spec.action)
 
@@ -3614,8 +4561,10 @@ final class SidebarRightClickNSView: NSView {
             menuItem.target = self
             menuItem.tag = tagIndex
             menuItem.isEnabled = true
+            menuItem.state = spec.isChecked ? .on : .off
 
-            if let baseImage = NSImage(systemSymbolName: spec.symbolName, accessibilityDescription: spec.title) {
+            if !spec.symbolName.isEmpty,
+               let baseImage = NSImage(systemSymbolName: spec.symbolName, accessibilityDescription: spec.title) {
                 if spec.isDestructive {
                     let config = NSImage.SymbolConfiguration(hierarchicalColor: .systemRed)
                     menuItem.image = baseImage.withSymbolConfiguration(config) ?? baseImage
@@ -3631,7 +4580,6 @@ final class SidebarRightClickNSView: NSView {
             }
             menu.addItem(menuItem)
         }
-        return menu
     }
 
     @objc private func handleMenuItem(_ sender: NSMenuItem) {

@@ -20,6 +20,46 @@ public struct ComposerMentionRow: Sendable, Equatable, Identifiable {
         let base = path.split(separator: "/").last.map(String.init) ?? path
         return isFolder ? "\(base)/" : base
     }
+
+    /// Full workspace-relative path shown in tooltips and the autocomplete footer (with trailing `/` for folders).
+    public var fullPath: String {
+        isFolder ? "\(path)/" : path
+    }
+}
+
+/// A slice of a mention row's parent directory, paired with its Character offset in `ComposerMentionRow.path`.
+public struct ComposerMentionDirPart: Sendable, Equatable {
+    public let text: String
+    public let offset: Int
+
+    public init(text: String, offset: Int) {
+        self.text = text
+        self.offset = offset
+    }
+}
+
+/// Disambiguated parent directory breakdown for a duplicate-named `@` mention candidate.
+public struct ComposerMentionDirDisambiguation: Sendable, Equatable {
+    /// True when leading prefix segments were elided (rendered as `…/` before `prefix`).
+    public let prefixElided: Bool
+    /// Visible shared prefix before `diff` (includes trailing `/`), or nil.
+    public let prefix: ComposerMentionDirPart?
+    /// Minimal distinguishing parent directory segment(s).
+    public let diff: ComposerMentionDirPart
+    /// Trailing shared directory segment(s) after `diff` (includes leading `/`), or nil.
+    public let suffix: ComposerMentionDirPart?
+
+    public init(
+        prefixElided: Bool,
+        prefix: ComposerMentionDirPart?,
+        diff: ComposerMentionDirPart,
+        suffix: ComposerMentionDirPart?
+    ) {
+        self.prefixElided = prefixElided
+        self.prefix = prefix
+        self.diff = diff
+        self.suffix = suffix
+    }
 }
 
 public struct ComposerMarkedRun: Sendable, Equatable {
@@ -306,6 +346,188 @@ public enum ComposerPathMatcher {
         return runs
     }
 
+    private static let disambiguationPrefixMaxChars = 16
+    private static let disambiguationMinElidedChars = 4
+    private static let disambiguationMaxLooseDiffSegments = 2
+
+    private static func commonPrefixLength(_ a: [String], _ b: [String]) -> Int {
+        let limit = min(a.count, b.count)
+        var i = 0
+        while i < limit && a[i] == b[i] { i += 1 }
+        return i
+    }
+
+    private static func commonSuffixLength(_ a: [String], _ b: [String]) -> Int {
+        let limit = min(a.count, b.count)
+        var i = 0
+        while i < limit && a[a.count - 1 - i] == b[b.count - 1 - i] { i += 1 }
+        return i
+    }
+
+    private static func endsWithSegments(_ haystack: [String], _ needle: ArraySlice<String>) -> Bool {
+        if needle.isEmpty || needle.count > haystack.count { return false }
+        let offset = haystack.count - needle.count
+        for (i, seg) in needle.enumerated() {
+            if haystack[offset + i] != seg { return false }
+        }
+        return true
+    }
+
+    /// Computes minimal distinguishing parent directory segments for rows that share the same
+    /// basename in the current mention candidate list, left-truncating overly long shared prefixes
+    /// while preserving exact Character offsets into `ComposerMentionRow.path` for match highlighting.
+    /// Keyed by `ComposerMentionRow.id`.
+    public static func disambiguateMentionDirs(
+        _ rows: [ComposerMentionRow]
+    ) -> [String: ComposerMentionDirDisambiguation] {
+        var result: [String: ComposerMentionDirDisambiguation] = [:]
+        guard rows.count >= 2 else { return result }
+
+        struct ParsedEntry {
+            let row: ComposerMentionRow
+            let dir: String
+            let dirChars: [Character]
+            let segs: [String]
+            let segOffsets: [Int]
+        }
+
+        var groups: [String: [ParsedEntry]] = [:]
+        for row in rows {
+            let name: String
+            let dir: String
+            if let slash = row.path.lastIndex(of: "/") {
+                dir = String(row.path[..<slash])
+                name = String(row.path[row.path.index(after: slash)...])
+            } else {
+                dir = ""
+                name = row.path
+            }
+            let key = "\(row.isFolder ? "d" : "f")\u{0}\(name.lowercased())"
+            var segs: [String] = []
+            var segOffsets: [Int] = []
+            if !dir.isEmpty {
+                var pos = 0
+                for rawPart in dir.split(separator: "/", omittingEmptySubsequences: false) {
+                    let part = String(rawPart)
+                    segs.append(part)
+                    segOffsets.append(pos)
+                    pos += part.count + 1
+                }
+            }
+            groups[key, default: []].append(ParsedEntry(
+                row: row,
+                dir: dir,
+                dirChars: Array(dir),
+                segs: segs,
+                segOffsets: segOffsets
+            ))
+        }
+
+        for group in groups.values where group.count >= 2 {
+            for entry in group {
+                let peers = group
+                    .filter { $0.row.id != entry.row.id && $0.dir != entry.dir }
+                    .map(\.segs)
+                guard !entry.segs.isEmpty, !peers.isEmpty else { continue }
+
+                let m = entry.segs.count
+                var maxLcp = 0
+                for peer in peers {
+                    let len = commonPrefixLength(entry.segs, peer)
+                    if len > maxLcp { maxLcp = len }
+                }
+                var start = min(maxLcp, m - 1)
+                for peer in peers {
+                    let suffixLen = commonSuffixLength(entry.segs, peer)
+                    if suffixLen >= m - start {
+                        start = min(start, max(0, m - 1 - suffixLen))
+                    }
+                }
+
+                var end = m - 1
+                let samePrefixPeers = peers.filter { !$0.isEmpty && commonPrefixLength(entry.segs, $0) >= start }
+                if !samePrefixPeers.isEmpty && end > start {
+                    var maxTrim = end - start
+                    for peer in samePrefixPeers {
+                        let suffixLen = commonSuffixLength(entry.segs, peer)
+                        if suffixLen < maxTrim { maxTrim = suffixLen }
+                    }
+                    while maxTrim > 0 {
+                        let candidate = entry.segs[start..<(m - maxTrim)]
+                        let ambiguous = peers.contains { peer in
+                            commonSuffixLength(entry.segs, peer) < maxTrim && endsWithSegments(peer, candidate)
+                        }
+                        if !ambiguous { break }
+                        maxTrim -= 1
+                    }
+                    end = m - 1 - maxTrim
+                }
+
+                if end - start + 1 > disambiguationMaxLooseDiffSegments {
+                    var tightened = end - disambiguationMaxLooseDiffSegments + 1
+                    while tightened > start {
+                        let candidate = entry.segs[tightened...end]
+                        let collides = peers.contains { peer in
+                            let suffixLen = commonSuffixLength(entry.segs, peer)
+                            return suffixLen >= m - tightened
+                                || (suffixLen < m - 1 - end && endsWithSegments(peer, candidate))
+                        }
+                        if !collides { break }
+                        tightened -= 1
+                    }
+                    start = tightened
+                }
+
+                var prefixElided = false
+                var prefix: ComposerMentionDirPart? = nil
+                if start > 0 {
+                    let fullPrefixEnd = entry.segOffsets[start] - 1
+                    if start >= 2 {
+                        let lastPrefixOffset = entry.segOffsets[start - 1]
+                        let elidedLen = lastPrefixOffset - 1
+                        if (start > 2 || fullPrefixEnd > disambiguationPrefixMaxChars)
+                            && elidedLen >= disambiguationMinElidedChars
+                        {
+                            prefixElided = true
+                            prefix = ComposerMentionDirPart(
+                                text: String(entry.dirChars[lastPrefixOffset..<(fullPrefixEnd + 1)]),
+                                offset: lastPrefixOffset
+                            )
+                        }
+                    }
+                    if prefix == nil {
+                        prefix = ComposerMentionDirPart(
+                            text: String(entry.dirChars[0..<(fullPrefixEnd + 1)]),
+                            offset: 0
+                        )
+                    }
+                }
+
+                let diffStartOffset = entry.segOffsets[start]
+                let diffEndOffset = end == m - 1 ? entry.dirChars.count : entry.segOffsets[end + 1] - 1
+                let diff = ComposerMentionDirPart(
+                    text: String(entry.dirChars[diffStartOffset..<diffEndOffset]),
+                    offset: diffStartOffset
+                )
+                let suffix: ComposerMentionDirPart? = end < m - 1
+                    ? ComposerMentionDirPart(
+                        text: String(entry.dirChars[diffEndOffset..<entry.dirChars.count]),
+                        offset: diffEndOffset
+                    )
+                    : nil
+
+                result[entry.row.id] = ComposerMentionDirDisambiguation(
+                    prefixElided: prefixElided,
+                    prefix: prefix,
+                    diff: diff,
+                    suffix: suffix
+                )
+            }
+        }
+
+        return result
+    }
+
     /// Files the session's `read` / `edit` tool calls touched, most recent first, intersected with `known`.
     public static func usedFiles(
         from entries: [ThreadEntry],
@@ -492,8 +714,10 @@ public enum ComposerTrigger {
     /// Replaces only the typed `@query` up to the caret with `@name `, preserving everything after the caret.
     public static func replaceMention(text: String, mention: ComposerMentionToken, name: String) -> ComposerTextEdit {
         let ns = text as NSString
-        let prefix = ns.substring(to: mention.startUTF16)
-        let after = ns.substring(from: mention.endUTF16)
+        let safeStart = max(0, min(mention.startUTF16, ns.length))
+        let safeEnd = max(safeStart, min(mention.endUTF16, ns.length))
+        let prefix = ns.substring(to: safeStart)
+        let after = ns.substring(from: safeEnd)
         let before = "\(prefix)@\(name)"
         let next = after.hasPrefix(" ") ? "\(before)\(after)" : "\(before) \(after)"
         return ComposerTextEdit(text: next, caretUTF16: (before as NSString).length + 1)
@@ -507,8 +731,10 @@ public enum ComposerTrigger {
         token: String
     ) -> ComposerTextEdit {
         let ns = text as NSString
-        let prefix = ns.substring(to: mention.startUTF16)
-        let after = ns.substring(from: mention.endUTF16)
+        let safeStart = max(0, min(mention.startUTF16, ns.length))
+        let safeEnd = max(safeStart, min(mention.endUTF16, ns.length))
+        let prefix = ns.substring(to: safeStart)
+        let after = ns.substring(from: safeEnd)
         let before = "\(prefix)\(token)"
         let next = after.hasPrefix(" ") ? "\(before)\(after)" : "\(before) \(after)"
         return ComposerTextEdit(text: next, caretUTF16: (before as NSString).length + 1)
@@ -523,15 +749,17 @@ public enum ComposerTrigger {
         knownNames: [String]
     ) -> ComposerTextEdit {
         let ns = text as NSString
+        let safeStart = max(0, min(slash.startUTF16, ns.length))
+        let safeEnd = max(safeStart, min(slash.endUTF16, ns.length))
         let head = "/\(name) "
         let headLen = (head as NSString).length
-        if slash.startUTF16 == 0 {
-            let after = ns.substring(from: slash.endUTF16)
+        if safeStart == 0 {
+            let after = ns.substring(from: safeEnd)
             let trimmedAfter = after.hasPrefix(" ") ? String(after.dropFirst()) : after
             return ComposerTextEdit(text: "\(head)\(trimmedAfter)", caretUTF16: headLen)
         }
-        let before = ns.substring(to: slash.startUTF16)
-        let after = ns.substring(from: slash.endUTF16)
+        let before = ns.substring(to: safeStart)
+        let after = ns.substring(from: safeEnd)
         let joinedAfter = (before.hasSuffix(" ") && after.hasPrefix(" ")) ? String(after.dropFirst()) : after
         var rest = before + joinedAfter
         var caret = (before as NSString).length
@@ -615,8 +843,410 @@ public struct ComposerResolvedMention: Sendable, Equatable {
     }
 }
 
+public struct ComposerDraftQuote: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let text: String
+    public let entryId: String?
+    public let turnNumber: Int?
+
+    public init(
+        id: String,
+        text: String,
+        entryId: String? = nil,
+        turnNumber: Int? = nil
+    ) {
+        self.id = id
+        self.text = text
+        self.entryId = entryId
+        self.turnNumber = turnNumber
+    }
+}
+
+public struct ComposerClipboardQuotesPayload: Codable, Sendable, Equatable {
+    public let raw: String
+    public let quotes: [ComposerDraftQuote]
+
+    public init(raw: String, quotes: [ComposerDraftQuote]) {
+        self.raw = raw
+        self.quotes = quotes
+    }
+}
+
+public struct ComposerQuoteTokenMatch: Sendable, Equatable {
+    public let fromUTF16: Int
+    public let toUTF16: Int
+    public let rawToken: String
+    public let quote: ComposerDraftQuote
+    public let label: String
+
+    public init(
+        fromUTF16: Int,
+        toUTF16: Int,
+        rawToken: String,
+        quote: ComposerDraftQuote,
+        label: String
+    ) {
+        self.fromUTF16 = fromUTF16
+        self.toUTF16 = toUTF16
+        self.rawToken = rawToken
+        self.quote = quote
+        self.label = label
+    }
+}
+
+/// Inline passage quotes held in a composer draft: compact `[[quote:<id>]]` tokens that render as
+/// atomic single-line chips in the editor and expand into standard Markdown blockquotes on send
+/// or external clipboard copy (mirrors `draft-quotes.ts` & `selection-quote.ts`).
+public enum ComposerQuoteLogic {
+    /// Custom pasteboard identifier preserving inline quote chips across copy/cut/paste inside Sarto.
+    public static let pasteboardTypeIdentifier = "dev.sarto.composer-quotes"
+    public static let maxStoredQuotes = 64
+
+    private static let quoteTokenRegex = try! NSRegularExpression(
+        pattern: #"\[\[quote:([A-Za-z0-9_-]+)\]\]"#,
+        options: []
+    )
+    private static let validQuoteIdRegex = try! NSRegularExpression(
+        pattern: #"^[A-Za-z0-9_-]+$"#,
+        options: []
+    )
+    private static let excessiveNewlinesRegex = try! NSRegularExpression(
+        pattern: #"\n{3,}"#,
+        options: []
+    )
+    private static let whitespaceRunRegex = try! NSRegularExpression(
+        pattern: #"\s+"#,
+        options: []
+    )
+
+    /// Normalizes line breaks (CRLF/CR -> LF), collapses 3+ consecutive newlines to 2, and trims outer whitespace.
+    public static func normalizeQuoteText(_ text: String) -> String {
+        let lf = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let full = NSRange(location: 0, length: (lf as NSString).length)
+        let collapsed = excessiveNewlinesRegex.stringByReplacingMatches(in: lf, range: full, withTemplate: "\n\n")
+        return collapsed.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Formats a selected passage as a Markdown blockquote without trailing blank lines, or `""` for blank input.
+    public static func formatSelectionQuoteBlock(_ text: String) -> String {
+        let normalized = normalizeQuoteText(text)
+        guard !normalized.isEmpty else { return "" }
+        return normalized
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map { line in
+                line.trimmingCharacters(in: .whitespaces).isEmpty ? ">" : "> \(line)"
+            }
+            .joined(separator: "\n")
+    }
+
+    /// The inline document token representing quote `id` inside the composer editor.
+    public static func quoteToken(id: String) -> String {
+        "[[quote:\(id)]]"
+    }
+
+    /// Single-line collapsed summary shown inside the compact inline quote chip.
+    public static func quoteSummary(_ text: String) -> String {
+        let full = NSRange(location: 0, length: (text as NSString).length)
+        let single = whitespaceRunRegex.stringByReplacingMatches(in: text, range: full, withTemplate: " ")
+        return single.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Computes the UTF-16 range to delete when removing an inline chip via its close button,
+    /// swallowing one adjacent space so surrounding text does not keep double or dangling spaces.
+    public static func chipRemovalRange(in doc: String, fromUTF16: Int, toUTF16: Int) -> NSRange {
+        let ns = doc as NSString
+        let safeFrom = max(0, min(fromUTF16, ns.length))
+        let safeTo = max(safeFrom, min(toUTF16, ns.length))
+        if safeTo < ns.length && ns.character(at: safeTo) == 0x20 {
+            return NSRange(location: safeFrom, length: (safeTo + 1) - safeFrom)
+        }
+        if safeFrom > 0 && ns.character(at: safeFrom - 1) == 0x20 {
+            return NSRange(location: safeFrom - 1, length: safeTo - (safeFrom - 1))
+        }
+        return NSRange(location: safeFrom, length: safeTo - safeFrom)
+    }
+
+    /// Inserts a quote token at `replacingUTF16` with clean single-space separation from adjacent non-whitespace.
+    public static func insertQuoteToken(
+        into text: String,
+        replacingUTF16 range: NSRange,
+        token: String
+    ) -> ComposerTextEdit {
+        let ns = text as NSString
+        let safeFrom = max(0, min(range.location, ns.length))
+        let safeTo = max(safeFrom, min(NSMaxRange(range), ns.length))
+        let before = ns.substring(to: safeFrom)
+        let after = ns.substring(from: safeTo)
+        let needsLeadingSpace = !before.isEmpty && !(before.last?.isWhitespace ?? false)
+        let needsTrailingSpace = after.isEmpty || !(after.first?.isWhitespace ?? false)
+        let inserted = (needsLeadingSpace ? " " : "") + token + (needsTrailingSpace ? " " : "")
+        let next = before + inserted + after
+        return ComposerTextEdit(text: next, caretUTF16: safeFrom + (inserted as NSString).length)
+    }
+
+    /// Finds every resolved inline quote token in `text`, in order.
+    public static func findQuoteTokens(
+        in text: String,
+        resolve: (String) -> ComposerDraftQuote?
+    ) -> [ComposerQuoteTokenMatch] {
+        guard text.contains("[[quote:") else { return [] }
+        let ns = text as NSString
+        let full = NSRange(location: 0, length: ns.length)
+        var out: [ComposerQuoteTokenMatch] = []
+        for match in quoteTokenRegex.matches(in: text, range: full) {
+            let id = ns.substring(with: match.range(at: 1))
+            guard let quote = resolve(id) else { continue }
+            let rawToken = ns.substring(with: match.range)
+            out.append(ComposerQuoteTokenMatch(
+                fromUTF16: match.range.location,
+                toUTF16: NSMaxRange(match.range),
+                rawToken: rawToken,
+                quote: quote,
+                label: quoteSummary(quote.text)
+            ))
+        }
+        return out
+    }
+
+    /// Returns all quote token ids syntactically present in `text`.
+    public static func tokenIDs(in text: String) -> Set<String> {
+        guard text.contains("[[quote:") else { return [] }
+        let ns = text as NSString
+        let full = NSRange(location: 0, length: ns.length)
+        var ids = Set<String>()
+        for match in quoteTokenRegex.matches(in: text, range: full) {
+            ids.insert(ns.substring(with: match.range(at: 1)))
+        }
+        return ids
+    }
+
+    /// Deduplicated list of quotes from `quotes` actually referenced in `text`, in order of appearance.
+    public static func referencedQuotes(in text: String, from quotes: [ComposerDraftQuote]) -> [ComposerDraftQuote] {
+        guard !quotes.isEmpty, text.contains("[[quote:") else { return [] }
+        let byId = Dictionary(uniqueKeysWithValues: quotes.map { ($0.id, $0) })
+        let ns = text as NSString
+        let full = NSRange(location: 0, length: ns.length)
+        var seen = Set<String>()
+        var out: [ComposerDraftQuote] = []
+        for match in quoteTokenRegex.matches(in: text, range: full) {
+            let id = ns.substring(with: match.range(at: 1))
+            guard seen.insert(id).inserted, let quote = byId[id] else { continue }
+            out.append(quote)
+        }
+        return out
+    }
+
+    /// Expands resolved inline quote tokens in `text` into standard Markdown blockquotes separated by
+    /// blank lines so sent messages and external clipboard text receive clean quote semantics.
+    /// Text without resolved quote tokens is returned verbatim.
+    public static func serialize(text: String, quotes: [ComposerDraftQuote]) -> String {
+        guard !quotes.isEmpty, text.contains("[[quote:") else { return text }
+        let byId = Dictionary(uniqueKeysWithValues: quotes.map { ($0.id, $0) })
+        let tokens = findQuoteTokens(in: text) { byId[$0] }
+        guard !tokens.isEmpty else { return text }
+
+        let ns = text as NSString
+        var parts: [String] = []
+        var cursor = 0
+
+        func pushText(_ raw: String, afterQuote: Bool, beforeQuote: Bool) {
+            var chunk = raw
+            if afterQuote {
+                while let first = chunk.first, first.isWhitespace { chunk.removeFirst() }
+            }
+            if beforeQuote {
+                while let last = chunk.last, last.isWhitespace { chunk.removeLast() }
+            }
+            if !chunk.isEmpty {
+                parts.append(chunk)
+            }
+        }
+
+        for (index, token) in tokens.enumerated() {
+            let before = ns.substring(with: NSRange(location: cursor, length: token.fromUTF16 - cursor))
+            pushText(before, afterQuote: index > 0, beforeQuote: true)
+            let block = formatSelectionQuoteBlock(token.quote.text)
+            if !block.isEmpty {
+                parts.append(block)
+            }
+            cursor = token.toUTF16
+        }
+        let tail = ns.substring(from: cursor)
+        pushText(tail, afterQuote: true, beforeQuote: false)
+        return parts.joined(separator: "\n\n")
+    }
+
+    public static func nextQuoteId(used: Set<String>) -> String {
+        for _ in 0..<8 {
+            let hex = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased()
+            let candidate = "q\(hex)"
+            if !used.contains(candidate) { return candidate }
+        }
+        var n = 1
+        while used.contains("q\(n)") { n += 1 }
+        return "q\(n)"
+    }
+
+    /// Keeps referenced quotes plus the most recent unreferenced ones up to `limit` so Cmd+Z restores deleted chips.
+    public static func pruneOverflow(
+        items: [ComposerDraftQuote],
+        referencingText text: String,
+        limit: Int = maxStoredQuotes
+    ) -> [ComposerDraftQuote] {
+        guard items.count > limit else { return items }
+        let referenced = tokenIDs(in: text)
+        let kept = items.filter { referenced.contains($0.id) }
+        let unreferenced = items.filter { !referenced.contains($0.id) }
+        let budget = max(0, limit - kept.count)
+        return Array(unreferenced.suffix(budget)) + kept
+    }
+
+    /// Encodes selected composer text and its referenced quotes for internal clipboard transfer.
+    public static func encodeClipboardPayload(raw: String, quotes: [ComposerDraftQuote]) -> Data? {
+        let referenced = referencedQuotes(in: raw, from: quotes)
+        guard !referenced.isEmpty else { return nil }
+        return try? JSONEncoder().encode(ComposerClipboardQuotesPayload(raw: raw, quotes: referenced))
+    }
+
+    /// Decodes and sanitizes an internal clipboard quote payload, returning nil on invalid or empty input.
+    public static func decodeClipboardPayload(_ data: Data) -> ComposerClipboardQuotesPayload? {
+        guard !data.isEmpty,
+              let parsed = try? JSONDecoder().decode(ComposerClipboardQuotesPayload.self, from: data)
+        else { return nil }
+        var validQuotes: [ComposerDraftQuote] = []
+        for q in parsed.quotes {
+            let idNS = q.id as NSString
+            guard idNS.length > 0,
+                  validQuoteIdRegex.firstMatch(in: q.id, range: NSRange(location: 0, length: idNS.length)) != nil
+            else { continue }
+            let normalized = normalizeQuoteText(q.text)
+            guard !normalized.isEmpty else { continue }
+            let validTurn = q.turnNumber.flatMap { $0 >= 1 ? $0 : nil }
+            validQuotes.append(ComposerDraftQuote(
+                id: q.id,
+                text: normalized,
+                entryId: q.entryId,
+                turnNumber: validTurn
+            ))
+        }
+        guard !validQuotes.isEmpty else { return nil }
+        return ComposerClipboardQuotesPayload(raw: parsed.raw, quotes: validQuotes)
+    }
+
+    /// Remaps incoming clipboard quotes against `existing` quotes and `currentText` to avoid ID collisions.
+    public static func mergeImportedQuotes(
+        existing: [ComposerDraftQuote],
+        currentText: String,
+        raw: String,
+        incoming: [ComposerDraftQuote]
+    ) -> (quotes: [ComposerDraftQuote], remappedRaw: String) {
+        let byId = Dictionary(uniqueKeysWithValues: existing.map { ($0.id, $0) })
+        var used = Set(byId.keys).union(tokenIDs(in: currentText))
+        var idMap: [String: String] = [:]
+        var added: [ComposerDraftQuote] = []
+
+        for item in incoming {
+            if let existingItem = byId[item.id],
+               existingItem.text == item.text,
+               existingItem.entryId == item.entryId,
+               existingItem.turnNumber == item.turnNumber {
+                idMap[item.id] = item.id
+                continue
+            }
+            let targetId = used.contains(item.id) ? nextQuoteId(used: used) : item.id
+            used.insert(targetId)
+            idMap[item.id] = targetId
+            added.append(ComposerDraftQuote(
+                id: targetId,
+                text: item.text,
+                entryId: item.entryId,
+                turnNumber: item.turnNumber
+            ))
+        }
+
+        let ns = raw as NSString
+        let matches = quoteTokenRegex.matches(in: raw, range: NSRange(location: 0, length: ns.length))
+        let rebuilt: String
+        if matches.isEmpty {
+            rebuilt = raw
+        } else {
+            var buf = ""
+            buf.reserveCapacity(raw.count)
+            var cursor = 0
+            for match in matches {
+                if match.range.location > cursor {
+                    buf.append(ns.substring(with: NSRange(location: cursor, length: match.range.location - cursor)))
+                }
+                let id = ns.substring(with: match.range(at: 1))
+                if let mapped = idMap[id] {
+                    buf.append(quoteToken(id: mapped))
+                } else {
+                    buf.append(ns.substring(with: match.range))
+                }
+                cursor = NSMaxRange(match.range)
+            }
+            if cursor < ns.length {
+                buf.append(ns.substring(from: cursor))
+            }
+            rebuilt = buf
+        }
+
+        let merged = added.isEmpty
+            ? existing
+            : pruneOverflow(items: existing + added, referencingText: "\(currentText) \(rebuilt)")
+        return (merged, rebuilt)
+    }
+
+    /// Computes the 1-based conversation turn number of `entryId` in a session's thread, or nil when
+    /// unloaded older pages prevent determining the exact turn index.
+    public static func turnNumber(
+        forEntryID entryId: String,
+        in replica: ThreadReplica,
+        outline: [OutlineEntryInfo]
+    ) -> Int? {
+        guard let targetIndex = replica.order.firstIndex(of: entryId) else { return nil }
+        func isTurnStart(_ id: String) -> Bool {
+            guard case .user(_, _, _, _, let approval, let steered) = replica.byId[id] else { return false }
+            return !approval && !steered
+        }
+        var turnsInLoaded = 0
+        var lastTurnStartId: String? = nil
+        for i in 0...targetIndex {
+            let id = replica.order[i]
+            if isTurnStart(id) {
+                turnsInLoaded += 1
+                lastTurnStartId = id
+            }
+        }
+        if replica.older == nil {
+            if turnsInLoaded > 0 { return turnsInLoaded }
+            if case .agent = replica.byId[entryId] { return 1 }
+            return nil
+        }
+        guard !outline.isEmpty else { return nil }
+        if let lastTurnStartId {
+            if let idx = outline.firstIndex(where: { $0.entryId == lastTurnStartId }) {
+                return idx + 1
+            }
+            let olderTurns = outline.filter { $0.pos < (replica.older ?? 0) }.count
+            return olderTurns + turnsInLoaded
+        }
+        let olderTurns = outline.filter { $0.pos < (replica.older ?? 0) }.count
+        return olderTurns > 0 ? olderTurns : nil
+    }
+}
+
 public enum ComposerChip: Sendable, Equatable {
     case command(fromUTF16: Int, toUTF16: Int, name: String)
+    case quote(
+        fromUTF16: Int,
+        toUTF16: Int,
+        rawToken: String,
+        quote: ComposerDraftQuote,
+        label: String
+    )
     case session(
         fromUTF16: Int,
         toUTF16: Int,
@@ -650,6 +1280,7 @@ public enum ComposerChip: Sendable, Equatable {
     public var fromUTF16: Int {
         switch self {
         case .command(let f, _, _): return f
+        case .quote(let f, _, _, _, _): return f
         case .session(let f, _, _, _, _, _, _): return f
         case .mention(let f, _, _, _, _, _, _, _, _): return f
         case .link(let f, _, _, _, _, _, _): return f
@@ -659,6 +1290,7 @@ public enum ComposerChip: Sendable, Equatable {
     public var toUTF16: Int {
         switch self {
         case .command(_, let t, _): return t
+        case .quote(_, let t, _, _, _): return t
         case .session(_, let t, _, _, _, _, _): return t
         case .mention(_, let t, _, _, _, _, _, _, _): return t
         case .link(_, let t, _, _, _, _, _): return t
@@ -668,6 +1300,7 @@ public enum ComposerChip: Sendable, Equatable {
     public var rawText: String {
         switch self {
         case .command(_, _, let name): return "/\(name)"
+        case .quote(_, _, let rawToken, _, _): return rawToken
         case .session(_, _, let rawToken, _, _, _, _): return rawToken
         case .mention(_, _, _, let rawToken, _, _, _, _, _): return rawToken
         case .link(_, _, let url, _, _, _, _): return url
@@ -684,10 +1317,17 @@ public enum ComposerChip: Sendable, Equatable {
         return nil
     }
 
+    public var quoteID: String? {
+        if case .quote(_, _, _, let quote, _) = self { return quote.id }
+        return nil
+    }
+
     public func hasSameVisualContent(as other: ComposerChip) -> Bool {
         switch (self, other) {
         case let (.command(_, _, a), .command(_, _, b)):
             return a == b
+        case let (.quote(_, _, rt1, q1, lb1), .quote(_, _, rt2, q2, lb2)):
+            return rt1 == rt2 && q1 == q2 && lb1 == lb2
         case let (.session(_, _, rt1, id1, t1, ag1, m1), .session(_, _, rt2, id2, t2, ag2, m2)):
             return rt1 == rt2 && id1 == id2 && t1 == t2 && ag1 == ag2 && m1 == m2
         case let (.mention(_, _, k1, rt1, lb1, ln1, p1, ak1, m1), .mention(_, _, k2, rt2, lb2, ln2, p2, ak2, m2)):
@@ -837,6 +1477,7 @@ public enum ComposerChipsParser {
         commands: [String],
         sessionReferences: [DraftSessionReference] = [],
         missingSessionIDs: Set<String> = [],
+        quotes: [ComposerDraftQuote] = [],
         resolveMention: (String) -> ComposerResolvedMention?
     ) -> [ComposerChip] {
         let ns = text as NSString
@@ -847,6 +1488,22 @@ public enum ComposerChipsParser {
         if cmdLen > 1 {
             let name = ns.substring(with: NSRange(location: 1, length: cmdLen - 1))
             chips.append(.command(fromUTF16: 0, toUTF16: cmdLen, name: name))
+        }
+
+        if !quotes.isEmpty {
+            let quotesById = Dictionary(uniqueKeysWithValues: quotes.map { ($0.id, $0) })
+            for match in ComposerQuoteLogic.findQuoteTokens(in: text, resolve: { quotesById[$0] }) {
+                let overlaps = chips.contains { match.fromUTF16 < $0.toUTF16 && match.toUTF16 > $0.fromUTF16 }
+                if !overlaps {
+                    chips.append(.quote(
+                        fromUTF16: match.fromUTF16,
+                        toUTF16: match.toUTF16,
+                        rawToken: match.rawToken,
+                        quote: match.quote,
+                        label: match.label
+                    ))
+                }
+            }
         }
 
         // Match referenced session tokens first (longest first so titles with shared prefixes never collide).
@@ -893,9 +1550,14 @@ public enum ComposerChipsParser {
             if overlaps { continue }
             let raw = ns.substring(with: NSRange(location: from, length: to - from))
             let base = resolved.name.split(separator: "/").last.map(String.init) ?? resolved.name
-            let label = resolved.target.kind == .folder
-                ? (resolved.name.hasSuffix("/") ? resolved.name : "\(resolved.name)/")
-                : base
+            let label: String
+            if resolved.target.kind == .folder {
+                label = resolved.name.hasSuffix("/") ? resolved.name : "\(resolved.name)/"
+            } else if resolved.name.contains("/") {
+                label = resolved.name
+            } else {
+                label = base
+            }
             chips.append(.mention(
                 fromUTF16: from,
                 toUTF16: to,

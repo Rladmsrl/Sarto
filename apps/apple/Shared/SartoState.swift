@@ -395,13 +395,20 @@ public final class SartoState {
     @ObservationIgnored var hostSwitchGeneration: UInt64 = 0
 
     // MARK: - Live Sessions, Threads, Agents, Usage, Projects & Workbench
-    public var sessions: [SessionSummary] = []
+    public var sessions: [SessionSummary] = [] {
+        didSet {
+            sessionsMutationVersion &+= 1
+            syncActiveComposerState()
+        }
+    }
     public var replicas: [String: ThreadReplica] = [:]
     public var agents: [AgentStatusInfo] = []
     public var projects: [ProjectInfo] = []
     public var noProjectInfo: NoProjectInfo = NoProjectInfo()
     public var studioUsageStats: StudioUsageStats = StudioUsageStats()
-    public var selectedSessionID: String?
+    public var selectedSessionID: String? {
+        didSet { syncActiveComposerState() }
+    }
     public let workspace = WorkspaceController()
     public let browser = PrismBrowserController()
     public let devices = PrismDeviceController()
@@ -451,9 +458,11 @@ public final class SartoState {
     }
 
     public var agentOptionsById: [String: AgentOptionsInfo] = [:]
+    internal var backgroundAgentOptionsRevision: Int = 0
     public var newSessionProjectPath: String? = nil
     public var newSessionIsScratch: Bool = false
     public var newSessionParentID: String? = nil
+    @ObservationIgnored internal var newSessionHasManualAgentPick: Bool = false
     public var worktreeChoiceByProject: [String: WorktreeDraftChoice] = [:]
     public var newSessionOptionPicks: [String: [String: JSONValue]] = [:]
     /// Last-used permission mode keyed by `"\(agentId)|\(modelId)"` (persisted in UserDefaults).
@@ -472,6 +481,7 @@ public final class SartoState {
     public var draftAttachmentsByScope: [String: [DraftAttachmentItem]] = [:]
     public var draftCommentsByScope: [String: [DraftReplyComment]] = [:]
     public var draftSessionReferencesByScope: [String: [DraftSessionReference]] = [:]
+    public var draftQuotesByScope: [String: [ComposerDraftQuote]] = [:]
     public var attachmentBannerError: String? = nil
     @ObservationIgnored private let draftStore = ComposerDraftStore()
     @ObservationIgnored private var draftLoadTask: Task<Void, Never>? = nil
@@ -489,7 +499,22 @@ public final class SartoState {
         awaitsQuestion: Bool,
         endedOnRejection: Bool
     )? = nil
-    public var showArchivedSessions: Bool = false
+    /// Lightweight composer-facing projection of the active session's metadata, waiting-card flags,
+    /// and derived tool subagents/tasks. Updated on selection and non-text patches so streamed
+    /// `.entryAppendText` chunks never invalidate composer views.
+    public private(set) var activeComposerSession: SessionView? = nil
+    public private(set) var activeComposerHasWaitingCard: Bool = false
+    public private(set) var activeComposerAwaitsQuestion: Bool = false
+    public private(set) var activeComposerEndedOnRejection: Bool = false
+    private var activeComposerToolSubagents: [SessionSummary] = []
+    private var activeComposerToolTasks: [BackgroundTaskInfo] = []
+    @ObservationIgnored private var sessionsMutationVersion: UInt64 = 0
+    @ObservationIgnored private var cachedUnarchivedSessionIDs: (version: UInt64, ids: Set<String>)? = nil
+    @ObservationIgnored private var inFlightAgentOptionsKeys: Set<String> = []
+    @ObservationIgnored private var attemptedAgentOptionsKeys: Set<String> = []
+    public var showArchivedSessions: Bool = false {
+        didSet { syncActiveComposerState() }
+    }
     public var isLoadingOlderPage: Bool = false
     public var outlineBySession: [String: [OutlineEntryInfo]] = [:]
     public var pendingSwitchBySession: [String: PendingAgentSwitch] = [:]
@@ -955,10 +980,10 @@ public final class SartoState {
             let name = otherHosts.first(where: { $0.id == hostId })?.name ?? hostId
             return ModelHostRef(hostId: hostId, hostName: name)
         }
-        let sessionAgentID = activeReplica?.session.agentId ?? selectedSessionSummary?.agentId
+        let sessionAgentID = activeComposerSession?.agentId ?? selectedSessionSummary?.agentId
         guard sessionAgentID == "claude-code" else { return nil }
-        if let replica = activeReplica {
-            return replica.session.modelHost
+        if let composerSession = activeComposerSession {
+            return composerSession.modelHost
         }
         return selectedSessionSummary?.modelHost
     }
@@ -1027,6 +1052,7 @@ public final class SartoState {
     public func setNewSessionRemoteClaudeHost(_ hostId: String?) {
         if hostId != nil {
             selectedAgentID = "claude-code"
+            newSessionHasManualAgentPick = true
         }
         selectedModelHostID = hostId
         syncEffortFromActiveConfig()
@@ -1089,14 +1115,22 @@ public final class SartoState {
         }
         return combined.map { opt in
             let effectiveVal: JSONValue
-            if let pick = overrides[opt.id], Self.isValidConfigValue(pick, for: opt) {
+            if let pick = overrides[opt.id], let str = pick.stringValue, let canonical = Self.resolvedChoiceValue(str, for: opt) {
+                effectiveVal = .string(canonical)
+            } else if let pick = overrides[opt.id], Self.isValidConfigValue(pick, for: opt) {
                 effectiveVal = pick
             } else if opt.category == "mode" && opt.type == "select",
                       let savedMode = rememberedMode(forAgent: "claude-code", model: resolvedModel),
-                      Self.isValidConfigValue(.string(savedMode), for: opt) {
-                effectiveVal = .string(savedMode)
-            } else if let defVal = defaults[opt.id], Self.isValidConfigValue(defVal, for: opt) {
-                effectiveVal = defVal
+                      let canonicalMode = Self.resolvedChoiceValue(savedMode, for: opt) {
+                effectiveVal = .string(canonicalMode)
+            } else if let defVal = defaults[opt.id] {
+                if let str = defVal.stringValue, let canonical = Self.resolvedChoiceValue(str, for: opt) {
+                    effectiveVal = .string(canonical)
+                } else if Self.isValidConfigValue(defVal, for: opt) {
+                    effectiveVal = defVal
+                } else {
+                    effectiveVal = opt.value
+                }
             } else {
                 effectiveVal = opt.value
             }
@@ -1139,6 +1173,7 @@ public final class SartoState {
         self.outlineBySession.removeAll()
         self.selectedSessionID = nil
         self.showStudioHome = true
+        self.syncActiveComposerState()
     }
 
     public var tokens: PrismTokens {
@@ -1200,12 +1235,82 @@ public final class SartoState {
         return replicas[id]
     }
 
+    internal func syncActiveComposerState() {
+        let targetID = selectedSessionSummary?.id
+        let replica = targetID.flatMap { replicas[$0] }
+        let nextSession = replica?.session
+        if activeComposerSession != nextSession {
+            activeComposerSession = nextSession
+        }
+
+        if let replica, let sid = targetID {
+            let flags: (hasWaiting: Bool, awaitsQuestion: Bool, endedOnRejection: Bool)
+            if let cached = waitingCardCache,
+               cached.sessionId == sid,
+               cached.seq == replica.seq,
+               cached.count == replica.entries.count {
+                flags = (cached.hasWaiting, cached.awaitsQuestion, cached.endedOnRejection)
+            } else {
+                let entries = replica.entries
+                flags = (
+                    hasWaiting: ComposerWaitingCard.hasWaitingCard(in: entries),
+                    awaitsQuestion: ComposerWaitingCard.awaitsQuestionAnswer(in: entries),
+                    endedOnRejection: ComposerWaitingCard.endedOnRejection(in: entries)
+                )
+                waitingCardCache = (sid, replica.seq, entries.count, flags.hasWaiting, flags.awaitsQuestion, flags.endedOnRejection)
+            }
+            if activeComposerHasWaitingCard != flags.hasWaiting {
+                activeComposerHasWaitingCard = flags.hasWaiting
+            }
+            if activeComposerAwaitsQuestion != flags.awaitsQuestion {
+                activeComposerAwaitsQuestion = flags.awaitsQuestion
+            }
+            if activeComposerEndedOnRejection != flags.endedOnRejection {
+                activeComposerEndedOnRejection = flags.endedOnRejection
+            }
+
+            let ver = toolVersionBySession[replica.session.id] ?? 0
+            let toolKey = "\(replica.session.id)|\(ver)|\(replica.session.status.rawValue)"
+            if toolKey != cachedToolSubagentsKey {
+                let derivedSubagents = Self.deriveToolSubagents(from: replica)
+                cachedToolSubagentsKey = toolKey
+                cachedToolSubagents = derivedSubagents
+                if activeComposerToolSubagents != derivedSubagents {
+                    activeComposerToolSubagents = derivedSubagents
+                }
+            } else if activeComposerToolSubagents != cachedToolSubagents {
+                activeComposerToolSubagents = cachedToolSubagents
+            }
+
+            if replica.session.background.isEmpty {
+                if toolKey != cachedToolTasksKey {
+                    let derivedTasks = Self.deriveToolTasks(from: replica)
+                    cachedToolTasksKey = toolKey
+                    cachedToolTasks = derivedTasks
+                    if activeComposerToolTasks != derivedTasks {
+                        activeComposerToolTasks = derivedTasks
+                    }
+                } else if activeComposerToolTasks != cachedToolTasks {
+                    activeComposerToolTasks = cachedToolTasks
+                }
+            } else if !activeComposerToolTasks.isEmpty {
+                activeComposerToolTasks = []
+            }
+        } else {
+            if activeComposerHasWaitingCard { activeComposerHasWaitingCard = false }
+            if activeComposerAwaitsQuestion { activeComposerAwaitsQuestion = false }
+            if activeComposerEndedOnRejection { activeComposerEndedOnRejection = false }
+            if !activeComposerToolSubagents.isEmpty { activeComposerToolSubagents = [] }
+            if !activeComposerToolTasks.isEmpty { activeComposerToolTasks = [] }
+        }
+    }
+
     public var activeQueue: [QueuedPrompt] {
-        activeReplica?.session.queue ?? []
+        activeComposerSession?.queue ?? []
     }
 
     public var activeQueuePaused: Bool {
-        activeReplica?.session.queuePaused ?? false
+        activeComposerSession?.queuePaused ?? false
     }
 
     public var activeSlashCommands: [SlashCommand] {
@@ -1215,7 +1320,7 @@ public final class SartoState {
             }
             return []
         }
-        return (activeReplica?.session.commands ?? []).filter { $0.name != "btw" }
+        return (activeComposerSession?.commands ?? []).filter { $0.name != "btw" }
     }
 
     public var activeStartNotices: [StartNoticeInfo] {
@@ -1301,37 +1406,16 @@ public final class SartoState {
         )
     }
 
-    private func activeWaitingCardFlags() -> (hasWaiting: Bool, awaitsQuestion: Bool, endedOnRejection: Bool) {
-        guard !showStudioHome,
-              let sessionId = selectedSessionID,
-              let replica = activeReplica
-        else { return (false, false, false) }
-        if let cached = waitingCardCache,
-           cached.sessionId == sessionId,
-           cached.seq == replica.seq,
-           cached.count == replica.entries.count {
-            return (cached.hasWaiting, cached.awaitsQuestion, cached.endedOnRejection)
-        }
-        let entries = replica.entries
-        let flags = (
-            hasWaiting: ComposerWaitingCard.hasWaitingCard(in: entries),
-            awaitsQuestion: ComposerWaitingCard.awaitsQuestionAnswer(in: entries),
-            endedOnRejection: ComposerWaitingCard.endedOnRejection(in: entries)
-        )
-        waitingCardCache = (sessionId, replica.seq, entries.count, flags.hasWaiting, flags.awaitsQuestion, flags.endedOnRejection)
-        return flags
-    }
-
     public var activeHasWaitingCard: Bool {
-        activeWaitingCardFlags().hasWaiting
+        !showStudioHome && activeComposerHasWaitingCard
     }
 
     public var activeAwaitsQuestionAnswer: Bool {
-        activeWaitingCardFlags().awaitsQuestion
+        !showStudioHome && activeComposerAwaitsQuestion
     }
 
     public var activeEndedOnRejection: Bool {
-        activeWaitingCardFlags().endedOnRejection
+        !showStudioHome && activeComposerEndedOnRejection
     }
 
     /// Executes the keyboard action (`Enter`, `Cmd+Enter`, or `Esc`) on the first waiting card in the active session.
@@ -1374,12 +1458,12 @@ public final class SartoState {
     }
 
     public var activeHeldOutside: Bool {
-        !showStudioHome && (activeReplica?.session.heldOutside == true)
+        !showStudioHome && (activeComposerSession?.heldOutside == true)
     }
 
     public var activePromptCache: PromptCacheInfo? {
         guard !showStudioHome else { return nil }
-        return activeReplica?.session.usage?.cache ?? selectedSessionSummary?.cache
+        return activeComposerSession?.usage?.cache ?? selectedSessionSummary?.cache
     }
 
     /// Returns context token count to warn about when prompt cache has expired and context >= 20k tokens.
@@ -1411,7 +1495,7 @@ public final class SartoState {
     public func warmCacheChangeNote(nowMs: Double = Date().timeIntervalSince1970 * 1000.0) -> String? {
         guard !showStudioHome,
               !isTurnBusy,
-              let agentId = activeReplica?.session.agentId ?? selectedSessionSummary?.agentId,
+              let agentId = activeComposerSession?.agentId ?? selectedSessionSummary?.agentId,
               agentId.contains("claude"),
               let cache = activePromptCache,
               let expiresAt = cache.expiresAt,
@@ -1480,7 +1564,7 @@ public final class SartoState {
     }
 
     public var activeAgentCapabilities: AgentCapabilitiesInfo? {
-        guard let agentId = activeReplica?.session.agentId ?? selectedSessionSummary?.agentId else {
+        guard let agentId = activeComposerSession?.agentId ?? selectedSessionSummary?.agentId else {
             return nil
         }
         return capabilities(for: agentId)
@@ -1493,7 +1577,7 @@ public final class SartoState {
               let caps = activeAgentCapabilities,
               caps.forkSession
         else { return false }
-        let st = activeReplica?.session.status ?? summary.status
+        let st = activeComposerSession?.status ?? summary.status
         return st != .starting && st != .failed && st != .authRequired
     }
 
@@ -1502,7 +1586,7 @@ public final class SartoState {
     }
 
     public var isViewingSubagent: Bool {
-        !showStudioHome && (activeReplica?.session.origin ?? selectedSessionSummary?.origin) == "subagent"
+        !showStudioHome && (activeComposerSession?.origin ?? selectedSessionSummary?.origin) == "subagent"
     }
 
     public var activeSubagents: [SessionSummary] {
@@ -1518,32 +1602,15 @@ public final class SartoState {
         if !native.isEmpty {
             return native
         }
-        guard let replica = activeReplica else { return [] }
-        let ver = toolVersionBySession[replica.session.id] ?? 0
-        let key = "\(replica.session.id)|\(ver)|\(replica.session.status.rawValue)"
-        if key == cachedToolSubagentsKey {
-            return cachedToolSubagents
-        }
-        let derived = Self.deriveToolSubagents(from: replica)
-        cachedToolSubagentsKey = key
-        cachedToolSubagents = derived
-        return derived
+        return activeComposerToolSubagents
     }
 
     public var activeBackgroundTasks: [BackgroundTaskInfo] {
-        guard !showStudioHome, let replica = activeReplica else { return [] }
-        if !replica.session.background.isEmpty {
-            return replica.session.background
+        guard !showStudioHome, let session = activeComposerSession else { return [] }
+        if !session.background.isEmpty {
+            return session.background
         }
-        let ver = toolVersionBySession[replica.session.id] ?? 0
-        let key = "\(replica.session.id)|\(ver)|\(replica.session.status.rawValue)"
-        if key == cachedToolTasksKey {
-            return cachedToolTasks
-        }
-        let derived = Self.deriveToolTasks(from: replica)
-        cachedToolTasksKey = key
-        cachedToolTasks = derived
-        return derived
+        return activeComposerToolTasks
     }
 
     private static func deriveToolSubagents(from replica: ThreadReplica) -> [SessionSummary] {
@@ -1707,7 +1774,7 @@ public final class SartoState {
     public var isTurnBusy: Bool {
         guard !showStudioHome,
               isActiveHostOnline,
-              let status = activeReplica?.session.status ?? selectedSessionSummary?.status
+              let status = activeComposerSession?.status ?? selectedSessionSummary?.status
         else {
             return false
         }
@@ -1796,6 +1863,68 @@ public final class SartoState {
         persistDraft(scope: scope)
     }
 
+    public var activeDraftQuotes: [ComposerDraftQuote] {
+        draftQuotesByScope[activeAttachmentScope] ?? []
+    }
+
+    /// Computes the 1-based conversation turn number of `entryId` in the currently selected session.
+    public func turnNumber(forEntryID entryId: String) -> Int? {
+        guard let replica = activeReplica else { return nil }
+        return ComposerQuoteLogic.turnNumber(forEntryID: entryId, in: replica, outline: activeOutline)
+    }
+
+    /// Records a new inline quote for the active draft scope and returns it with a unique token ID.
+    /// Older unreferenced quotes stay in memory up to `maxStoredQuotes` so Cmd+Z restores deleted chips cleanly.
+    @discardableResult
+    public func addDraftQuote(
+        text: String,
+        entryId: String? = nil,
+        turnNumber: Int? = nil,
+        currentText: String? = nil
+    ) -> ComposerDraftQuote? {
+        let normalized = ComposerQuoteLogic.normalizeQuoteText(text)
+        guard !normalized.isEmpty else { return nil }
+        let scope = activeAttachmentScope
+        let textSnapshot = currentText ?? (draftTextByScope[scope] ?? "")
+        let current = draftQuotesByScope[scope] ?? []
+        let used = Set(current.map(\.id)).union(ComposerQuoteLogic.tokenIDs(in: textSnapshot))
+        let quote = ComposerDraftQuote(
+            id: ComposerQuoteLogic.nextQuoteId(used: used),
+            text: normalized,
+            entryId: entryId,
+            turnNumber: turnNumber
+        )
+        draftQuotesByScope[scope] = ComposerQuoteLogic.pruneOverflow(
+            items: current + [quote],
+            referencingText: "\(textSnapshot) \(ComposerQuoteLogic.quoteToken(id: quote.id))"
+        )
+        persistDraft(scope: scope)
+        return quote
+    }
+
+    /// Imports quotes pasted from a Sarto composer clipboard payload into the active draft scope,
+    /// remapping any colliding IDs and returning the text to insert.
+    public func importDraftQuotes(
+        raw: String,
+        incoming: [ComposerDraftQuote],
+        currentText: String? = nil
+    ) -> String {
+        let scope = activeAttachmentScope
+        let textSnapshot = currentText ?? (draftTextByScope[scope] ?? "")
+        let existing = draftQuotesByScope[scope] ?? []
+        let merged = ComposerQuoteLogic.mergeImportedQuotes(
+            existing: existing,
+            currentText: textSnapshot,
+            raw: raw,
+            incoming: incoming
+        )
+        if merged.quotes != existing {
+            draftQuotesByScope[scope] = merged.quotes
+            persistDraft(scope: scope)
+        }
+        return merged.remappedRaw
+    }
+
     /// Other unarchived top-level / user sessions belonging to the exact same project as the current draft.
     public func sameProjectReferenceableSessions(isNewSessionStage: Bool) -> [ComposerSessionCandidate] {
         let projectPath: String?
@@ -1837,8 +1966,16 @@ public final class SartoState {
     /// Referenced session IDs that are currently archived or deleted (for subtle warning styling on inline chips).
     public func missingReferencedSessionIDs(for references: [DraftSessionReference]) -> Set<String> {
         guard !references.isEmpty else { return [] }
-        let activeUnarchived = Set(sessions.filter { $0.archivedAt == nil }.map(\.id))
-        return Set(references.map(\.id).filter { !activeUnarchived.contains($0) })
+        _ = sessions.count
+        let activeUnarchived: Set<String>
+        if let cached = cachedUnarchivedSessionIDs, cached.version == sessionsMutationVersion {
+            activeUnarchived = cached.ids
+        } else {
+            let built = Set(sessions.lazy.filter { $0.archivedAt == nil }.map(\.id))
+            cachedUnarchivedSessionIDs = (sessionsMutationVersion, built)
+            activeUnarchived = built
+        }
+        return Set(references.lazy.map(\.id).filter { !activeUnarchived.contains($0) })
     }
 
     /// Read-only fetch of a referenced session's entries without waking or starting its agent.
@@ -1949,6 +2086,19 @@ public final class SartoState {
                     draftSessionReferencesByScope[scope] = restoredRefs + existing
                 }
             }
+
+            if !saved.quotes.isEmpty {
+                let existing = draftQuotesByScope[scope] ?? []
+                let existingIDs = Set(existing.map(\.id))
+                let finalText = draftTextByScope[scope] ?? ""
+                let referencedIDs = ComposerQuoteLogic.tokenIDs(in: finalText)
+                let restoredQuotes = saved.quotes.filter {
+                    !existingIDs.contains($0.id) && (!hasUserText || referencedIDs.contains($0.id))
+                }
+                if !restoredQuotes.isEmpty {
+                    draftQuotesByScope[scope] = restoredQuotes + existing
+                }
+            }
         }
 
         hasRestoredDrafts = true
@@ -1979,13 +2129,15 @@ public final class SartoState {
         }
         let comments = draftCommentsByScope[scope] ?? []
         let sessionRefs = (draftSessionReferencesByScope[scope] ?? []).filter { text.contains($0.token) }
+        let quotes = ComposerQuoteLogic.referencedQuotes(in: text, from: draftQuotesByScope[scope] ?? [])
         draftStore.update(
             scope: scope,
             draft: PersistedComposerDraft(
                 text: text,
                 attachments: savedAttachments,
                 comments: comments,
-                sessionReferences: sessionRefs
+                sessionReferences: sessionRefs,
+                quotes: quotes
             )
         )
     }
@@ -2029,24 +2181,24 @@ public final class SartoState {
     }
 
     public var activeContextUsed: Double {
-        guard let usage = activeReplica?.session.usage, !usage.isPending else { return 0 }
+        guard let usage = activeComposerSession?.usage, !usage.isPending else { return 0 }
         return usage.used
     }
 
     public var activeContextTotal: Double {
-        activeReplica?.session.usage?.size ?? 0
+        activeComposerSession?.usage?.size ?? 0
     }
 
     public var activeContextFill: Double {
-        activeReplica?.session.usage?.fillRatio ?? 0
+        activeComposerSession?.usage?.fillRatio ?? 0
     }
 
     public var activeContextPending: Bool {
-        activeReplica?.session.usage?.isPending == true
+        activeComposerSession?.usage?.isPending == true
     }
 
     public var activeIsStreaming: Bool {
-        guard let status = activeReplica?.session.status ?? selectedSessionSummary?.status else {
+        guard let status = activeComposerSession?.status ?? selectedSessionSummary?.status else {
             return false
         }
         return status == .running
@@ -2112,6 +2264,25 @@ public final class SartoState {
         }
     }
 
+    /// Returns the configured per-project default agent & model for `projectPath` on the active host.
+    public func projectDefaultModel(for projectPath: String?) -> ProjectDefaultModel? {
+        guard let projectPath, !projectPath.isEmpty else { return nil }
+        return projects.first(where: { $0.path == projectPath })?.defaultModel
+    }
+
+    /// Clears any manual model override recorded in `newSessionOptionPicks` for `agentId`
+    /// so a project's default model (or the agent's own default) takes effect cleanly.
+    private func clearNewSessionModelPick(for agentId: String) {
+        guard var picks = newSessionOptionPicks[agentId], !picks.isEmpty else { return }
+        let modelOptionID = agentOptionsById[agentId]?.config
+            .first(where: { $0.category == "model" && $0.type == "select" })?.id
+        picks.removeValue(forKey: "model")
+        if let modelOptionID {
+            picks.removeValue(forKey: modelOptionID)
+        }
+        newSessionOptionPicks[agentId] = picks
+    }
+
     public func defaultOptionValues(
         for agentId: String,
         projectPath: String?,
@@ -2127,19 +2298,25 @@ public final class SartoState {
                 out[k] = v
             }
         }
+        if let projectDefault = projectDefaultModel(for: projectPath),
+           projectDefault.agentId == agentId,
+           let modelOpt = entry.config.first(where: { $0.category == "model" && $0.type == "select" }) {
+            let canonical = Self.resolvedChoiceValue(projectDefault.model, for: modelOpt) ?? projectDefault.model
+            out[modelOpt.id] = .string(canonical)
+        }
         if includeStartMode,
            let startMode = entry.startMode,
            let modeOpt = entry.config.first(where: { $0.category == "mode" && $0.type == "select" }),
-           modeOpt.choices?.contains(where: { $0.value == startMode }) == true {
-            out[modeOpt.id] = .string(startMode)
+           let canonicalStart = Self.resolvedChoiceValue(startMode, for: modeOpt) {
+            out[modeOpt.id] = .string(canonicalStart)
         }
         // Prefer the user's last-used permission mode for this channel & model over agent startMode.
         if let modeOpt = entry.config.first(where: { $0.category == "mode" && $0.type == "select" }) {
             let modelOpt = entry.config.first(where: { $0.category == "model" && $0.type == "select" })
             let modelVal = modelOpt.flatMap { out[$0.id]?.stringValue ?? $0.value.stringValue }
             if let savedMode = rememberedMode(forAgent: agentId, model: modelVal),
-               Self.isValidConfigValue(.string(savedMode), for: modeOpt) {
-                out[modeOpt.id] = .string(savedMode)
+               let canonicalSaved = Self.resolvedChoiceValue(savedMode, for: modeOpt) {
+                out[modeOpt.id] = .string(canonicalSaved)
             }
         }
         return out
@@ -2169,9 +2346,14 @@ public final class SartoState {
         let modelOpt = baseConfig.first(where: { $0.category == "model" && $0.type == "select" })
         let resolvedModelVal: String? = {
             guard let modelOpt else { return nil }
-            if let pick = overrides[modelOpt.id]?.stringValue { return pick }
+            if let pick = overrides[modelOpt.id]?.stringValue {
+                return Self.resolvedChoiceValue(pick, for: modelOpt) ?? pick
+            }
             if preparedOverride != nil { return modelOpt.value.stringValue }
-            return defaults[modelOpt.id]?.stringValue ?? modelOpt.value.stringValue
+            if let defStr = defaults[modelOpt.id]?.stringValue {
+                return Self.resolvedChoiceValue(defStr, for: modelOpt) ?? defStr
+            }
+            return modelOpt.value.stringValue
         }()
 
         return baseConfig.map { opt in
@@ -2182,16 +2364,28 @@ public final class SartoState {
                 working = modelSpecific
             }
             let effectiveVal: JSONValue
-            if let pick = overrides[working.id], Self.isValidConfigValue(pick, for: working) {
+            if let pick = overrides[working.id], let str = pick.stringValue, let canonical = Self.resolvedChoiceValue(str, for: working) {
+                effectiveVal = .string(canonical)
+            } else if let pick = overrides[working.id], Self.isValidConfigValue(pick, for: working) {
                 effectiveVal = pick
             } else if working.category == "mode" && working.type == "select",
                       let savedMode = rememberedMode(forAgent: agentId, model: resolvedModelVal),
-                      Self.isValidConfigValue(.string(savedMode), for: working) {
-                effectiveVal = .string(savedMode)
+                      let canonicalMode = Self.resolvedChoiceValue(savedMode, for: working) {
+                effectiveVal = .string(canonicalMode)
             } else if preparedOverride != nil {
                 effectiveVal = working.value
-            } else if let defVal = defaults[working.id], Self.isValidConfigValue(defVal, for: working) {
-                effectiveVal = defVal
+            } else if let defVal = defaults[working.id] {
+                if let str = defVal.stringValue, let canonical = Self.resolvedChoiceValue(str, for: working) {
+                    effectiveVal = .string(canonical)
+                } else if Self.isValidConfigValue(defVal, for: working) {
+                    effectiveVal = defVal
+                } else if working.category == "model" && working.type == "select",
+                          let projectDefault = projectDefaultModel(for: effectiveNewSessionProjectPath),
+                          projectDefault.agentId == agentId {
+                    effectiveVal = .string(projectDefault.model)
+                } else {
+                    effectiveVal = working.value
+                }
             } else {
                 effectiveVal = working.value
             }
@@ -2210,14 +2404,34 @@ public final class SartoState {
         }
     }
 
+    /// Resolves `raw` against `option.choices`, supporting both `choice.value == raw` and
+    /// `choice.shownAs == raw`, and returning the canonical `choice.value` when matched.
+    private static func resolvedChoiceValue(_ raw: String, for option: ConfigOption) -> String? {
+        guard let choices = option.choices, !choices.isEmpty else { return raw }
+        if let exact = choices.first(where: { $0.value == raw }) {
+            return exact.value
+        }
+        if let byShownAs = choices.first(where: { $0.shownAs == raw }) {
+            return byShownAs.value
+        }
+        return nil
+    }
+
     private static func isValidConfigValue(_ value: JSONValue, for option: ConfigOption) -> Bool {
         if option.type == "boolean" {
             if case .bool = value { return true }
             return value.stringValue == "default"
         }
         guard let str = value.stringValue else { return false }
-        guard let choices = option.choices, !choices.isEmpty else { return true }
-        return choices.contains(where: { $0.value == str })
+        return resolvedChoiceValue(str, for: option) != nil
+    }
+
+    private static func optionsContainModel(_ info: AgentOptionsInfo?, model: String) -> Bool {
+        guard let info,
+              let modelOpt = info.config.first(where: { $0.category == "model" && $0.type == "select" }),
+              let choices = modelOpt.choices
+        else { return false }
+        return choices.contains(where: { $0.value == model || $0.shownAs == model })
     }
 
     /// Effective config options for the currently active composer (New Session, Pending Agent Switch, or Live Session).
@@ -2250,13 +2464,13 @@ public final class SartoState {
                 includeStartMode: false
             )
         }
-        return activeReplica?.session.config ?? []
+        return activeComposerSession?.config ?? []
     }
 
     public var activeConfigAgentID: String {
         if showStudioHome { return selectedAgentID }
         if let pendingId = pendingSwitchAgentID { return pendingId }
-        return activeReplica?.session.agentId ?? selectedSessionSummary?.agentId ?? selectedAgentID
+        return activeComposerSession?.agentId ?? selectedSessionSummary?.agentId ?? selectedAgentID
     }
 
     public var activeModelConfigOption: ConfigOption? {
@@ -2331,9 +2545,9 @@ public final class SartoState {
     /// Ephemeral next-message suggestion for the active ready session when the composer is empty.
     public var activeSessionSuggestion: String? {
         guard !showStudioHome,
-              let replica = activeReplica,
-              replica.session.status == .ready,
-              let raw = replica.session.suggestion?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let session = activeComposerSession,
+              session.status == .ready,
+              let raw = session.suggestion?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty
         else { return nil }
         return raw
@@ -2418,7 +2632,7 @@ public final class SartoState {
         if let attachErr = attachmentBannerError, !attachErr.isEmpty {
             return attachErr
         }
-        if !showStudioHome, let err = activeReplica?.session.error {
+        if !showStudioHome, let err = activeComposerSession?.error {
             if let detail = err.detail, !detail.isEmpty {
                 return "\(err.message) (\(detail))"
             }
@@ -2453,10 +2667,11 @@ public final class SartoState {
     }
 
     public func canSendDraft(text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty || hasReadyAttachments || !activeDraftComments.isEmpty else { return false }
+        let expanded = ComposerQuoteLogic.serialize(text: text, quotes: activeDraftQuotes)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !expanded.isEmpty || hasReadyAttachments || !activeDraftComments.isEmpty else { return false }
         guard !hasUploadingAttachments && !hasFailedAttachments else { return false }
-        let combined = ComposerComments.commentsMessage(comments: activeDraftComments, text: trimmed)
+        let combined = ComposerComments.commentsMessage(comments: activeDraftComments, text: expanded)
         let textBytes = combined.utf8.count
         let attachBytes = activeDraftAttachments.reduce(0) { $0 + $1.estimatedPromptBytes }
         return textBytes + attachBytes <= AttachmentLimits.maxPromptBytes
@@ -2465,7 +2680,7 @@ public final class SartoState {
     /// Explains why a non-empty draft cannot be sent right now, and whether waiting for uploading
     /// attachments alone is what holds it back (so Enter can arm an auto-send).
     public func sendBlockingReason(text: String, isNewSessionStage: Bool) -> (reason: String, waitingForUpload: Bool)? {
-        if !isNewSessionStage && activeReplica?.session.status == .starting {
+        if !isNewSessionStage && activeComposerSession?.status == .starting {
             let agentName = agentDisplayName(for: selectedSessionSummary?.agentId ?? selectedAgentID)
             return (l10n.tr("composer.blocked.waitForStart", agentName), false)
         }
@@ -2478,8 +2693,9 @@ public final class SartoState {
         if hasUploadingAttachments {
             return (l10n.tr("composer.attachmentsUploading"), true)
         }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let combined = ComposerComments.commentsMessage(comments: activeDraftComments, text: trimmed)
+        let expanded = ComposerQuoteLogic.serialize(text: text, quotes: activeDraftQuotes)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let combined = ComposerComments.commentsMessage(comments: activeDraftComments, text: expanded)
         let attachBytes = activeDraftAttachments.reduce(0) { $0 + $1.estimatedPromptBytes }
         if combined.utf8.count + attachBytes > AttachmentLimits.maxPromptBytes {
             return (l10n.tr("composer.attachmentsPromptTooLarge"), false)
@@ -3382,6 +3598,8 @@ public final class SartoState {
         projects = loadedProjects
         noProjectInfo = loadedNoProject
         replicas.removeAll()
+        clearAgentOptionsFetchTracking(forHost: targetHostID)
+        newSessionHasManualAgentPick = false
         watchedSessionOrder.removeAll()
         replicaAccessOrder.removeAll()
         inFlightSnapshotSessionIDs.removeAll()
@@ -3393,6 +3611,7 @@ public final class SartoState {
         preparedSession = nil
         preparedTargetKey = nil
         isPreparingSession = false
+        syncActiveComposerState()
 
         func isUsable(_ agent: AgentStatusInfo) -> Bool {
             agent.state != "not-installed" && (agent.disabled ?? false) == false
@@ -3561,9 +3780,17 @@ public final class SartoState {
     /// Mutates a cached replica in place through the dictionary's modify accessor, so the thread's
     /// entry storage is never copied and Observation fires once per call.
     @discardableResult
-    private func mutateReplica<R>(_ sessionId: String, _ body: (inout ThreadReplica) -> R) -> R? {
+    private func mutateReplica<R>(
+        _ sessionId: String,
+        touchesComposer: Bool = true,
+        _ body: (inout ThreadReplica) -> R
+    ) -> R? {
         guard replicas[sessionId] != nil else { return nil }
-        return body(&replicas[sessionId]!)
+        let result = body(&replicas[sessionId]!)
+        if touchesComposer && sessionId == selectedSessionSummary?.id {
+            syncActiveComposerState()
+        }
+        return result
     }
 
     private func touchReplicaCacheOrder(_ sessionId: String) {
@@ -3576,6 +3803,9 @@ public final class SartoState {
                 break
             }
             replicas.removeValue(forKey: candidate)
+            if candidate == selectedSessionSummary?.id {
+                syncActiveComposerState()
+            }
             islandReplicaRevision &+= 1
         }
     }
@@ -3593,6 +3823,7 @@ public final class SartoState {
         replicaAccessOrder.removeAll()
         inFlightSnapshotSessionIDs.removeAll()
         snapshotRetryBySession.removeAll()
+        clearAgentOptionsFetchTracking(forHost: activeHostID)
         let oldHost = hostSession
         let oldTerm = terminalSession
         hostSession = nil
@@ -3620,6 +3851,8 @@ public final class SartoState {
         sessionsCursor = nil
         replicas = [:]
         agents = []
+        clearAgentOptionsFetchTracking()
+        syncActiveComposerState()
         studioUsageStats = StudioUsageStats()
         currentTPS = nil
         currentTTFTMs = nil
@@ -3715,6 +3948,7 @@ public final class SartoState {
         replicaAccessOrder.removeAll()
         inFlightSnapshotSessionIDs.removeAll()
         snapshotRetryBySession.removeAll()
+        clearAgentOptionsFetchTracking(forHost: activeHostID)
         await session.close()
         if let oldTerm {
             await oldTerm.close()
@@ -3799,6 +4033,7 @@ public final class SartoState {
             replicas.removeValue(forKey: sid)
         }
         replicaAccessOrder = currentSelected.flatMap { replicas[$0] != nil ? [$0] : nil } ?? []
+        syncActiveComposerState()
         islandReplicaRevision &+= 1
 
         if let id = currentSelected {
@@ -4008,6 +4243,7 @@ public final class SartoState {
             guard !Task.isCancelled,
                   self.activeHostReopenReloadGeneration == generation,
                   self.hostSession === host else { return }
+            self.clearAgentOptionsFetchTracking(forHost: self.activeHostID)
             await self.refreshAgentsFromHost()
             guard !Task.isCancelled,
                   self.activeHostReopenReloadGeneration == generation,
@@ -4108,7 +4344,7 @@ public final class SartoState {
                 break
             }
             let applied = (batch.from ?? batch.seq) <= currentSeq + 1
-                && mutateReplica(batch.sessionId, { $0.apply(batch) }) == true
+                && mutateReplica(batch.sessionId, touchesComposer: false, { $0.apply(batch) }) == true
             if applied, let replica = replicas[batch.sessionId] {
                 if Self.patchesTouchIsland(batch, in: replica) {
                     islandReplicaRevision &+= 1
@@ -4125,6 +4361,10 @@ public final class SartoState {
                     }
                 }) {
                     toolVersionBySession[batch.sessionId, default: 0] &+= 1
+                }
+                if batch.sessionId == selectedSessionSummary?.id
+                    && Self.patchesTouchComposer(batch, in: replica) {
+                    syncActiveComposerState()
                 }
                 // Lazily attach local device-host on the first agent `device_open` / `device_*` call
                 // so mobile simulator streams auto-open even when device-host started dormant.
@@ -4194,6 +4434,7 @@ public final class SartoState {
             }
             sessions.removeAll { $0.id == sid }
             replicas.removeValue(forKey: sid)
+            syncActiveComposerState()
             watchedSessionOrder.removeAll { $0 == sid }
             pendingResyncWatchedIDs.removeAll { $0 == sid }
             replicaAccessOrder.removeAll { $0 == sid }
@@ -4216,6 +4457,10 @@ public final class SartoState {
             }
 
         case .agentStatus(let status):
+            let previous = agents.first(where: { $0.id == status.id })
+            if previous?.state != status.state || previous?.disabled != status.disabled {
+                clearAgentOptionsFetchTracking(forHost: activeHostID, agentId: status.id)
+            }
             if let idx = agents.firstIndex(where: { $0.id == status.id }) {
                 agents[idx] = status
             } else {
@@ -4236,8 +4481,10 @@ public final class SartoState {
             }
 
         case .projectsChanged(let nextProjects, let nextNoProject):
-            projects = nextProjects
-            if let nextNoProject {
+            if projects != nextProjects {
+                projects = nextProjects
+            }
+            if let nextNoProject, noProjectInfo != nextNoProject {
                 noProjectInfo = nextNoProject
             }
 
@@ -4295,6 +4542,7 @@ public final class SartoState {
             inFlightSnapshotSessionIDs.removeAll()
             snapshotRetryBySession.removeAll()
             outlineBySession.removeAll()
+            clearAgentOptionsFetchTracking(forHost: activeHostID)
             if let slot = hostPool[activeHostID] {
                 slot.linkDropped = true
                 slot.linkGeneration &+= 1
@@ -4382,6 +4630,33 @@ public final class SartoState {
         }
     }
 
+    /// Whether a patch batch changes anything the Composer, Tray, or waiting-card shortcuts read.
+    /// Streamed `.entryAppendText` and `.agent`/`.thought` entries never do.
+    static func patchesTouchComposer(_ batch: PatchBatch, in replica: ThreadReplica?) -> Bool {
+        batch.patches.contains { patch in
+            switch patch {
+            case .entryAppendText, .unknown:
+                return false
+            case .entryAdd(let entry):
+                switch entry {
+                case .agent, .thought:
+                    return false
+                default:
+                    return true
+                }
+            case .entryUpdate(let id, _):
+                switch replica?.byId[id] {
+                case .agent?, .thought?:
+                    return false
+                default:
+                    return true
+                }
+            case .sessionUpdate, .threadReset, .threadTruncate:
+                return true
+            }
+        }
+    }
+
     // MARK: - New Session Stage, Prepared Sessions & Git Branches
 
     public func openStudioHome() {
@@ -4400,6 +4675,7 @@ public final class SartoState {
         workspace.activeSessionID = nil
         connectionError = nil
         newSessionParentID = parentId
+        newSessionHasManualAgentPick = (agentId != nil)
 
         if let parentId, let parent = sessionSummary(for: parentId) {
             newSessionIsScratch = parent.scratch == true
@@ -4441,13 +4717,31 @@ public final class SartoState {
                     selectedAgentID = agentId
                     selectedModelHostID = nil
                 }
-            } else if selectedModelHostID == nil,
-                      let preferred = defaultAgentID,
-                      agents.contains(where: { $0.id == preferred && ($0.disabled ?? false) == false }) {
-                selectedAgentID = preferred
+            } else {
+                clearNewSessionModelPick(for: selectedAgentID)
+                if !newSessionIsScratch,
+                   let projectDefault = projectDefaultModel(for: newSessionProjectPath),
+                   agents.contains(where: { $0.id == projectDefault.agentId && ($0.disabled ?? false) == false }) {
+                    selectedAgentID = projectDefault.agentId
+                    selectedModelHostID = nil
+                    clearNewSessionModelPick(for: projectDefault.agentId)
+                    ensureAgentOptionsLoaded(
+                        for: projectDefault.agentId,
+                        projectPath: newSessionProjectPath,
+                        requiredModel: projectDefault.model
+                    )
+                } else if selectedModelHostID == nil,
+                          let preferred = defaultAgentID,
+                          agents.contains(where: { $0.id == preferred && ($0.disabled ?? false) == false }) {
+                    selectedAgentID = preferred
+                    clearNewSessionModelPick(for: preferred)
+                }
             }
         }
 
+        if let old = preparedSession, preparedTargetKey != currentPrepareKey() {
+            discardPreparedSessionNow(old.id)
+        }
         if let path = effectiveNewSessionProjectPath, !path.isEmpty {
             Task { [weak self] in
                 await self?.workspace.setProjectPath(path)
@@ -4467,11 +4761,39 @@ public final class SartoState {
     }
 
     public func setNewSessionProject(path: String?, scratch: Bool) {
+        let previousProjectDefault = newSessionIsScratch ? nil : projectDefaultModel(for: newSessionProjectPath)
+        let previousAgentID = selectedAgentID
         newSessionParentID = nil
         newSessionIsScratch = scratch
         if !scratch {
             newSessionProjectPath = path
         }
+        clearNewSessionModelPick(for: previousAgentID)
+        if !scratch,
+           let projectDefault = projectDefaultModel(for: path),
+           agents.contains(where: { $0.id == projectDefault.agentId && ($0.disabled ?? false) == false }) {
+            selectedAgentID = projectDefault.agentId
+            selectedModelHostID = nil
+            newSessionHasManualAgentPick = false
+            clearNewSessionModelPick(for: projectDefault.agentId)
+            ensureAgentOptionsLoaded(
+                for: projectDefault.agentId,
+                projectPath: path,
+                requiredModel: projectDefault.model
+            )
+        } else if !newSessionHasManualAgentPick || previousProjectDefault?.agentId == previousAgentID {
+            newSessionHasManualAgentPick = false
+            if selectedModelHostID == nil,
+               let preferred = defaultAgentID,
+               agents.contains(where: { $0.id == preferred && ($0.disabled ?? false) == false }) {
+                selectedAgentID = preferred
+                clearNewSessionModelPick(for: preferred)
+            }
+        }
+        if let old = preparedSession, preparedTargetKey != currentPrepareKey() {
+            discardPreparedSessionNow(old.id)
+        }
+        syncEffortFromActiveConfig()
         if let path, !path.isEmpty, !scratch {
             Task { [weak self] in
                 await self?.workspace.setProjectPath(path)
@@ -4492,6 +4814,7 @@ public final class SartoState {
         }
         selectedModelHostID = nil
         selectedAgentID = agentId
+        newSessionHasManualAgentPick = true
         syncEffortFromActiveConfig()
         Task { [weak self] in
             await self?.prepareNewSessionIfNeeded()
@@ -4691,16 +5014,79 @@ public final class SartoState {
         }
     }
 
-    public func ensureAgentOptionsLoaded(for agentId: String) {
-        guard Self.remoteClaudeHostID(from: agentId) == nil,
-              agentOptionsById[agentId] == nil,
-              let hostSession,
-              let agent = agents.first(where: { $0.id == agentId }),
-              agent.state == "ready" || agent.state == "available" || agent.state == "running"
+    public func agentOptions(forHost hostId: String) -> [String: AgentOptionsInfo] {
+        if hostId == activeHostID {
+            return agentOptionsById
+        }
+        _ = backgroundAgentOptionsRevision
+        return hostPool[hostId]?.agentOptionsById ?? [:]
+    }
+
+    internal func clearAgentOptionsFetchTracking(forHost hostId: String? = nil, agentId: String? = nil) {
+        guard hostId != nil || agentId != nil else {
+            inFlightAgentOptionsKeys.removeAll()
+            attemptedAgentOptionsKeys.removeAll()
+            return
+        }
+        let matches: (String) -> Bool = { key in
+            let parts = key.split(separator: "\0", omittingEmptySubsequences: false)
+            guard parts.count >= 2 else { return true }
+            if let hostId, parts[0] != Substring(hostId) { return false }
+            if let agentId, parts[1] != Substring(agentId) { return false }
+            return true
+        }
+        inFlightAgentOptionsKeys = inFlightAgentOptionsKeys.filter { !matches($0) }
+        attemptedAgentOptionsKeys = attemptedAgentOptionsKeys.filter { !matches($0) }
+    }
+
+    public func ensureAgentOptionsLoaded(
+        for agentId: String,
+        onHost hostId: String? = nil,
+        projectPath: String? = nil,
+        requiredModel: String? = nil
+    ) {
+        guard Self.remoteClaudeHostID(from: agentId) == nil else { return }
+        let targetHostId = hostId ?? activeHostID
+        let resolvedPath: String?
+        let host: SartoHostSession
+        if targetHostId == activeHostID {
+            let existing = agentOptionsById[agentId]
+            let needsLoad = (existing == nil)
+                || (requiredModel.map { !Self.optionsContainModel(existing, model: $0) } ?? false)
+            guard needsLoad,
+                  let activeHost = hostSession,
+                  let agent = agents.first(where: { $0.id == agentId }),
+                  agent.state == "ready" || agent.state == "available" || agent.state == "running"
+            else { return }
+            resolvedPath = projectPath ?? (effectiveNewSessionIsScratch ? nil : (activeTrayProjectPath ?? projects.first?.path))
+            host = activeHost
+        } else {
+            guard let slot = hostPool[targetHostId] else { return }
+            let existing = slot.agentOptionsById[agentId]
+            let needsLoad = (existing == nil)
+                || (requiredModel.map { !Self.optionsContainModel(existing, model: $0) } ?? false)
+            guard needsLoad,
+                  let bgHost = resolveHostSession(for: targetHostId),
+                  let agent = slot.agents.first(where: { $0.id == agentId }),
+                  agent.state == "ready" || agent.state == "available" || agent.state == "running"
+            else { return }
+            resolvedPath = projectPath ?? slot.projects.first?.path
+            host = bgHost
+        }
+
+        let requestKey = "\(targetHostId)\0\(agentId)\0\(resolvedPath ?? "")"
+        guard !inFlightAgentOptionsKeys.contains(requestKey),
+              !attemptedAgentOptionsKeys.contains(requestKey)
         else { return }
-        let path = effectiveNewSessionIsScratch ? nil : (activeTrayProjectPath ?? projects.first?.path)
-        Task {
-            try? await hostSession.readAgentOptions(agentId: agentId, projectPath: path)
+        inFlightAgentOptionsKeys.insert(requestKey)
+        attemptedAgentOptionsKeys.insert(requestKey)
+        Task { @MainActor [weak self] in
+            defer { self?.inFlightAgentOptionsKeys.remove(requestKey) }
+            do {
+                try await host.readAgentOptions(agentId: agentId, projectPath: resolvedPath)
+            } catch {
+                self?.attemptedAgentOptionsKeys.remove(requestKey)
+            }
         }
     }
 
@@ -5098,6 +5484,9 @@ public final class SartoState {
                 }
                 self.toolVersionBySession[sessionId, default: 0] &+= 1
                 self.replicas[sessionId] = incoming
+                if sessionId == self.selectedSessionSummary?.id {
+                    self.syncActiveComposerState()
+                }
                 self.islandReplicaRevision &+= 1
                 self.touchReplicaCacheOrder(sessionId)
                 self.telemetryTracker.syncSnapshot(replica: incoming)
@@ -5305,6 +5694,8 @@ public final class SartoState {
         let attachments = draftAttachmentsByScope[scope] ?? []
         let comments = showStudioHome ? [] : (draftCommentsByScope[scope] ?? [])
         let sessionRefs = (draftSessionReferencesByScope[scope] ?? []).filter { rawText.contains($0.token) }
+        let allQuotes = draftQuotesByScope[scope] ?? []
+        let usedQuotes = ComposerQuoteLogic.referencedQuotes(in: rawText, from: allQuotes)
 
         if attachments.contains(where: { $0.failureMessage != nil }) {
             attachmentBannerError = l10n.tr("composer.attachmentsRemoveFailed")
@@ -5316,7 +5707,9 @@ public final class SartoState {
         }
 
         let readyAttachments = attachments.compactMap(\.readyAttachment)
-        let baseText = ComposerComments.commentsMessage(comments: comments, text: trimmed)
+        let expandedText = ComposerQuoteLogic.serialize(text: rawText, quotes: allQuotes)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseText = ComposerComments.commentsMessage(comments: comments, text: expandedText)
         guard !baseText.isEmpty || !readyAttachments.isEmpty else { return }
 
         // Verify live hostSession and target session preconditions BEFORE clearing composer draft/attachments!
@@ -5406,6 +5799,7 @@ public final class SartoState {
             draftAttachmentsByScope[scope] = []
             draftCommentsByScope[scope] = []
             draftSessionReferencesByScope[scope] = []
+            draftQuotesByScope[scope] = []
             persistDraft(scope: scope)
             let created = await createSession(
                 agentId: selectedAgentID,
@@ -5428,7 +5822,8 @@ public final class SartoState {
                     trimmed: trimmed,
                     attachments: attachments,
                     comments: comments,
-                    sessionReferences: sessionRefs
+                    sessionReferences: sessionRefs,
+                    quotes: usedQuotes
                 )
             }
             return
@@ -5451,6 +5846,7 @@ public final class SartoState {
         draftAttachmentsByScope[scope] = []
         draftCommentsByScope[scope] = []
         draftSessionReferencesByScope[scope] = []
+        draftQuotesByScope[scope] = []
         persistDraft(scope: scope)
 
         // Mid-session Agent Switch (Takeover): when user picked another agent in this session,
@@ -5475,7 +5871,8 @@ public final class SartoState {
                     trimmed: trimmed,
                     attachments: attachments,
                     comments: comments,
-                    sessionReferences: sessionRefs
+                    sessionReferences: sessionRefs,
+                    quotes: usedQuotes
                 )
             }
             return
@@ -5508,7 +5905,8 @@ public final class SartoState {
                 trimmed: trimmed,
                 attachments: attachments,
                 comments: comments,
-                sessionReferences: sessionRefs
+                sessionReferences: sessionRefs,
+                quotes: usedQuotes
             )
         }
     }
@@ -5519,7 +5917,8 @@ public final class SartoState {
         trimmed: String,
         attachments: [DraftAttachmentItem],
         comments: [DraftReplyComment] = [],
-        sessionReferences: [DraftSessionReference] = []
+        sessionReferences: [DraftSessionReference] = [],
+        quotes: [ComposerDraftQuote] = []
     ) {
         userClearedDraftScopes.remove(scope)
         if !trimmed.isEmpty {
@@ -5546,6 +5945,12 @@ public final class SartoState {
             let existingIDs = Set(existingRefs.map(\.id))
             let restored = sessionReferences.filter { !existingIDs.contains($0.id) }
             draftSessionReferencesByScope[scope] = restored + existingRefs
+        }
+        if !quotes.isEmpty {
+            let existingQuotes = draftQuotesByScope[scope] ?? []
+            let existingIDs = Set(existingQuotes.map(\.id))
+            let restored = quotes.filter { !existingIDs.contains($0.id) }
+            draftQuotesByScope[scope] = restored + existingQuotes
         }
         persistDraft(scope: scope)
     }
@@ -5767,15 +6172,11 @@ public final class SartoState {
     }
 
     public func removeProject(path: String, onHost hostId: String? = nil) async {
-        guard let host = resolveHostSession(for: hostId) else { return }
-        let isBackground = hostId != nil && hostId != activeHostID
+        let targetHostId = hostId ?? activeHostID
+        guard let host = resolveHostSession(for: targetHostId) else { return }
         do {
             try await host.removeProject(path: path)
-            if isBackground, let hid = hostId, let slot = hostPool[hid] {
-                slot.projects.removeAll { $0.path == path }
-                slot.sessions.removeAll { $0.projectPath == path && $0.scratch != true }
-                publishBackgroundSnapshot(for: hid)
-            } else {
+            if self.activeHostID == targetHostId && self.hostSession === host {
                 projects.removeAll { $0.path == path }
                 sessions.removeAll { $0.projectPath == path && $0.scratch != true }
                 if let sid = selectedSessionID, !sessions.contains(where: { $0.id == sid }) {
@@ -5786,6 +6187,10 @@ public final class SartoState {
                         showStudioHome = true
                     }
                 }
+            } else if let slot = self.hostPool[targetHostId], slot.agent === host {
+                slot.projects.removeAll { $0.path == path }
+                slot.sessions.removeAll { $0.projectPath == path && $0.scratch != true }
+                publishBackgroundSnapshot(for: targetHostId)
             }
         } catch {
             reportConnectionError(error)
@@ -5793,42 +6198,537 @@ public final class SartoState {
     }
 
     public func pinProject(path: String?, pinned: Bool, onHost hostId: String? = nil) async {
-        guard let host = resolveHostSession(for: hostId) else { return }
-        let isBackground = hostId != nil && hostId != activeHostID
+        let targetHostId = hostId ?? activeHostID
+        guard let host = resolveHostSession(for: targetHostId) else { return }
         do {
             try await host.pinProject(path: path, pinned: pinned)
             let updatedProjects = try? await host.listProjects()
-            if isBackground, let hid = hostId, let slot = hostPool[hid] {
-                if let updatedProjects { slot.projects = updatedProjects }
-                if path == nil {
-                    slot.noProjectInfo = NoProjectInfo(pinnedAt: pinned ? Date().timeIntervalSince1970 * 1000.0 : nil)
-                }
-                publishBackgroundSnapshot(for: hid)
-            } else {
+            let updatedNoProject = try? await host.noProjectState()
+            if self.activeHostID == targetHostId && self.hostSession === host {
                 if let updatedProjects { projects = updatedProjects }
-                if path == nil {
-                    noProjectInfo = NoProjectInfo(pinnedAt: pinned ? Date().timeIntervalSince1970 * 1000.0 : nil)
+                if let updatedNoProject {
+                    noProjectInfo = updatedNoProject
+                } else if path == nil {
+                    noProjectInfo = NoProjectInfo(
+                        pinnedAt: pinned ? Date().timeIntervalSince1970 * 1000.0 : nil,
+                        sessionSort: noProjectInfo.sessionSort,
+                        sessionOrder: noProjectInfo.sessionOrder,
+                        pinnedSessionSort: noProjectInfo.pinnedSessionSort,
+                        pinnedSessionOrder: noProjectInfo.pinnedSessionOrder,
+                        pinnedProjectOrder: noProjectInfo.pinnedProjectOrder
+                    )
                 }
+            } else if let slot = self.hostPool[targetHostId], slot.agent === host {
+                if let updatedProjects { slot.projects = updatedProjects }
+                if let updatedNoProject {
+                    slot.noProjectInfo = updatedNoProject
+                } else if path == nil {
+                    slot.noProjectInfo = NoProjectInfo(
+                        pinnedAt: pinned ? Date().timeIntervalSince1970 * 1000.0 : nil,
+                        sessionSort: slot.noProjectInfo.sessionSort,
+                        sessionOrder: slot.noProjectInfo.sessionOrder,
+                        pinnedSessionSort: slot.noProjectInfo.pinnedSessionSort,
+                        pinnedSessionOrder: slot.noProjectInfo.pinnedSessionOrder,
+                        pinnedProjectOrder: slot.noProjectInfo.pinnedProjectOrder
+                    )
+                }
+                publishBackgroundSnapshot(for: targetHostId)
             }
         } catch {
             reportConnectionError(error)
         }
     }
 
+    private static func reorderedProjects(_ list: [ProjectInfo], path: String, before: String?) -> [ProjectInfo]? {
+        guard let moved = list.first(where: { $0.path == path }) else { return nil }
+        var ordered = list.filter { $0.path != path }
+        let insertIndex: Int
+        if let before, let idx = ordered.firstIndex(where: { $0.path == before }) {
+            insertIndex = idx
+        } else {
+            insertIndex = ordered.count
+        }
+        ordered.insert(moved, at: insertIndex)
+        let renumbered = ordered.enumerated().map { idx, item in
+            ProjectInfo(
+                path: item.path,
+                name: item.name,
+                missing: item.missing,
+                lastOpenedAt: item.lastOpenedAt,
+                pinnedAt: item.pinnedAt,
+                order: Double(idx),
+                pinned: item.pinned,
+                sessionSort: item.sessionSort,
+                sessionOrder: item.sessionOrder,
+                defaultModel: item.defaultModel
+            )
+        }
+        return renumbered == list ? nil : renumbered
+    }
+
+    /// Synchronously applies the optimistic project reorder on `@MainActor` (for zero-lag drag-and-drop)
+    /// and persists the move to the host in the background.
+    public func reorderProject(path: String, before: String?, onHost hostId: String? = nil) {
+        let targetHostId = hostId ?? activeHostID
+        guard let host = resolveHostSession(for: targetHostId) else { return }
+        let previousProjects: [ProjectInfo]
+        if self.activeHostID == targetHostId && self.hostSession === host {
+            previousProjects = projects
+            if let next = Self.reorderedProjects(projects, path: path, before: before) {
+                projects = next
+            }
+        } else if let slot = hostPool[targetHostId], slot.agent === host {
+            previousProjects = slot.projects
+            if let next = Self.reorderedProjects(slot.projects, path: path, before: before) {
+                slot.projects = next
+                publishBackgroundSnapshot(for: targetHostId)
+            }
+        } else {
+            return
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await host.moveProject(path: path, before: before)
+            } catch {
+                if self.activeHostID == targetHostId && self.hostSession === host {
+                    self.projects = previousProjects
+                } else if let slot = self.hostPool[targetHostId], slot.agent === host {
+                    slot.projects = previousProjects
+                    self.publishBackgroundSnapshot(for: targetHostId)
+                }
+                self.reportConnectionError(error)
+            }
+        }
+    }
+
     public func moveProject(path: String, before: String?, onHost hostId: String? = nil) async {
-        guard let host = resolveHostSession(for: hostId) else { return }
-        let isBackground = hostId != nil && hostId != activeHostID
+        let targetHostId = hostId ?? activeHostID
+        guard let host = resolveHostSession(for: targetHostId) else { return }
+        let previousProjects: [ProjectInfo]
+        if self.activeHostID == targetHostId && self.hostSession === host {
+            previousProjects = projects
+            if let next = Self.reorderedProjects(projects, path: path, before: before) {
+                projects = next
+            }
+        } else if let slot = hostPool[targetHostId], slot.agent === host {
+            previousProjects = slot.projects
+            if let next = Self.reorderedProjects(slot.projects, path: path, before: before) {
+                slot.projects = next
+                publishBackgroundSnapshot(for: targetHostId)
+            }
+        } else {
+            return
+        }
         do {
             try await host.moveProject(path: path, before: before)
-            if let refreshed = try? await host.listProjects() {
-                if isBackground, let hid = hostId, let slot = hostPool[hid] {
-                    slot.projects = refreshed
-                    publishBackgroundSnapshot(for: hid)
-                } else {
-                    projects = refreshed
+        } catch {
+            if self.activeHostID == targetHostId && self.hostSession === host {
+                projects = previousProjects
+            } else if let slot = self.hostPool[targetHostId], slot.agent === host {
+                slot.projects = previousProjects
+                publishBackgroundSnapshot(for: targetHostId)
+            }
+            reportConnectionError(error)
+        }
+    }
+
+    /// Synchronously applies the optimistic pinned project order on `@MainActor` (for zero-lag drag-and-drop)
+    /// and persists it to the host in the background.
+    public func reorderPinnedProjects(_ order: [String], onHost hostId: String? = nil) {
+        let targetHostId = hostId ?? activeHostID
+        guard let host = resolveHostSession(for: targetHostId) else { return }
+        let previousNoProject: NoProjectInfo
+        let nextOrder: [String]? = order.isEmpty ? nil : order
+        if self.activeHostID == targetHostId && self.hostSession === host {
+            previousNoProject = noProjectInfo
+            let next = NoProjectInfo(
+                pinnedAt: previousNoProject.pinnedAt,
+                sessionSort: previousNoProject.sessionSort,
+                sessionOrder: previousNoProject.sessionOrder,
+                pinnedSessionSort: previousNoProject.pinnedSessionSort,
+                pinnedSessionOrder: previousNoProject.pinnedSessionOrder,
+                pinnedProjectOrder: nextOrder
+            )
+            if noProjectInfo != next {
+                noProjectInfo = next
+            }
+        } else if let slot = hostPool[targetHostId], slot.agent === host {
+            previousNoProject = slot.noProjectInfo
+            let next = NoProjectInfo(
+                pinnedAt: previousNoProject.pinnedAt,
+                sessionSort: previousNoProject.sessionSort,
+                sessionOrder: previousNoProject.sessionOrder,
+                pinnedSessionSort: previousNoProject.pinnedSessionSort,
+                pinnedSessionOrder: previousNoProject.pinnedSessionOrder,
+                pinnedProjectOrder: nextOrder
+            )
+            if slot.noProjectInfo != next {
+                slot.noProjectInfo = next
+                publishBackgroundSnapshot(for: targetHostId)
+            }
+        } else {
+            return
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await host.setPinnedProjectOrder(order)
+            } catch {
+                if self.activeHostID == targetHostId && self.hostSession === host {
+                    self.noProjectInfo = previousNoProject
+                } else if let slot = self.hostPool[targetHostId], slot.agent === host {
+                    slot.noProjectInfo = previousNoProject
+                    self.publishBackgroundSnapshot(for: targetHostId)
                 }
+                self.reportConnectionError(error)
+            }
+        }
+    }
+
+    public func setPinnedProjectOrder(_ order: [String], onHost hostId: String? = nil) async {
+        let targetHostId = hostId ?? activeHostID
+        guard let host = resolveHostSession(for: targetHostId) else { return }
+        let previousNoProject: NoProjectInfo
+        let nextOrder: [String]? = order.isEmpty ? nil : order
+        if self.activeHostID == targetHostId && self.hostSession === host {
+            previousNoProject = noProjectInfo
+            let next = NoProjectInfo(
+                pinnedAt: previousNoProject.pinnedAt,
+                sessionSort: previousNoProject.sessionSort,
+                sessionOrder: previousNoProject.sessionOrder,
+                pinnedSessionSort: previousNoProject.pinnedSessionSort,
+                pinnedSessionOrder: previousNoProject.pinnedSessionOrder,
+                pinnedProjectOrder: nextOrder
+            )
+            if noProjectInfo != next {
+                noProjectInfo = next
+            }
+        } else if let slot = hostPool[targetHostId], slot.agent === host {
+            previousNoProject = slot.noProjectInfo
+            let next = NoProjectInfo(
+                pinnedAt: previousNoProject.pinnedAt,
+                sessionSort: previousNoProject.sessionSort,
+                sessionOrder: previousNoProject.sessionOrder,
+                pinnedSessionSort: previousNoProject.pinnedSessionSort,
+                pinnedSessionOrder: previousNoProject.pinnedSessionOrder,
+                pinnedProjectOrder: nextOrder
+            )
+            if slot.noProjectInfo != next {
+                slot.noProjectInfo = next
+                publishBackgroundSnapshot(for: targetHostId)
+            }
+        } else {
+            return
+        }
+
+        do {
+            try await host.setPinnedProjectOrder(order)
+        } catch {
+            if self.activeHostID == targetHostId && self.hostSession === host {
+                noProjectInfo = previousNoProject
+            } else if let slot = self.hostPool[targetHostId], slot.agent === host {
+                slot.noProjectInfo = previousNoProject
+                publishBackgroundSnapshot(for: targetHostId)
+            }
+            reportConnectionError(error)
+        }
+    }
+
+    private func applyOptimisticSessionSort(
+        path: String?,
+        pinned: Bool,
+        sort: PinnedSessionSortMode,
+        order: [String]?,
+        targetHostId: String,
+        host: SartoHostSession
+    ) -> (previousProjects: [ProjectInfo]?, previousNoProject: NoProjectInfo?) {
+        let isForeground = (self.activeHostID == targetHostId && self.hostSession === host)
+        if pinned {
+            if isForeground {
+                let prev = noProjectInfo
+                let next = NoProjectInfo(
+                    pinnedAt: prev.pinnedAt,
+                    sessionSort: prev.sessionSort,
+                    sessionOrder: prev.sessionOrder,
+                    pinnedSessionSort: sort,
+                    pinnedSessionOrder: order ?? prev.pinnedSessionOrder,
+                    pinnedProjectOrder: prev.pinnedProjectOrder
+                )
+                if noProjectInfo != next {
+                    noProjectInfo = next
+                }
+                return (nil, prev)
+            } else if let slot = hostPool[targetHostId], slot.agent === host {
+                let prev = slot.noProjectInfo
+                let next = NoProjectInfo(
+                    pinnedAt: prev.pinnedAt,
+                    sessionSort: prev.sessionSort,
+                    sessionOrder: prev.sessionOrder,
+                    pinnedSessionSort: sort,
+                    pinnedSessionOrder: order ?? prev.pinnedSessionOrder,
+                    pinnedProjectOrder: prev.pinnedProjectOrder
+                )
+                if slot.noProjectInfo != next {
+                    slot.noProjectInfo = next
+                    publishBackgroundSnapshot(for: targetHostId)
+                }
+                return (nil, prev)
+            }
+            return (nil, nil)
+        } else if let path {
+            let projectSort = ProjectSessionSortMode(rawValue: sort.rawValue) ?? .activity
+            if isForeground {
+                let prev = projects
+                let next = prev.map { item in
+                    guard item.path == path else { return item }
+                    return ProjectInfo(
+                        path: item.path,
+                        name: item.name,
+                        missing: item.missing,
+                        lastOpenedAt: item.lastOpenedAt,
+                        pinnedAt: item.pinnedAt,
+                        order: item.order,
+                        pinned: item.pinned,
+                        sessionSort: projectSort,
+                        sessionOrder: order ?? item.sessionOrder,
+                        defaultModel: item.defaultModel
+                    )
+                }
+                if projects != next {
+                    projects = next
+                }
+                return (prev, nil)
+            } else if let slot = hostPool[targetHostId], slot.agent === host {
+                let prev = slot.projects
+                let next = prev.map { item in
+                    guard item.path == path else { return item }
+                    return ProjectInfo(
+                        path: item.path,
+                        name: item.name,
+                        missing: item.missing,
+                        lastOpenedAt: item.lastOpenedAt,
+                        pinnedAt: item.pinnedAt,
+                        order: item.order,
+                        pinned: item.pinned,
+                        sessionSort: projectSort,
+                        sessionOrder: order ?? item.sessionOrder,
+                        defaultModel: item.defaultModel
+                    )
+                }
+                if slot.projects != next {
+                    slot.projects = next
+                    publishBackgroundSnapshot(for: targetHostId)
+                }
+                return (prev, nil)
+            }
+            return (nil, nil)
+        } else {
+            let projectSort = ProjectSessionSortMode(rawValue: sort.rawValue) ?? .activity
+            if isForeground {
+                let prev = noProjectInfo
+                let next = NoProjectInfo(
+                    pinnedAt: prev.pinnedAt,
+                    sessionSort: projectSort,
+                    sessionOrder: order ?? prev.sessionOrder,
+                    pinnedSessionSort: prev.pinnedSessionSort,
+                    pinnedSessionOrder: prev.pinnedSessionOrder,
+                    pinnedProjectOrder: prev.pinnedProjectOrder
+                )
+                if noProjectInfo != next {
+                    noProjectInfo = next
+                }
+                return (nil, prev)
+            } else if let slot = hostPool[targetHostId], slot.agent === host {
+                let prev = slot.noProjectInfo
+                let next = NoProjectInfo(
+                    pinnedAt: prev.pinnedAt,
+                    sessionSort: projectSort,
+                    sessionOrder: order ?? prev.sessionOrder,
+                    pinnedSessionSort: prev.pinnedSessionSort,
+                    pinnedSessionOrder: prev.pinnedSessionOrder,
+                    pinnedProjectOrder: prev.pinnedProjectOrder
+                )
+                if slot.noProjectInfo != next {
+                    slot.noProjectInfo = next
+                    publishBackgroundSnapshot(for: targetHostId)
+                }
+                return (nil, prev)
+            }
+            return (nil, nil)
+        }
+    }
+
+    /// Synchronously applies the optimistic session sort/order on `@MainActor` (for zero-lag drag-and-drop)
+    /// and persists it to the host in the background.
+    public func reorderProjectSessions(
+        path: String?,
+        pinned: Bool = false,
+        sort: PinnedSessionSortMode,
+        order: [String]? = nil,
+        onHost hostId: String? = nil
+    ) {
+        let targetHostId = hostId ?? activeHostID
+        guard let host = resolveHostSession(for: targetHostId) else { return }
+        let rollback = applyOptimisticSessionSort(
+            path: path,
+            pinned: pinned,
+            sort: sort,
+            order: order,
+            targetHostId: targetHostId,
+            host: host
+        )
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await host.setProjectSessionSort(path: path, pinned: pinned, sort: sort, order: order)
+            } catch {
+                if self.activeHostID == targetHostId && self.hostSession === host {
+                    if let prev = rollback.previousProjects { self.projects = prev }
+                    if let prev = rollback.previousNoProject { self.noProjectInfo = prev }
+                } else if let slot = self.hostPool[targetHostId], slot.agent === host {
+                    if let prev = rollback.previousProjects { slot.projects = prev }
+                    if let prev = rollback.previousNoProject { slot.noProjectInfo = prev }
+                    self.publishBackgroundSnapshot(for: targetHostId)
+                }
+                self.reportConnectionError(error)
+            }
+        }
+    }
+
+    public func setProjectSessionSort(
+        path: String?,
+        pinned: Bool = false,
+        sort: PinnedSessionSortMode,
+        order: [String]? = nil,
+        onHost hostId: String? = nil
+    ) async {
+        let targetHostId = hostId ?? activeHostID
+        guard let host = resolveHostSession(for: targetHostId) else { return }
+        let rollback = applyOptimisticSessionSort(
+            path: path,
+            pinned: pinned,
+            sort: sort,
+            order: order,
+            targetHostId: targetHostId,
+            host: host
+        )
+        do {
+            try await host.setProjectSessionSort(path: path, pinned: pinned, sort: sort, order: order)
+        } catch {
+            if self.activeHostID == targetHostId && self.hostSession === host {
+                if let prev = rollback.previousProjects { projects = prev }
+                if let prev = rollback.previousNoProject { noProjectInfo = prev }
+            } else if let slot = self.hostPool[targetHostId], slot.agent === host {
+                if let prev = rollback.previousProjects { slot.projects = prev }
+                if let prev = rollback.previousNoProject { slot.noProjectInfo = prev }
+                publishBackgroundSnapshot(for: targetHostId)
+            }
+            reportConnectionError(error)
+        }
+    }
+
+    public func setProjectDefaultModel(
+        path: String,
+        defaultModel: ProjectDefaultModel?,
+        onHost hostId: String? = nil
+    ) async {
+        let targetHostId = hostId ?? activeHostID
+        guard let host = resolveHostSession(for: targetHostId) else { return }
+        let previousProjects: [ProjectInfo]
+        let previousDefault: ProjectDefaultModel?
+        if self.activeHostID == targetHostId && self.hostSession === host {
+            previousProjects = projects
+            previousDefault = projects.first(where: { $0.path == path })?.defaultModel
+            let next = projects.map { item in
+                guard item.path == path else { return item }
+                return ProjectInfo(
+                    path: item.path,
+                    name: item.name,
+                    missing: item.missing,
+                    lastOpenedAt: item.lastOpenedAt,
+                    pinnedAt: item.pinnedAt,
+                    order: item.order,
+                    pinned: item.pinned,
+                    sessionSort: item.sessionSort,
+                    sessionOrder: item.sessionOrder,
+                    defaultModel: defaultModel
+                )
+            }
+            if projects != next {
+                projects = next
+            }
+        } else if let slot = hostPool[targetHostId], slot.agent === host {
+            previousProjects = slot.projects
+            previousDefault = slot.projects.first(where: { $0.path == path })?.defaultModel
+            let next = slot.projects.map { item in
+                guard item.path == path else { return item }
+                return ProjectInfo(
+                    path: item.path,
+                    name: item.name,
+                    missing: item.missing,
+                    lastOpenedAt: item.lastOpenedAt,
+                    pinnedAt: item.pinnedAt,
+                    order: item.order,
+                    pinned: item.pinned,
+                    sessionSort: item.sessionSort,
+                    sessionOrder: item.sessionOrder,
+                    defaultModel: defaultModel
+                )
+            }
+            if slot.projects != next {
+                slot.projects = next
+                publishBackgroundSnapshot(for: targetHostId)
+            }
+        } else {
+            return
+        }
+
+        do {
+            try await host.setProjectDefaultModel(path: path, defaultModel: defaultModel)
+            // If the user is currently composing a new session for this project on the active host,
+            // immediately reflect the newly configured (or cleared) project default model.
+            if self.activeHostID == targetHostId,
+               self.hostSession === host,
+               showStudioHome,
+               !effectiveNewSessionIsScratch,
+               effectiveNewSessionProjectPath == path {
+                if let def = defaultModel,
+                   agents.contains(where: { $0.id == def.agentId && ($0.disabled ?? false) == false }) {
+                    selectedAgentID = def.agentId
+                    selectedModelHostID = nil
+                    newSessionHasManualAgentPick = false
+                    clearNewSessionModelPick(for: def.agentId)
+                    ensureAgentOptionsLoaded(
+                        for: def.agentId,
+                        projectPath: path,
+                        requiredModel: def.model
+                    )
+                } else {
+                    clearNewSessionModelPick(for: selectedAgentID)
+                    if !newSessionHasManualAgentPick || previousDefault?.agentId == selectedAgentID {
+                        newSessionHasManualAgentPick = false
+                        if selectedModelHostID == nil,
+                           let preferred = defaultAgentID,
+                           agents.contains(where: { $0.id == preferred && ($0.disabled ?? false) == false }) {
+                            selectedAgentID = preferred
+                            clearNewSessionModelPick(for: preferred)
+                        }
+                    }
+                }
+                if let old = preparedSession {
+                    discardPreparedSessionNow(old.id)
+                }
+                syncEffortFromActiveConfig()
+                await prepareNewSessionIfNeeded(replace: true)
             }
         } catch {
+            if self.activeHostID == targetHostId && self.hostSession === host {
+                projects = previousProjects
+            } else if let slot = self.hostPool[targetHostId], slot.agent === host {
+                slot.projects = previousProjects
+                publishBackgroundSnapshot(for: targetHostId)
+            }
             reportConnectionError(error)
         }
     }
@@ -5885,10 +6785,12 @@ public final class SartoState {
             } else {
                 sessions.removeAll { $0.id == id }
                 replicas.removeValue(forKey: id)
+                syncActiveComposerState()
                 draftTextByScope.removeValue(forKey: id)
                 draftAttachmentsByScope.removeValue(forKey: id)
                 draftCommentsByScope.removeValue(forKey: id)
                 draftSessionReferencesByScope.removeValue(forKey: id)
+                draftQuotesByScope.removeValue(forKey: id)
                 if !hasRestoredDrafts {
                     userClearedDraftScopes.insert(id)
                     pendingDraftPersistScopes.remove(id)
@@ -6307,6 +7209,7 @@ public final class SartoState {
             let agentId = targetAgentId ?? selectedAgentID
             if agentId != selectedAgentID {
                 selectedAgentID = agentId
+                newSessionHasManualAgentPick = true
             }
             let currentPool: [ConfigOption]
             if agentId == "claude-code", let remoteHost = selectedRemoteClaudeHost {
@@ -7024,7 +7927,7 @@ extension SartoState {
     /// The edit the active session holds, whose turns Put back brings back.
     public var activeRewound: RewoundView? {
         guard !showStudioHome else { return nil }
-        return activeReplica?.session.rewound
+        return activeComposerSession?.rewound
     }
 
     /// Whether the active session's messages can be edited from, as the host allows: not a subagent's or

@@ -22,6 +22,27 @@ struct ExpeditionArenaSection: View {
             || state.runStatus == "fighting"
     }
 
+    private var activeStageTimer: StageTimerSpec? {
+        guard state.runStatus != "fighting" else { return nil }
+        if state.boss != nil, let enrageAt = state.bossEnrageAt, enrageAt.isFinite, enrageAt > 0 {
+            let start = (state.bossStartedAt?.isFinite == true && (state.bossStartedAt ?? 0) > 0)
+                ? state.bossStartedAt
+                : nil
+            return StageTimerSpec(startedAtMs: start, deadlineMs: enrageAt, isBoss: true)
+        }
+        guard !state.stuck, !state.bossReady, state.boss == nil else { return nil }
+        let liveTarget = store.lane == "main" ? store.peekDisplay().target : nil
+        if let t = liveTarget, t.push, let d = t.deadline, d.isFinite, d > 0,
+           d >= (state.monster?.deadline ?? 0)
+        {
+            return StageTimerSpec(startedAtMs: t.startedAt, deadlineMs: d, isBoss: false)
+        }
+        if let m = state.monster, m.push, let d = m.deadline, d.isFinite, d > 0 {
+            return StageTimerSpec(startedAtMs: m.startedAt, deadlineMs: d, isBoss: false)
+        }
+        return nil
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             // Compact native status card (adapts seamlessly to all 4 palettes)
@@ -60,6 +81,10 @@ struct ExpeditionArenaSection: View {
                         .foregroundStyle(state.stuck && state.runStatus != "fighting" ? tokens.prismAmberInk : tokens.secondaryForeground)
                         .monospacedDigit()
                         .lineLimit(1)
+
+                    if let timerSpec = activeStageTimer {
+                        StageCountdownCapsule(store: store, spec: timerSpec)
+                    }
 
                     Spacer(minLength: 6)
 
@@ -318,7 +343,19 @@ struct ExpeditionArenaSection: View {
         // At the boss stage the requirement is the boss's, and the stage push is done: say how far
         // the build is from the boss instead of claiming the push is on track.
         let bossGap = state.bossRequired - state.power
-        if state.bossReady && state.boss == nil {
+        if state.boss != nil {
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(tokens.danger)
+                    .frame(width: 6.5, height: 6.5)
+                Text(l10n.tr("game.guide.bossFighting", "\(state.chapter)"))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(tokens.secondaryForeground)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 0)
+            }
+        } else if state.bossReady {
             HStack(spacing: 7) {
                 Circle()
                     .fill(bossGap > 0 ? tokens.prismAmber : tokens.success)
@@ -337,16 +374,28 @@ struct ExpeditionArenaSection: View {
                     .truncationMode(.tail)
                 Spacer(minLength: 0)
             }
-        } else if state.stuck && gap > 0 {
+        } else if state.stuck {
             let bestBench = store.loadoutAnalysis(for: state).bestBench
+            let stageLabel = "\(state.chapter)-\(state.stage)"
+            let stuckReady = state.stageTimeoutHpPct == nil && gap <= 0
+            let stuckLine: String = {
+                if let pct = state.stageTimeoutHpPct {
+                    return l10n.tr("game.guide.stuckTimeout", stageLabel, "\(pct)")
+                }
+                if gap > 0 {
+                    return l10n.tr("game.guide.stuckCompact", GameFormatting.formatCompact(gap), stageLabel)
+                }
+                return l10n.tr("game.guide.stuckReady", stageLabel)
+            }()
 
             HStack(spacing: 7) {
                 Circle()
-                    .fill(tokens.prismAmber)
+                    .fill(stuckReady ? tokens.success : tokens.prismAmber)
                     .frame(width: 6.5, height: 6.5)
-                Text(l10n.tr("game.guide.stuckCompact", GameFormatting.formatCompact(gap), "\(state.chapter)-\(state.stage)"))
+                Text(stuckLine)
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(tokens.secondaryForeground)
+                    .monospacedDigit()
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Spacer(minLength: 6)
@@ -377,6 +426,30 @@ struct ExpeditionArenaSection: View {
                     .buttonStyle(GamePressableButtonStyle())
                     .disabled(store.busy)
                 }
+                GameActionButton(
+                    title: l10n.tr("game.stage.retryPush"),
+                    prominent: false,
+                    disabled: store.busy
+                ) {
+                    Task { await store.send("retryPush") }
+                }
+            }
+        } else if gap > 0 {
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(tokens.prismCobalt)
+                    .frame(width: 6.5, height: 6.5)
+                Text(l10n.tr(
+                    "game.guide.pushingUnder",
+                    GameFormatting.formatCompact(state.power),
+                    GameFormatting.formatCompact(state.stageRequired),
+                    "\(state.chapter)-\(state.stage)"
+                ))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(tokens.secondaryForeground)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 0)
             }
         } else {
             HStack(spacing: 7) {
@@ -543,5 +616,113 @@ private struct ExpeditionUltRow: View, Equatable {
                 .lineLimit(1)
         }
         .accessibilityElement(children: .combine)
+    }
+}
+
+private struct StageTimerSpec: Equatable {
+    let startedAtMs: Double?
+    let deadlineMs: Double
+    let isBoss: Bool
+}
+
+/// Leaf countdown capsule for timed mainline push monsters and Boss enrage deadlines.
+/// Mounted only when an active deadline exists, and ticks at 5 Hz only while visible and motion is allowed.
+private struct StageCountdownCapsule: View {
+    @Environment(\.prismTokens) private var tokens
+    @Environment(\.prismL10n) private var l10n
+    @Environment(\.prismMotionTier) private var motionTier
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    let store: GameStore
+    let spec: StageTimerSpec
+
+    @State private var onScreen = false
+
+    var body: some View {
+        let liveTicking = onScreen && !reduceMotion && motionTier != .off
+        Group {
+            if liveTicking {
+                TimelineView(.periodic(from: .now, by: 0.2)) { context in
+                    capsuleContent(at: context.date, showTenths: true)
+                }
+            } else {
+                capsuleContent(at: Date(), showTenths: false)
+            }
+        }
+        .fixedSize()
+        .background(
+            GameSurfaceProbe(store: nil, requiresActiveApp: false, onScreen: $onScreen)
+                .allowsHitTesting(false)
+        )
+    }
+
+    private func resolvedWindow() -> (startedAtMs: Double?, deadlineMs: Double) {
+        if !spec.isBoss,
+           store.lane == "main",
+           let live = store.peekDisplay().target,
+           live.push,
+           let liveDeadline = live.deadline,
+           liveDeadline.isFinite,
+           liveDeadline > 0,
+           liveDeadline >= spec.deadlineMs
+        {
+            return (live.startedAt, liveDeadline)
+        }
+        return (spec.startedAtMs, spec.deadlineMs)
+    }
+
+    private func capsuleContent(at date: Date, showTenths: Bool) -> some View {
+        let window = resolvedWindow()
+        let serverNow = store.estimatedServerNow(at: date)
+        let remainingMs = max(0, window.deadlineMs - serverNow)
+        let remainingSec = remainingMs / 1000.0
+        let totalMs: Double = {
+            if let s = window.startedAtMs, window.deadlineMs > s {
+                return window.deadlineMs - s
+            }
+            return spec.isBoss ? 30_000.0 : max(15_000.0, remainingMs)
+        }()
+        let fraction = min(1.0, max(0.0, remainingMs / max(1.0, totalMs)))
+        let secondsText = showTenths
+            ? String(format: "%.1f", remainingSec)
+            : "\(Int(ceil(remainingSec)))"
+
+        let isCritical = remainingSec < 3.0
+        let isWarning = !isCritical && remainingSec < 6.0
+        let barColor: Color = isCritical
+            ? tokens.prismCoral
+            : (isWarning || spec.isBoss ? tokens.prismAmber : tokens.prismCobalt)
+        let textColor: Color = isCritical
+            ? tokens.prismCoral
+            : (isWarning || spec.isBoss ? tokens.prismAmberInk : tokens.secondaryForeground)
+        let bgColor: Color = isCritical
+            ? tokens.prismCoral.opacity(0.14)
+            : (isWarning ? tokens.prismAmber.opacity(0.14) : tokens.surface2)
+        let strokeColor: Color = isCritical
+            ? tokens.prismCoral.opacity(0.45)
+            : (isWarning ? tokens.prismAmber.opacity(0.40) : tokens.borderEtched)
+
+        return HStack(spacing: 4.5) {
+            Image(systemName: "timer")
+                .font(.system(size: 9.5, weight: .bold))
+                .foregroundStyle(barColor)
+            Text(l10n.tr("game.stage.timerLeft", secondsText))
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(textColor)
+                .monospacedDigit()
+                .lineLimit(1)
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(tokens.surface3)
+                Capsule()
+                    .fill(barColor)
+                    .frame(width: fraction > 0 ? max(3, 30 * CGFloat(fraction)) : 0)
+            }
+            .frame(width: 30, height: 4)
+        }
+        .padding(.horizontal, 6.5)
+        .padding(.vertical, 2.5)
+        .background(Capsule().fill(bgColor))
+        .overlay(Capsule().strokeBorder(strokeColor, lineWidth: 0.75))
     }
 }

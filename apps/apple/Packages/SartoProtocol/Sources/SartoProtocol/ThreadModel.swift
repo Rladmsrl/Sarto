@@ -3401,6 +3401,31 @@ public struct AgentStatusInfo: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
+public enum ProjectSessionSortMode: String, Codable, Sendable, Equatable, CaseIterable {
+    case activity
+    case created
+    case name
+    case custom
+}
+
+public enum PinnedSessionSortMode: String, Codable, Sendable, Equatable, CaseIterable {
+    case pin
+    case activity
+    case created
+    case name
+    case custom
+}
+
+public struct ProjectDefaultModel: Codable, Sendable, Equatable {
+    public let agentId: String
+    public let model: String
+
+    public init(agentId: String, model: String) {
+        self.agentId = agentId
+        self.model = model
+    }
+}
+
 public struct ProjectInfo: Codable, Sendable, Equatable, Identifiable {
     public var id: String { path }
     public let path: String
@@ -3410,6 +3435,9 @@ public struct ProjectInfo: Codable, Sendable, Equatable, Identifiable {
     public let pinnedAt: Double?
     public let order: Double?
     public let pinned: Bool?
+    public let sessionSort: ProjectSessionSortMode?
+    public let sessionOrder: [String]?
+    public let defaultModel: ProjectDefaultModel?
 
     public var isPinned: Bool {
         pinnedAt != nil || pinned == true
@@ -3419,6 +3447,10 @@ public struct ProjectInfo: Codable, Sendable, Equatable, Identifiable {
         missing == true
     }
 
+    public var effectiveSessionSort: ProjectSessionSortMode {
+        sessionSort ?? .activity
+    }
+
     public init(
         path: String,
         name: String,
@@ -3426,7 +3458,10 @@ public struct ProjectInfo: Codable, Sendable, Equatable, Identifiable {
         lastOpenedAt: Double? = nil,
         pinnedAt: Double? = nil,
         order: Double? = nil,
-        pinned: Bool? = nil
+        pinned: Bool? = nil,
+        sessionSort: ProjectSessionSortMode? = nil,
+        sessionOrder: [String]? = nil,
+        defaultModel: ProjectDefaultModel? = nil
     ) {
         self.path = path
         self.name = name
@@ -3435,14 +3470,76 @@ public struct ProjectInfo: Codable, Sendable, Equatable, Identifiable {
         self.pinnedAt = pinnedAt
         self.order = order
         self.pinned = pinned
+        self.sessionSort = sessionSort
+        self.sessionOrder = sessionOrder
+        self.defaultModel = defaultModel
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case path, name, missing, lastOpenedAt, pinnedAt, order, pinned, sessionSort, sessionOrder, defaultModel
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.path = try c.decode(String.self, forKey: .path)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.missing = try? c.decodeIfPresent(Bool.self, forKey: .missing)
+        self.lastOpenedAt = try? c.decodeIfPresent(Double.self, forKey: .lastOpenedAt)
+        self.pinnedAt = try? c.decodeIfPresent(Double.self, forKey: .pinnedAt)
+        self.order = try? c.decodeIfPresent(Double.self, forKey: .order)
+        self.pinned = try? c.decodeIfPresent(Bool.self, forKey: .pinned)
+        self.sessionSort = try? c.decodeIfPresent(ProjectSessionSortMode.self, forKey: .sessionSort)
+        self.sessionOrder = try? c.decodeIfPresent([String].self, forKey: .sessionOrder)
+        self.defaultModel = try? c.decodeIfPresent(ProjectDefaultModel.self, forKey: .defaultModel)
     }
 }
 
 public struct NoProjectInfo: Codable, Sendable, Equatable {
-    public let pinnedAt: Double?
+    public static let pinnedKey = "no-project"
 
-    public init(pinnedAt: Double? = nil) {
+    public let pinnedAt: Double?
+    public let sessionSort: ProjectSessionSortMode?
+    public let sessionOrder: [String]?
+    public let pinnedSessionSort: PinnedSessionSortMode?
+    public let pinnedSessionOrder: [String]?
+    public let pinnedProjectOrder: [String]?
+
+    public var effectiveSessionSort: ProjectSessionSortMode {
+        sessionSort ?? .activity
+    }
+
+    public var effectivePinnedSessionSort: PinnedSessionSortMode {
+        pinnedSessionSort ?? .pin
+    }
+
+    public init(
+        pinnedAt: Double? = nil,
+        sessionSort: ProjectSessionSortMode? = nil,
+        sessionOrder: [String]? = nil,
+        pinnedSessionSort: PinnedSessionSortMode? = nil,
+        pinnedSessionOrder: [String]? = nil,
+        pinnedProjectOrder: [String]? = nil
+    ) {
         self.pinnedAt = pinnedAt
+        self.sessionSort = sessionSort
+        self.sessionOrder = sessionOrder
+        self.pinnedSessionSort = pinnedSessionSort
+        self.pinnedSessionOrder = pinnedSessionOrder
+        self.pinnedProjectOrder = pinnedProjectOrder
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case pinnedAt, sessionSort, sessionOrder, pinnedSessionSort, pinnedSessionOrder, pinnedProjectOrder
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.pinnedAt = try? c.decodeIfPresent(Double.self, forKey: .pinnedAt)
+        self.sessionSort = try? c.decodeIfPresent(ProjectSessionSortMode.self, forKey: .sessionSort)
+        self.sessionOrder = try? c.decodeIfPresent([String].self, forKey: .sessionOrder)
+        self.pinnedSessionSort = try? c.decodeIfPresent(PinnedSessionSortMode.self, forKey: .pinnedSessionSort)
+        self.pinnedSessionOrder = try? c.decodeIfPresent([String].self, forKey: .pinnedSessionOrder)
+        self.pinnedProjectOrder = try? c.decodeIfPresent([String].self, forKey: .pinnedProjectOrder)
     }
 }
 

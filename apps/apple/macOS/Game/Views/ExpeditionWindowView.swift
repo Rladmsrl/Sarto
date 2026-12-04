@@ -4,8 +4,8 @@ import SwiftUI
 
 /// Native macOS Pixel Arcade Build & Gear window (v3.0 — Arcade Deck sidebar architecture):
 /// Live battle animation lives in the Dynamic Island and Running Rail; this window uses a
-/// persistent 216pt left dashboard sidebar (Hero, full Power formula, Coins, 4-page nav, and the
-/// single canonical Idle Vault) paired with 4 focused single-screen views on the right.
+/// persistent 216pt left dashboard sidebar (Hero, full Power formula, Coins, 5-page nav, and the
+/// single canonical Idle Vault) paired with 5 focused single-screen views on the right.
 struct ExpeditionWindowView: View {
     enum SectionTab: String, CaseIterable, Identifiable {
         case build
@@ -382,6 +382,7 @@ struct ExpeditionWindowView: View {
     }
 
     private func harvestVault() {
+        guard !store.tuningFlow.charging else { return }
         Task {
             await store.send("claim")
         }

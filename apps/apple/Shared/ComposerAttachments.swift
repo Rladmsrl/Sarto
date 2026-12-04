@@ -175,21 +175,24 @@ public struct PersistedComposerDraft: Codable, Sendable, Equatable {
     public var attachments: [PersistedDraftAttachment]
     public var comments: [DraftReplyComment]
     public var sessionReferences: [DraftSessionReference]
+    public var quotes: [ComposerDraftQuote]
 
     public init(
         text: String = "",
         attachments: [PersistedDraftAttachment] = [],
         comments: [DraftReplyComment] = [],
-        sessionReferences: [DraftSessionReference] = []
+        sessionReferences: [DraftSessionReference] = [],
+        quotes: [ComposerDraftQuote] = []
     ) {
         self.text = text
         self.attachments = attachments
         self.comments = comments
         self.sessionReferences = sessionReferences
+        self.quotes = quotes
     }
 
     enum CodingKeys: String, CodingKey {
-        case text, attachments, comments, sessionReferences
+        case text, attachments, comments, sessionReferences, quotes
     }
 
     public init(from decoder: Decoder) throws {
@@ -198,10 +201,11 @@ public struct PersistedComposerDraft: Codable, Sendable, Equatable {
         self.attachments = (try? c.decode([PersistedDraftAttachment].self, forKey: .attachments)) ?? []
         self.comments = (try? c.decode([DraftReplyComment].self, forKey: .comments)) ?? []
         self.sessionReferences = (try? c.decode([DraftSessionReference].self, forKey: .sessionReferences)) ?? []
+        self.quotes = (try? c.decode([ComposerDraftQuote].self, forKey: .quotes)) ?? []
     }
 
     public var isEmpty: Bool {
-        text.isEmpty && attachments.isEmpty && comments.isEmpty && sessionReferences.isEmpty
+        text.isEmpty && attachments.isEmpty && comments.isEmpty && sessionReferences.isEmpty && quotes.isEmpty
     }
 }
 

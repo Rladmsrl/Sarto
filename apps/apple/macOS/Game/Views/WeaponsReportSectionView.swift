@@ -76,8 +76,15 @@ struct WeaponsReportSectionView: View {
                 } else {
                     VStack(spacing: 7) {
                         ForEach(state.weapons) { w in
-                            let isMain = state.mainWeapon == w.harness
-                            let marks = GameTuning.marks(for: w.harness, in: state)
+                            let isMain: Bool = {
+                                if let a = GameSpriteAtlas.canonicalHarness(state.mainWeapon),
+                                   let b = GameSpriteAtlas.canonicalHarness(w.harness)
+                                {
+                                    return a == b
+                                }
+                                return state.mainWeapon == w.harness
+                            }()
+                            let highestMark = GameTuning.highestMark(for: w.harness, in: state)
                             HStack(spacing: 10) {
                                 GameSpriteBadge(harness: w.harness, boxSize: 28)
                                 VStack(alignment: .leading, spacing: 2) {
@@ -85,10 +92,19 @@ struct WeaponsReportSectionView: View {
                                         Text(l10n.tr("game.weapons.level", harnessName(w.harness), "\(w.level)"))
                                             .font(.system(size: 12, weight: .semibold))
                                             .foregroundStyle(tokens.foreground)
-                                        if marks.master {
+                                        switch highestMark {
+                                        case .ascended:
+                                            markTag(
+                                                l10n.tr("game.tuning.mark.ascended"),
+                                                accent: tokens.prismAmber,
+                                                ink: tokens.prismAmberInk
+                                            )
+                                        case .master:
                                             markTag(l10n.tr("game.tuning.mark.master"), accent: tokens.prismIris)
-                                        } else if marks.adept {
+                                        case .adept:
                                             markTag(l10n.tr("game.tuning.mark.adept"), accent: tokens.prismCobalt)
+                                        case nil:
+                                            EmptyView()
                                         }
                                     }
                                     Text(l10n.tr("game.weapons.minutes", "\(w.minutes)", "\(w.todayMinutes)"))
@@ -109,7 +125,7 @@ struct WeaponsReportSectionView: View {
                                         prominent: false,
                                         disabled: store.busy
                                     ) {
-                                        Task { await store.send("equipWeapon", args: ["harness": .string(w.harness)]) }
+                                        Task { await store.send("equipMain", args: ["harness": .string(w.harness)]) }
                                     }
                                 }
                             }
@@ -653,10 +669,10 @@ struct WeaponsReportSectionView: View {
         }
     }
 
-    private func markTag(_ text: String, accent: Color) -> some View {
+    private func markTag(_ text: String, accent: Color, ink: Color? = nil) -> some View {
         Text(text)
             .font(.system(size: 9.5, weight: .semibold))
-            .foregroundStyle(accent)
+            .foregroundStyle(ink ?? accent)
             .padding(.horizontal, 6)
             .padding(.vertical, 1.5)
             .background(Capsule().fill(accent.opacity(0.14)))
@@ -788,7 +804,7 @@ private struct CosmeticLivePreviewStage: View {
         .frame(maxWidth: .infinity)
         .frame(height: 118)
         .background(
-            GameSurfaceProbe(store: nil, requiresActiveApp: false, onScreen: $onScreen)
+            GameSurfaceProbe(store: nil, requiresActiveApp: true, onScreen: $onScreen)
                 .allowsHitTesting(false)
         )
         .background(stageTokens.surface2)

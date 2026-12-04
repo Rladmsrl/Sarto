@@ -968,6 +968,8 @@ final class PrismIslandModel {
     /// The island picks its display itself (no display chosen in Settings).
     var displaysAutomatic = true
     var suspended: Bool = false
+    /// Non-notch screens where the collapsed island is currently faded to alpha 0 over a fullscreen app.
+    var concealedScreenIDs: Set<UInt32> = []
     var hasLowUsageAlert: Bool = false
     /// Idle game is on, registered and allowed in the Dynamic Island.
     var arcadeAvailable: Bool = false
@@ -1093,6 +1095,10 @@ final class PrismIslandModel {
             return true
         }
         return isIdleForUsage && arcadeInCollapsedIdle && !hasLowUsageAlert
+    }
+
+    func isConcealed(on screenID: UInt32) -> Bool {
+        concealedScreenIDs.contains(screenID)
     }
 
     func effectiveMode(for screenID: UInt32) -> IslandMode {

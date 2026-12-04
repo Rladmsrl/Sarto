@@ -909,18 +909,8 @@ struct MacWorkbenchView: View {
                     onLoadThroughPos: { pos in
                         await state.loadThrough(pos: pos)
                     },
-                    onQuoteReply: { quoted in
-                        let prefixed = quoted
-                            .split(separator: "\n", omittingEmptySubsequences: false)
-                            .map { "> \($0)" }
-                            .joined(separator: "\n")
-                        let existing = state.activeDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let next = existing.isEmpty
-                            ? "\(prefixed)\n\n"
-                            : "\(prefixed)\n\n\(existing)"
-                        state.activeDraftText = next
-                        ui.editorController.setText(next, caretUTF16: (next as NSString).length, recordUndo: true)
-                        ui.requestComposerFocus()
+                    onQuoteReply: { quoted, entryID in
+                        insertInlineQuote(text: quoted, entryID: entryID)
                     },
                     onAddPassageComment: { entryId, passage, note in
                         state.addReplyComment(entryId: entryId, passage: passage, comment: note)
@@ -1664,11 +1654,11 @@ struct MacWorkbenchView: View {
 
     private func composerTrayNotices() -> [ComposerTrayNotice] {
         var notices: [ComposerTrayNotice] = []
-        if !state.showStudioHome, let replica = state.activeReplica {
-            if replica.session.status == .authRequired {
+        if !state.showStudioHome, let session = state.activeComposerSession {
+            if session.status == .authRequired {
                 notices.append(.authRequired)
             }
-            if let err = replica.session.error {
+            if let err = session.error {
                 notices.append(.failed(message: err.message, detail: err.detail))
             }
         }
@@ -1686,7 +1676,7 @@ struct MacWorkbenchView: View {
         if let attachErr = state.attachmentBannerError, !attachErr.isEmpty {
             return attachErr
         }
-        if !isNewSessionStage && !state.showStudioHome && state.activeReplica?.session.error != nil {
+        if !isNewSessionStage && !state.showStudioHome && state.activeComposerSession?.error != nil {
             return state.connectionError
         }
         return state.activeSessionError
@@ -1730,7 +1720,7 @@ struct MacWorkbenchView: View {
                         tokens: tokens,
                         l10n: l10n
                     )
-                    .id(first.key)
+                    .id("\(state.selectedSessionID ?? "")::\(first.key)")
                     .transition(.opacity)
                 } else {
                     ComposerCacheNoticeLeaf(host: self, alone: false, maxWidth: maxWidth)
@@ -1813,7 +1803,7 @@ struct MacWorkbenchView: View {
                 }
             }
         case .authRequired:
-            let agentId = state.activeReplica?.session.agentId ?? state.selectedAgentID
+            let agentId = state.activeComposerSession?.agentId ?? state.selectedAgentID
             ComposerTrayStateRow(
                 icon: "person.badge.key.fill",
                 tint: tokens.warning,
@@ -2024,7 +2014,7 @@ struct MacWorkbenchView: View {
                         }
                         .foregroundStyle(tokens.prismCobalt)
                         .padding(.horizontal, 8)
-                    } else if !isNewSessionStage && state.activeReplica?.session.status == .starting {
+                    } else if !isNewSessionStage && state.activeComposerSession?.status == .starting {
                         HStack(spacing: 6) {
                             PrismTurnDotsView(phase: .thinking, size: 11)
                             Text(l10n.tr("composer.startingAgent", agentDisplayName(for: state.selectedSessionSummary?.agentId ?? state.selectedAgentID)))
@@ -2855,7 +2845,7 @@ struct MacWorkbenchView: View {
             return l10n.tr("composer.studioPlaceholder")
         }
         let targetAgentName = state.pendingSwitchAgentID.map { agentDisplayName(for: $0) } ?? state.activeModelDisplayName
-        let status = state.activeReplica?.session.status ?? state.selectedSessionSummary?.status
+        let status = state.activeComposerSession?.status ?? state.selectedSessionSummary?.status
         if status == .starting {
             return l10n.tr("composer.placeholder.starting", targetAgentName)
         }
@@ -2883,7 +2873,7 @@ struct MacWorkbenchView: View {
         var rowCount: Int {
             switch mode {
             case .slash(let cmds, _): return cmds.count
-            case .mention(let files, let sessions, _, _, _): return files.count + sessions.count
+            case .mention(let files, _, let sessions, _, _, _): return files.count + sessions.count
             }
         }
     }
@@ -2893,30 +2883,30 @@ struct MacWorkbenchView: View {
         let caret = ui.editorController.caretUTF16 ?? (text as NSString).length
 
         // 1. Slash command popover (`/` anywhere at word start, including mid-sentence)
-        if let slash = ComposerTrigger.slashAt(text: text, caretUTF16: caret) {
-            if ui.dismissedSlashStart != slash.startUTF16 {
-                let commands = state.activeSlashCommands
-                let matches = ComposerTrigger.orderSlashMatches(commands: commands, query: slash.query)
-                if !matches.isEmpty {
+        if let slash = ComposerTrigger.slashAt(text: text, caretUTF16: caret),
+           ui.dismissedSlashStart != slash.startUTF16,
+           !(ui.editorController.isComposing && !ui.editorController.compositionStartedWithSlashOpen) {
+            let commands = state.activeSlashCommands
+            let matches = ComposerTrigger.orderSlashMatches(commands: commands, query: slash.query)
+            if !matches.isEmpty {
+                return RichCompletionContext(
+                    mode: .slash(commands: matches, note: nil),
+                    slashToken: slash,
+                    mentionToken: nil,
+                    anchorX: nil
+                )
+            }
+            if slash.startUTF16 == 0 && commands.isEmpty {
+                let note: String? = isNewSessionStage && state.effectiveNewSessionProjectPath == nil && !state.effectiveNewSessionIsScratch
+                    ? state.l10n.tr("composer.mentions.chooseProject")
+                    : (state.isPreparingSession ? state.l10n.tr("newSession.preparing") : nil)
+                if let note {
                     return RichCompletionContext(
-                        mode: .slash(commands: matches, note: nil),
+                        mode: .slash(commands: [], note: note),
                         slashToken: slash,
                         mentionToken: nil,
                         anchorX: nil
                     )
-                }
-                if slash.startUTF16 == 0 && commands.isEmpty {
-                    let note: String? = isNewSessionStage && state.effectiveNewSessionProjectPath == nil && !state.effectiveNewSessionIsScratch
-                        ? state.l10n.tr("composer.mentions.chooseProject")
-                        : (state.isPreparingSession ? state.l10n.tr("newSession.preparing") : nil)
-                    if let note {
-                        return RichCompletionContext(
-                            mode: .slash(commands: [], note: note),
-                            slashToken: slash,
-                            mentionToken: nil,
-                            anchorX: nil
-                        )
-                    }
                 }
             }
         }
@@ -2959,6 +2949,7 @@ struct MacWorkbenchView: View {
             }
         }
 
+        let activeSid = state.selectedSessionSummary?.id ?? state.selectedSessionID ?? ""
         let cacheKey = WorkbenchUIModel.MentionCompletionCacheKey(
             isNewSessionStage: isNewSessionStage,
             projectPath: projectPath,
@@ -2967,13 +2958,14 @@ struct MacWorkbenchView: View {
             fileTreeRevision: state.workspace.fileTreeRevision,
             query: mention.query,
             selectedSessionID: state.selectedSessionID,
-            replicaSeq: state.activeReplica?.seq ?? -1,
+            toolVersion: state.toolVersionBySession[activeSid] ?? 0,
             sessionsCount: state.sessions.count
         )
         if let cached = ui.mentionCompletionCache, cached.key == cacheKey {
             return RichCompletionContext(
                 mode: .mention(
                     files: cached.files,
+                    disambiguations: cached.disambiguations,
                     sessions: cached.sessions,
                     totalPoolCount: cached.totalPoolCount,
                     hasQuery: !mention.query.isEmpty,
@@ -2988,7 +2980,7 @@ struct MacWorkbenchView: View {
         let rawFiles = state.workspace.activeProjectPath == projectPath ? state.workspace.filePaths : []
         let projectSets = ui.cachedProjectSets(for: rawFiles)
         let fileRows: [ComposerMentionRow]
-        if mention.query.isEmpty, !isNewSessionStage, let entries = state.activeReplica?.entries, !rawFiles.isEmpty {
+        if mention.query.isEmpty, !isNewSessionStage, let entries = state.replicas[activeSid]?.entries, !rawFiles.isEmpty {
             let used = ComposerPathMatcher.usedFiles(
                 from: entries,
                 projectPath: projectPath,
@@ -3026,13 +3018,17 @@ struct MacWorkbenchView: View {
                 limit: 30
             )
         }
+        let disambiguations = fileRows.count > 1
+            ? ComposerPathMatcher.disambiguateMentionDirs(fileRows)
+            : [:]
         let candidates = state.sameProjectReferenceableSessions(isNewSessionStage: isNewSessionStage)
         let sessionRows = ComposerSessionMatcher.matchSessions(query: mention.query, candidates: candidates, limit: 20)
         let totalPoolCount = rawFiles.count + candidates.count
-        ui.mentionCompletionCache = (cacheKey, fileRows, sessionRows, totalPoolCount)
+        ui.mentionCompletionCache = (cacheKey, fileRows, disambiguations, sessionRows, totalPoolCount)
         return RichCompletionContext(
             mode: .mention(
                 files: fileRows,
+                disambiguations: disambiguations,
                 sessions: sessionRows,
                 totalPoolCount: totalPoolCount,
                 hasQuery: !mention.query.isEmpty,
@@ -3045,6 +3041,7 @@ struct MacWorkbenchView: View {
     }
 
     fileprivate func applyRichSlash(_ command: SlashCommand, token: ComposerSlashToken) {
+        ui.editorController.discardMarkedTextIfNeeded()
         let text = ui.editorController.currentPlainText()
         let knownNames = state.activeSlashCommands.map(\.name)
         let edit = ComposerTrigger.placeCommand(text: text, slash: token, name: command.name, knownNames: knownNames)
@@ -3056,10 +3053,27 @@ struct MacWorkbenchView: View {
     }
 
     fileprivate func applyRichFileMention(_ row: ComposerMentionRow, token: ComposerMentionToken) {
-        ui.deletedProjectMentions.removeValue(forKey: row.mentionName)
+        ui.editorController.discardMarkedTextIfNeeded()
+        ui.deletedProjectMentions.removeValue(forKey: row.path)
+        let existingAttachments = state.activeDraftAttachments
+        let hasSameNameConflict = existingAttachments.contains { item in
+            item.kind != .text
+                && item.projectRelativePath != row.path
+                && (item.mentionTokenName == row.mentionName || item.name == row.mentionName)
+        }
+        let insertedToken: String
+        if existingAttachments.contains(where: { $0.projectRelativePath == row.path }),
+           let recorded = ui.projectMentionTokensByPath[row.path] {
+            insertedToken = recorded
+        } else if hasSameNameConflict {
+            insertedToken = row.fullPath
+        } else {
+            insertedToken = row.mentionName
+        }
+        ui.projectMentionTokensByPath[row.path] = insertedToken
         state.attachProjectFile(relativePath: row.path, isFolder: row.isFolder)
         let text = ui.editorController.currentPlainText()
-        let edit = ComposerTrigger.replaceMention(text: text, mention: token, name: row.mentionName)
+        let edit = ComposerTrigger.replaceMention(text: text, mention: token, name: insertedToken)
         ui.dismissedMentionStart = nil
         ui.autocompleteIndex = 0
         state.activeDraftText = edit.text
@@ -3068,6 +3082,7 @@ struct MacWorkbenchView: View {
     }
 
     fileprivate func applyRichSessionMention(_ row: ComposerSessionMentionRow, token: ComposerMentionToken) {
+        ui.editorController.discardMarkedTextIfNeeded()
         let item = row.candidate
         let existing = state.activeDraftSessionReferences
         let mentionToken: String
@@ -3124,11 +3139,22 @@ struct MacWorkbenchView: View {
             ui.exitHistory()
         }
         // Re-attach any deleted `@file` / `@folder/` mention restored via Cmd+Z undo.
-        if !ui.deletedProjectMentions.isEmpty {
-            for (tokenName, info) in Array(ui.deletedProjectMentions) {
-                if next.contains("@\(tokenName)") || next.contains("＠\(tokenName)") {
-                    ui.deletedProjectMentions.removeValue(forKey: tokenName)
-                    state.attachProjectFile(relativePath: info.path, isFolder: info.isFolder)
+        if !ui.deletedProjectMentions.isEmpty && (next.contains("@") || next.contains("＠")) {
+            let normalizedNext = next.contains("＠") ? next.replacingOccurrences(of: "＠", with: "@") : next
+            for (relPath, info) in Array(ui.deletedProjectMentions) {
+                let matched = !ComposerChipsParser.findChips(
+                    in: normalizedNext,
+                    commands: [],
+                    resolveMention: { candidate in
+                        candidate == info.token
+                            ? ComposerResolvedMention(kind: info.isFolder ? .folder : .file, path: relPath)
+                            : nil
+                    }
+                ).isEmpty
+                if matched {
+                    ui.deletedProjectMentions.removeValue(forKey: relPath)
+                    ui.projectMentionTokensByPath[relPath] = info.token
+                    state.attachProjectFile(relativePath: relPath, isFolder: info.isFolder)
                 }
             }
         }
@@ -3186,6 +3212,7 @@ struct MacWorkbenchView: View {
     }
 
     private func insertComposerTrigger(_ sign: String) {
+        ui.editorController.discardMarkedTextIfNeeded()
         let text = ui.editorController.currentPlainText()
         let sel = ui.editorController.selectedPlainRange()
         let edit = ComposerTrigger.insertSign(
@@ -3449,10 +3476,38 @@ struct MacWorkbenchView: View {
         ui.editorController.setText(saved, caretUTF16: (saved as NSString).length, recordUndo: false)
     }
 
+    fileprivate func insertInlineQuote(text: String, entryID: String?) {
+        ui.editorController.discardMarkedTextIfNeeded()
+        let current = ui.editorController.textView != nil
+            ? ui.editorController.currentPlainText()
+            : state.activeDraftText
+        let turnNumber = entryID.flatMap { state.turnNumber(forEntryID: $0) }
+        guard let quote = state.addDraftQuote(
+            text: text,
+            entryId: entryID,
+            turnNumber: turnNumber,
+            currentText: current
+        ) else { return }
+        let token = ComposerQuoteLogic.quoteToken(id: quote.id)
+        let targetRange: NSRange = ui.editorController.textView != nil
+            ? ui.editorController.selectedPlainRange()
+            : NSRange(location: (current as NSString).length, length: 0)
+        let edit = ComposerQuoteLogic.insertQuoteToken(into: current, replacingUTF16: targetRange, token: token)
+        state.activeDraftText = edit.text
+        ui.editorController.syncQuotes(state.activeDraftQuotes)
+        ui.editorController.setText(edit.text, caretUTF16: edit.caretUTF16, recordUndo: true)
+        draftDidChange(edit.text, caretUTF16: edit.caretUTF16)
+        ui.requestComposerFocus()
+    }
+
     fileprivate func handleChipClick(_ chip: ComposerChip) {
         switch chip {
         case .command:
             break
+        case .quote(_, _, _, let quote, _):
+            if let entryId = quote.entryId {
+                jumpToEntry(entryId)
+            }
         case .session(_, _, _, let sessionId, _, _, let missing):
             if !missing {
                 Task { await state.selectSession(sessionId) }
@@ -3485,10 +3540,20 @@ struct MacWorkbenchView: View {
 
     fileprivate func handleMentionDeleted(_ deletedIDs: [UUID]) {
         let currentAttachments = state.activeDraftAttachments
+        let currentText = ui.editorController.currentPlainText()
         for id in deletedIDs {
             if let item = currentAttachments.first(where: { $0.id == id }),
                let relPath = item.projectRelativePath {
-                ui.deletedProjectMentions[item.mentionTokenName] = (path: relPath, isFolder: item.kind == .folder)
+                let fullToken = (item.kind == .folder && !relPath.hasSuffix("/")) ? "\(relPath)/" : relPath
+                let usedToken: String
+                if let recorded = ui.projectMentionTokensByPath[relPath] {
+                    usedToken = recorded
+                } else if currentText.contains("@\(fullToken)") {
+                    usedToken = fullToken
+                } else {
+                    usedToken = item.mentionTokenName
+                }
+                ui.deletedProjectMentions[relPath] = (token: usedToken, isFolder: item.kind == .folder)
             }
             state.removeDraftAttachment(id: id)
         }
@@ -4460,6 +4525,43 @@ struct MacWorkbenchView: View {
                 // Runs once the popover has closed, since a fix may open a sheet or an open panel.
                 Task { @MainActor in runAgentFix(selectionId) }
             },
+            projectDefaultContext: {
+                guard !state.effectiveNewSessionIsScratch,
+                      let projectPath = state.effectiveNewSessionProjectPath,
+                      let project = state.projects.first(where: { $0.path == projectPath })
+                else { return nil }
+                let def = project.defaultModel
+                let shownModelID: String? = def.map { d in
+                    let opt = state.agentOptionsById[d.agentId]?.config
+                        .first(where: { $0.category == "model" && $0.type == "select" })
+                    return opt?.choices?.first(where: { $0.value == d.model })?.shownAs ?? d.model
+                }
+                return PrismProjectDefaultModelContext(
+                    projectName: project.name,
+                    currentAgentID: def?.agentId,
+                    currentModelID: shownModelID
+                )
+            }(),
+            onToggleProjectDefaultModel: { selectionId, shownModelId in
+                guard SartoState.remoteClaudeHostID(from: selectionId) == nil,
+                      !state.effectiveNewSessionIsScratch,
+                      let projectPath = state.effectiveNewSessionProjectPath,
+                      let project = state.projects.first(where: { $0.path == projectPath })
+                else { return }
+                let opt = state.agentOptionsById[selectionId]?.config
+                    .first(where: { $0.category == "model" && $0.type == "select" })
+                let rawModelValue = opt?.choices?
+                    .first(where: { $0.value == shownModelId || $0.shownAs == shownModelId })?.value
+                    ?? shownModelId
+                let isSame = project.defaultModel?.agentId == selectionId
+                    && project.defaultModel?.model == rawModelValue
+                let next: ProjectDefaultModel? = isSame
+                    ? nil
+                    : ProjectDefaultModel(agentId: selectionId, model: rawModelValue)
+                Task {
+                    await state.setProjectDefaultModel(path: project.path, defaultModel: next)
+                }
+            },
             onDone: {
                 ui.activePopover = nil
                 ui.requestComposerFocus()
@@ -5032,7 +5134,7 @@ fileprivate final class WorkbenchUIModel {
         let fileTreeRevision: UInt64
         let query: String
         let selectedSessionID: String?
-        let replicaSeq: Int
+        let toolVersion: Int
         let sessionsCount: Int
     }
 
@@ -5045,10 +5147,12 @@ fileprivate final class WorkbenchUIModel {
     @ObservationIgnored var mentionCompletionCache: (
         key: MentionCompletionCacheKey,
         files: [ComposerMentionRow],
+        disambiguations: [String: ComposerMentionDirDisambiguation],
         sessions: [ComposerSessionMentionRow],
         totalPoolCount: Int
     )? = nil
-    @ObservationIgnored var deletedProjectMentions: [String: (path: String, isFolder: Bool)] = [:]
+    @ObservationIgnored var projectMentionTokensByPath: [String: String] = [:]
+    @ObservationIgnored var deletedProjectMentions: [String: (token: String, isFolder: Bool)] = [:]
     @ObservationIgnored var attemptedFilesLoadProject: String? = nil
     @ObservationIgnored private var projectSetsCache: (count: Int, first: String?, last: String?, files: Set<String>, folders: Set<String>, folderArray: [String])?
 
@@ -5498,8 +5602,9 @@ extension MacWorkbenchView {
             let attachments = state.activeDraftAttachments
             let sessionRefs = state.activeDraftSessionReferences
             let missingSessions = state.missingReferencedSessionIDs(for: sessionRefs)
+            let draftQuotes = state.activeDraftQuotes
             let commandNames = state.activeSlashCommands.map(\.name)
-            let isStarting = !isNewSessionStage && state.activeReplica?.session.status == .starting
+            let isStarting = !isNewSessionStage && state.activeComposerSession?.status == .starting
             let suggestion = (!isNewSessionStage && draft.isEmpty && attachments.isEmpty && state.activeDraftComments.isEmpty)
                 ? state.activeSessionSuggestion
                 : nil
@@ -5522,9 +5627,18 @@ extension MacWorkbenchView {
                     attachments: attachments,
                     sessionReferences: sessionRefs,
                     missingSessionIDs: missingSessions,
+                    quotes: draftQuotes,
+                    removeQuoteLabel: state.l10n.tr("composer.chips.removeQuote"),
                     isMentionPopoverOpen: {
                         if let comp = host.activeRichCompletion(isNewSessionStage: isNewSessionStage),
                            case .mention = comp.mode {
+                            return true
+                        }
+                        return false
+                    },
+                    isSlashPopoverOpen: {
+                        if let comp = host.activeRichCompletion(isNewSessionStage: isNewSessionStage),
+                           case .slash = comp.mode {
                             return true
                         }
                         return false
@@ -5539,6 +5653,15 @@ extension MacWorkbenchView {
                     },
                     onPaste: {
                         host.handleComposerPaste()
+                    },
+                    onPasteQuotes: { payload in
+                        let current = ui.editorController.currentPlainText()
+                        let remapped = state.importDraftQuotes(
+                            raw: payload.raw,
+                            incoming: payload.quotes,
+                            currentText: current
+                        )
+                        return (remapped, state.activeDraftQuotes)
                     },
                     onChipClick: { chip in
                         host.handleChipClick(chip)

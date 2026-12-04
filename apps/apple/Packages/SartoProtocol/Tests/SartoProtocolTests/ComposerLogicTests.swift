@@ -26,6 +26,67 @@ struct ComposerLogicTests {
         #expect(folderMatch.contains(where: { $0.isFolder && $0.path == "apps/apple/macOS" }))
     }
 
+    @Test("disambiguateMentionDirs isolates minimal distinguishing parent dirs and preserves offsets")
+    func mentionDirDisambiguation() {
+        // Unique basenames are untouched.
+        let uniqueRows = [
+            ComposerMentionRow(path: "src/renderer/composer.tsx", isFolder: false),
+            ComposerMentionRow(path: "src/main/index.ts", isFolder: false),
+        ]
+        #expect(ComposerPathMatcher.disambiguateMentionDirs(uniqueRows).isEmpty)
+        #expect(uniqueRows[1].fullPath == "src/main/index.ts")
+        #expect(ComposerMentionRow(path: "src/main", isFolder: true).fullPath == "src/main/")
+
+        // Deep shared prefixes get left-elided (`…/`) with minimal distinguishing parent segments.
+        let composer = ComposerMentionRow(path: "src/renderer/src/features/session/composer/index.ts", isFolder: false)
+        let bots = ComposerMentionRow(path: "src/agent-host/bots/index.ts", isFolder: false)
+        let artifacts = ComposerMentionRow(path: "src/renderer/src/features/artifacts/index.ts", isFolder: false)
+        let map = ComposerPathMatcher.disambiguateMentionDirs([composer, bots, artifacts])
+        #expect(map[composer.id] == ComposerMentionDirDisambiguation(
+            prefixElided: true,
+            prefix: ComposerMentionDirPart(text: "features/", offset: 17),
+            diff: ComposerMentionDirPart(text: "session/composer", offset: 26),
+            suffix: nil
+        ))
+        #expect(map[bots.id] == ComposerMentionDirDisambiguation(
+            prefixElided: false,
+            prefix: ComposerMentionDirPart(text: "src/", offset: 0),
+            diff: ComposerMentionDirPart(text: "agent-host/bots", offset: 4),
+            suffix: nil
+        ))
+        #expect(map[artifacts.id] == ComposerMentionDirDisambiguation(
+            prefixElided: true,
+            prefix: ComposerMentionDirPart(text: "features/", offset: 17),
+            diff: ComposerMentionDirPart(text: "artifacts", offset: 26),
+            suffix: nil
+        ))
+
+        // Shared trailing monorepo segments (`.../src`) are trimmed into `suffix`.
+        let web = ComposerMentionRow(path: "packages/web/src/index.ts", isFolder: false)
+        let api = ComposerMentionRow(path: "packages/api/src/index.ts", isFolder: false)
+        let monoMap = ComposerPathMatcher.disambiguateMentionDirs([web, api])
+        #expect(monoMap[web.id] == ComposerMentionDirDisambiguation(
+            prefixElided: false,
+            prefix: ComposerMentionDirPart(text: "packages/", offset: 0),
+            diff: ComposerMentionDirPart(text: "web", offset: 9),
+            suffix: ComposerMentionDirPart(text: "/src", offset: 12)
+        ))
+        #expect(monoMap[api.id]?.diff == ComposerMentionDirPart(text: "api", offset: 9))
+        #expect(monoMap[api.id]?.suffix == ComposerMentionDirPart(text: "/src", offset: 12))
+
+        // Folders and files with identical basenames are grouped separately, and CJK character offsets align.
+        let folderA = ComposerMentionRow(path: "文档/模块/开发/工具", isFolder: true)
+        let folderB = ComposerMentionRow(path: "文档/测试/工具", isFolder: true)
+        let fileSame = ComposerMentionRow(path: "脚本/工具", isFolder: false)
+        let cjkMap = ComposerPathMatcher.disambiguateMentionDirs([folderA, folderB, fileSame])
+        #expect(cjkMap[fileSame.id] == nil)
+        let dA = cjkMap[folderA.id]!
+        let charsA = Array(folderA.path)
+        #expect(String(charsA[dA.diff.offset..<(dA.diff.offset + dA.diff.text.count)]) == dA.diff.text)
+        #expect(dA.diff.text == "模块/开发")
+        #expect(cjkMap[folderB.id]?.diff == ComposerMentionDirPart(text: "测试", offset: 3))
+    }
+
     @Test("usedFiles returns most recently read/edited known project files without duplicates")
     func usedFilesOrder() {
         let entries: [ThreadEntry] = [
@@ -312,5 +373,185 @@ struct ComposerLogicTests {
         #expect(range("看下https:/") == 2..<9)
         #expect(range("看下https://a.com/x这个和https:/") == 20..<27)
         #expect(range("look https:/") == 5..<12)
+    }
+
+    @Test("Inline quote chips parse, serialize into Markdown blockquotes, handle removal ranges, and preserve clipboard payloads")
+    func inlineQuoteChipsEndToEnd() {
+        let q1 = ComposerDraftQuote(
+            id: "q1",
+            text: "Keep the last cache hit rate\n  even after expiry",
+            entryId: "entry-2",
+            turnNumber: 2
+        )
+        let q2 = ComposerDraftQuote(
+            id: "q2",
+            text: "Add 8s undo toast",
+            entryId: "entry-3",
+            turnNumber: 3
+        )
+        let text = "请帮我把 [[quote:q1]] 调整为 [[quote:q2]] 并忽略 [[quote:missing]] 和 @auth.ts"
+        let chips = ComposerChipsParser.findChips(
+            in: text,
+            commands: [],
+            quotes: [q1, q2],
+            resolveMention: { name in
+                name == "auth.ts" ? ComposerResolvedMention(kind: .file, path: "src/auth.ts") : nil
+            }
+        )
+        #expect(chips.count == 3)
+        if case .quote(_, _, let raw, let quote, let label) = chips[0] {
+            #expect(raw == "[[quote:q1]]")
+            #expect(quote == q1)
+            #expect(label == "Keep the last cache hit rate even after expiry")
+        } else {
+            Issue.record("Expected first chip to be .quote")
+        }
+        #expect(chips[1].quoteID == "q2")
+        #expect(chips[2].rawText == "@auth.ts")
+
+        // Serialize expands resolved tokens to Markdown blockquotes separated by blank lines, leaving unknown tokens literal.
+        let serialized = ComposerQuoteLogic.serialize(text: text, quotes: [q1, q2])
+        #expect(serialized == """
+请帮我把
+
+> Keep the last cache hit rate
+>   even after expiry
+
+调整为
+
+> Add 8s undo toast
+
+并忽略 [[quote:missing]] 和 @auth.ts
+""")
+
+        // Removal range swallows one adjacent space to avoid double spaces.
+        let sample = "alpha [[quote:q1]] beta"
+        let tokRange = (sample as NSString).range(of: "[[quote:q1]]")
+        let rm = ComposerQuoteLogic.chipRemovalRange(in: sample, fromUTF16: tokRange.location, toUTF16: NSMaxRange(tokRange))
+        let afterRemoval = (sample as NSString).replacingCharacters(in: rm, with: "")
+        #expect(afterRemoval == "alpha beta")
+
+        // Trailing quote swallows leading space when no trailing space exists.
+        let trailing = "alpha [[quote:q1]]"
+        let tRange = (trailing as NSString).range(of: "[[quote:q1]]")
+        let tRm = ComposerQuoteLogic.chipRemovalRange(in: trailing, fromUTF16: tRange.location, toUTF16: NSMaxRange(tRange))
+        #expect((trailing as NSString).replacingCharacters(in: tRm, with: "") == "alpha")
+
+        // Clipboard round-trip and ID collision remapping when importing into another draft.
+        let encoded = ComposerQuoteLogic.encodeClipboardPayload(raw: "see [[quote:q1]]", quotes: [q1, q2])
+        #expect(encoded != nil)
+        let decoded = ComposerQuoteLogic.decodeClipboardPayload(encoded!)
+        #expect(decoded?.raw == "see [[quote:q1]]")
+        #expect(decoded?.quotes.count == 1)
+        #expect(decoded?.quotes.first?.id == "q1")
+
+        let collidingExisting = [ComposerDraftQuote(id: "q1", text: "Different quote in target session")]
+        let merged = ComposerQuoteLogic.mergeImportedQuotes(
+            existing: collidingExisting,
+            currentText: "[[quote:q1]]",
+            raw: "pasted [[quote:q1]]",
+            incoming: decoded!.quotes
+        )
+        #expect(merged.quotes.count == 2)
+        #expect(merged.remappedRaw != "pasted [[quote:q1]]")
+        #expect(merged.remappedRaw.hasPrefix("pasted [[quote:q"))
+    }
+
+    @Test("pruneOverflow and mergeImportedQuotes retain newly created and pasted quotes when 64 quotes already exist")
+    func quoteOverflowRetainsNewlyCreatedAndPastedQuotes() {
+        let limit = ComposerQuoteLogic.maxStoredQuotes
+        #expect(limit == 64)
+
+        // Case 1: 60 unreferenced undo quotes + 4 referenced quotes; creating a 65th quote keeps the new quote
+        // and evicts the oldest unreferenced quote.
+        let existingMixed = (1...limit).map { idx in
+            ComposerDraftQuote(id: "q\(idx)", text: "Quote \(idx)")
+        }
+        let activeFourText = (1...4).map { ComposerQuoteLogic.quoteToken(id: "q\($0)") }.joined(separator: " ")
+        let newQuote = ComposerDraftQuote(id: "q65", text: "Brand new 65th quote")
+        let afterCreateMixed = ComposerQuoteLogic.pruneOverflow(
+            items: existingMixed + [newQuote],
+            referencingText: "\(activeFourText) \(ComposerQuoteLogic.quoteToken(id: newQuote.id))"
+        )
+        #expect(afterCreateMixed.count == limit)
+        #expect(afterCreateMixed.contains(newQuote))
+        #expect(!afterCreateMixed.contains { $0.id == "q5" })
+
+        // Case 2: All 64 existing quotes are actively referenced in the draft; creating a 65th quote never drops it.
+        let allReferencedText = existingMixed.map { ComposerQuoteLogic.quoteToken(id: $0.id) }.joined(separator: " ")
+        let afterCreateAllActive = ComposerQuoteLogic.pruneOverflow(
+            items: existingMixed + [newQuote],
+            referencingText: "\(allReferencedText) \(ComposerQuoteLogic.quoteToken(id: newQuote.id))"
+        )
+        #expect(afterCreateAllActive.contains(newQuote))
+        #expect(ComposerQuoteLogic.referencedQuotes(
+            in: "\(allReferencedText) \(ComposerQuoteLogic.quoteToken(id: newQuote.id))",
+            from: afterCreateAllActive
+        ).last == newQuote)
+
+        // Case 3: Pasting a colliding quote via mergeImportedQuotes when 64 quotes already exist (both mixed and all-referenced)
+        // keeps the remapped incoming quote so the pasted token resolves cleanly.
+        let incoming = [ComposerDraftQuote(id: "q1", text: "Imported colliding quote")]
+        let mergedIntoMixed = ComposerQuoteLogic.mergeImportedQuotes(
+            existing: existingMixed,
+            currentText: activeFourText,
+            raw: "check [[quote:q1]]",
+            incoming: incoming
+        )
+        #expect(mergedIntoMixed.quotes.count == limit)
+        let remappedMixedQuotes = ComposerQuoteLogic.referencedQuotes(
+            in: mergedIntoMixed.remappedRaw,
+            from: mergedIntoMixed.quotes
+        )
+        #expect(remappedMixedQuotes.count == 1)
+        #expect(remappedMixedQuotes.first?.text == "Imported colliding quote")
+
+        let mergedIntoAllActive = ComposerQuoteLogic.mergeImportedQuotes(
+            existing: existingMixed,
+            currentText: allReferencedText,
+            raw: "also [[quote:q1]]",
+            incoming: incoming
+        )
+        let remappedAllActiveQuotes = ComposerQuoteLogic.referencedQuotes(
+            in: mergedIntoAllActive.remappedRaw,
+            from: mergedIntoAllActive.quotes
+        )
+        #expect(remappedAllActiveQuotes.count == 1)
+        #expect(remappedAllActiveQuotes.first?.text == "Imported colliding quote")
+    }
+
+    @Test("Disambiguated same-basename file mentions keep distinct tokens and path labels")
+    func disambiguatedSameBasenameFileMentions() {
+        let lookup: [String: ComposerResolvedMention] = [
+            "index.ts": ComposerResolvedMention(kind: .file, path: "src/a/index.ts", attachmentKey: "att-a"),
+            "src/a/index.ts": ComposerResolvedMention(kind: .file, path: "src/a/index.ts", attachmentKey: "att-a"),
+            "src/b/index.ts": ComposerResolvedMention(kind: .file, path: "src/b/index.ts", attachmentKey: "att-b"),
+        ]
+        let chips = ComposerChipsParser.findChips(
+            in: "Compare @index.ts with @src/b/index.ts:10-20",
+            commands: [],
+            resolveMention: { lookup[$0] }
+        )
+        #expect(chips.count == 2)
+        if case .mention(_, _, let kind0, let raw0, let label0, let lines0, let path0, let key0, _) = chips[0] {
+            #expect(kind0 == .file)
+            #expect(raw0 == "@index.ts")
+            #expect(label0 == "index.ts")
+            #expect(lines0 == nil)
+            #expect(path0 == "src/a/index.ts")
+            #expect(key0 == "att-a")
+        } else {
+            Issue.record("Expected first mention chip")
+        }
+        if case .mention(_, _, let kind1, let raw1, let label1, let lines1, let path1, let key1, _) = chips[1] {
+            #expect(kind1 == .file)
+            #expect(raw1 == "@src/b/index.ts:10-20")
+            #expect(label1 == "src/b/index.ts")
+            #expect(lines1 == "10–20")
+            #expect(path1 == "src/b/index.ts")
+            #expect(key1 == "att-b")
+        } else {
+            Issue.record("Expected second mention chip")
+        }
     }
 }

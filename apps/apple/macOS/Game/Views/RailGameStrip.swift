@@ -39,7 +39,8 @@ struct RailGameStrip: View {
                         surface: .widget,
                         // A passive sidebar animation: 30 fps reads the same for pixel art at half the cost.
                         requestedFPS: 30,
-                        paused: paused || !onScreen
+                        paused: paused || !onScreen,
+                        holdsActivityAssertion: false
                     ) { display, now, still in
                         GameArenaCanvasView(
                             display: display,
@@ -69,6 +70,7 @@ struct RailGameStrip: View {
                                 ? l10n.tr("game.todo.pulsePlanClear")
                                 : l10n.tr("game.todo.pulseNode", "\(done)", "\(total)"))
                                 .font(.system(size: 9, weight: .black))
+                                .monospacedDigit()
                                 .foregroundStyle(pulseBig ? GameInk.onSolid(tokens) : GameInk.onAmber(tokens))
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
@@ -130,6 +132,7 @@ struct RailGameStrip: View {
             Text(stageText(state))
                 .font(.system(size: 10))
                 .foregroundStyle((state.pendingOffers > 0 || state.bossReady || state.stuck) ? tokens.prismAmberInk : tokens.secondaryForeground)
+                .monospacedDigit()
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .layoutPriority(0)

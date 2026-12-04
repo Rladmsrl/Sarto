@@ -60,6 +60,7 @@ struct BalatroLoadoutSection: View {
                                         .font(.system(size: 9.5, weight: .bold))
                                     Text(l10n.tr("game.rail.autoOrder", GameFormatting.formatCompact(opt.gain)))
                                         .font(.system(size: 10.5, weight: .bold))
+                                        .monospacedDigit()
                                 }
                                     .foregroundStyle(GameInk.onSuccess(tokens))
                                     .padding(.horizontal, 8)
@@ -113,6 +114,7 @@ struct BalatroLoadoutSection: View {
                         Text(l10n.tr("game.balatro.collectionTitle", "\(benchEntries.count)"))
                             .font(.system(size: 12.5, weight: .bold))
                             .foregroundStyle(tokens.foreground)
+                            .monospacedDigit()
                             .lineLimit(1)
                         Spacer(minLength: 4)
                         if !nonUpgrades.isEmpty {
@@ -318,9 +320,11 @@ struct BalatroLoadoutSection: View {
                 ))
                 .font(.system(size: 12, weight: .bold))
                 .foregroundStyle(tokens.prismAmberInk)
+                .monospacedDigit()
                 Text(costLine)
                     .font(.system(size: 10.5))
                     .foregroundStyle(tokens.secondaryForeground)
+                    .monospacedDigit()
                 if candidate.powerDelta != 0 {
                     Text(l10n.tr(
                         "game.balatro.mergePowerDelta",
@@ -328,6 +332,7 @@ struct BalatroLoadoutSection: View {
                     ))
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(candidate.powerDelta > 0 ? tokens.success : tokens.danger)
+                    .monospacedDigit()
                 }
             }
             Spacer()
@@ -592,6 +597,7 @@ private struct SlotStepBubble: View {
                 Label("+\(GameFormatting.formatCompact(delta))", systemImage: "sparkles")
                     .labelStyle(.titleAndIcon)
                     .font(.system(size: 11.5, weight: .black))
+                    .monospacedDigit()
                     .foregroundStyle(GameInk.onSuccess(tokens))
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
@@ -601,6 +607,7 @@ private struct SlotStepBubble: View {
             } else if let bubble {
                 Text(bubble.label)
                     .font(.system(size: 11.5, weight: .black))
+                    .monospacedDigit()
                     .foregroundStyle(GameFormatting.stepBubbleInk(bubble.kind, tokens: tokens))
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
@@ -672,6 +679,7 @@ private struct InPlaceChipUpgradePopover: View {
             if let gain = lastGainToast, gain > 0 {
                 Text("\(Image(systemName: "sparkles")) \(l10n.tr("game.popover.upgradedToast", GameFormatting.formatCompact(gain)))")
                     .font(.system(size: 11, weight: .bold))
+                    .monospacedDigit()
                     .foregroundStyle(tokens.success)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 5)
@@ -780,11 +788,13 @@ private struct InPlaceChipUpgradePopover: View {
                         Text(gainText)
                             .font(.system(size: 10.5, weight: .bold))
                             .foregroundStyle(tokens.success)
+                            .monospacedDigit()
                     }
                     if let costText {
                         Text(costText)
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(tokens.prismAmberInk)
+                            .monospacedDigit()
                     }
                 }
             }
@@ -866,6 +876,7 @@ private struct ShopChipCard: View {
                         Text(l10n.tr("game.shop.potentialGain", GameFormatting.formatCompact(potentialDelta)))
                             .font(.system(size: 9, weight: .bold))
                             .foregroundStyle(tokens.prismIris)
+                            .monospacedDigit()
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
                             .background(Capsule().fill(tokens.prismIris.opacity(0.13)))

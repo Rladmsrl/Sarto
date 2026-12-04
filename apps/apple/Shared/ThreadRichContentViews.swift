@@ -3388,7 +3388,7 @@ public struct ThreadProseContextMenuConfig {
     public let fullReplyMarkdown: String
     public let isRemoteConnection: Bool
     public let onOpenURLInBrowser: ((URL) -> Void)?
-    public let onQuoteReply: ((String) -> Void)?
+    public let onQuoteReply: ((String, String?) -> Void)?
     public let onRequestPassageComment: ((String, String) -> Void)?
     public let onFindInSession: ((String?) -> Void)?
 
@@ -3400,7 +3400,7 @@ public struct ThreadProseContextMenuConfig {
         fullReplyMarkdown: String = "",
         isRemoteConnection: Bool = false,
         onOpenURLInBrowser: ((URL) -> Void)? = nil,
-        onQuoteReply: ((String) -> Void)? = nil,
+        onQuoteReply: ((String, String?) -> Void)? = nil,
         onRequestPassageComment: ((String, String) -> Void)? = nil,
         onFindInSession: ((String?) -> Void)? = nil
     ) {
@@ -3744,12 +3744,13 @@ public struct ThreadProseTextView: NSViewRepresentable {
                 }
 
             if let onQuoteReply = contextMenuConfig?.onQuoteReply, let passage = passageFallback {
+                let targetEntryID = contextMenuConfig?.entryID.isEmpty == false ? contextMenuConfig?.entryID : nil
                 entries.append(.action(PrismContextMenuItem(
                     id: "thread.quoteReply",
                     title: l10n.tr("contextMenu.quoteReply"),
                     systemImage: "quote.opening"
                 ) {
-                    onQuoteReply(passage)
+                    onQuoteReply(passage, targetEntryID)
                 }))
             }
 

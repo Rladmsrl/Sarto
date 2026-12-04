@@ -508,6 +508,230 @@ public enum SidebarTreeBuilder {
         SidebarSessionIndex(sessions: sessions).archived
     }
 
+    public enum CustomOrderUnlistedPlacement: Sendable {
+        case top
+        case bottom
+    }
+
+    /// Sorts a project or No Project group's top-level session nodes according to `mode` and optional
+    /// `customOrder` (newly created unlisted sessions appear at the top in `.custom` mode).
+    public static func sortNodes(
+        _ nodes: [SidebarSessionNode],
+        mode: ProjectSessionSortMode,
+        customOrder: [String]?,
+        untitledLabel: String
+    ) -> [SidebarSessionNode] {
+        let pinnedMode: PinnedSessionSortMode = switch mode {
+        case .activity: .activity
+        case .created: .created
+        case .name: .name
+        case .custom: .custom
+        }
+        return sortPinnedNodes(
+            nodes,
+            mode: pinnedMode,
+            customOrder: customOrder,
+            unlistedPlacement: .top,
+            untitledLabel: untitledLabel
+        )
+    }
+
+    /// Sorts a sidebar group's top-level session nodes under `PinnedSessionSortMode`.
+    /// - In `.custom` mode:
+    ///   - `.top` (projects / No Project): unlisted new rows appear at the top, newest created first.
+    ///   - `.bottom` (Pinned): unlisted newly pinned rows append at the bottom in pin order.
+    public static func sortPinnedNodes(
+        _ nodes: [SidebarSessionNode],
+        mode: PinnedSessionSortMode,
+        customOrder: [String]?,
+        unlistedPlacement: CustomOrderUnlistedPlacement = .bottom,
+        untitledLabel: String
+    ) -> [SidebarSessionNode] {
+        guard nodes.count > 1 else { return nodes }
+        switch mode {
+        case .pin:
+            return nodes.sorted { a, b in
+                let pa = a.summary.pinnedAt ?? 0
+                let pb = b.summary.pinnedAt ?? 0
+                if pa != pb { return pa < pb }
+                return a.id < b.id
+            }
+
+        case .activity:
+            return nodes.sorted { a, b in
+                if a.summary.updatedAt != b.summary.updatedAt {
+                    return a.summary.updatedAt > b.summary.updatedAt
+                }
+                if a.summary.createdAt != b.summary.createdAt {
+                    return a.summary.createdAt > b.summary.createdAt
+                }
+                return a.id < b.id
+            }
+
+        case .created:
+            return nodes.sorted { a, b in
+                if a.summary.createdAt != b.summary.createdAt {
+                    return a.summary.createdAt > b.summary.createdAt
+                }
+                if a.summary.updatedAt != b.summary.updatedAt {
+                    return a.summary.updatedAt > b.summary.updatedAt
+                }
+                return a.id < b.id
+            }
+
+        case .name:
+            func displayTitle(_ node: SidebarSessionNode) -> String {
+                let raw = (node.summary.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                return raw.isEmpty ? untitledLabel : raw
+            }
+            return nodes.sorted { a, b in
+                let cmp = displayTitle(a).localizedStandardCompare(displayTitle(b))
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                if a.summary.updatedAt != b.summary.updatedAt {
+                    return a.summary.updatedAt > b.summary.updatedAt
+                }
+                return a.id < b.id
+            }
+
+        case .custom:
+            var rank: [String: Int] = [:]
+            if let customOrder {
+                rank.reserveCapacity(customOrder.count)
+                for (idx, id) in customOrder.enumerated() where rank[id] == nil {
+                    rank[id] = idx
+                }
+            }
+            return nodes.sorted { a, b in
+                let ra = rank[a.id]
+                let rb = rank[b.id]
+                if let ra, let rb { return ra < rb }
+                if ra != nil { return unlistedPlacement == .bottom }
+                if rb != nil { return unlistedPlacement == .top }
+                if unlistedPlacement == .bottom {
+                    let pa = a.summary.pinnedAt ?? 0
+                    let pb = b.summary.pinnedAt ?? 0
+                    if pa != pb { return pa < pb }
+                    return a.id < b.id
+                }
+                if a.summary.createdAt != b.summary.createdAt {
+                    return a.summary.createdAt > b.summary.createdAt
+                }
+                if a.summary.updatedAt != b.summary.updatedAt {
+                    return a.summary.updatedAt > b.summary.updatedAt
+                }
+                return a.id < b.id
+            }
+        }
+    }
+
+    /// Orders pinned project/No-Project entries by an optional saved custom `pinnedOrder`,
+    /// appending any pinned entries not yet in `pinnedOrder` in ascending `pinnedAt` order.
+    public static func sortPinnedGroups<T>(
+        _ items: [T],
+        pinnedOrder: [String]?,
+        keyOf: (T) -> String,
+        pinnedAtOf: (T) -> Double
+    ) -> [T] {
+        guard items.count > 1 else { return items }
+        guard let pinnedOrder, !pinnedOrder.isEmpty else {
+            return items.sorted { a, b in
+                let pa = pinnedAtOf(a)
+                let pb = pinnedAtOf(b)
+                if pa != pb { return pa < pb }
+                return keyOf(a) < keyOf(b)
+            }
+        }
+        var rank: [String: Int] = [:]
+        rank.reserveCapacity(pinnedOrder.count)
+        for (idx, key) in pinnedOrder.enumerated() where rank[key] == nil {
+            rank[key] = idx
+        }
+        return items.sorted { a, b in
+            let ka = keyOf(a)
+            let kb = keyOf(b)
+            let ra = rank[ka]
+            let rb = rank[kb]
+            if let ra, let rb { return ra < rb }
+            if ra != nil { return true }
+            if rb != nil { return false }
+            let pa = pinnedAtOf(a)
+            let pb = pinnedAtOf(b)
+            if pa != pb { return pa < pb }
+            return ka < kb
+        }
+    }
+
+    /// Computes the next ordered ID list after moving `movedId` before or after `targetId`.
+    /// Returns nil when the move is invalid or leaves the order unchanged.
+    public static func reorderRowIDs(
+        _ currentIDs: [String],
+        movedID: String,
+        targetID: String,
+        placeAfter: Bool
+    ) -> [String]? {
+        guard movedID != targetID,
+              currentIDs.contains(movedID),
+              currentIDs.contains(targetID)
+        else { return nil }
+        var next = currentIDs.filter { $0 != movedID }
+        guard let targetIdx = next.firstIndex(of: targetID) else { return nil }
+        let insertAt = placeAfter ? targetIdx + 1 : targetIdx
+        next.insert(movedID, at: insertAt)
+        guard next != currentIDs else { return nil }
+        return next
+    }
+
+    /// Reorders `visibleIDs` by moving `movedID` before/after `targetID`, and merges the result back
+    /// into `existingOrder` so entries belonging to currently filtered-out hosts remain intact.
+    public static func reorderFilteredRowIDs(
+        visibleIDs: [String],
+        existingOrder: [String]?,
+        movedID: String,
+        targetID: String,
+        placeAfter: Bool
+    ) -> [String]? {
+        guard let reorderedVisible = reorderRowIDs(
+            visibleIDs,
+            movedID: movedID,
+            targetID: targetID,
+            placeAfter: placeAfter
+        ) else { return nil }
+        guard let existingOrder, !existingOrder.isEmpty else {
+            return reorderedVisible
+        }
+        let visibleSet = Set(reorderedVisible)
+        let hasHidden = existingOrder.contains { !visibleSet.contains($0) }
+        guard hasHidden else {
+            return reorderedVisible
+        }
+        var merged: [String] = []
+        merged.reserveCapacity(reorderedVisible.count + existingOrder.count)
+        var visibleIdx = 0
+        var seen: Set<String> = []
+        for entry in existingOrder {
+            if visibleSet.contains(entry) {
+                while visibleIdx < reorderedVisible.count {
+                    let candidate = reorderedVisible[visibleIdx]
+                    visibleIdx += 1
+                    if seen.insert(candidate).inserted {
+                        merged.append(candidate)
+                        break
+                    }
+                }
+            } else if seen.insert(entry).inserted {
+                merged.append(entry)
+            }
+        }
+        while visibleIdx < reorderedVisible.count {
+            let candidate = reorderedVisible[visibleIdx]
+            visibleIdx += 1
+            if seen.insert(candidate).inserted {
+                merged.append(candidate)
+            }
+        }
+        return merged
+    }
+
     /// Applies Sarto's 5-row cap per project while always keeping running, waiting, or currently-viewed sessions in sight.
     public static func limitRows(
         _ nodes: [SidebarSessionNode],

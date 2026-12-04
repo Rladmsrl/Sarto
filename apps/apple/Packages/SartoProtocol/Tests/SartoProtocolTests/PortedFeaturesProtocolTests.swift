@@ -183,6 +183,33 @@ struct PortedFeaturesProtocolTests {
         #expect(off.promptSuggestions == false)
     }
 
+    @Test("HostSettingsSnapshot decodes localizeUpstreamTitles and sessionTitleConstraints with defaults and normalization")
+    func hostSettingsTitleLocalizationAndConstraints() {
+        let def = HostSettingsSnapshot.from(json: .object(["general": .object([:])]))
+        #expect(def.localizeUpstreamTitles == true)
+        #expect(def.sessionTitleConstraints == "")
+
+        let custom = HostSettingsSnapshot.from(json: .object([
+            "general": .object([
+                "localizeUpstreamTitles": .bool(false),
+                "sessionTitleConstraints": .string("始终使用简体中文，12 字以内"),
+            ]),
+        ]))
+        #expect(custom.localizeUpstreamTitles == false)
+        #expect(custom.sessionTitleConstraints == "始终使用简体中文，12 字以内")
+
+        // Normalization matches TypeScript `normalizeSessionTitleConstraints`
+        #expect(
+            HostSettingsSnapshot.normalizeSessionTitleConstraints("  始终使用简体中文，\n\t12 字以内\u{0000}  ")
+                == "始终使用简体中文， 12 字以内"
+        )
+        #expect(HostSettingsSnapshot.normalizeSessionTitleConstraints("   \n\t  ") == "")
+        let longEmoji = String(repeating: "😀", count: 300) // 600 UTF-16 code units
+        let capped = HostSettingsSnapshot.normalizeSessionTitleConstraints(longEmoji)
+        #expect(capped.utf16.count <= HostSettingsSnapshot.maxSessionTitleConstraintsChars)
+        #expect(capped.utf16.count == 500)
+    }
+
     @Test("AgentSetPinnedModelsParams encodes and sends agents.setPinnedModels")
     func setPinnedModelsContract() async throws {
         let params = AgentSetPinnedModelsParams(agentId: "claude-code", models: ["opus", "sonnet"])
@@ -335,5 +362,185 @@ struct PortedFeaturesProtocolTests {
         #expect(requests[0]["method"] == .string("paths.complete"))
         #expect(requests[0]["params"] == .object(["path": .string("~/")]))
         await session.close()
+    }
+
+    @Test("ProjectInfo, NoProjectInfo, and project sort/pinnedOrder/defaultModel RPCs round-trip cleanly")
+    func projectSortPinnedOrderAndDefaultModelRPCs() async throws {
+        let projectJSON = #"""
+        {
+          "path": "/repo/app",
+          "name": "app",
+          "missing": false,
+          "lastOpenedAt": 1000,
+          "pinnedAt": 2000,
+          "order": 1,
+          "sessionSort": "custom",
+          "sessionOrder": ["s2", "s1"],
+          "defaultModel": { "agentId": "claude-code", "model": "claude-opus-4-6" }
+        }
+        """#
+        let project = try JSONDecoder().decode(ProjectInfo.self, from: Data(projectJSON.utf8))
+        #expect(project.effectiveSessionSort == .custom)
+        #expect(project.sessionOrder == ["s2", "s1"])
+        #expect(project.defaultModel == ProjectDefaultModel(agentId: "claude-code", model: "claude-opus-4-6"))
+
+        // Unknown future sort mode degrades gracefully instead of failing project decode.
+        let futureJSON = #"{"path":"/repo/x","name":"x","sessionSort":"future_mode"}"#
+        let futureProject = try JSONDecoder().decode(ProjectInfo.self, from: Data(futureJSON.utf8))
+        #expect(futureProject.sessionSort == nil)
+        #expect(futureProject.effectiveSessionSort == .activity)
+
+        let noProjJSON = #"""
+        {
+          "pinnedAt": 500,
+          "sessionSort": "name",
+          "sessionOrder": ["n1"],
+          "pinnedSessionSort": "custom",
+          "pinnedSessionOrder": ["p2", "p1"],
+          "pinnedProjectOrder": ["/repo/app", "no-project"]
+        }
+        """#
+        let noProj = try JSONDecoder().decode(NoProjectInfo.self, from: Data(noProjJSON.utf8))
+        #expect(noProj.effectiveSessionSort == .name)
+        #expect(noProj.effectivePinnedSessionSort == .custom)
+        #expect(noProj.pinnedSessionOrder == ["p2", "p1"])
+        #expect(noProj.pinnedProjectOrder == ["/repo/app", "no-project"])
+
+        let transport = PortedFeaturesRecordingTransport { id, _ in
+            .object(["type": .string("response"), "id": .number(id), "result": .null])
+        }
+        let session = SartoHostSession(transport: transport)
+        try await session.setPinnedProjectOrder(["/repo/b", "no-project"])
+        try await session.setProjectSessionSort(path: "/repo/app", sort: .custom, order: ["s2", "s1"])
+        try await session.setProjectSessionSort(path: nil, pinned: true, sort: .pin)
+        try await session.setProjectDefaultModel(
+            path: "/repo/app",
+            defaultModel: ProjectDefaultModel(agentId: "codex", model: "gpt-5.4")
+        )
+        try await session.setProjectDefaultModel(path: "/repo/app", defaultModel: nil)
+
+        let requests = await transport.requests
+        #expect(requests.count == 5)
+        #expect(requests[0]["method"] == .string("projects.setPinnedOrder"))
+        #expect(requests[0]["params"] == .object(["order": .array([.string("/repo/b"), .string("no-project")])]))
+        #expect(requests[1]["method"] == .string("projects.setSessionSort"))
+        #expect(requests[1]["params"] == .object([
+            "path": .string("/repo/app"),
+            "sort": .string("custom"),
+            "order": .array([.string("s2"), .string("s1")]),
+        ]))
+        #expect(requests[2]["params"] == .object([
+            "pinned": .bool(true),
+            "sort": .string("pin"),
+        ]))
+        #expect(requests[3]["method"] == .string("projects.setDefaultModel"))
+        #expect(requests[3]["params"] == .object([
+            "path": .string("/repo/app"),
+            "defaultModel": .object(["agentId": .string("codex"), "model": .string("gpt-5.4")]),
+        ]))
+        #expect(requests[4]["params"] == .object([
+            "path": .string("/repo/app"),
+            "defaultModel": .null,
+        ]))
+        await session.close()
+    }
+
+    @Test("GameStateInfo and GameBattleEvent decode timed push monster startedAt/deadline and stageTimeoutHpPct")
+    func gameTimedPushMonsterAndTimeoutDecode() throws {
+        let stateJSON = #"""
+        {
+          "status": {
+            "available": true,
+            "optedIn": true,
+            "enabled": true,
+            "connected": true,
+            "queued": 0
+          },
+          "state": {
+            "revision": 42,
+            "serverNow": 1700000005000,
+            "hero": { "name": "Arcader", "tag": "1024", "registered": true },
+            "stage": {
+              "chapter": 2,
+              "stage": 4,
+              "kills": 7,
+              "killsNeeded": 20,
+              "required": 260,
+              "bossRequired": 400,
+              "stuck": true,
+              "timeoutHpPct": 37.6
+            },
+            "battle": {
+              "monster": {
+                "name": "flaky-test",
+                "hp": 90,
+                "maxHp": 240,
+                "elite": false,
+                "push": true,
+                "startedAt": 1700000000000,
+                "deadline": 1700000015000
+              }
+            }
+          }
+        }
+        """#
+        let value = try JSONDecoder().decode(JSONValue.self, from: Data(stateJSON.utf8))
+        let (_, decodedState) = HostEvent.gameSubscription(value)
+        let state = try #require(decodedState)
+        #expect(state.stageTimeoutHpPct == 38)
+        #expect(state.monster?.name == "flaky-test")
+        #expect(state.monster?.push == true)
+        #expect(state.monster?.startedAt == 1_700_000_000_000)
+        #expect(state.monster?.deadline == 1_700_000_015_000)
+
+        // Older or non-positive timestamps/timeout percentages decode cleanly as nil.
+        let legacyJSON = #"""
+        {
+          "hero": { "name": "Legacy" },
+          "stage": { "chapter": 1, "stage": 1, "timeoutHpPct": 0 },
+          "battle": {
+            "monster": { "name": "null-pointer", "hp": 10, "maxHp": 10, "startedAt": 0, "deadline": -5 }
+          }
+        }
+        """#
+        let legacyObj = try #require(try JSONDecoder().decode(JSONValue.self, from: Data(legacyJSON.utf8)).objectValue)
+        let legacyState = try #require(GameStateInfo(legacyObj))
+        #expect(legacyState.stageTimeoutHpPct == nil)
+        #expect(legacyState.monster?.startedAt == nil)
+        #expect(legacyState.monster?.deadline == nil)
+
+        // Spawn battle event carries optional startedAt and deadline.
+        let battleEnvelope = #"""
+        {
+          "type": "event",
+          "event": {
+            "type": "game.frame",
+            "frame": {
+              "type": "battle",
+              "events": [
+                {
+                  "at": 1700000002000,
+                  "kind": "spawn",
+                  "monster": "race-condition",
+                  "hp": 300,
+                  "maxHp": 300,
+                  "push": true,
+                  "startedAt": 1700000002000,
+                  "deadline": 1700000017000
+                }
+              ]
+            }
+          }
+        }
+        """#
+        let event = HostEvent.decode(fromEnvelopeData: Data(battleEnvelope.utf8))
+        guard case .gameFrame(.battle(let events)) = event, let spawn = events.first else {
+            Issue.record("Expected .gameFrame(.battle) with spawn event")
+            return
+        }
+        #expect(spawn.kind == "spawn")
+        #expect(spawn.push == true)
+        #expect(spawn.startedAt == 1_700_000_002_000)
+        #expect(spawn.deadline == 1_700_000_017_000)
     }
 }

@@ -38,6 +38,8 @@ final class ComposerEditorController {
     var isComposing: Bool = false
     /// Whether the mention popover was already open when IME composition started (mirrors `prompt-box.tsx`).
     var compositionStartedWithMentionOpen: Bool = false
+    /// Whether the slash command popover was already open when IME composition started.
+    var compositionStartedWithSlashOpen: Bool = false
     var measuredContentHeight: CGFloat = 34
     /// Draft attachment IDs currently represented by inline `@` chips in the editor text.
     var mentionedAttachmentIDs: Set<UUID> = []
@@ -68,12 +70,20 @@ final class ComposerEditorController {
         textView?.applyProgrammaticText(text, caretUTF16: caretUTF16, recordUndo: recordUndo)
     }
 
+    func syncQuotes(_ quotes: [ComposerDraftQuote]) {
+        textView?.config.quotes = quotes
+    }
+
     func insertPlainText(_ text: String) {
         textView?.insertUserPlainText(text)
     }
 
     func commitMarkedTextIfNeeded() {
         textView?.commitActiveCompositionIfNeeded()
+    }
+
+    func discardMarkedTextIfNeeded() {
+        textView?.discardMarkedTextIfNeeded()
     }
 
     func keepLinkAsText(url: String) {
@@ -114,12 +124,15 @@ final class ComposerChipAttachment: NSTextAttachment {
     let rawToken: String
     var isSelected: Bool
     let hasThumbnail: Bool
+    /// Trailing clickable hit-zone width (in points) that removes the chip directly (used by `.quote`).
+    let closeHitWidth: CGFloat
 
     init(
         chip: ComposerChip,
         rawToken: String,
         isSelected: Bool,
         hasThumbnail: Bool,
+        closeHitWidth: CGFloat = 0,
         image: NSImage,
         baselineOffset: CGFloat
     ) {
@@ -127,6 +140,7 @@ final class ComposerChipAttachment: NSTextAttachment {
         self.rawToken = rawToken
         self.isSelected = isSelected
         self.hasThumbnail = hasThumbnail
+        self.closeHitWidth = closeHitWidth
         super.init(data: nil, ofType: nil)
         self.image = image
         self.bounds = CGRect(x: 0, y: baselineOffset, width: image.size.width, height: image.size.height)
@@ -152,14 +166,19 @@ private enum ComposerChipRenderer {
         tokens: PrismTokens,
         fontSize: CGFloat,
         thumbImage: NSImage?
-    ) -> (image: NSImage, baselineOffset: CGFloat) {
+    ) -> (image: NSImage, baselineOffset: CGFloat, closeHitWidth: CGFloat) {
+        let isQuoteChip: Bool = {
+            if case .quote = chip { return true }
+            return false
+        }()
+        let closeHitWidth: CGFloat = isQuoteChip ? 22 : 0
         let pillHeight = max(20, round(fontSize + 6.5))
         let baselineOffset = -round((pillHeight - fontSize * 0.72) / 2.0) + 1.0
         let paletteTag = "\(tokens.palette.rawValue)-\(tokens.palette.isDark ? "d" : "l")-\(Int(fontSize * 10))"
         let cacheKey = "\(paletteTag)|\(selected ? "1" : "0")|\(chipCacheSignature(chip))|\(thumbImage != nil ? "t" : "n")" as NSString
 
         if thumbImage == nil, let cached = cache.object(forKey: cacheKey) {
-            return (cached, baselineOffset)
+            return (cached, baselineOffset, closeHitWidth)
         }
 
         let isMissing: Bool = {
@@ -170,7 +189,7 @@ private enum ComposerChipRenderer {
             }
         }()
 
-        let textFont = NSFont.systemFont(ofSize: max(11.5, fontSize - 2.0), weight: .medium)
+        let textFont = NSFont.systemFont(ofSize: max(11.5, fontSize - 2.0), weight: isQuoteChip ? .regular : .medium)
         let secondaryFont = NSFont.systemFont(ofSize: max(11.0, fontSize - 2.5), weight: .regular)
         let primaryColor = NSColor(isMissing ? tokens.mutedForeground : tokens.foreground)
         let mutedColor = NSColor(tokens.mutedForeground)
@@ -182,6 +201,9 @@ private enum ComposerChipRenderer {
         case .command(_, _, let name):
             labelAttr.append(NSAttributedString(string: "/", attributes: [.font: textFont, .foregroundColor: accentColor.withAlphaComponent(0.6)]))
             labelAttr.append(NSAttributedString(string: name, attributes: [.font: textFont, .foregroundColor: accentColor]))
+
+        case .quote(_, _, _, _, let label):
+            labelAttr.append(NSAttributedString(string: label, attributes: [.font: textFont, .foregroundColor: primaryColor]))
 
         case .session(_, _, _, _, let title, _, let missing):
             var attrs: [NSAttributedString.Key: Any] = [.font: textFont, .foregroundColor: primaryColor]
@@ -224,14 +246,16 @@ private enum ComposerChipRenderer {
             }
         }
 
-        let maxTextWidth: CGFloat = 240
+        let maxTextWidth: CGFloat = isQuoteChip ? 190 : 240
         let rawTextSize = labelAttr.size()
         let drawnTextWidth = min(ceil(rawTextSize.width), maxTextWidth)
-        let iconSize: CGFloat = thumbImage != nil ? 14 : 12.5
+        let iconSize: CGFloat = thumbImage != nil ? 14 : (isQuoteChip ? 10.5 : 12.5)
         let padLeft: CGFloat = 6
-        let padRight: CGFloat = 7
+        let closeGap: CGFloat = isQuoteChip ? 4 : 0
+        let closeIconWidth: CGFloat = isQuoteChip ? 13 : 0
+        let padRight: CGFloat = isQuoteChip ? 5 : 7
         let gap: CGFloat = 5
-        let totalWidth = ceil(padLeft + iconSize + gap + drawnTextWidth + padRight)
+        let totalWidth = ceil(padLeft + iconSize + gap + drawnTextWidth + closeGap + closeIconWidth + padRight)
         let pillSize = NSSize(width: totalWidth + 2, height: pillHeight)
 
         let isSessionChip: Bool = {
@@ -254,6 +278,10 @@ private enum ComposerChipRenderer {
             fillColor = accentColor.withAlphaComponent(tokens.palette.isDark ? 0.16 : 0.10)
             strokeColor = accentColor.withAlphaComponent(tokens.palette.isDark ? 0.45 : 0.35)
             strokeWidth = 0.9
+        } else if isQuoteChip {
+            fillColor = NSColor(tokens.surface2).withAlphaComponent(tokens.palette.isDark ? 0.72 : 0.85)
+            strokeColor = NSColor(tokens.borderEtched).withAlphaComponent(0.95)
+            strokeWidth = 0.9
         } else {
             fillColor = NSColor(tokens.surface2).withAlphaComponent(tokens.palette.isDark ? 0.92 : 0.95)
             strokeColor = NSColor(tokens.borderStrong).withAlphaComponent(0.85)
@@ -266,6 +294,9 @@ private enum ComposerChipRenderer {
         case .command:
             symbolName = "command"
             symbolTint = accentColor
+        case .quote:
+            symbolName = "quote.opening"
+            symbolTint = mutedColor
         case .session(_, _, _, _, _, _, let missing):
             if missing {
                 symbolName = "exclamationmark.triangle.fill"
@@ -343,7 +374,7 @@ private enum ComposerChipRenderer {
                 )
                 NSGraphicsContext.restoreGraphicsState()
             } else if let sym = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil) {
-                let cfg = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .semibold)
+                let cfg = NSImage.SymbolConfiguration(pointSize: isQuoteChip ? 9.5 : 10.5, weight: .semibold)
                 let configured = sym.withSymbolConfiguration(cfg) ?? sym
                 let tinted = Self.tintedSymbol(configured, color: symbolTint)
                 let symSize = tinted.size
@@ -372,6 +403,28 @@ private enum ComposerChipRenderer {
                 height: rawTextSize.height
             )
             labelAttr.draw(with: textRect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+
+            if isQuoteChip, let closeSym = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil) {
+                let closeCfg = NSImage.SymbolConfiguration(pointSize: 8.5, weight: .semibold)
+                let configured = closeSym.withSymbolConfiguration(closeCfg) ?? closeSym
+                let tinted = Self.tintedSymbol(configured, color: mutedColor.withAlphaComponent(0.85))
+                let symSize = tinted.size
+                let closeBoxX = 1 + padLeft + iconSize + gap + drawnTextWidth + closeGap
+                let closeRect = NSRect(
+                    x: closeBoxX + (closeIconWidth - symSize.width) / 2.0,
+                    y: (rect.height - symSize.height) / 2.0,
+                    width: symSize.width,
+                    height: symSize.height
+                )
+                tinted.draw(
+                    in: closeRect,
+                    from: .zero,
+                    operation: .sourceOver,
+                    fraction: 1.0,
+                    respectFlipped: true,
+                    hints: nil
+                )
+            }
             return true
         }
         image.isTemplate = false
@@ -379,7 +432,7 @@ private enum ComposerChipRenderer {
         if thumbImage == nil {
             cache.setObject(image, forKey: cacheKey)
         }
-        return (image, baselineOffset)
+        return (image, baselineOffset, closeHitWidth)
     }
 
     private static func tintedSymbol(_ image: NSImage, color: NSColor) -> NSImage {
@@ -399,6 +452,8 @@ private enum ComposerChipRenderer {
         switch chip {
         case .command(_, _, let name):
             return "c:\(name)"
+        case .quote(_, _, _, let quote, let label):
+            return "q:\(quote.id):\(label)"
         case .session(_, _, _, let sid, let title, _, let missing):
             return "s:\(sid):\(title):\(missing ? "1" : "0")"
         case .mention(_, _, let kind, _, let label, let lines, _, _, let missing):
@@ -598,6 +653,8 @@ final class ComposerNSTextView: NSTextView {
         var attachments: [DraftAttachmentItem]
         var sessionReferences: [DraftSessionReference]
         var missingSessionIDs: Set<String>
+        var quotes: [ComposerDraftQuote]
+        var removeQuoteLabel: String
     }
 
     struct Callbacks {
@@ -605,11 +662,15 @@ final class ComposerNSTextView: NSTextView {
         var onCaretChange: (Int?) -> Void
         var onKeyDown: (NSEvent) -> Bool
         var onPaste: () -> Bool
+        var onPasteQuotes: (ComposerClipboardQuotesPayload) -> (text: String, quotes: [ComposerDraftQuote])
         var onChipClick: (ComposerChip) -> Void
         var onMentionDeleted: ([UUID]) -> Void
         var onSessionRefDeleted: ([String]) -> Void
         var isMentionPopoverOpen: () -> Bool
+        var isSlashPopoverOpen: () -> Bool
     }
+
+    private static let quotePasteboardType = NSPasteboard.PasteboardType(ComposerQuoteLogic.pasteboardTypeIdentifier)
 
     private struct UndoSnapshot: Equatable {
         let text: String
@@ -788,6 +849,27 @@ final class ComposerNSTextView: NSTextView {
             if ctrl.isComposing {
                 ctrl.isComposing = false
             }
+            ctrl.compositionStartedWithMentionOpen = false
+            ctrl.compositionStartedWithSlashOpen = false
+        }
+    }
+
+    /// Discards uncommitted IME marked text and restores `NSTextStorage` and the selection
+    /// to the committed plain text so slice-based completion/quote edits never leave half-typed pinyin behind.
+    func discardMarkedTextIfNeeded() {
+        guard hasMarkedText() else { return }
+        let previousExternal = lastSyncedExternalText
+        let marked = markedRange()
+        let committed = committedPlainText()
+        let committedCaret = marked.location != NSNotFound
+            ? plainOffset(forDisplayOffset: marked.location)
+            : min((committed as NSString).length, lastCommittedSnapshot.caretUTF16)
+        discardActiveComposition()
+        applyProgrammaticText(committed, caretUTF16: committedCaret, recordUndo: false)
+        if committed != previousExternal {
+            callbacks.onTextChange(committed, committedCaret)
+        } else {
+            callbacks.onCaretChange(committedCaret)
         }
     }
 
@@ -806,12 +888,17 @@ final class ComposerNSTextView: NSTextView {
         let wasComposing = hasMarkedText()
         if !wasComposing {
             controller?.compositionStartedWithMentionOpen = callbacks.isMentionPopoverOpen()
+            controller?.compositionStartedWithSlashOpen = callbacks.isSlashPopoverOpen()
         }
         super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
         let nowComposing = hasMarkedText()
         mutateController { ctrl in
             if ctrl.isComposing != nowComposing {
                 ctrl.isComposing = nowComposing
+            }
+            if !nowComposing {
+                ctrl.compositionStartedWithMentionOpen = false
+                ctrl.compositionStartedWithSlashOpen = false
             }
         }
         reportMeasuredHeight()
@@ -825,6 +912,8 @@ final class ComposerNSTextView: NSTextView {
             if ctrl.isComposing {
                 ctrl.isComposing = false
             }
+            ctrl.compositionStartedWithMentionOpen = false
+            ctrl.compositionStartedWithSlashOpen = false
         }
         // Skip re-entrant storage mutations while AppKit is mid-`insertText` or we are discarding/syncing.
         guard !isDiscardingMarkedText, !isHandlingDirectEdit, !isSyncingStorage, !isUpdatingFromSwiftUI else {
@@ -863,6 +952,8 @@ final class ComposerNSTextView: NSTextView {
                 if ctrl.isComposing {
                     ctrl.isComposing = false
                 }
+                ctrl.compositionStartedWithMentionOpen = false
+                ctrl.compositionStartedWithSlashOpen = false
             }
         }
         if !hasMarkedText() {
@@ -1140,8 +1231,11 @@ final class ComposerNSTextView: NSTextView {
                 return true
             }
 
-            // Cmd+V: route through smart paste handler (files, long text > 10k chars, images, single URL).
+            // Cmd+V: preserve internal quote chips first, then route through smart paste handler.
             if flags == .command && key == "v" {
+                if tryPasteQuotedPayload() {
+                    return true
+                }
                 if callbacks.onPaste() {
                     return true
                 }
@@ -1156,8 +1250,22 @@ final class ComposerNSTextView: NSTextView {
         return super.performKeyEquivalent(with: event)
     }
 
+    private func tryPasteQuotedPayload() -> Bool {
+        guard let data = NSPasteboard.general.data(forType: Self.quotePasteboardType),
+              let payload = ComposerQuoteLogic.decodeClipboardPayload(data)
+        else { return false }
+        let imported = callbacks.onPasteQuotes(payload)
+        guard !imported.text.isEmpty else { return false }
+        config.quotes = imported.quotes
+        insertUserPlainText(imported.text)
+        return true
+    }
+
     override func paste(_ sender: Any?) {
         guard !config.isDisabled else { return }
+        if tryPasteQuotedPayload() {
+            return
+        }
         if callbacks.onPaste() {
             return
         }
@@ -1171,17 +1279,25 @@ final class ComposerNSTextView: NSTextView {
         guard sel.length > 0, let storage = textStorage else {
             return super.writeSelection(to: pboard, types: types)
         }
-        var out = ""
+        var rawOut = ""
         let ns = storage.string as NSString
         storage.enumerateAttribute(.attachment, in: sel) { value, range, _ in
             if let chipAtt = value as? ComposerChipAttachment {
-                out.append(chipAtt.rawToken)
+                rawOut.append(chipAtt.rawToken)
             } else {
-                out.append(ns.substring(with: range))
+                rawOut.append(ns.substring(with: range))
             }
         }
+        let plainOut = ComposerQuoteLogic.serialize(text: rawOut, quotes: config.quotes)
+        let quotePayload = ComposerQuoteLogic.encodeClipboardPayload(raw: rawOut, quotes: config.quotes)
         pboard.clearContents()
-        pboard.setString(out, forType: .string)
+        if let quotePayload {
+            pboard.declareTypes([.string, Self.quotePasteboardType], owner: nil)
+            pboard.setString(plainOut, forType: .string)
+            pboard.setData(quotePayload, forType: Self.quotePasteboardType)
+        } else {
+            pboard.setString(plainOut, forType: .string)
+        }
         return true
     }
 
@@ -1215,6 +1331,8 @@ final class ComposerNSTextView: NSTextView {
                 if ctrl.isComposing {
                     ctrl.isComposing = false
                 }
+                ctrl.compositionStartedWithMentionOpen = false
+                ctrl.compositionStartedWithSlashOpen = false
             }
         }
         if !hasMarkedText() {
@@ -1250,6 +1368,8 @@ final class ComposerNSTextView: NSTextView {
                 if ctrl.isComposing {
                     ctrl.isComposing = false
                 }
+                ctrl.compositionStartedWithMentionOpen = false
+                ctrl.compositionStartedWithSlashOpen = false
             }
         }
         if !hasMarkedText() {
@@ -1447,12 +1567,13 @@ final class ComposerNSTextView: NSTextView {
         let plainSelStart = overridePlainCaret ?? currentSel.location
         let plainSelEnd = overridePlainCaret ?? NSMaxRange(currentSel)
 
-        let attachmentsByToken = buildAttachmentLookup()
+        let attachmentsByToken = buildAttachmentLookup(in: currentPlain)
         let chips = ComposerChipsParser.findChips(
             in: currentPlain,
             commands: config.commandNames,
             sessionReferences: config.sessionReferences,
             missingSessionIDs: config.missingSessionIDs,
+            quotes: config.quotes,
             resolveMention: { token in
                 self.resolveMention(token, attachmentsByToken: attachmentsByToken)
             }
@@ -1556,6 +1677,7 @@ final class ComposerNSTextView: NSTextView {
                     rawToken: chip.rawText,
                     isSelected: isSelected,
                     hasThumbnail: thumb != nil,
+                    closeHitWidth: rendered.closeHitWidth,
                     image: rendered.image,
                     baselineOffset: rendered.baselineOffset
                 )
@@ -1676,19 +1798,40 @@ final class ComposerNSTextView: NSTextView {
         return true
     }
 
-    private func buildAttachmentLookup() -> [String: DraftAttachmentItem] {
+    private func buildAttachmentLookup(in plainText: String) -> [String: DraftAttachmentItem] {
+        let nonText = config.attachments.filter { $0.kind != .text }
         var map: [String: DraftAttachmentItem] = [:]
-        for item in config.attachments where item.kind != .text {
-            if map[item.mentionTokenName] == nil {
-                map[item.mentionTokenName] = item
-            }
-            if map[item.name] == nil {
-                map[item.name] = item
-            }
-            if let rel = item.projectRelativePath, map[rel] == nil {
+        var explicitlyPathReferencedIDs = Set<UUID>()
+
+        for item in nonText {
+            guard let rel = item.projectRelativePath else { continue }
+            if map[rel] == nil {
                 map[rel] = item
-                if item.kind == .folder && !rel.hasSuffix("/") {
-                    map["\(rel)/"] = item
+            }
+            if item.kind == .folder && !rel.hasSuffix("/") {
+                let withSlash = "\(rel)/"
+                if map[withSlash] == nil {
+                    map[withSlash] = item
+                }
+                if plainText.contains("@\(withSlash)") || plainText.contains("@\(rel)") {
+                    explicitlyPathReferencedIDs.insert(item.id)
+                }
+            } else if plainText.contains("@\(rel)") {
+                explicitlyPathReferencedIDs.insert(item.id)
+            }
+        }
+
+        for pass in 0..<2 {
+            for item in nonText {
+                let isExplicitPath = explicitlyPathReferencedIDs.contains(item.id)
+                if (pass == 0 && isExplicitPath) || (pass == 1 && !isExplicitPath) {
+                    continue
+                }
+                if map[item.mentionTokenName] == nil {
+                    map[item.mentionTokenName] = item
+                }
+                if map[item.name] == nil {
+                    map[item.name] = item
                 }
             }
         }
@@ -1791,7 +1934,7 @@ final class ComposerNSTextView: NSTextView {
 
     // MARK: - Chip Click & Delayed Hover Preview
 
-    private func chipHit(at windowPoint: NSPoint) -> (chip: ComposerChip, charIndex: Int, rectInView: NSRect)? {
+    private func chipHit(at windowPoint: NSPoint) -> (chip: ComposerChip, charIndex: Int, rectInView: NSRect, localPoint: NSPoint, attachment: ComposerChipAttachment)? {
         guard let lm = layoutManager, let tc = textContainer, let storage = textStorage, storage.length > 0 else {
             return nil
         }
@@ -1814,12 +1957,30 @@ final class ComposerNSTextView: NSTextView {
             height: glyphRect.height
         )
         guard viewRect.insetBy(dx: -2, dy: -2).contains(local) else { return nil }
-        return (att.chip, charIdx, viewRect)
+        return (att.chip, charIdx, viewRect, local, att)
     }
 
     override func mouseDown(with event: NSEvent) {
         if let hit = chipHit(at: event.locationInWindow) {
             clearHover()
+            if !config.isDisabled,
+               hit.attachment.closeHitWidth > 0,
+               hit.localPoint.x >= hit.rectInView.maxX - hit.attachment.closeHitWidth {
+                if window?.firstResponder !== self {
+                    window?.makeFirstResponder(self)
+                }
+                let current = plainText()
+                let rm = ComposerQuoteLogic.chipRemovalRange(
+                    in: current,
+                    fromUTF16: hit.chip.fromUTF16,
+                    toUTF16: hit.chip.toUTF16
+                )
+                let next = (current as NSString).replacingCharacters(in: rm, with: "")
+                let nextCaret = min(rm.location, (next as NSString).length)
+                applyProgrammaticText(next, caretUTF16: nextCaret, recordUndo: true)
+                callbacks.onTextChange(next, nextCaret)
+                return
+            }
             callbacks.onChipClick(hit.chip)
             return
         }
@@ -1829,13 +1990,20 @@ final class ComposerNSTextView: NSTextView {
     override func mouseMoved(with event: NSEvent) {
         super.mouseMoved(with: event)
         guard let hit = chipHit(at: event.locationInWindow) else {
-            if hoveredCharIndex != nil {
+            if hoveredCharIndex != nil || toolTip != nil {
                 clearHover()
                 NSCursor.iBeam.set()
             }
             return
         }
         NSCursor.pointingHand.set()
+        let overCloseZone = !config.isDisabled
+            && hit.attachment.closeHitWidth > 0
+            && hit.localPoint.x >= hit.rectInView.maxX - hit.attachment.closeHitWidth
+        let nextToolTip = overCloseZone && !config.removeQuoteLabel.isEmpty ? config.removeQuoteLabel : nil
+        if toolTip != nextToolTip {
+            toolTip = nextToolTip
+        }
         if hoveredCharIndex == hit.charIndex { return }
         hoveredCharIndex = hit.charIndex
         hoverTask?.cancel()
@@ -1865,6 +2033,9 @@ final class ComposerNSTextView: NSTextView {
         hoverTask?.cancel()
         hoverTask = nil
         hoveredCharIndex = nil
+        if toolTip != nil {
+            toolTip = nil
+        }
         mutateController { ctrl in
             if ctrl.hoveredChip != nil {
                 ctrl.hoveredChip = nil
@@ -1891,6 +2062,7 @@ final class ComposerNSTextView: NSTextView {
             || config.attachments != next.attachments
             || config.sessionReferences != next.sessionReferences
             || config.missingSessionIDs != next.missingSessionIDs
+            || config.quotes != next.quotes
         let placeholderChanged = config.placeholder != next.placeholder
         let disabledChanged = config.isDisabled != next.isDisabled
         config = next
@@ -1975,11 +2147,15 @@ struct ComposerTextEditor: NSViewRepresentable {
     let attachments: [DraftAttachmentItem]
     let sessionReferences: [DraftSessionReference]
     let missingSessionIDs: Set<String>
+    let quotes: [ComposerDraftQuote]
+    let removeQuoteLabel: String
     let isMentionPopoverOpen: () -> Bool
+    let isSlashPopoverOpen: () -> Bool
     let onTextChange: (String, Int?) -> Void
     let onCaretChange: (Int?) -> Void
     let onKeyDown: (NSEvent) -> Bool
     let onPaste: () -> Bool
+    let onPasteQuotes: (ComposerClipboardQuotesPayload) -> (text: String, quotes: [ComposerDraftQuote])
     let onChipClick: (ComposerChip) -> Void
     let onMentionDeleted: ([UUID]) -> Void
     let onSessionRefDeleted: ([String]) -> Void
@@ -2031,7 +2207,9 @@ struct ComposerTextEditor: NSViewRepresentable {
             commandNames: commandNames,
             attachments: attachments,
             sessionReferences: sessionReferences,
-            missingSessionIDs: missingSessionIDs
+            missingSessionIDs: missingSessionIDs,
+            quotes: quotes,
+            removeQuoteLabel: removeQuoteLabel
         )
     }
 
@@ -2041,10 +2219,12 @@ struct ComposerTextEditor: NSViewRepresentable {
             onCaretChange: onCaretChange,
             onKeyDown: onKeyDown,
             onPaste: onPaste,
+            onPasteQuotes: onPasteQuotes,
             onChipClick: onChipClick,
             onMentionDeleted: onMentionDeleted,
             onSessionRefDeleted: onSessionRefDeleted,
-            isMentionPopoverOpen: isMentionPopoverOpen
+            isMentionPopoverOpen: isMentionPopoverOpen,
+            isSlashPopoverOpen: isSlashPopoverOpen
         )
     }
 }

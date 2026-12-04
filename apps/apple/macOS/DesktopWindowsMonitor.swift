@@ -71,10 +71,25 @@ final class DesktopWindowsMonitor {
         onVisibilityChanged?(visible)
     }
 
+    private static let excludedWindowIdentifiers = ["prism-settings", "expedition"]
+
+    private static func isWorkbenchWindow(_ window: NSWindow) -> Bool {
+        guard !(window is NSPanel), window.canBecomeMain else { return false }
+        if let rawID = window.identifier?.rawValue {
+            for excluded in excludedWindowIdentifiers where rawID == excluded || rawID.hasPrefix("\(excluded)-") || rawID.contains(excluded) {
+                return false
+            }
+        }
+        return true
+    }
+
     private static func anyWindowShows() -> Bool {
         guard !NSApp.isHidden else { return false }
         return NSApp.windows.contains { window in
-            !(window is NSPanel) && window.canBecomeMain && window.isVisible && !window.isMiniaturized
+            isWorkbenchWindow(window)
+                && window.isVisible
+                && !window.isMiniaturized
+                && window.occlusionState.contains(.visible)
         }
     }
 }

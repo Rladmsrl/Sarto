@@ -25,8 +25,10 @@ struct GameSurfaceProbe: NSViewRepresentable {
 
     private func update(_ view: ProbeView) {
         let storeChanged = view.store !== store
-        if storeChanged, let oldStore = view.store {
-            oldStore.setSurface(ObjectIdentifier(view), shown: false)
+        if storeChanged {
+            if let oldStore = view.store {
+                oldStore.setSurface(ObjectIdentifier(view), shown: false)
+            }
             view.resetReported()
         }
         let needsEval = view.requiresActiveApp != requiresActiveApp || storeChanged

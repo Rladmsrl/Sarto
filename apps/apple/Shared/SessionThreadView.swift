@@ -41,7 +41,7 @@ public struct SessionThreadView: View {
     public let forceScrollToBottomToken: Int
     public let outlineEntries: [OutlineEntryInfo]
     public let onLoadThroughPos: ((Int) async -> Bool)?
-    public let onQuoteReply: ((String) -> Void)?
+    public let onQuoteReply: ((String, String?) -> Void)?
     public let onAddPassageComment: ((String?, String, String) -> Void)?
     public let onRunCommandInTerminal: ((String) -> Void)?
     public let cardActions: ThreadEntryCardActions
@@ -430,7 +430,7 @@ public struct SessionThreadView: View {
         forceScrollToBottomToken: Int = 0,
         outlineEntries: [OutlineEntryInfo] = [],
         onLoadThroughPos: ((Int) async -> Bool)? = nil,
-        onQuoteReply: ((String) -> Void)? = nil,
+        onQuoteReply: ((String, String?) -> Void)? = nil,
         onAddPassageComment: ((String?, String, String) -> Void)? = nil,
         onRunCommandInTerminal: ((String) -> Void)? = nil,
         cardActions: ThreadEntryCardActions = .init(),
@@ -2726,7 +2726,8 @@ public struct SessionThreadView: View {
                     if let onQuoteReply {
                         Button {
                             let picked = Self.currentThreadSelectedText() ?? ThreadTimelineBuilder.truncateSingleLine(footer.replyText, maxChars: 240)
-                            onQuoteReply(picked)
+                            let targetEntryID = footer.forkEntryID.flatMap { $0.isEmpty ? nil : $0 }
+                            onQuoteReply(picked, targetEntryID)
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: "quote.opening")

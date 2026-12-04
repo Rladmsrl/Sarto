@@ -4,7 +4,7 @@ import SwiftUI
 
 /// Scheme B persistent left dashboard sidebar (214pt):
 /// Hero card (identity, live animated Total Power with full formula popover, animated Coins) |
-/// 4-page single-screen navigation (`⌘1`–`⌘4`) | Single canonical pinned Idle Vault card at bottom.
+/// 5-page single-screen navigation (`⌘1`–`⌘5`) | Single canonical pinned Idle Vault card at bottom.
 struct ExpeditionSidebarView: View {
     @Environment(\.prismTokens) private var tokens
     @Environment(\.prismL10n) private var l10n
@@ -20,7 +20,7 @@ struct ExpeditionSidebarView: View {
     @State private var showFormulaPopover = false
 
     var body: some View {
-        let onFire = state.power >= state.stageRequired
+        let onFire = !state.stuck && (state.bossReady ? state.power >= state.bossRequired : state.power >= state.stageRequired)
 
         VStack(alignment: .leading, spacing: 10) {
             heroSummaryCard(onFire: onFire)
@@ -201,7 +201,7 @@ struct ExpeditionSidebarView: View {
         }
     }
 
-    // MARK: - 4-Item Vertical Navigation
+    // MARK: - 5-Item Vertical Navigation
 
     private var verticalNav: some View {
         VStack(spacing: 3) {
@@ -295,9 +295,8 @@ struct ExpeditionSidebarView: View {
                     .foregroundStyle(tokens.mutedForeground)
             }
         case .achievements:
-            let all = GameCosmeticsCatalog.buildAchievements(state: state, l10n: l10n)
-            let earned = all.filter(\.earned).count
-            Text("\(earned)/\(all.count)")
+            let counts = GameCosmeticsCatalog.achievementCounts(state: state)
+            Text("\(counts.earned)/\(counts.total)")
                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
                 .monospacedDigit()
                 .foregroundStyle(tokens.prismAmberInk)
@@ -410,7 +409,7 @@ struct ExpeditionSidebarView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(GamePressableButtonStyle())
-            .disabled(store.busy || !hasLoot)
+            .disabled(store.busy || store.tuningFlow.charging || !hasLoot)
         }
         .padding(9.5)
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(tokens.surface1))

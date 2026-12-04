@@ -438,6 +438,7 @@ final class PrismIslandPanelController {
         concealWork?.cancel()
         concealWork = nil
         guard conceal else {
+            model.concealedScreenIDs.remove(screenID)
             fadePanel(to: 1, duration: 0)
             return
         }
@@ -445,7 +446,16 @@ final class PrismIslandPanelController {
             Task { @MainActor [weak self] in
                 guard let self, self.concealed else { return }
                 let still = self.model.reduceMotion || self.model.motionTier == .off
-                self.fadePanel(to: 0, duration: still ? 0 : 0.18)
+                let fadeDuration: TimeInterval = still ? 0 : 0.18
+                self.fadePanel(to: 0, duration: fadeDuration)
+                if fadeDuration <= 0 {
+                    self.model.concealedScreenIDs.insert(self.screenID)
+                } else {
+                    try? await Task.sleep(nanoseconds: UInt64(fadeDuration * 1_000_000_000))
+                    if self.concealed {
+                        self.model.concealedScreenIDs.insert(self.screenID)
+                    }
+                }
             }
         }
         concealWork = work
@@ -465,6 +475,7 @@ final class PrismIslandPanelController {
         hideWork = nil
         concealWork?.cancel()
         concealWork = nil
+        model.concealedScreenIDs.remove(screenID)
         yieldKeyFocus()
         panel.ignoresMouseEvents = true
         panel.orderOut(nil)

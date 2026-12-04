@@ -218,7 +218,9 @@ public struct ComposerTrayStateRow<Actions: View>: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(titleColor)
                     .lineLimit(1)
-                    .fixedSize()
+                    .truncationMode(.tail)
+                    .layoutPriority(1)
+                    .help(title)
 
                 if let detail, !detail.isEmpty {
                     Text(detail)
@@ -2230,6 +2232,7 @@ public struct SessionActivityDockView: View {
     @Environment(\.prismTokens) private var tokens
     @Environment(\.prismL10n) private var l10n
     @Environment(\.prismMotionTier) private var motionTier
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public let subagents: [SessionSummary]
     public let tasks: [BackgroundTaskInfo]
@@ -2346,7 +2349,7 @@ public struct SessionActivityDockView: View {
                     Spacer(minLength: 6)
 
                     Button {
-                        withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier)) {
+                        withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion)) {
                             expandedOverride = !isExpanded
                         }
                     } label: {
@@ -2364,7 +2367,7 @@ public struct SessionActivityDockView: View {
                 .frame(height: 34)
                 .contentShape(Rectangle())
                 .onTapGesture {
-                    withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier)) {
+                    withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion)) {
                         expandedOverride = !isExpanded
                     }
                 }
@@ -2384,7 +2387,7 @@ public struct SessionActivityDockView: View {
 
                             if endedCount > 0 {
                                 Button {
-                                    withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier)) {
+                                    withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion)) {
                                         showEarlierInline.toggle()
                                     }
                                 } label: {
@@ -2583,7 +2586,7 @@ public struct SessionActivityDockView: View {
 
                 if task.supportsOutput {
                     Button {
-                        withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier)) {
+                        withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion)) {
                             if isOpen {
                                 expandedTaskIDs.remove(task.id)
                             } else {

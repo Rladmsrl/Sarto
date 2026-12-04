@@ -1407,8 +1407,8 @@ struct GitTerminalSettingsSectionView: View {
         .onAppear {
             syncSelectedProject(from: state.projects.map(\.path), forceReload: false)
         }
-        .onChange(of: state.projects) { _, nextProjects in
-            syncSelectedProject(from: nextProjects.map(\.path), forceReload: false)
+        .onChange(of: state.projects.map(\.path)) { _, nextPaths in
+            syncSelectedProject(from: nextPaths, forceReload: false)
         }
         .onChange(of: state.activeHostID) { _, _ in
             syncSelectedProject(from: state.projects.map(\.path), forceReload: true)

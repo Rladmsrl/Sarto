@@ -68,12 +68,9 @@ struct ChipPackShopSection: View {
                             busy: store.busy,
                             onOpen: {
                                 Task {
-                                    let opened = await store.send("openPack", args: [
+                                    await store.send("openPack", args: [
                                         "packId": .string(pack.id),
                                     ])
-                                    if opened, store.state?.packShop.pendingPack?.allRevealed == false {
-                                        _ = await store.send("revealPack", args: ["all": .bool(true)])
-                                    }
                                 }
                             },
                             onInspectPool: {
@@ -345,6 +342,7 @@ private struct PendingPackRevealStage: View {
     let onActionVfx: (GameActionVfxEvent.Kind) -> Void
 
     @State private var autoRequestedPackID: String? = nil
+    @State private var autoRevealFailed = false
     @State private var visualRevealedIndices: Set<Int> = []
     @State private var lastAnimatedPackID: String? = nil
     @State private var flipTask: Task<Void, Never>? = nil
@@ -389,12 +387,22 @@ private struct PendingPackRevealStage: View {
                 Spacer(minLength: 4)
 
                 if !visuallyReady {
-                    HStack(spacing: 5) {
-                        ProgressView()
-                            .controlSize(.mini)
-                        Text(l10n.tr("game.packReveal.revealing"))
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(tokens.mutedForeground)
+                    if autoRevealFailed && !pending.allRevealed {
+                        GameActionButton(
+                            title: l10n.tr("game.packReveal.flipAllRetry"),
+                            prominent: false,
+                            disabled: store.busy
+                        ) {
+                            retryRevealAll()
+                        }
+                    } else {
+                        HStack(spacing: 5) {
+                            ProgressView()
+                                .controlSize(.mini)
+                            Text(l10n.tr("game.packReveal.revealing"))
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(tokens.mutedForeground)
+                        }
                     }
                 } else {
                     let dustTarget = GamePackDustTarget.predict(pending: pending, state: state)
@@ -456,9 +464,7 @@ private struct PendingPackRevealStage: View {
                                     flipTask = nil
                                     visualRevealedIndices = Set(pending.slots.map(\.index))
                                 } else {
-                                    Task {
-                                        await store.send("revealPack", args: ["all": .bool(true)])
-                                    }
+                                    retryRevealAll()
                                 }
                             }
                             .transition(.opacity)
@@ -491,6 +497,7 @@ private struct PendingPackRevealStage: View {
             flipTask?.cancel()
             flipTask = nil
             if pending.allRevealed {
+                autoRevealFailed = false
                 if lastAnimatedPackID != pending.id {
                     lastAnimatedPackID = pending.id
                     startStaggeredFlip(for: pending)
@@ -500,23 +507,47 @@ private struct PendingPackRevealStage: View {
             visualRevealedIndices = Set(pending.slots.filter(\.revealed).map(\.index))
             guard autoRequestedPackID != pending.id else { return }
             autoRequestedPackID = pending.id
-            // Wait briefly if openPack is still settling before sending revealPack(all: true).
-            for _ in 0..<20 where store.busy {
+            autoRevealFailed = false
+            // Wait if a prior command is still settling before sending revealPack(all: true).
+            for _ in 0..<150 where store.busy && !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(40))
             }
-            guard !Task.isCancelled, store.state?.packShop.pendingPack?.id == pending.id,
-                  store.state?.packShop.pendingPack?.allRevealed == false
-            else { return }
-            _ = await store.send("revealPack", args: ["all": .bool(true)])
+            guard !Task.isCancelled, store.state?.packShop.pendingPack?.id == pending.id else { return }
+            guard store.state?.packShop.pendingPack?.allRevealed == false else {
+                autoRevealFailed = false
+                return
+            }
+            let ok = await store.send("revealPack", args: ["all": .bool(true)])
+            guard !Task.isCancelled, store.state?.packShop.pendingPack?.id == pending.id else { return }
+            if !ok && store.state?.packShop.pendingPack?.allRevealed != true {
+                autoRevealFailed = true
+            }
+        }
+        .onChange(of: pending.id) { _, _ in
+            autoRevealFailed = false
         }
         .onChange(of: pending.allRevealed) { _, allRevealed in
             guard allRevealed else { return }
+            autoRevealFailed = false
             lastAnimatedPackID = pending.id
             startStaggeredFlip(for: pending)
         }
         .onDisappear {
             flipTask?.cancel()
             flipTask = nil
+        }
+    }
+
+    private func retryRevealAll() {
+        autoRevealFailed = false
+        Task {
+            let ok = await store.send("revealPack", args: ["all": .bool(true)])
+            if !ok,
+               store.state?.packShop.pendingPack?.id == pending.id,
+               store.state?.packShop.pendingPack?.allRevealed != true
+            {
+                autoRevealFailed = true
+            }
         }
     }
 

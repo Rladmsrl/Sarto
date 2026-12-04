@@ -491,6 +491,77 @@ enum GameCosmeticsCatalog {
         "claude-code", "codex", "antigravity", "deepseek", "opencode", "pi", "qwen", "goose", "cline",
     ]
 
+    private static let bossAchievementIDs: [String] = [
+        "hydra-slayer", "colossus-breaker", "abyss-purger", "lock-master",
+        "horizon-walker", "zero-downtime", "week1-champion",
+    ]
+    private static let planAchievementThresholds: [(id: String, count: Int)] = [
+        ("plan-finisher", 1), ("milestone-crusher", 5),
+        ("sprint-legend", 15), ("zero-backlog", 30),
+    ]
+    private static let fleetAchievementIDs: [String] = [
+        "dual-runtime", "polyglot-orchestrator", "full-fleet",
+    ]
+    private static let eggAchievementIDs: [String] = [
+        "night-owl", "first-commit-of-the-day", "clean-sweep", "rubber-duck",
+    ]
+    private static let staticKnownAchievementIDs: Set<String> = {
+        var ids = Set<String>()
+        ids.formUnion(bossAchievementIDs)
+        for ch in 2...7 { ids.insert("chapter-\(ch)-clear") }
+        for p in planAchievementThresholds { ids.insert(p.id) }
+        ids.formUnion(fleetAchievementIDs)
+        for agent in officialAgents {
+            ids.insert("\(agent)-adept")
+            ids.insert("\(agent)-master")
+            ids.insert("\(agent)-ascended")
+        }
+        ids.formUnion(eggAchievementIDs)
+        return ids
+    }()
+
+    private static func canonicalWeaponMap(from weapons: [GameWeaponInfo]) -> [String: GameWeaponInfo] {
+        var map: [String: GameWeaponInfo] = [:]
+        map.reserveCapacity(weapons.count)
+        for w in weapons {
+            let key = GameSpriteAtlas.canonicalHarness(w.harness) ?? w.harness
+            if let existing = map[key] {
+                if w.level > existing.level || (w.level == existing.level && w.minutes > existing.minutes) {
+                    map[key] = w
+                }
+            } else {
+                map[key] = w
+            }
+        }
+        return map
+    }
+
+    /// Lightweight achievement counter for sidebar badges without building ~50 localized entries.
+    static func achievementCounts(state: GameStateInfo) -> (earned: Int, total: Int) {
+        let earnedSet = Set(state.titles)
+        let plansDone = state.cosmetics.plansCompleted
+        let tuningLv = state.tuning?.level ?? 0
+        let weaponMap = canonicalWeaponMap(from: state.weapons)
+
+        var earned = 0
+        for id in bossAchievementIDs where earnedSet.contains(id) { earned += 1 }
+        for ch in 2...7 where earnedSet.contains("chapter-\(ch)-clear") { earned += 1 }
+        for p in planAchievementThresholds where earnedSet.contains(p.id) || plansDone >= p.count { earned += 1 }
+        for id in fleetAchievementIDs where earnedSet.contains(id) { earned += 1 }
+        for agent in officialAgents {
+            if earnedSet.contains("\(agent)-adept") { earned += 1 }
+            if earnedSet.contains("\(agent)-master") { earned += 1 }
+            let wLv = weaponMap[agent]?.level ?? 0
+            if earnedSet.contains("\(agent)-ascended") || (tuningLv >= 20 && wLv >= GameTuning.masterLevel) {
+                earned += 1
+            }
+        }
+        for id in eggAchievementIDs where earnedSet.contains(id) { earned += 1 }
+
+        let extraEarned = earnedSet.subtracting(staticKnownAchievementIDs).count
+        return (earned: earned + extraEarned, total: staticKnownAchievementIDs.count + extraEarned)
+    }
+
     static func buildAchievements(state: GameStateInfo, l10n: PrismL10n) -> [GameAchievementEntry] {
         let earnedSet = Set(state.titles)
         var list: [GameAchievementEntry] = []
@@ -529,11 +600,11 @@ enum GameCosmeticsCatalog {
         }
 
         // Chapter clear milestones (Chapters 2..7 + any earned endless chapter >= 8)
-        let extraChapters = state.titles.compactMap { t -> Int? in
+        let extraChapters = Set(state.titles.compactMap { t -> Int? in
             guard t.hasPrefix("chapter-"), t.hasSuffix("-clear") else { return nil }
             let raw = String(t.dropFirst("chapter-".count).dropLast("-clear".count))
             return Int(raw)
-        }.filter { $0 >= 8 }.sorted()
+        }.filter { $0 >= 8 }).sorted()
         let chapters = Array(2...7) + extraChapters
         for ch in chapters {
             let id = "chapter-\(ch)-clear"
@@ -604,7 +675,7 @@ enum GameCosmeticsCatalog {
         }
 
         // 4. Agent Wingman Mastery (Adept Lv.6, Master Lv.17, Ascended +20 & Master)
-        let weaponMap = Dictionary(uniqueKeysWithValues: state.weapons.map { ($0.harness, $0) })
+        let weaponMap = canonicalWeaponMap(from: state.weapons)
         let orderedAgents = officialAgents.sorted { a, b in
             let la = weaponMap[a]?.level ?? -1
             let lb = weaponMap[b]?.level ?? -1
@@ -814,13 +885,14 @@ final class GameCosmeticStore {
 
     /// Resolves the active Attack VFX id: honors an unlocked client-extended override if set, otherwise server's equipped VFX.
     func effectiveAttackVfx(for state: GameStateInfo?) -> String {
-        if let local = localAttackVfx, let entry = GameCosmeticsCatalog.vfxEntry(for: local) {
-            if let state, GameCosmeticsCatalog.isVfxUnlocked(entry, state: state) {
-                return local
-            }
-            if state == nil { return local }
+        guard let state else { return "default" }
+        if let local = localAttackVfx,
+           let entry = GameCosmeticsCatalog.vfxEntry(for: local),
+           GameCosmeticsCatalog.isVfxUnlocked(entry, state: state)
+        {
+            return local
         }
-        let serverVfx = state?.cosmetics.attackVfx ?? "default"
+        let serverVfx = state.cosmetics.attackVfx
         return serverVfx.isEmpty ? "default" : serverVfx
     }
 
@@ -837,7 +909,10 @@ final class GameCosmeticStore {
 
     /// Returns up to 3 featured badges for display on the Wingmen showcase strip.
     func showcaseBadges(from achievements: [GameAchievementEntry]) -> [GameAchievementEntry] {
-        let earnedByID = Dictionary(uniqueKeysWithValues: achievements.filter(\.earned).map { ($0.id, $0) })
+        let earnedByID = Dictionary(
+            achievements.filter(\.earned).map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
         var out: [GameAchievementEntry] = []
         for id in pinnedBadges {
             if let hit = earnedByID[id] { out.append(hit) }

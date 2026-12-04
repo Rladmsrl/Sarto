@@ -30,6 +30,11 @@ private func safeGameOptionalInt(
     return safeGameInt(raw, min: minValue, max: maxValue, rounded: rounded)
 }
 
+private func safeGamePositiveDouble(_ value: Double?) -> Double? {
+    guard let raw = value, raw.isFinite, raw > 0 else { return nil }
+    return raw
+}
+
 private func fallbackGameSalvageValue(tier: Int, edition: String) -> Int {
     let table = [35, 80, 145, 230, 340, 480, 650, 860]
     let base = table[min(table.count - 1, max(0, tier - 1))]
@@ -1280,6 +1285,7 @@ public struct GameStateInfo: Sendable, Equatable {
     public var stageRequired: Int
     public var bossRequired: Int
     public var stuck: Bool
+    public var stageTimeoutHpPct: Int?
     public var bossReady: Bool
     public var bossDefeated: Bool
     public var perks: [GamePerkInfo]
@@ -1384,6 +1390,11 @@ public struct GameStateInfo: Sendable, Equatable {
         stageRequired = safeGameInt(stageObj["required"]?.doubleValue, default: 100, min: 1, rounded: true)
         bossRequired = safeGameInt(stageObj["bossRequired"]?.doubleValue, default: stageRequired, min: 1, rounded: true)
         stuck = stageObj["stuck"]?.boolValue ?? false
+        if let rawTimeoutPct = stageObj["timeoutHpPct"]?.doubleValue, rawTimeoutPct.isFinite, rawTimeoutPct > 0 {
+            stageTimeoutHpPct = min(100, max(1, Int(rawTimeoutPct.rounded())))
+        } else {
+            stageTimeoutHpPct = nil
+        }
         bossReady = stageObj["bossReady"]?.boolValue ?? false
         bossDefeated = stageObj["bossDefeated"]?.boolValue ?? false
 
@@ -1459,13 +1470,25 @@ public struct GameTarget: Sendable, Equatable {
     public var maxHp: Int
     public var elite: Bool
     public var push: Bool
+    public var startedAt: Double?
+    public var deadline: Double?
 
-    public init(name: String, hp: Int, maxHp: Int, elite: Bool, push: Bool = true) {
+    public init(
+        name: String,
+        hp: Int,
+        maxHp: Int,
+        elite: Bool,
+        push: Bool = true,
+        startedAt: Double? = nil,
+        deadline: Double? = nil
+    ) {
         self.name = name
         self.hp = hp
         self.maxHp = max(1, maxHp)
         self.elite = elite
         self.push = push
+        self.startedAt = startedAt
+        self.deadline = deadline
     }
 
     init(_ obj: [String: JSONValue], name: String? = nil) {
@@ -1474,6 +1497,8 @@ public struct GameTarget: Sendable, Equatable {
         maxHp = safeGameInt(obj["maxHp"]?.doubleValue, default: 1, min: 1, rounded: true)
         elite = obj["elite"]?.boolValue ?? (name != nil)
         push = obj["push"]?.boolValue ?? true
+        startedAt = safeGamePositiveDouble(obj["startedAt"]?.doubleValue)
+        deadline = safeGamePositiveDouble(obj["deadline"]?.doubleValue)
     }
 }
 
@@ -1489,6 +1514,8 @@ public struct GameBattleEvent: Sendable, Equatable {
     public var monster: String?
     public var elite: Bool
     public var push: Bool?
+    public var startedAt: Double?
+    public var deadline: Double?
     /// `main` or `run` (a Hackathon run).
     public var lane: String
     public var ult: Int?
@@ -1508,6 +1535,8 @@ public struct GameBattleEvent: Sendable, Equatable {
         monster = obj["monster"]?.stringValue
         elite = obj["elite"]?.boolValue ?? false
         push = obj["push"]?.boolValue
+        startedAt = safeGamePositiveDouble(obj["startedAt"]?.doubleValue)
+        deadline = safeGamePositiveDouble(obj["deadline"]?.doubleValue)
         lane = obj["lane"]?.stringValue ?? "main"
         ult = safeGameOptionalInt(obj["ult"]?.doubleValue, min: 0)
         text = obj["text"]?.stringValue

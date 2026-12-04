@@ -276,8 +276,8 @@ struct GameArenaScene {
     }
 
     mutating func step(to now: Date, still: Bool) {
-        defer { lastStepDate = now }
         if still {
+            lastStepDate = now
             flushAllPendingImpacts(now: now)
             popups.removeAll { now.timeIntervalSince($0.born) > 0.9 }
             if let b = banner, now.timeIntervalSince(b.born) > 1.8 { banner = nil }
@@ -306,11 +306,16 @@ struct GameArenaScene {
             dead = 0
             return
         }
-        guard let prev = lastStepDate else { return }
+        guard let prev = lastStepDate else {
+            lastStepDate = now
+            return
+        }
         let rawDt = now.timeIntervalSince(prev)
         guard rawDt > 0 else { return }
+        lastStepDate = now
 
-        let dt = min(0.08, rawDt)
+        // Allow up to 0.14s so 10 FPS ambient ticks (0.10s interval) advance at 1:1 wall-clock speed.
+        let dt = min(0.14, rawDt)
         t += dt
 
         flash = max(0, flash - dt)
@@ -720,7 +725,10 @@ struct GameArenaScene {
                 name: monsterName,
                 hp: event.hp ?? 1,
                 maxHp: max(1, event.maxHp ?? 1),
-                elite: event.elite || event.kind == "bossStart"
+                elite: event.elite || event.kind == "bossStart",
+                push: event.push ?? true,
+                startedAt: event.startedAt,
+                deadline: event.deadline
             )
             if event.kind == "bossStart" && !still {
                 shake = max(shake, 0.22)

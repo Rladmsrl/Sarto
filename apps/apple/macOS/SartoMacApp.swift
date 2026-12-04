@@ -491,9 +491,11 @@ struct SartoMacApp: App {
                 await updater.handleRemoteCommand(action)
             }
         }
-        appState.onLocalDaemonAttached = { [appState, updater] in
+        appState.onLocalDaemonAttached = { [appState, daemonManager, updater] in
             let snapshot = updater.statusSnapshot()
+            let currentLanguage = appState.language
             Task { @MainActor in
+                await daemonManager.syncExplicitClientLanguage(currentLanguage)
                 await appState.reportLocalAppUpdateState(snapshot)
             }
         }

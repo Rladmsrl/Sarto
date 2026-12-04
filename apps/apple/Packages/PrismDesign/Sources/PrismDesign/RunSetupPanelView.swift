@@ -7,6 +7,19 @@ public enum PrismRunSetupColumn: Sendable, Equatable {
     case run
 }
 
+/// Context for setting or clearing a project's default agent + model directly from RunSetupPanelView.
+public struct PrismProjectDefaultModelContext: Sendable, Equatable {
+    public let projectName: String
+    public let currentAgentID: String?
+    public let currentModelID: String?
+
+    public init(projectName: String, currentAgentID: String?, currentModelID: String?) {
+        self.projectName = projectName
+        self.currentAgentID = currentAgentID
+        self.currentModelID = currentModelID
+    }
+}
+
 /// The new session's run setup: the agent, its model, and its permission mode and effort, side by
 /// side in one panel, so none of them hides behind a scroll or a second popover.
 public struct RunSetupPanelView: View {
@@ -26,6 +39,8 @@ public struct RunSetupPanelView: View {
     public let onToggleOption: (String, String, Bool) -> Void
     public let onSetPinnedModels: (@MainActor (String, [String]) async -> String?)?
     public let onFixAgent: ((String) -> Void)?
+    public let projectDefaultContext: PrismProjectDefaultModelContext?
+    public let onToggleProjectDefaultModel: ((String, String) -> Void)?
     public let onDone: () -> Void
 
     @State private var focus: PrismRunSetupColumn
@@ -39,6 +54,7 @@ public struct RunSetupPanelView: View {
     @State private var pinBusy: Bool = false
     @State private var draggedFavoriteID: String? = nil
     @State private var dropTargetFavoriteID: String? = nil
+    @State private var defaultBtnHovered: Bool = false
     @FocusState private var searchFocused: Bool
 
     private static let maxPinnedModels = PrismModelMenuLayout.numberedCount
@@ -57,6 +73,8 @@ public struct RunSetupPanelView: View {
         onToggleOption: @escaping (String, String, Bool) -> Void,
         onSetPinnedModels: (@MainActor (String, [String]) async -> String?)? = nil,
         onFixAgent: ((String) -> Void)? = nil,
+        projectDefaultContext: PrismProjectDefaultModelContext? = nil,
+        onToggleProjectDefaultModel: ((String, String) -> Void)? = nil,
         onDone: @escaping () -> Void
     ) {
         self.sections = sections
@@ -70,6 +88,8 @@ public struct RunSetupPanelView: View {
         self.onToggleOption = onToggleOption
         self.onSetPinnedModels = onSetPinnedModels
         self.onFixAgent = onFixAgent
+        self.projectDefaultContext = projectDefaultContext
+        self.onToggleProjectDefaultModel = onToggleProjectDefaultModel
         self.onDone = onDone
         _focus = State(initialValue: initialFocus)
     }
@@ -200,12 +220,74 @@ public struct RunSetupPanelView: View {
 
     private func footer(_ shown: PrismAgentMenuSection?) -> some View {
         HStack(spacing: 10) {
+            if let ctx = projectDefaultContext,
+               let shown,
+               let modelID = shown.selectedModelID,
+               !modelID.isEmpty,
+               !shown.agent.id.hasPrefix("remote-claude:"),
+               let onToggleProjectDefaultModel {
+                let isCurrentDefault = ctx.currentAgentID == shown.agent.id && ctx.currentModelID == modelID
+                Button {
+                    onToggleProjectDefaultModel(shown.agent.id, modelID)
+                } label: {
+                    HStack(spacing: 4.5) {
+                        Image(systemName: isCurrentDefault ? "star.fill" : "star")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(
+                                isCurrentDefault
+                                    ? tokens.primary
+                                    : (defaultBtnHovered ? tokens.secondaryForeground : tokens.mutedForeground)
+                            )
+                        Text(
+                            l10n.tr(
+                                isCurrentDefault ? "runSetup.projectDefaultActive" : "runSetup.setProjectDefault",
+                                ctx.projectName
+                            )
+                        )
+                        .font(.system(size: 10.5, weight: isCurrentDefault ? .semibold : .medium))
+                        .foregroundStyle(
+                            isCurrentDefault || defaultBtnHovered ? tokens.foreground : tokens.secondaryForeground
+                        )
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    }
+                    .padding(.horizontal, 8)
+                    .frame(height: 22)
+                    .background(
+                        RoundedRectangle(cornerRadius: tokens.rSM, style: .continuous)
+                            .fill(
+                                isCurrentDefault
+                                    ? (defaultBtnHovered ? tokens.primary.opacity(0.20) : tokens.primarySoft)
+                                    : (defaultBtnHovered ? tokens.activeWash : tokens.hoverWash)
+                            )
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: tokens.rSM, style: .continuous)
+                            .strokeBorder(
+                                isCurrentDefault
+                                    ? tokens.primaryBorder
+                                    : (defaultBtnHovered ? tokens.borderStrong : tokens.borderEtched),
+                                lineWidth: 1
+                            )
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(ProjectDefaultPressButtonStyle(motionTier: motionTier, reduceMotion: reduceMotion))
+                .layoutPriority(1)
+                .onHover { defaultBtnHovered = $0 }
+                .onDisappear { defaultBtnHovered = false }
+                .help(
+                    l10n.tr(isCurrentDefault ? "runSetup.projectDefaultActiveHelp" : "runSetup.setProjectDefaultHelp")
+                )
+            }
             if let acct = shown?.agent.accountSummary, !acct.isEmpty {
                 Text(acct)
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(tokens.placeholder)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                    .layoutPriority(-1)
+                    .help(acct)
             }
             Spacer(minLength: 8)
             keyHint("↩", l10n.tr("runSetup.hintDone"))
@@ -1271,5 +1353,20 @@ struct PrismAgentProblemCard: View {
             RoundedRectangle(cornerRadius: tokens.rSM, style: .continuous)
                 .strokeBorder(accent.opacity(0.3), lineWidth: 1)
         )
+    }
+}
+
+private struct ProjectDefaultPressButtonStyle: ButtonStyle {
+    let motionTier: PrismMotionTier
+    let reduceMotion: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.82 : 1.0)
+            .scaleEffect(configuration.isPressed && !reduceMotion && motionTier != .off ? 0.97 : 1.0)
+            .animation(
+                PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion),
+                value: configuration.isPressed
+            )
     }
 }

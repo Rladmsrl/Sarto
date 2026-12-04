@@ -21,6 +21,7 @@ enum ComposerRichCompletionMode: Equatable {
     case slash(commands: [SlashCommand], note: String?)
     case mention(
         files: [ComposerMentionRow],
+        disambiguations: [String: ComposerMentionDirDisambiguation] = [:],
         sessions: [ComposerSessionMentionRow],
         totalPoolCount: Int,
         hasQuery: Bool,
@@ -28,7 +29,7 @@ enum ComposerRichCompletionMode: Equatable {
     )
 
     var mentionEntries: [ComposerMentionEntry] {
-        guard case .mention(let files, let sessions, _, _, _) = self else { return [] }
+        guard case .mention(let files, _, let sessions, _, _, _) = self else { return [] }
         return files.map(ComposerMentionEntry.file) + sessions.map(ComposerMentionEntry.session)
     }
 }
@@ -48,17 +49,31 @@ struct ComposerRichAutocompleteView: View {
     private var rowCount: Int {
         switch mode {
         case .slash(let cmds, _): return cmds.count
-        case .mention(let files, let sessions, _, _, _): return files.count + sessions.count
+        case .mention(let files, _, let sessions, _, _, _): return files.count + sessions.count
         }
     }
 
-    private var headerTitle: String? {
+    private var activeFileRow: ComposerMentionRow? {
+        guard case .mention(let files, _, _, _, _, _) = mode,
+              selectedIndex >= 0,
+              selectedIndex < files.count else { return nil }
+        return files[selectedIndex]
+    }
+
+    private var activeSessionRow: ComposerSessionMentionRow? {
+        guard case .mention(let files, _, let sessions, _, _, _) = mode else { return nil }
+        let offset = selectedIndex - files.count
+        guard offset >= 0, offset < sessions.count else { return nil }
+        return sessions[offset]
+    }
+
+    private func topHeaderTitle(hasDuplicates: Bool) -> String? {
         switch mode {
         case .slash(let cmds, _):
             return cmds.isEmpty ? nil : agentName
-        case .mention(let files, let sessions, _, _, _):
+        case .mention(let files, _, let sessions, _, _, _):
             if !files.isEmpty && sessions.isEmpty {
-                return l10n.tr("composer.mentions.files")
+                return l10n.tr(hasDuplicates ? "composer.mentions.filesDisambiguated" : "composer.mentions.files")
             }
             if files.isEmpty && !sessions.isEmpty {
                 return l10n.tr("composer.mentions.sessions")
@@ -67,18 +82,45 @@ struct ComposerRichAutocompleteView: View {
         }
     }
 
+    private var showsHintsInTopHeader: Bool {
+        guard case .mention(let files, _, let sessions, _, _, _) = mode else { return false }
+        return !files.isEmpty && sessions.isEmpty
+    }
+
     var body: some View {
+        let disambiguations: [String: ComposerMentionDirDisambiguation] = {
+            guard case .mention(_, let cachedDisambiguations, _, _, _, _) = mode else { return [:] }
+            return cachedDisambiguations
+        }()
+        let hasDuplicates = !disambiguations.isEmpty
+
         VStack(alignment: .leading, spacing: 0) {
-            if let headerTitle {
-                HStack {
+            if let headerTitle = topHeaderTitle(hasDuplicates: hasDuplicates) {
+                HStack(spacing: 8) {
                     Text(headerTitle)
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(tokens.placeholder)
-                    Spacer()
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 6)
+                    if showsHintsInTopHeader {
+                        HStack(spacing: 8) {
+                            Text(l10n.tr("composer.mentions.keysMove"))
+                            Text(l10n.tr("composer.mentions.keysInsert"))
+                        }
+                        .font(.system(size: 10))
+                        .foregroundStyle(tokens.placeholder)
+                        .fixedSize()
+                    }
                 }
                 .padding(.horizontal, 12)
                 .padding(.top, 7)
-                .padding(.bottom, 4)
+                .padding(.bottom, 5)
+                .overlay(alignment: .bottom) {
+                    if showsHintsInTopHeader {
+                        Rectangle().fill(tokens.borderEtched).frame(height: 1)
+                    }
+                }
             }
 
             if rowCount > 0 {
@@ -92,14 +134,22 @@ struct ComposerRichAutocompleteView: View {
                                         .id("s:\(cmd.name)")
                                 }
 
-                            case .mention(let files, let sessions, _, _, _):
+                            case .mention(let files, _, let sessions, _, _, _):
                                 let showBothHeaders = !files.isEmpty && !sessions.isEmpty
                                 if showBothHeaders {
-                                    sectionHeader(l10n.tr("composer.mentions.files"))
+                                    sectionHeader(
+                                        l10n.tr(hasDuplicates ? "composer.mentions.filesDisambiguated" : "composer.mentions.files"),
+                                        showHints: true
+                                    )
                                 }
                                 ForEach(Array(files.enumerated()), id: \.element.id) { idx, row in
-                                    fileRow(row, index: idx, isSelected: idx == selectedIndex)
-                                        .id("file:\(row.id)")
+                                    fileRow(
+                                        row,
+                                        index: idx,
+                                        isSelected: idx == selectedIndex,
+                                        disambiguation: disambiguations[row.id]
+                                    )
+                                    .id("file:\(row.id)")
                                 }
                                 if showBothHeaders {
                                     sectionHeader(l10n.tr("composer.mentions.sessions"))
@@ -143,18 +193,34 @@ struct ComposerRichAutocompleteView: View {
         .shadow(color: Color.black.opacity(tokens.palette.isDark ? 0.42 : 0.14), radius: 14, y: 6)
     }
 
-    private func sectionHeader(_ text: String) -> some View {
-        HStack {
+    private func sectionHeader(_ text: String, showHints: Bool = false) -> some View {
+        HStack(spacing: 8) {
             Text(text)
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(tokens.placeholder)
-            Spacer()
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 6)
+            if showHints {
+                HStack(spacing: 8) {
+                    Text(l10n.tr("composer.mentions.keysMove"))
+                    Text(l10n.tr("composer.mentions.keysInsert"))
+                }
+                .font(.system(size: 9.5))
+                .foregroundStyle(tokens.placeholder)
+                .fixedSize()
+            }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 2)
     }
 
-    private func fileRow(_ row: ComposerMentionRow, index: Int, isSelected: Bool) -> some View {
+    private func fileRow(
+        _ row: ComposerMentionRow,
+        index: Int,
+        isSelected: Bool,
+        disambiguation: ComposerMentionDirDisambiguation?
+    ) -> some View {
         let parts = splitFileNameAndDir(row.path, isFolder: row.isFolder)
         return Button {
             onSelectFile(row)
@@ -170,9 +236,55 @@ struct ComposerRichAutocompleteView: View {
                     .fixedSize(horizontal: true, vertical: false)
 
                 if !parts.dir.isEmpty {
-                    highlightedSegment(parts.dir, offset: 0, positions: row.positions, primary: false)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                    if let disambiguation {
+                        HStack(spacing: 2) {
+                            if disambiguation.prefixElided || disambiguation.prefix != nil {
+                                disambiguatedPrefixText(disambiguation, positions: row.positions)
+                                    .lineLimit(1)
+                                    .truncationMode(.head)
+                            }
+
+                            highlightedSegment(
+                                disambiguation.diff.text,
+                                offset: disambiguation.diff.offset,
+                                positions: row.positions,
+                                primary: false,
+                                emphasized: true,
+                                selected: isSelected
+                            )
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .fill(
+                                        isSelected
+                                            ? tokens.primary.opacity(tokens.palette.isDark ? 0.28 : 0.16)
+                                            : tokens.surface2
+                                    )
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .strokeBorder(
+                                        isSelected ? tokens.primary.opacity(0.45) : tokens.borderEtched,
+                                        lineWidth: 0.75
+                                    )
+                            )
+                            .layoutPriority(1)
+
+                            if let suffix = disambiguation.suffix {
+                                highlightedSegment(suffix.text, offset: suffix.offset, positions: row.positions, primary: false)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        highlightedSegment(parts.dir, offset: 0, positions: row.positions, primary: false)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
                 }
 
                 Spacer(minLength: 6)
@@ -196,9 +308,34 @@ struct ComposerRichAutocompleteView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .help(row.fullPath)
         .onHover { inside in
             if inside { onHighlight(index) }
         }
+    }
+
+    private func disambiguatedPrefixText(
+        _ disambiguation: ComposerMentionDirDisambiguation,
+        positions: [Int]
+    ) -> Text {
+        var result = AttributedString()
+        if disambiguation.prefixElided {
+            var elide = AttributedString("…/")
+            elide.foregroundColor = tokens.mutedForeground
+            elide.font = .system(size: 11, design: .monospaced)
+            result.append(elide)
+        }
+        if let prefix = disambiguation.prefix {
+            result.append(markedAttributedString(
+                prefix.text,
+                offset: prefix.offset,
+                positions: positions,
+                primary: false,
+                emphasized: false,
+                selected: false
+            ))
+        }
+        return Text(result)
     }
 
     private func splitFileNameAndDir(_ path: String, isFolder: Bool) -> (name: String, dir: String, nameOffset: Int) {
@@ -212,25 +349,54 @@ struct ComposerRichAutocompleteView: View {
         return (isFolder ? "\(path)/" : path, "", 0)
     }
 
-    private func highlightedSegment(_ text: String, offset: Int, positions: [Int], primary: Bool) -> Text {
+    private func highlightedSegment(
+        _ text: String,
+        offset: Int,
+        positions: [Int],
+        primary: Bool,
+        emphasized: Bool = false,
+        selected: Bool = false
+    ) -> Text {
+        Text(markedAttributedString(
+            text,
+            offset: offset,
+            positions: positions,
+            primary: primary,
+            emphasized: emphasized,
+            selected: selected
+        ))
+    }
+
+    private func markedAttributedString(
+        _ text: String,
+        offset: Int,
+        positions: [Int],
+        primary: Bool,
+        emphasized: Bool,
+        selected: Bool
+    ) -> AttributedString {
         var result = AttributedString()
         for run in ComposerPathMatcher.markedRuns(text: text, offset: offset, positions: positions) {
             var part = AttributedString(run.text)
             if run.marked {
                 part.foregroundColor = tokens.foreground
-                part.backgroundColor = tokens.primary.opacity(tokens.palette.isDark ? 0.30 : 0.22)
+                part.backgroundColor = tokens.primary.opacity(tokens.palette.isDark ? 0.34 : 0.24)
                 part.font = primary
                     ? .system(size: 12.5, weight: .semibold)
                     : .system(size: 11, weight: .semibold, design: .monospaced)
+            } else if primary {
+                part.foregroundColor = tokens.foreground
+                part.font = .system(size: 12.5, weight: .medium)
+            } else if emphasized {
+                part.foregroundColor = selected ? tokens.foreground : tokens.secondaryForeground
+                part.font = .system(size: 11, weight: .medium, design: .monospaced)
             } else {
-                part.foregroundColor = primary ? tokens.foreground : tokens.mutedForeground
-                part.font = primary
-                    ? .system(size: 12.5, weight: .medium)
-                    : .system(size: 11, design: .monospaced)
+                part.foregroundColor = tokens.mutedForeground
+                part.font = .system(size: 11, design: .monospaced)
             }
             result.append(part)
         }
-        return Text(result)
+        return result
     }
 
     private func slashRow(_ cmd: SlashCommand, index: Int, isSelected: Bool) -> some View {
@@ -373,36 +539,106 @@ struct ComposerRichAutocompleteView: View {
                     .padding(.vertical, 8)
             }
 
-        case .mention(let files, let sessions, let totalPoolCount, let hasQuery, let noProject):
+        case .mention(let files, _, let sessions, let totalPoolCount, let hasQuery, let noProject):
             let hasRows = !files.isEmpty || !sessions.isEmpty
-            if noProject {
+            if let activeFile = activeFileRow {
+                HStack(spacing: 6) {
+                    Image(systemName: activeFile.isFolder ? "folder" : "doc.text")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(tokens.placeholder)
+                    Text(activeFile.fullPath)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(tokens.secondaryForeground)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 26)
+                .background(tokens.surface2.opacity(0.55))
+                .overlay(alignment: .top) {
+                    Rectangle().fill(tokens.borderEtched).frame(height: 1)
+                }
+                .help(activeFile.fullPath)
+            } else if let activeSession = activeSessionRow {
+                let candidate = activeSession.candidate
+                let locationSummary = [candidate.branch, candidate.projectPath]
+                    .compactMap { $0 }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " · ")
+                HStack(spacing: 8) {
+                    if !locationSummary.isEmpty {
+                        Image(systemName: (candidate.branch?.isEmpty == false) ? "arrow.triangle.branch" : "folder")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(tokens.placeholder)
+                        Text(locationSummary)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(tokens.secondaryForeground)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .layoutPriority(-1)
+                    } else {
+                        Text(l10n.tr("composer.mentions.keysMove"))
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(tokens.placeholder)
+                        Text(l10n.tr("composer.mentions.keysInsert"))
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(tokens.placeholder)
+                    }
+                    Spacer(minLength: 4)
+                    if !locationSummary.isEmpty && files.isEmpty {
+                        HStack(spacing: 8) {
+                            Text(l10n.tr("composer.mentions.keysMove"))
+                            Text(l10n.tr("composer.mentions.keysInsert"))
+                        }
+                        .font(.system(size: 10))
+                        .foregroundStyle(tokens.placeholder)
+                        .fixedSize()
+                    }
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 26)
+                .background(tokens.surface2.opacity(0.55))
+                .overlay(alignment: .top) {
+                    Rectangle().fill(tokens.borderEtched).frame(height: 1)
+                }
+                .help(locationSummary.isEmpty ? candidate.title : locationSummary)
+            } else if noProject {
                 Text(l10n.tr("composer.mentions.chooseProject"))
                     .font(.system(size: 11))
                     .foregroundStyle(tokens.placeholder)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
+                    .frame(height: 26, alignment: .leading)
             } else if totalPoolCount == 0 {
                 Text(l10n.tr("composer.mentions.noFiles"))
                     .font(.system(size: 11))
                     .foregroundStyle(tokens.placeholder)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
+                    .frame(height: 26, alignment: .leading)
             } else if !hasRows && hasQuery {
                 Text(l10n.tr("composer.mentions.noMatches"))
                     .font(.system(size: 11))
                     .foregroundStyle(tokens.placeholder)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-            } else if hasRows {
+                    .frame(height: 26, alignment: .leading)
+            } else if !sessions.isEmpty {
                 HStack(spacing: 12) {
                     Text(l10n.tr("composer.mentions.keysMove"))
                     Text(l10n.tr("composer.mentions.keysInsert"))
-                    Spacer()
+                    Spacer(minLength: 0)
                 }
                 .font(.system(size: 10.5))
                 .foregroundStyle(tokens.placeholder)
+                .lineLimit(1)
                 .padding(.horizontal, 12)
-                .padding(.vertical, 6)
+                .frame(height: 26)
+                .background(tokens.surface2.opacity(0.55))
                 .overlay(alignment: .top) {
                     Rectangle().fill(tokens.borderEtched).frame(height: 1)
                 }
@@ -510,6 +746,48 @@ struct ComposerChipHoverPreviewView: View {
             switch chip {
             case .command:
                 EmptyView()
+
+            case .quote(_, _, _, let quote, _):
+                HStack(spacing: 8) {
+                    Image(systemName: "quote.opening")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(tokens.mutedForeground)
+                    Text(
+                        quote.turnNumber.map { l10n.tr("composer.chips.quotedTurn", $0) }
+                            ?? l10n.tr("composer.chips.quotedText")
+                    )
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(tokens.secondaryForeground)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                }
+
+                Text(quote.text)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(tokens.foreground)
+                    .lineSpacing(3)
+                    .lineLimit(10)
+                    .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.leading, 8)
+                    .overlay(alignment: .leading) {
+                        RoundedRectangle(cornerRadius: 1)
+                            .fill(tokens.borderStrong)
+                            .frame(width: 2)
+                    }
+
+                HStack(spacing: 12) {
+                    if quote.entryId != nil {
+                        Text(l10n.tr("composer.chips.clickToJump"))
+                    }
+                    Text(l10n.tr("composer.chips.removeQuote"))
+                    Text(l10n.tr("composer.chips.backspaceRemoves"))
+                }
+                .font(.system(size: 10))
+                .foregroundStyle(tokens.placeholder)
+                .lineLimit(1)
 
             case .session(_, _, _, _, let title, let agentName, let missing):
                 HStack(spacing: 6) {

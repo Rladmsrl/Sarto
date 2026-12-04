@@ -26,7 +26,28 @@ struct GeneralSettingsSectionView: View {
                     title: l10n.tr("settings.general.language"),
                     subtitle: l10n.tr("settings.general.languageSub")
                 ) {
-                    Picker("", selection: $state.language) {
+                    Picker(
+                        "",
+                        selection: Binding<PrismLanguage>(
+                            get: { state.language },
+                            set: { next in
+                                state.language = next
+                                // Sync local daemon locale so host-side title localization and copy match the UI language.
+                                if daemon.isStartingOrRunning || state.connectionMode.isLive {
+                                    let daemonLanguage: String = switch next {
+                                    case .system: "system"
+                                    case .zhHans: "zh-CN"
+                                    case .en: "en"
+                                    }
+                                    Task {
+                                        _ = try? await daemon.updateHostSettings(
+                                            ["general": .object(["language": .string(daemonLanguage)])]
+                                        )
+                                    }
+                                }
+                            }
+                        )
+                    ) {
                         ForEach(PrismLanguage.allCases) { lang in
                             Text(lang.pickerLabel(l10n: l10n)).tag(lang)
                         }
@@ -150,6 +171,57 @@ struct GeneralSettingsSectionView: View {
                     .toggleStyle(.switch)
                     .controlSize(.small)
                     .disabled(!state.connectionMode.isLive)
+                }
+
+                SettingsRowDivider()
+
+                SettingsRowView(
+                    id: "general.localizeUpstreamTitles",
+                    highlightedID: router.highlightedRowID,
+                    title: l10n.tr("settings.general.localizeUpstreamTitles"),
+                    subtitle: l10n.tr("settings.general.localizeUpstreamTitlesSub")
+                ) {
+                    Toggle(
+                        "",
+                        isOn: Binding(
+                            get: { store.hostSettings.localizeUpstreamTitles },
+                            set: { next in
+                                let previous = store.hostSettings
+                                store.hostSettings.localizeUpstreamTitles = next
+                                Task {
+                                    await store.patchHostSettings(
+                                        ["general": .object(["localizeUpstreamTitles": .bool(next)])],
+                                        state: state,
+                                        daemon: daemon,
+                                        previous: previous
+                                    )
+                                }
+                            }
+                        )
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .disabled(!state.connectionMode.isLive)
+                }
+
+                SettingsRowDivider()
+
+                SessionTitleConstraintsSettingsRow(
+                    stored: store.hostSettings.sessionTitleConstraints,
+                    highlightedID: router.highlightedRowID,
+                    isLive: state.connectionMode.isLive
+                ) { normalized in
+                    let previous = store.hostSettings
+                    store.hostSettings.sessionTitleConstraints = normalized
+                    Task {
+                        await store.patchHostSettings(
+                            ["general": .object(["sessionTitleConstraints": .string(normalized)])],
+                            state: state,
+                            daemon: daemon,
+                            previous: previous
+                        )
+                    }
                 }
 
                 SettingsRowDivider()
@@ -322,6 +394,158 @@ struct GeneralSettingsSectionView: View {
                 daemon: daemon,
                 previous: previous
             )
+        }
+    }
+}
+
+private struct SessionTitleConstraintsSettingsRow: View {
+    let stored: String
+    let highlightedID: String?
+    let isLive: Bool
+    let onCommit: (String) -> Void
+
+    @Environment(\.prismTokens) private var tokens
+    @Environment(\.prismL10n) private var l10n
+    @Environment(\.prismMotionTier) private var motionTier
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var draft: String = ""
+    @State private var isEditing: Bool = false
+    @State private var cancelled: Bool = false
+    @FocusState private var isFocused: Bool
+
+    private let rowID = "general.sessionTitleConstraints"
+
+    private var isFlashing: Bool {
+        highlightedID == rowID
+    }
+
+    private var activeText: String {
+        isEditing ? draft : stored
+    }
+
+    private func commitDraft() {
+        if cancelled {
+            cancelled = false
+            isEditing = false
+            draft = stored
+            return
+        }
+        guard isEditing else { return }
+        let normalized = HostSettingsSnapshot.normalizeSessionTitleConstraints(draft)
+        isEditing = false
+        draft = normalized
+        if normalized != stored {
+            onCommit(normalized)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(l10n.tr("settings.general.sessionTitleConstraints"))
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(tokens.foreground)
+                    Text(l10n.tr("settings.general.sessionTitleConstraintsSub"))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(tokens.mutedForeground)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                let count = activeText.utf16.count
+                if count >= 400 {
+                    Text("\(count)/\(HostSettingsSnapshot.maxSessionTitleConstraintsChars)")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(count > HostSettingsSnapshot.maxSessionTitleConstraintsChars ? tokens.danger : tokens.mutedForeground)
+                }
+            }
+
+            HStack(spacing: 6) {
+                TextField(
+                    l10n.tr("settings.general.sessionTitleConstraintsPlaceholder"),
+                    text: Binding(
+                        get: { activeText },
+                        set: { next in
+                            isEditing = true
+                            draft = next
+                        }
+                    )
+                )
+                .textFieldStyle(.plain)
+                .font(.system(size: 12))
+                .foregroundStyle(tokens.foreground)
+                .focused($isFocused)
+                .disabled(!isLive)
+                .onSubmit {
+                    isFocused = false
+                    commitDraft()
+                }
+                .onKeyPress(.escape) {
+                    cancelled = true
+                    isEditing = false
+                    draft = stored
+                    isFocused = false
+                    return .handled
+                }
+
+                if !activeText.isEmpty && isLive {
+                    Button {
+                        cancelled = false
+                        isEditing = false
+                        draft = ""
+                        isFocused = false
+                        if !stored.isEmpty {
+                            onCommit("")
+                        }
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(tokens.mutedForeground)
+                    }
+                    .buttonStyle(.plain)
+                    .help(l10n.tr("settings.general.sessionTitleConstraintsClear"))
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6.5)
+            .background(
+                RoundedRectangle(cornerRadius: tokens.rXS, style: .continuous)
+                    .fill(tokens.codeBackground)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: tokens.rXS, style: .continuous)
+                    .strokeBorder(isFocused ? tokens.primary.opacity(0.65) : tokens.borderEtched, lineWidth: 1)
+            )
+            .opacity(isLive ? 1 : 0.6)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .background(
+            RoundedRectangle(cornerRadius: tokens.rSM, style: .continuous)
+                .fill(isFlashing ? tokens.primarySoft : Color.clear)
+                .animation(
+                    PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion),
+                    value: isFlashing
+                )
+        )
+        .id(rowID)
+        .onChange(of: isFocused) { _, focused in
+            if focused {
+                cancelled = false
+                isEditing = true
+                draft = stored
+            } else {
+                commitDraft()
+            }
+        }
+        .onChange(of: stored) { _, updated in
+            if !isFocused {
+                isEditing = false
+                draft = updated
+            }
+        }
+        .onDisappear {
+            commitDraft()
         }
     }
 }

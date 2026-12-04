@@ -165,6 +165,8 @@ enum PrismSettingsSearchCatalog {
         .init(id: "gen.agent", section: .general, rowID: "general.defaultAgent", titleKey: "settings.general.defaultAgent", subtitleKey: "settings.general.defaultAgentSub", keywords: "default agent claude codex antigravity 默认 代理"),
         .init(id: "gen.restore", section: .general, rowID: "general.restore", titleKey: "settings.general.restore", subtitleKey: "settings.general.restoreSub", keywords: "restore session startup launch 恢复 上次 会话 启动"),
         .init(id: "gen.titles", section: .general, rowID: "general.sessionTitles", titleKey: "settings.general.sessionTitles", subtitleKey: "settings.general.sessionTitlesSub", keywords: "auto title naming 自动 标题 命名"),
+        .init(id: "gen.locTitles", section: .general, rowID: "general.localizeUpstreamTitles", titleKey: "settings.general.localizeUpstreamTitles", subtitleKey: "settings.general.localizeUpstreamTitlesSub", keywords: "title localize translate upstream english session light model antigravity claude opencode 标题 本地化 翻译 英文 上游 轻模型"),
+        .init(id: "gen.titleConstraints", section: .general, rowID: "general.sessionTitleConstraints", titleKey: "settings.general.sessionTitleConstraints", subtitleKey: "settings.general.sessionTitleConstraintsSub", keywords: "title session naming prompt constraint style language format custom light model 标题 会话 命名 提示词 约束 风格 语言 格式 自定义 轻模型"),
         .init(id: "gen.suggest", section: .general, rowID: "general.promptSuggestions", titleKey: "settings.general.promptSuggestions", subtitleKey: "settings.general.promptSuggestionsSub", keywords: "prompt suggestion next message tab ghost 建议 推荐 下一条 提示"),
         .init(id: "gen.light", section: .general, rowID: "general.lightModel", titleKey: "settings.general.lightModel", subtitleKey: "settings.general.lightModelSub", keywords: "light small model background naming summary 轻模型 后台 小模型"),
         .init(id: "gen.login", section: .general, rowID: "general.launchAtLogin", titleKey: "settings.general.launchAtLogin", subtitleKey: "settings.general.launchAtLoginSub", keywords: "login startup boot macos 开机 自动 启动 登录项"),
@@ -329,6 +331,8 @@ final class PrismSettingsRouter {
             case "general.default-agent", "general.defaultagent": return "general.defaultAgent"
             case "general.restore", "general.restore-session": return "general.restore"
             case "general.session-titles", "general.sessiontitles": return "general.sessionTitles"
+            case "general.localize-upstream-titles", "general.localizeupstreamtitles", "localize-upstream-titles": return "general.localizeUpstreamTitles"
+            case "general.session-title-constraints", "general.sessiontitleconstraints", "session-title-constraints": return "general.sessionTitleConstraints"
             case "general.prompt-suggestions", "general.promptsuggestions": return "general.promptSuggestions"
             case "general.light-model", "general.lightmodel": return "general.lightModel"
             case "general.launch-at-login", "general.launchatlogin": return "general.launchAtLogin"

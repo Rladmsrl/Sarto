@@ -370,8 +370,59 @@ public struct CloudReportListInfo: Codable, Sendable, Equatable {
 // MARK: - Host Settings Snapshot (src/shared/remote/host-admin.ts, src/shared/settings.ts, src/shared/idle-release.ts)
 
 public struct HostSettingsSnapshot: Sendable, Equatable {
+    /// Maximum length in UTF-16 code units for custom session title naming constraints (matches `MAX_SESSION_TITLE_CONSTRAINTS_CHARS`).
+    public static let maxSessionTitleConstraintsChars = 500
+
+    /// Normalizes custom session title naming constraints for storage and prompt building:
+    /// converts line breaks and tabs to spaces, strips control characters, collapses repeated
+    /// whitespace, trims, and caps length at `maxSessionTitleConstraintsChars` on Unicode scalar
+    /// boundaries.
+    public static func normalizeSessionTitleConstraints(_ value: String) -> String {
+        var cleaned = String()
+        cleaned.reserveCapacity(value.count)
+        var lastWasSpace = true
+        for scalar in value.unicodeScalars {
+            switch scalar.value {
+            case 0x0A, 0x0D, 0x09, 0x2028, 0x2029:
+                if !lastWasSpace {
+                    cleaned.append(" ")
+                    lastWasSpace = true
+                }
+            default:
+                if scalar.properties.generalCategory == .control {
+                    continue
+                }
+                if scalar.properties.isWhitespace {
+                    if !lastWasSpace {
+                        cleaned.append(" ")
+                        lastWasSpace = true
+                    }
+                } else {
+                    cleaned.unicodeScalars.append(scalar)
+                    lastWasSpace = false
+                }
+            }
+        }
+        let singleLine = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        if singleLine.utf16.count <= maxSessionTitleConstraintsChars {
+            return singleLine
+        }
+        var out = String()
+        out.reserveCapacity(maxSessionTitleConstraintsChars)
+        var utf16Count = 0
+        for scalar in singleLine.unicodeScalars {
+            let cost = scalar.utf16.count
+            if utf16Count + cost > maxSessionTitleConstraintsChars { break }
+            out.unicodeScalars.append(scalar)
+            utf16Count += cost
+        }
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     public var defaultAgent: String?
     public var sessionTitles: Bool
+    public var localizeUpstreamTitles: Bool
+    public var sessionTitleConstraints: String
     public var promptSuggestions: Bool
     /// `"small"` | `"session"` | `"pinned"`
     public var lightModelMode: String
@@ -408,6 +459,8 @@ public struct HostSettingsSnapshot: Sendable, Equatable {
     public init(
         defaultAgent: String? = nil,
         sessionTitles: Bool = true,
+        localizeUpstreamTitles: Bool = true,
+        sessionTitleConstraints: String = "",
         promptSuggestions: Bool = true,
         lightModelMode: String = "small",
         lightModelAgentId: String? = nil,
@@ -439,6 +492,8 @@ public struct HostSettingsSnapshot: Sendable, Equatable {
     ) {
         self.defaultAgent = defaultAgent
         self.sessionTitles = sessionTitles
+        self.localizeUpstreamTitles = localizeUpstreamTitles
+        self.sessionTitleConstraints = sessionTitleConstraints
         self.promptSuggestions = promptSuggestions
         self.lightModelMode = lightModelMode
         self.lightModelAgentId = lightModelAgentId
@@ -476,6 +531,8 @@ public struct HostSettingsSnapshot: Sendable, Equatable {
         if let gen = root["general"]?.objectValue {
             s.defaultAgent = gen["defaultAgent"]?.stringValue
             if let v = gen["sessionTitles"]?.boolValue { s.sessionTitles = v }
+            if let v = gen["localizeUpstreamTitles"]?.boolValue { s.localizeUpstreamTitles = v }
+            if let v = gen["sessionTitleConstraints"]?.stringValue { s.sessionTitleConstraints = v }
             if let v = gen["promptSuggestions"]?.boolValue { s.promptSuggestions = v }
             if let lm = gen["lightModel"]?.objectValue {
                 if let mode = lm["mode"]?.stringValue {

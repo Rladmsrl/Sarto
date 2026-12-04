@@ -955,6 +955,8 @@ struct ProtocolReviewFixTests {
                 "stage": .number(10),
                 "required": .number(1e25),
                 "bossRequired": .number(1e25),
+                "stuck": .bool(true),
+                "timeoutHpPct": .number(34.2),
             ]),
             "battle": .object([
                 "boss": .object([
@@ -1007,6 +1009,8 @@ struct ProtocolReviewFixTests {
         }
         #expect(s.slotCount == 8)
         #expect(s.power == 50_000)
+        #expect(s.stuck == true)
+        #expect(s.stageTimeoutHpPct == 34)
         #expect(s.boss?.name == "singularity-architect")
         #expect(s.bossStartedAt == 1_795_899_990_000)
         #expect(s.vault.compute == 1240)

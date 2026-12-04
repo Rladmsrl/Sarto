@@ -15,18 +15,20 @@ struct GameLiveArenaContainer<Content: View>: View {
 
     let store: GameStore
     let surface: PrismRenderSurface
+    var activity: PrismRenderActivity? = nil
     let requestedFPS: Int
     let paused: Bool
     var forceStill: Bool = false
+    var holdsActivityAssertion: Bool = true
     @ViewBuilder let content: (_ display: GameStore.Display, _ now: Date, _ still: Bool) -> Content
 
     var body: some View {
         let conditions = PrismEnergyMonitor.shared.conditions
-        let activity: PrismRenderActivity = conditions.isConstrained ? .streaming : .interactive
+        let resolvedActivity: PrismRenderActivity = activity ?? (conditions.isConstrained ? .streaming : .interactive)
         let tierCap = motionTier == .subtle ? min(requestedFPS, 30) : requestedFPS
         let fps = PrismEnergyPolicy.capped(
             PrismEnergyPolicy.framesPerSecond(
-                for: activity,
+                for: resolvedActivity,
                 surface: surface,
                 displayMaxFPS: 60,
                 conditions: conditions
@@ -36,6 +38,7 @@ struct GameLiveArenaContainer<Content: View>: View {
         let globalStill = reduceMotion || motionTier == .off || fps <= 0
         let still = globalStill || forceStill
         let activelyAnimating = !paused && !still
+        let holdsAssertion = activelyAnimating && holdsActivityAssertion
         Group {
             if paused {
                 // Surface is offscreen, occluded, or measuring: read passively without subscribing
@@ -60,9 +63,9 @@ struct GameLiveArenaContainer<Content: View>: View {
             }
         }
         .onAppear {
-            store.setSurfaceAnimating(ObjectIdentifier(animToken), animating: activelyAnimating)
+            store.setSurfaceAnimating(ObjectIdentifier(animToken), animating: holdsAssertion)
         }
-        .onChange(of: activelyAnimating) { _, next in
+        .onChange(of: holdsAssertion) { _, next in
             store.setSurfaceAnimating(ObjectIdentifier(animToken), animating: next)
         }
         .onDisappear {

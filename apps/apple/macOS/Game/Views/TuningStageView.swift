@@ -17,14 +17,22 @@ struct TuningStageView: View {
     private let level: Int
     private let marks: TuningAgentMarks
     private let event: TuningStageEvent?
+    private let isCharging: Bool?
 
     private static let targetFPS = 24
 
-    init(harness: String, level: Int, marks: TuningAgentMarks, event: TuningStageEvent?) {
+    init(
+        harness: String,
+        level: Int,
+        marks: TuningAgentMarks,
+        event: TuningStageEvent?,
+        isCharging: Bool? = nil
+    ) {
         self.harness = harness
         self.level = level
         self.marks = marks
         self.event = event
+        self.isCharging = isCharging
     }
 
     /// Resolves the stage frame rate and motion mode under `PrismEnergyPolicy`, shared with
@@ -73,10 +81,17 @@ struct TuningStageView: View {
             }
         }
         .background(arenaTokens.surface2)
-        .background(GameSurfaceProbe(store: nil, requiresActiveApp: false, onScreen: $onScreen))
+        .background(GameSurfaceProbe(store: nil, requiresActiveApp: true, onScreen: $onScreen))
         .accessibilityHidden(true)
         .onAppear {
-            driver.prepare(harness: harness, level: level, marks: marks, seenEventID: event?.id)
+            if let event, case .charge = event, isCharging ?? true {
+                driver.prepare(harness: harness, level: level, marks: marks, seenEventID: nil)
+                if live {
+                    driver.play(event, harness: harness, level: level, marks: marks, live: true, motionMode: motionMode)
+                }
+            } else {
+                driver.prepare(harness: harness, level: level, marks: marks, seenEventID: event?.id)
+            }
         }
         .onChange(of: event) { _, next in
             guard let next else { return }
@@ -84,6 +99,15 @@ struct TuningStageView: View {
         }
         .onChange(of: live) { _, next in
             driver.setLive(next, level: level)
+            if next, let event, case .charge = event, isCharging ?? true {
+                driver.resumeChargeIfNeeded(
+                    event,
+                    harness: harness,
+                    level: level,
+                    marks: marks,
+                    motionMode: motionMode
+                )
+            }
         }
     }
 
@@ -213,6 +237,27 @@ final class TuningStageDriver {
         case .miss:
             if live { current.fizzle() } else { current.charge = nil }
         }
+        scene = current
+    }
+
+    func resumeChargeIfNeeded(
+        _ event: TuningStageEvent,
+        harness: String,
+        level: Int,
+        marks: TuningAgentMarks,
+        motionMode: TuningVFX.MotionMode
+    ) {
+        guard case .charge(_, let attemptLevel) = event else { return }
+        if event.id != seenEventID {
+            play(event, harness: harness, level: level, marks: marks, live: true, motionMode: motionMode)
+            return
+        }
+        var current = currentScene(harness: harness, level: level, marks: marks)
+        guard current.charge == nil else { return }
+        current.reduced = motionMode == .subtle
+        tierMismatch = 0
+        if current.seq == nil { current.tier = TuningVFX.tierIndex(forLevel: attemptLevel) }
+        current.startCharge(seconds: TuningVFX.chargeSeconds(level: attemptLevel, mode: motionMode))
         scene = current
     }
 

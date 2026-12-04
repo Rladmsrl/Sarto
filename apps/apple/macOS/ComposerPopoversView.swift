@@ -228,6 +228,19 @@ struct ProjectPickerPopoverView: View {
                                                     .font(.system(size: 9.5, weight: .semibold))
                                                     .foregroundStyle(tokens.danger)
                                             }
+                                            if let defModel = project.defaultModel {
+                                                HStack(spacing: 2.5) {
+                                                    Image(systemName: "star.fill")
+                                                        .font(.system(size: 7.5))
+                                                    Text(defModel.model)
+                                                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                                        .lineLimit(1)
+                                                }
+                                                .foregroundStyle(tokens.primary)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Capsule().fill(tokens.primarySoft))
+                                            }
                                         }
                                         Text(abbreviateHome(project.path))
                                             .font(.system(size: 9.5, design: .monospaced))

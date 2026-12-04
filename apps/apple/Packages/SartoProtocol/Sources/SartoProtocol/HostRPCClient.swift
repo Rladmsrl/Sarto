@@ -1782,6 +1782,48 @@ public actor SartoHostSession {
         ]))
     }
 
+    public func setPinnedProjectOrder(_ order: [String]) async throws {
+        _ = try await request("projects.setPinnedOrder", params: .object([
+            "order": .array(order.map(JSONValue.string)),
+        ]))
+    }
+
+    public func setProjectSessionSort(
+        path: String?,
+        pinned: Bool = false,
+        sort: PinnedSessionSortMode,
+        order: [String]? = nil
+    ) async throws {
+        var dict: [String: JSONValue] = [
+            "sort": .string(sort.rawValue),
+        ]
+        if pinned {
+            dict["pinned"] = .bool(true)
+        } else {
+            dict["path"] = path.map(JSONValue.string) ?? .null
+        }
+        if let order {
+            dict["order"] = .array(order.map(JSONValue.string))
+        }
+        _ = try await request("projects.setSessionSort", params: .object(dict))
+    }
+
+    public func setProjectDefaultModel(path: String, defaultModel: ProjectDefaultModel?) async throws {
+        let modelVal: JSONValue
+        if let defaultModel {
+            modelVal = .object([
+                "agentId": .string(defaultModel.agentId),
+                "model": .string(defaultModel.model),
+            ])
+        } else {
+            modelVal = .null
+        }
+        _ = try await request("projects.setDefaultModel", params: .object([
+            "path": .string(path),
+            "defaultModel": modelVal,
+        ]))
+    }
+
     public func projectWorktreeSettings(path: String) async throws -> ProjectWorktreeSettingsInfo {
         try await request("projects.worktreeSettings", params: .object([
             "path": .string(path),

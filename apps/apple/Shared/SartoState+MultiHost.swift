@@ -278,6 +278,7 @@ public extension SartoState {
         backgroundHostSnapshots.removeValue(forKey: hostId)
         dirtyBackgroundSnapshotHostIDs.remove(hostId)
         remoteHostErrors.removeValue(forKey: hostId)
+        clearAgentOptionsFetchTracking(forHost: hostId)
         if let removedSlot = hostPool.removeValue(forKey: hostId) {
             removedSlot.cancelReload()
             removedSlot.eventTask?.cancel()
@@ -688,6 +689,8 @@ public extension SartoState {
                     self.remoteAppUpdateStatusByHost[hostId] = loadedUpdate
                 }
 
+                self.clearAgentOptionsFetchTracking(forHost: hostId)
+
                 if self.activeHostID == hostId && self.hostSession === session {
                     let wasLinkDropped = self.hostLinkDropped || currentSlot.linkDropped
                     self.sessions = loadedSessions
@@ -879,13 +882,24 @@ public extension SartoState {
             publishBackgroundSnapshot(for: hostId)
 
         case .projectsChanged(let nextProjects, let nextNoProject):
-            slot.projects = nextProjects
-            if let nextNoProject {
-                slot.noProjectInfo = nextNoProject
+            var changed = false
+            if slot.projects != nextProjects {
+                slot.projects = nextProjects
+                changed = true
             }
-            publishBackgroundSnapshot(for: hostId)
+            if let nextNoProject, slot.noProjectInfo != nextNoProject {
+                slot.noProjectInfo = nextNoProject
+                changed = true
+            }
+            if changed {
+                publishBackgroundSnapshot(for: hostId)
+            }
 
         case .agentStatus(let status):
+            let previous = slot.agents.first(where: { $0.id == status.id })
+            if previous?.state != status.state || previous?.disabled != status.disabled {
+                clearAgentOptionsFetchTracking(forHost: hostId, agentId: status.id)
+            }
             if let idx = slot.agents.firstIndex(where: { $0.id == status.id }) {
                 slot.agents[idx] = status
             } else {
@@ -895,6 +909,7 @@ public extension SartoState {
 
         case .agentOptions(let options):
             slot.agentOptionsById[options.agentId] = options
+            backgroundAgentOptionsRevision &+= 1
 
         case .hostLinkClosed:
             slot.linkDropped = true
@@ -904,6 +919,7 @@ public extension SartoState {
             slot.watchedSessionOrder.removeAll()
             slot.inFlightSnapshotSessionIDs.removeAll()
             slot.snapshotRetryBySession.removeAll()
+            clearAgentOptionsFetchTracking(forHost: hostId)
             publishBackgroundSnapshot(for: hostId)
 
         case .hostLinkOpen:
@@ -951,6 +967,7 @@ public extension SartoState {
     private func handlePooledDisconnect(hostId: String, session: SartoHostSession) async {
         guard let slot = hostPool[hostId], slot.agent === session else { return }
         hostPool.removeValue(forKey: hostId)
+        clearAgentOptionsFetchTracking(forHost: hostId)
 
         if activeHostID == hostId && hostSession === session {
             // Active host dropped: if a remote host socket itself died (daemon restart) and local is
@@ -1163,6 +1180,8 @@ public extension SartoState {
         agents = incoming.agents
         agentOptionsById = incoming.agentOptionsById
         replicas = incoming.replicas
+        clearAgentOptionsFetchTracking(forHost: targetHostID)
+        newSessionHasManualAgentPick = false
         watchedSessionOrder = incoming.watchedSessionOrder
         replicaAccessOrder = incoming.replicaAccessOrder
         inFlightSnapshotSessionIDs = incoming.inFlightSnapshotSessionIDs
@@ -1173,6 +1192,7 @@ public extension SartoState {
         newSessionProjectPath = incoming.lastNewSessionProjectPath
         newSessionIsScratch = incoming.lastNewSessionIsScratch
         backgroundHostSnapshots.removeValue(forKey: targetHostID)
+        syncActiveComposerState()
 
         if incoming.isLocal {
             devices.tearDown()

@@ -670,7 +670,12 @@ final class GameStore {
         deferredState = nil
         deferredNotice = nil
         if let pendingState, isOn {
-            applyState(pendingState)
+            if state == nil
+                || pendingState.revision >= (state?.revision ?? 0)
+                || pendingState.heroDisplayTag != state?.heroDisplayTag
+            {
+                applyState(pendingState)
+            }
         }
         if let pendingNotice, isOn {
             lastNoticeKey = pendingNotice.key
@@ -686,7 +691,9 @@ final class GameStore {
 
     private func receiveState(_ next: GameStateInfo) {
         if deferringForTuning, next.heroDisplayTag == state?.heroDisplayTag {
-            deferredState = next
+            if deferredState == nil || next.revision >= (deferredState?.revision ?? 0) {
+                deferredState = next
+            }
             return
         }
         clearTuningRevealHold()
@@ -820,7 +827,7 @@ final class GameStore {
         lastCommandError = nil
         for start in stride(from: 0, to: cardIds.count, by: 64) {
             let batch = cardIds[start..<min(cardIds.count, start + 64)]
-            let expectedRevision = state?.revision
+            let expectedRevision = latestTuningState?.revision ?? state?.revision
             let outcome = await onSendCommand(
                 "salvageBulk",
                 ["cardIds": .array(batch.map(JSONValue.string))],
@@ -828,11 +835,12 @@ final class GameStore {
             )
             guard isOn, generation == sessionGeneration else { return false }
             if let next = outcome.state {
-                let allowUpdate = state == nil
-                    || next.revision >= (state?.revision ?? 0)
-                    || next.heroDisplayTag != state?.heroDisplayTag
+                let current = latestTuningState
+                let allowUpdate = current == nil
+                    || next.revision >= (current?.revision ?? 0)
+                    || next.heroDisplayTag != current?.heroDisplayTag
                 if allowUpdate {
-                    applyState(next)
+                    receiveState(next)
                 }
             }
             if let rep = outcome.report {
@@ -852,7 +860,9 @@ final class GameStore {
         let generation = sessionGeneration
         busy = true
         lastCommandError = nil
-        let expectedRevision = Self.revisionGuardedCommands.contains(type) ? state?.revision : nil
+        let expectedRevision = Self.revisionGuardedCommands.contains(type)
+            ? (latestTuningState?.revision ?? state?.revision)
+            : nil
         let outcome = await onSendCommand(type, args, expectedRevision)
         busy = false
         // Discard stale responses if the user turned off the game or switched/deleted accounts while in flight.
@@ -1010,6 +1020,17 @@ final class GameStore {
         }
         if !pending.contains(where: { $0.lane == "main" }) || main.target == nil {
             main.target = next.boss ?? next.monster
+        } else if next.boss == nil,
+                  var currentTarget = main.target,
+                  let monster = next.monster,
+                  currentTarget.name == monster.name,
+                  currentTarget.push,
+                  monster.push,
+                  currentTarget.deadline == nil
+        {
+            currentTarget.startedAt = currentTarget.startedAt ?? monster.startedAt
+            currentTarget.deadline = monster.deadline
+            main.target = currentTarget
         }
         if !pending.contains(where: { $0.lane == "main" && $0.ult != nil }) {
             main.ult = next.ult
@@ -1031,6 +1052,11 @@ final class GameStore {
         }
         displays["run"] = run
         frameRevision &+= 1
+    }
+
+    /// True while a transient spectacle (Todo orbital beam/crate pulse, coin burst, or slot forge) is active.
+    var hasActiveSpectacle: Bool {
+        todoPulseDone != nil || coinBurstDelta != nil || upgradedSlotPulse != nil
     }
 
     /// The lane to show: a Hackathon fight while one runs, else the mainline.

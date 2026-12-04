@@ -478,6 +478,7 @@ private struct IslandCollapsedContent: View {
     ) -> some View {
         let fullWing = model.fullCollapsedWingWidth(for: g)
         let wing = model.collapsedWingWidth(for: g)
+        let barPaused = model.suspended || model.isConcealed(on: screenID)
         return HStack(spacing: 0) {
             IslandLeadMarks(collapsed: c, aura: model.auraState)
                 .fixedSize()
@@ -500,10 +501,10 @@ private struct IslandCollapsedContent: View {
             ClampedWidthLayout(maxWidth: max(0, fullWing - 12.5)) {
                 HStack(spacing: 5) {
                     if let signal = c?.signal, c?.fact?.isPill != true {
-                        IslandSignalView(signal: signal, size: 11.5, reduceMotion: model.reduceMotion, paused: model.suspended)
+                        IslandSignalView(signal: signal, size: 11.5, reduceMotion: model.reduceMotion, paused: barPaused)
                     }
                     if let fact = c?.fact {
-                        IslandFactView(fact: fact, strings: model.strings, animates: model.animatesStrikes, paused: model.suspended)
+                        IslandFactView(fact: fact, strings: model.strings, animates: model.animatesStrikes, paused: barPaused)
                             .monospacedDigit()
                             .lineLimit(1)
                     }
@@ -524,7 +525,8 @@ private struct IslandCollapsedContent: View {
     }
 
     private func plainCollapsedBar(collapsed c: IslandCollapsedState?) -> some View {
-        HStack(spacing: 6) {
+        let barPaused = model.suspended || model.isConcealed(on: screenID)
+        return HStack(spacing: 6) {
             IslandLeadMarks(collapsed: c, aura: model.auraState)
                 .fixedSize()
 
@@ -542,10 +544,10 @@ private struct IslandCollapsedContent: View {
             if (c?.signal != nil && c?.fact?.isPill != true) || c?.fact != nil {
                 HStack(spacing: 5) {
                     if let signal = c?.signal, c?.fact?.isPill != true {
-                        IslandSignalView(signal: signal, size: 11.5, reduceMotion: model.reduceMotion, paused: model.suspended)
+                        IslandSignalView(signal: signal, size: 11.5, reduceMotion: model.reduceMotion, paused: barPaused)
                     }
                     if let fact = c?.fact {
-                        IslandFactView(fact: fact, strings: model.strings, animates: model.animatesStrikes, paused: model.suspended)
+                        IslandFactView(fact: fact, strings: model.strings, animates: model.animatesStrikes, paused: barPaused)
                             .monospacedDigit()
                             .lineLimit(1)
                     }
@@ -1113,7 +1115,7 @@ private struct IslandPanelBody: View {
     }
 }
 
-// MARK: - Collapsed Mini Pixel Arcade Strip (60 FPS Battle Performance for Running & Idle States)
+// MARK: - Collapsed Mini Pixel Arcade Strip (30 FPS Active / 10 FPS Idle Ambient, Energy-Aware)
 
 private struct IslandCollapsedArcadeStrip: View {
     var model: PrismIslandModel
@@ -1124,6 +1126,8 @@ private struct IslandCollapsedArcadeStrip: View {
     let screenID: UInt32
 
     @State private var onScreen = false
+    @State private var postRunCooldown = false
+    @State private var cooldownTask: Task<Void, Never>?
 
     private var darkArenaTokens: PrismTokens {
         PrismTokens.resolved(
@@ -1136,11 +1140,16 @@ private struct IslandCollapsedArcadeStrip: View {
         let g = geometry
         let wing = model.collapsedWingWidth(for: g)
         let isStill = model.effectiveMotion == .still || model.motionTier == .off
-        let requestedFPS = model.effectiveMotion == .lively ? 60 : 30
-        let paused = model.suspended || model.effectiveMode(for: screenID) != .collapsed || !onScreen
+        let isRunning = runningFact != nil
+        let isActiveShow = isRunning || postRunCooldown || model.pointerInside || store.hasActiveSpectacle
+        let renderActivity: PrismRenderActivity = isActiveShow ? .streaming : .ambient
+        let requestedFPS = isActiveShow
+            ? (model.effectiveMotion == .lively ? 30 : 24)
+            : PrismEnergyPolicy.ambientFPS
+        let isConcealed = model.isConcealed(on: screenID)
+        let paused = model.suspended || isConcealed || model.effectiveMode(for: screenID) != .collapsed || !onScreen
         let arenaTokens = darkArenaTokens
         let cratePending = state.todoCrate.pending
-        let isRunning = runningFact != nil
 
         Group {
             if g.hasNotch {
@@ -1148,9 +1157,11 @@ private struct IslandCollapsedArcadeStrip: View {
                     GameLiveArenaContainer(
                         store: store,
                         surface: .widget,
+                        activity: renderActivity,
                         requestedFPS: requestedFPS,
                         paused: paused,
-                        forceStill: isStill
+                        forceStill: isStill,
+                        holdsActivityAssertion: false
                     ) { display, _, still in
                         IslandCollapsedArcadeCanvas(
                             display: display,
@@ -1159,6 +1170,7 @@ private struct IslandCollapsedArcadeStrip: View {
                             leftWingWidth: wing,
                             notchWidth: g.notchWidth,
                             isSessionRunning: isRunning,
+                            isActiveShow: isActiveShow,
                             tokens: arenaTokens,
                             still: still
                         )
@@ -1191,9 +1203,11 @@ private struct IslandCollapsedArcadeStrip: View {
                     GameLiveArenaContainer(
                         store: store,
                         surface: .widget,
+                        activity: renderActivity,
                         requestedFPS: requestedFPS,
                         paused: paused,
-                        forceStill: isStill
+                        forceStill: isStill,
+                        holdsActivityAssertion: false
                     ) { display, _, still in
                         IslandCollapsedArcadeCanvas(
                             display: display,
@@ -1202,6 +1216,7 @@ private struct IslandCollapsedArcadeStrip: View {
                             leftWingWidth: 0,
                             notchWidth: 0,
                             isSessionRunning: isRunning,
+                            isActiveShow: isActiveShow,
                             tokens: arenaTokens,
                             still: still
                         )
@@ -1223,8 +1238,33 @@ private struct IslandCollapsedArcadeStrip: View {
         }
         .background {
             if !model.suspended && model.effectiveMode(for: screenID) == .collapsed {
-                GameSurfaceProbe(store: store, requiresActiveApp: false, onScreen: $onScreen)
+                // Subscribe to the 5 Hz viewer battle stream only during active coding/hover/spectacles;
+                // resting idle runs lightweight local 10 FPS pixel motion off discrete state snapshots.
+                GameSurfaceProbe(
+                    store: (!isConcealed && isActiveShow) ? store : nil,
+                    requiresActiveApp: false,
+                    onScreen: $onScreen
+                )
             }
+        }
+        .onChange(of: isRunning) { wasRunning, nowRunning in
+            cooldownTask?.cancel()
+            cooldownTask = nil
+            if nowRunning {
+                postRunCooldown = false
+            } else if wasRunning {
+                postRunCooldown = true
+                cooldownTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 2_500_000_000)
+                    guard !Task.isCancelled else { return }
+                    postRunCooldown = false
+                }
+            }
+        }
+        .onDisappear {
+            cooldownTask?.cancel()
+            cooldownTask = nil
+            postRunCooldown = false
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(isRunning
@@ -1329,6 +1369,7 @@ private struct IslandCollapsedArcadeCanvas: View {
     let leftWingWidth: CGFloat
     let notchWidth: CGFloat
     let isSessionRunning: Bool
+    let isActiveShow: Bool
     let tokens: PrismTokens
     let still: Bool
 
@@ -1400,7 +1441,7 @@ private struct IslandCollapsedArcadeCanvas: View {
                     Path(CGRect(x: 10, y: groundY, width: max(10, trackEnd - 10), height: 1)),
                     with: .color(tokens.borderEtched)
                 )
-                let dashSpeed: Double = isSessionRunning ? 22.0 : 12.0
+                let dashSpeed: Double = isSessionRunning ? 22.0 : (isActiveShow ? 12.0 : 6.5)
                 let offset = still ? 0 : CGFloat((scene.t * dashSpeed).truncatingRemainder(dividingBy: 8.0))
                 let dashPath = CGMutablePath()
                 var dx = 12.0 - offset
@@ -1556,10 +1597,12 @@ private struct IslandCollapsedArcadeCanvas: View {
                 }
             }
 
-            // 6. Server-Synced 60 FPS Pixel Barrage Bolts with Tapered Glowing Tails
+            // 6. Pixel Barrage Bolts with Tapered Glowing Tails (capped to 1 gentle bolt in ambient idle)
             var drewAnyBolt = drewLiveShot
             if !still {
-                for bolt in scene.barrageBolts where bolt.delay <= 0 {
+                let readyBolts = scene.barrageBolts.filter { $0.delay <= 0 }
+                let shownBolts = isActiveShow ? readyBolts[...] : readyBolts.suffix(1)
+                for bolt in shownBolts {
                     let progress = max(0, min(1, (bolt.x - GameArenaScene.heroX) / stageSpan))
                     let bx = shotStartX + progress * runway
                     if hiddenByNotch(bx) { continue }
@@ -1589,8 +1632,8 @@ private struct IslandCollapsedArcadeCanvas: View {
 
             // Continuous ambient tracers between server bursts (higher overdrive cadence while an AI session is running)
             if !still && !drewAnyBolt {
-                let tracerCount = isSessionRunning ? 3 : 2
-                let tracerSpeed = isSessionRunning ? 1.35 : 0.95
+                let tracerCount = isSessionRunning ? 3 : (isActiveShow ? 2 : 1)
+                let tracerSpeed = isSessionRunning ? 1.35 : (isActiveShow ? 0.95 : 0.55)
                 let laneOffsets: [CGFloat] = [-2.6, 0.2, 2.8]
                 let tints: [Color] = [tokens.prismCobalt, tokens.prismIris, tokens.prismAmber]
                 for idx in 0..<tracerCount {
@@ -1831,7 +1874,8 @@ private struct IslandExpandedArcadeTab: View {
                         .padding(.bottom, 5)
                     }
 
-                    if showUltOrBoss {
+                    let showRetryPush = !state.bossReady && state.stuck && state.boss == nil && state.runStatus != "fighting"
+                    if showUltOrBoss || showRetryPush {
                         HStack(spacing: 6) {
                             IslandMicroBar(
                                 fraction: min(1, max(0, Double(ult) / Double(max(1, state.ultMax)))),
@@ -1861,6 +1905,21 @@ private struct IslandExpandedArcadeTab: View {
                                     Task { await store.send("challengeBoss") }
                                 } label: {
                                     Text(l10n.tr("game.stage.boss"))
+                                        .font(IslandFonts.mono(10, .bold))
+                                        .foregroundStyle(IslandTheme.text)
+                                        .lineLimit(1)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(Capsule().fill(IslandTheme.prismAmber.opacity(0.24)))
+                                        .overlay(Capsule().strokeBorder(IslandTheme.prismAmber.opacity(0.65), lineWidth: 0.75))
+                                }
+                                .buttonStyle(GamePressableButtonStyle())
+                                .disabled(store.busy)
+                            } else if showRetryPush {
+                                Button {
+                                    Task { await store.send("retryPush") }
+                                } label: {
+                                    Text(l10n.tr("game.stage.retryPush"))
                                         .font(IslandFonts.mono(10, .bold))
                                         .foregroundStyle(IslandTheme.text)
                                         .lineLimit(1)
@@ -1905,14 +1964,66 @@ private struct IslandExpandedArcadeTab: View {
                 .buttonStyle(GamePressableButtonStyle())
             } else {
                 let gap = max(0, state.stageRequired - state.power)
+                let bossGap = max(0, state.bossRequired - state.power)
+                let stageLabel = "\(state.chapter)-\(state.stage)"
+                let (statusIcon, statusLine, highlightAmber): (String, String, Bool) = {
+                    if state.boss != nil {
+                        return (
+                            "⚔️",
+                            l10n.tr("game.guide.bossFightingShort", "\(state.chapter)"),
+                            true
+                        )
+                    }
+                    if state.bossReady {
+                        let line = bossGap > 0
+                            ? l10n.tr(
+                                "game.guide.bossShort",
+                                GameFormatting.formatCompact(state.power),
+                                GameFormatting.formatCompact(state.bossRequired),
+                                GameFormatting.formatCompact(bossGap)
+                            )
+                            : l10n.tr("game.guide.bossReady", "\(state.chapter)")
+                        return (bossGap > 0 ? "🎯" : "✅", line, bossGap > 0)
+                    }
+                    if state.stuck {
+                        if let pct = state.stageTimeoutHpPct {
+                            return ("🎯", l10n.tr("game.guide.islandTimeout", stageLabel, "\(pct)"), true)
+                        }
+                        if gap == 0 {
+                            return ("⚡", l10n.tr("game.guide.stuckReady", stageLabel), false)
+                        }
+                        return ("🎯", l10n.tr("game.guide.islandStuck", stageLabel), true)
+                    }
+                    if gap > 0 {
+                        return (
+                            "⚡",
+                            l10n.tr(
+                                "game.guide.pushingUnderShort",
+                                GameFormatting.formatCompact(state.power),
+                                GameFormatting.formatCompact(state.stageRequired),
+                                stageLabel
+                            ),
+                            false
+                        )
+                    }
+                    return (
+                        "✅",
+                        l10n.tr(
+                            "game.guide.clear",
+                            GameFormatting.formatCompact(state.power),
+                            GameFormatting.formatCompact(state.stageRequired),
+                            stageLabel
+                        ),
+                        false
+                    )
+                }()
                 HStack(spacing: 6) {
-                    Text(state.stuck && gap > 0 ? "🎯" : "✅")
+                    Text(statusIcon)
                         .font(.system(size: 11))
-                    Text(state.stuck && gap > 0
-                        ? l10n.tr("game.guide.islandStuck", GameFormatting.formatCompact(gap), "\(state.chapter)-\(state.stage)")
-                        : l10n.tr("game.guide.clear", GameFormatting.formatCompact(state.power), GameFormatting.formatCompact(state.stageRequired), "\(state.chapter)-\(state.stage)"))
+                    Text(statusLine)
                         .font(IslandFonts.ui(11, .medium))
-                        .foregroundStyle(state.stuck && gap > 0 ? IslandTheme.prismAmber : IslandTheme.secondary)
+                        .foregroundStyle(highlightAmber ? IslandTheme.prismAmber : IslandTheme.secondary)
+                        .monospacedDigit()
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Spacer(minLength: 0)
