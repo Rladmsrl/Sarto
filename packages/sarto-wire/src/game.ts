@@ -167,6 +167,7 @@ export type Command = CommandBase &
     | { type: 'craftCard'; args: { school?: School } }
     | { type: 'applyPatch'; args: { patch: PatchKind; cardId: string; school?: School } }
     | { type: 'challengeBoss'; args: Record<string, never> }
+    | { type: 'retryPush'; args: Record<string, never> }
     | { type: 'castUlt'; args: { lane?: 'main' | 'run' } }
     | { type: 'setUltMode'; args: { manual: boolean } }
     | { type: 'pick'; args: { offerId: string; option: number } }
@@ -491,7 +492,7 @@ export interface PowerBreakdown {
   agents: number
   /** Base power with proficiency, cards, variety and agents. */
   total: number
-  /** What the build is worth in battle, upgrades included; it decides which stages can be pushed. */
+  /** What the build is worth in battle, upgrades included; shown as the hero's combat power. */
   effective: number
   /** Balatro scoring engine: Chips x Mult = total (evaluated left-to-right across equipped slots). */
   startChips?: number
@@ -511,10 +512,14 @@ export interface StageView {
   stage: number
   kills: number
   killsNeeded: number
+  /** Recommended effective power for the current stage (or Boss at stage 10). */
   required: number
   /** Recommended effective power for this chapter's Boss (stage 10). */
   bossRequired?: number
+  /** True when a push monster on this stage timed out in combat and the hero is auto-farming the prior stage. */
   stuck: boolean
+  /** Remaining HP percent (1..100) on the push monster when it timed out, present while `stuck` is true. */
+  timeoutHpPct?: number
   bossReady: boolean
   bossDefeated: boolean
 }
@@ -540,7 +545,15 @@ export interface ReportView {
 }
 
 export interface BattleView {
-  monster: { name: string; hp: number; maxHp: number; elite: boolean; push: boolean } | null
+  monster: {
+    name: string
+    hp: number
+    maxHp: number
+    elite: boolean
+    push: boolean
+    startedAt?: number
+    deadline?: number
+  } | null
   boss: {
     name?: string
     hp: number
@@ -824,6 +837,8 @@ export interface BattleEvent {
   monster?: string
   elite?: boolean
   push?: boolean
+  startedAt?: number
+  deadline?: number
   /** Which battle: the mainline or a Hackathon run. */
   lane?: 'main' | 'run'
   /** The ultimate's charge after this event. */
@@ -1275,6 +1290,8 @@ export function parseCommand(raw: unknown): Command | string {
     }
     case 'challengeBoss':
       return { ...base, type: 'challengeBoss', args: {} }
+    case 'retryPush':
+      return { ...base, type: 'retryPush', args: {} }
     case 'castUlt':
       if (args.lane !== undefined && args.lane !== 'main' && args.lane !== 'run') {
         return 'bad lane'
