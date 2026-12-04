@@ -34,6 +34,13 @@ import {
   type StillRunning,
 } from '@shared/agent-host'
 import { isFullAccessMode, type HarnessId } from '@shared/agents'
+import type {
+  BotPendingRequestKind,
+  BotPendingRequestSnapshot,
+  BotSessionRef,
+  FleetSessionSummary,
+  FromBot,
+} from '@shared/bots'
 import { LOCALES } from '@shared/locale'
 import { PROMPT_BYTES, promptShare } from '@shared/attachments'
 import { CONTEXT_REFRESH_MS, type ContextEstimates } from '@shared/context'
@@ -445,6 +452,10 @@ export interface SessionEvents {
   busy(counts: BusyCounts): void
   /** A turn ended with these tokens per model; sent before the summary that shows it ended. */
   turnUsage?(sessionId: string, models: { model: string; tokens: TokenTotals }[]): void
+  /** A pending permission, question, plan, or form request became active on a session. */
+  permissionAdded?(request: BotPendingRequestSnapshot): void
+  /** A pending request was answered, cancelled, or withdrawn. */
+  permissionSettled?(sessionId: string, requestId: string): void
 }
 
 /** The artifacts service and the Marketplace's servers, as the sessions pass them to their agents. */
@@ -580,6 +591,10 @@ export interface SessionManagerDeps {
   idleRelease?: IdleRelease
   /** Own-account remote Claude Code manager; without it `modelHostId` requests fail. */
   remoteClaude?: Pick<RemoteClaudeManager, 'ensureReady' | 'hostName' | 'readModels'>
+  /** Returns system context injected into a Commander Bot's own main conversation. */
+  botContext?: (botId: string) => string | null
+  /** Display name of this computer for Fleet session snapshots. */
+  localHostName?: () => string
   /** The attachments drafts and queued prompts hold; without it a prompt carries none. */
   attachments?: Attachments
   /** The artifacts service; without it every attach passes no MCP servers. */
@@ -709,6 +724,9 @@ interface PendingRequest {
   questions?: PendingQuestion[]
   /** A plan to approve, whose answer names the mode it builds in. */
   plan: boolean
+  planMarkdown?: string
+  risky: boolean
+  askedAt: number
   elicitation?: PendingElicitation
   /** Raised while no turn ran, as a plan Codex proposes once its turn has ended. */
   outsideTurn: boolean
@@ -1497,6 +1515,8 @@ export class SessionManager {
   private readonly idleReleased = new Set<string>()
   /** Sessions cleanly released while idle (`holdReason === null`), consumed on next attach/resume. */
   private readonly cleanIdleReleased = new Set<string>()
+  /** Active Commander Bot Keep-Warm leases per session (`sessionId -> Set<holderId>`). */
+  private readonly keepWarmHolders = new Map<string, Set<string>>()
   /** Transcript reads waiting to run, by session id. */
   private readonly cacheReads = new Map<string, ReturnType<typeof setTimeout>>()
   /** Looks at the shown Claude Code sessions for a program outside Sarto that holds one. */
@@ -1908,6 +1928,7 @@ export class SessionManager {
       lastTurn: record.lastTurn ?? null,
       stillRunning: live ? this.stillRunning(live) : null,
       ...(record.modelHost ? { modelHost: record.modelHost } : {}),
+      ...(record.bot ? { bot: record.bot } : {}),
       ...(record.worktree ? { worktree: this.worktreeSummary(record.worktree) } : {}),
       ...(record.agentWorktree ? { agentWorktree: { ...record.agentWorktree } } : {}),
       ...(live?.prepared
@@ -4364,12 +4385,15 @@ export class SessionManager {
     const reached = own.length > 0
     const skills = (await this.deps.skills?.(record, reached)) ?? {}
     const memory = await this.memoryFor(sessionId, record, reached)
+    const botCtx =
+      record.bot?.role === 'main' ? (this.deps.botContext?.(record.bot.botId) ?? null) : null
     const append = runtime?.connection.systemPromptAppend
       ? sartoAhead(
           reached
             ? (this.deps.mcp?.guide(record.agentId, this.suggestsByTool(record, runtime)) ?? null)
             : null,
           memory?.text ?? null,
+          botCtx,
         )
       : null
     return {
@@ -5685,9 +5709,13 @@ export class SessionManager {
       /** Its title, when another session's agent starts it; the prompt's first line otherwise. */
       title?: string
       /** A new worktree to work in, cut from `base`; a sub-session takes its parent's instead. */
-      worktree?: { base: string; branch?: string }
+      worktree?: { base: string; branch?: string; fetchRemote?: boolean }
       /** Run this local Claude Code session on another computer of the same account. */
       modelHostId?: string
+      /** Optional Commander Bot ownership marker. */
+      bot?: BotSessionRef
+      /** When false, does not add `projectPath` to the user's visible projects list. */
+      registerProject?: boolean
       /** Called with the new session's id before its first turn starts. */
       onCreated?: (sessionId: string) => void
     },
@@ -5731,7 +5759,9 @@ export class SessionManager {
         throw invalidParams(t('session.subSessionProject'))
       }
     }
-    if (!scratch.contains(projectPath)) await projects.add(projectPath)
+    if (params.registerProject !== false && !scratch.contains(projectPath)) {
+      await projects.add(projectPath)
+    }
     let worktree: WorktreeRecord | undefined
     let newWorktree = false
     if (params.parentId !== undefined) {
@@ -5743,6 +5773,7 @@ export class SessionManager {
       }
       const request: Parameters<WorktreeManager['create']>[1] = {
         base: params.worktree.base,
+        ...(params.worktree.fetchRemote ? { fetchRemote: true } : {}),
         ...(params.worktree.branch === undefined ? {} : { branch: params.worktree.branch }),
         text: (prompt && fallbackTitle(prompt)) ?? '',
       }
@@ -5765,6 +5796,7 @@ export class SessionManager {
             },
           }
         : {}),
+      ...(params.bot ? { bot: params.bot } : {}),
       title: givenTitle,
       ...(givenTitle === null ? {} : { titleSource: 'given' as const }),
       createdAt: now,
@@ -7501,6 +7533,7 @@ export class SessionManager {
       return 'inter-session'
     }
     if (this.contextRuns.has(live.id)) return 'context'
+    if ((this.keepWarmHolders.get(live.id)?.size ?? 0) > 0) return 'bot-watch'
     const [first] = this.workingSubagents(live)
     if (first) return first.waiting ? 'subagent waiting' : 'subagent'
     return null
@@ -9214,7 +9247,9 @@ export class SessionManager {
           .join('\n\n')
       : (this.deps.mcp?.guide(record.agentId, this.suggestsByTool(record, runtime)) ?? '')
     const memory = (await this.memoryFor(live.id, record, tools))?.text ?? null
-    return sartoAhead(tools && this.deps.mcp && text ? text : null, memory)
+    const botCtx =
+      record.bot?.role === 'main' ? (this.deps.botContext?.(record.bot.botId) ?? null) : null
+    return sartoAhead(tools && this.deps.mcp && text ? text : null, memory, botCtx)
   }
 
   /** The agent that had the session before any takeover. */
@@ -12617,6 +12652,9 @@ export class SessionManager {
         options: request.options,
         ...(request.questions ? { questions: request.questions } : {}),
         plan: plan !== null,
+        ...(request.plan !== undefined ? { planMarkdown: request.plan } : {}),
+        risky,
+        askedAt: this.now(),
         ...(elicitation ? { elicitation } : {}),
         outsideTurn: live.turn === null && !request.nonBlocking,
         nonBlocking: request.nonBlocking === true,
@@ -12683,6 +12721,8 @@ export class SessionManager {
         ...(diff.diffAdded !== undefined ? { diffAdded: diff.diffAdded } : {}),
         ...(diff.diffRemoved !== undefined ? { diffRemoved: diff.diffRemoved } : {}),
       })
+      const snapshot = this.buildPendingRequestSnapshot(live, pending)
+      if (snapshot) this.deps.events.permissionAdded?.(snapshot)
     })
   }
 
@@ -12706,6 +12746,7 @@ export class SessionManager {
     }
     this.stopWaiting(live)
     this.updateBadge()
+    this.deps.events.permissionSettled?.(live.id, requestId)
   }
 
   /**
@@ -12786,6 +12827,7 @@ export class SessionManager {
     answer:
       { optionId: string; note?: string } | { answers: QuestionAnswer[] } | { values: FormValues },
     device?: FromDevice,
+    bot?: FromBot,
   ): void {
     this.recordOf(sessionId)
     const live = this.live.get(sessionId)
@@ -12802,7 +12844,10 @@ export class SessionManager {
     const form = pending.elicitation?.kind === 'form' ? pending.elicitation : null
     if ('answers' in answer) {
       if (!pending.questions) throw invalidParams(`Request ${requestId} asks no questions`)
-      result = questionsResult(pending.questions, answer.answers, device)
+      result = {
+        ...questionsResult(pending.questions, answer.answers, device),
+        ...(bot ? { by: 'bot' as const, bot } : {}),
+      }
       given = answer
     } else if ('values' in answer) {
       const submit = pending.options.find((o) => o.kind === 'allow_once')
@@ -12813,6 +12858,7 @@ export class SessionManager {
         kind: submit.kind,
         fields: answeredFields(form.fields, values),
         ...(device ? { device } : {}),
+        ...(bot ? { by: 'bot' as const, bot } : {}),
       }
       given = { values }
     } else {
@@ -12838,6 +12884,7 @@ export class SessionManager {
         ...(named ? { name: option.name } : {}),
         ...(note ? { note } : {}),
         ...(device ? { device } : {}),
+        ...(bot ? { by: 'bot' as const, bot } : {}),
       }
       given = note ? { optionId, note } : { optionId }
     }
@@ -14016,6 +14063,134 @@ export class SessionManager {
     }
   }
 
+  /** Builds a Commander Bot snapshot for a pending permission/question/plan/form request. */
+  private buildPendingRequestSnapshot(
+    live: Live,
+    pending: PendingRequest,
+  ): BotPendingRequestSnapshot | null {
+    const entry = live.thread.byId[pending.toolEntryId]
+    const tool = entry?.kind === 'tool' ? entry : null
+    const kind: BotPendingRequestKind = pending.questions
+      ? 'question'
+      : pending.plan
+        ? 'plan'
+        : pending.elicitation?.kind === 'form'
+          ? 'form'
+          : 'permission'
+    return {
+      requestId: pending.requestId,
+      hostId: null,
+      hostName: this.deps.localHostName?.() ?? 'Local',
+      sessionId: live.id,
+      sessionTitle: live.record.customTitle ?? live.thread.session.title ?? live.record.title,
+      toolEntryId: pending.toolEntryId,
+      toolKind: tool?.toolKind ?? 'other',
+      toolTitle: tool?.title ?? 'Pending request',
+      ...(tool?.rawInput !== undefined ? { rawInput: tool.rawInput } : {}),
+      risky: pending.risky,
+      kind,
+      options: pending.options,
+      ...(pending.questions ? { questions: pending.questions } : {}),
+      ...(pending.planMarkdown !== undefined ? { plan: pending.planMarkdown } : {}),
+      ...(pending.elicitation ? { elicitation: pending.elicitation } : {}),
+      askedAt: pending.askedAt,
+    }
+  }
+
+  /** Lists currently pending interactive requests on a live local session. */
+  pendingPermissionSnapshots(sessionId: string): BotPendingRequestSnapshot[] {
+    const live = this.live.get(sessionId)
+    if (!live) return []
+    const out: BotPendingRequestSnapshot[] = []
+    for (const pending of live.permissions.values()) {
+      const snap = this.buildPendingRequestSnapshot(live, pending)
+      if (snap) out.push(snap)
+    }
+    return out
+  }
+
+  /** Sets or clears a Commander Bot Keep-Warm lease that pauses idle-release for KV cache preservation. */
+  setKeepWarm(sessionId: string, holderId: string, hold: boolean): void {
+    const holders = this.keepWarmHolders.get(sessionId)
+    if (hold) {
+      if (holders) holders.add(holderId)
+      else this.keepWarmHolders.set(sessionId, new Set([holderId]))
+    } else if (holders) {
+      holders.delete(holderId)
+      if (holders.size === 0) this.keepWarmHolders.delete(sessionId)
+    }
+    const live = this.live.get(sessionId)
+    if (live) this.refreshRelease(live)
+  }
+
+  /** Returns the current summary for one local session, or null if not found. */
+  summaryOfId(sessionId: string): SessionSummary | null {
+    const record = this.records.get(sessionId) ?? this.live.get(sessionId)?.record
+    if (!record || record.origin === 'subagent') return null
+    return this.summary(sessionId)
+  }
+
+  /** Lists local sessions in the compact Fleet format used by Commander Bots and cross-host `sessions.toolList`. */
+  fleetSessions(params: {
+    projectPath?: string
+    includeArchived?: boolean
+  }): FleetSessionSummary[] {
+    const hostName = this.deps.localHostName?.() ?? 'Local'
+    const includeArchived = params.includeArchived === true
+    const out: FleetSessionSummary[] = []
+    for (const summary of this.list(params.projectPath)) {
+      if (summary.origin === 'subagent' || summary.prepared) continue
+      if (!includeArchived && summary.archivedAt !== null) continue
+      out.push({
+        hostId: null,
+        hostName,
+        id: summary.id,
+        title: summary.title,
+        agentId: summary.agentId,
+        projectPath: summary.projectPath,
+        branch: summary.branch,
+        worktree: summary.worktree !== undefined,
+        status: summary.status,
+        permissionCount: summary.permissionCount,
+        updatedAt: summary.updatedAt,
+        createdAt: summary.createdAt,
+        archived: summary.archivedAt !== null,
+        lastTurnEndedAt: summary.lastTurn?.endedAt ?? null,
+        ...(summary.bot ? { bot: summary.bot } : {}),
+      })
+    }
+    return out
+  }
+
+  /** Cancels an active turn and pauses/clears any queued prompts for a Commander Bot stop call. */
+  async stopFromTool(sessionId: string): Promise<{ stopped: boolean; status: SessionStatus }> {
+    this.recordOf(sessionId)
+    const live = this.live.get(sessionId)
+    if (!live) {
+      const summary = this.summaryOfId(sessionId)
+      return { stopped: false, status: summary?.status ?? 'ready' }
+    }
+    const wasActive =
+      live.turn !== null ||
+      live.thread.session.status === 'running' ||
+      live.thread.session.status === 'awaiting_permission'
+    if (live.pendingInterSession.length > 0) {
+      live.pendingInterSession.length = 0
+    }
+    if (wasActive) {
+      await this.cancel(sessionId)
+    }
+    return { stopped: wasActive, status: live.thread.session.status }
+  }
+
+  /** Deletes all local sessions owned by a Bot when that Bot is deleted. */
+  async deleteBotSessions(botId: string): Promise<void> {
+    const owned = [...this.records.values()].filter((r) => r.bot?.botId === botId).map((r) => r.id)
+    for (const id of owned) {
+      await this.delete(id).catch(() => {})
+    }
+  }
+
   /**
    * Tells the session that started this one that a turn it asked for ended: one whose first
    * message, or a message steered into it, came from it without `report: false`. Not while the
@@ -14819,6 +14994,7 @@ export class SessionManager {
     this.watchers.delete(sessionId)
     this.seqs.delete(sessionId)
     this.idleReleased.delete(sessionId)
+    this.keepWarmHolders.delete(sessionId)
     this.cleanIdleReleased.delete(sessionId)
     this.regeneratingTitles.delete(sessionId)
     this.outsideTailUpdates.delete(sessionId)
@@ -15408,11 +15584,17 @@ const UNUSABLE_STATES: ReadonlySet<AgentStatus['state']> = new Set([
   'node-outdated',
 ])
 
-/** Sarto's guide, marked as such, then its memory; null when there is neither. */
-function sartoAhead(guide: string | null, memory: string | null): string | null {
-  const parts = [guide ? `<sarto-guide>\n${guide}\n</sarto-guide>` : null, memory].filter(
-    (part): part is string => part !== null,
-  )
+/** Sarto's guide, marked as such, then its memory and optional Bot charter; null when none. */
+function sartoAhead(
+  guide: string | null,
+  memory: string | null,
+  botContext: string | null = null,
+): string | null {
+  const parts = [
+    guide ? `<sarto-guide>\n${guide}\n</sarto-guide>` : null,
+    memory,
+    botContext,
+  ].filter((part): part is string => part !== null)
   return parts.length > 0 ? parts.join('\n\n') : null
 }
 

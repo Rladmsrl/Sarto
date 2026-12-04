@@ -2,6 +2,20 @@
 
 import type { CodebuddyShellOverride, CodebuddySite, PromptCacheTtl } from './agents'
 import type { CompactUnit } from './auto-compact'
+import type {
+  BotDraft,
+  BotEscalation,
+  BotPatch,
+  BotPendingRequestSnapshot,
+  BotRequestAnswer,
+  BotSessionRef,
+  BotView,
+  BotWatchTarget,
+  BotWatchTrigger,
+  FleetSessionSummary,
+  FromBot,
+  GitInspectResult,
+} from './bots'
 import type { DeviceAccessDecision } from './device-agent'
 import type {
   BrowserCallAnswer,
@@ -119,6 +133,7 @@ import type {
   ProblemReportOutcome,
   QuestionAnswer,
   FormValues,
+  FromSession,
   SessionSnapshot,
   SessionStatus,
   SlashCommand,
@@ -901,6 +916,8 @@ export interface SessionSummary {
   stillRunning?: StillRunning | null
   // When set, this local session runs its Claude Code process on that paired same-account computer.
   modelHost?: ModelHostRef | null
+  // When set, this session is owned by a Commander Bot (`main` chat or dispatched `work` session).
+  bot?: BotSessionRef | null
 }
 
 /**
@@ -1320,9 +1337,15 @@ export interface HostContract {
       prompt?: UserContent[]
       preparedId?: string
       // A new worktree, cut from `base`, to work in; `branch` is the user's name for its branch.
-      worktree?: { base: string; branch?: string }
+      worktree?: { base: string; branch?: string; fetchRemote?: boolean }
       // Run this local Claude Code session on another computer of the same account.
       modelHostId?: string
+      // Optional title when created by another session or a Commander Bot.
+      title?: string
+      // Sender metadata when created by another session or a Commander Bot across hosts.
+      from?: FromSession
+      // Optional Bot ownership marker.
+      bot?: BotSessionRef
     }
     result: SessionSummary
   }
@@ -1549,6 +1572,7 @@ export interface HostContract {
       note?: string
       answers?: QuestionAnswer[]
       values?: FormValues
+      bot?: FromBot
     }
     result: void
   }
@@ -1887,6 +1911,76 @@ export interface HostContract {
   'remoteClaude.close': { params: { runId: string }; result: void }
   'remoteClaude.mcpAnswer': { params: RemoteClaudeMcpAnswer; result: void }
   'remoteClaude.permissionAnswer': { params: RemoteClaudePermissionAnswer; result: void }
+  // Fleet / cross-host Bot inspection and orchestration RPCs (also callable over Noise_IK).
+  'sessions.toolList': {
+    params: { projectPath?: string; includeArchived?: boolean }
+    result: FleetSessionSummary[]
+  }
+  'sessions.toolInspect': {
+    params: { sessionId: string }
+    result: {
+      summary: SessionSummary
+      lastReply: string | null
+      mode: { id: string; name: string } | null
+      choices: {
+        model: { id: string; name: string } | null
+        effort: { id: string; name: string } | null
+      }
+      pendingRequests: BotPendingRequestSnapshot[]
+    }
+  }
+  'sessions.toolHistory': {
+    params: { sessionId: string; before?: number; limit?: number }
+    result: {
+      turns: { number: number; agentId: AgentId; agentName: string; text: string }[]
+      moreBefore: number | null
+    }
+  }
+  'sessions.toolSend': {
+    params: { sessionId: string; text: string; from?: FromSession; now?: boolean }
+    result: { delivered: 'sent' | 'queued' | 'steered' | 'interrupted'; reason?: string }
+  }
+  'sessions.toolStop': {
+    params: { sessionId: string }
+    result: { stopped: boolean; status: SessionStatus }
+  }
+  'sessions.keepWarm': {
+    params: { sessionId: string; hold: boolean; holderId: string }
+    result: void
+  }
+  'git.inspect': {
+    params: { projectPath: string }
+    result: GitInspectResult
+  }
+  // Commander Bots (Digital Twin / Fleet Proxy) management RPCs.
+  'bots.list': { params: void; result: BotView[] }
+  'bots.create': { params: BotDraft; result: BotView }
+  'bots.update': { params: { id: string; patch: BotPatch }; result: BotView }
+  'bots.delete': { params: { id: string }; result: void }
+  'bots.openMain': { params: { id: string }; result: SessionSummary }
+  'bots.readFiles': { params: { id: string }; result: { soul: string; memory: string } }
+  'bots.writeFile': {
+    params: { id: string; file: 'soul' | 'memory'; content: string }
+    result: BotView
+  }
+  'bots.watchSession': {
+    params: {
+      botId: string
+      hostId?: string | null
+      sessionId: string
+      on?: BotWatchTrigger
+      proxy?: boolean
+      keepWarm?: boolean
+      oneShot?: boolean
+      note?: string | null
+    }
+    result: BotWatchTarget
+  }
+  'bots.unwatchSession': { params: { botId: string; watchId: string }; result: void }
+  'bots.respondEscalation': {
+    params: { botId: string; escalationId: string; answer: BotRequestAnswer }
+    result: void
+  }
 }
 
 export type AppUpdateStateKind =
@@ -2164,6 +2258,23 @@ export const HOST_METHODS = [
   'remoteClaude.close',
   'remoteClaude.mcpAnswer',
   'remoteClaude.permissionAnswer',
+  'sessions.toolList',
+  'sessions.toolInspect',
+  'sessions.toolHistory',
+  'sessions.toolSend',
+  'sessions.toolStop',
+  'sessions.keepWarm',
+  'git.inspect',
+  'bots.list',
+  'bots.create',
+  'bots.update',
+  'bots.delete',
+  'bots.openMain',
+  'bots.readFiles',
+  'bots.writeFile',
+  'bots.watchSession',
+  'bots.unwatchSession',
+  'bots.respondEscalation',
 ] as const satisfies readonly HostMethod[]
 
 /** One that has a session in front: the host's own windows as one, or a paired device. */
@@ -2237,6 +2348,12 @@ export type HostEvent =
   | { type: 'remoteClaude.closed'; event: RemoteClaudeClosedEvent }
   // To local ports: active hosted Claude Code runs on this computer changed (for Settings).
   | { type: 'remoteClaude.activeChanged'; active: RemoteClaudeActiveRun[] }
+  // Commander Bots: live list updates and human-escalation alerts.
+  | { type: 'bots.changed'; bots: BotView[] }
+  | { type: 'bot.escalation'; escalation: BotEscalation }
+  // Pending permission lifecycle events for local and remote Digital Twin proxy watches.
+  | { type: 'session.permissionAdded'; sessionId: string; request: BotPendingRequestSnapshot }
+  | { type: 'session.permissionSettled'; sessionId: string; requestId: string }
 
 export interface AgentsApi {
   request<M extends HostMethod>(method: M, params: HostParams<M>): Promise<HostResult<M>>

@@ -381,6 +381,11 @@ public final class SartoState {
     public var isLoadingRemoteClaudeHosts: Bool = false
     /// Active remote Claude Code runs currently hosted by this computer.
     public var remoteClaudeActiveRuns: [RemoteClaudeActiveRun] = []
+    /// Commander Bots (Digital Twin / Fleet Proxy) hosted on this computer's local daemon.
+    public var bots: [BotView] = []
+    public var showingNewBotSheet: Bool = false
+    public var editingBot: BotView? = nil
+    public var showBotInspector: Bool = true
     /// When non-nil on the local new-session stage, runs Claude Code on that remote host.
     public var selectedModelHostID: String? = nil
     @ObservationIgnored private var remoteClaudeHostsRefresh: UInt = 0
@@ -3631,6 +3636,9 @@ public final class SartoState {
         }
         projects = loadedProjects
         noProjectInfo = loadedNoProject
+        if !mode.isRemote {
+            Task { await refreshBots() }
+        }
         replicas.removeAll()
         clearAgentOptionsFetchTracking(forHost: targetHostID)
         newSessionHasManualAgentPick = false
@@ -4630,6 +4638,22 @@ public final class SartoState {
         case .remoteClaudeActiveChanged(let active):
             if activeHostID == Self.localHostID {
                 remoteClaudeActiveRuns = active
+            }
+
+        case .botsChanged(let nextBots):
+            if activeHostID == Self.localHostID {
+                bots = nextBots
+            }
+
+        case .botEscalation(let escalation):
+            if activeHostID == Self.localHostID {
+                if let idx = bots.firstIndex(where: { $0.id == escalation.botId }) {
+                    // `bots.changed` follows immediately; refreshing keeps list strictly in sync.
+                    let bot = bots[idx]
+                    if !bot.escalations.contains(where: { $0.id == escalation.id }) {
+                        Task { await refreshBots() }
+                    }
+                }
             }
 
         case .pairing, .unknown:

@@ -60,13 +60,21 @@ export class WorktreeManager {
   /** Creates the branch and the worktree; rejects as the git side does, before any session. */
   create(
     projectPath: string,
-    request: { base: string; branch?: string; text: string; type?: string; issue?: string },
+    request: {
+      base: string
+      fetchRemote?: boolean
+      branch?: string
+      text: string
+      type?: string
+      issue?: string
+    },
   ): Promise<WorktreeRecord> {
     const { takenByPullRequest } = this.deps
     return this.deps.git.create({
       projectPath,
       root: this.deps.root(),
       base: request.base,
+      ...(request.fetchRemote ? { fetchRemote: true } : {}),
       ...(request.branch === undefined ? {} : { branch: request.branch }),
       template: this.settings(projectPath).branchTemplate,
       text: request.text,

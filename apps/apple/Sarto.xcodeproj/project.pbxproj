@@ -62,6 +62,7 @@
 		811DDDECD257C9011C324844 /* PrismPreviewStageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D06BC03D60916F0B4C66377B /* PrismPreviewStageView.swift */; };
 		862DEB2C3C1DD13E4F45EFC3 /* WorkbenchPanes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3C30A38C1EB0C1227F36F8CD /* WorkbenchPanes.swift */; };
 		8A7C6FBED1C4484DC4C4EFC9 /* PrismSettingsWindowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E86BA68646F5088BA716FD7E /* PrismSettingsWindowView.swift */; };
+		8A7D6B5032381693FEC59ACE /* BotViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4693E20C96DA49C393B2B6B4 /* BotViews.swift */; };
 		8AB4C7A5963A0464CFDF2764 /* AppIconManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD76702D5535D4CAD90FCE65 /* AppIconManager.swift */; };
 		8C7C1E24FD64096712775269 /* PrismDesign in Frameworks */ = {isa = PBXBuildFile; productRef = 8D0FA523F53CA6B9A148E1E6 /* PrismDesign */; };
 		8FA9BA0C168259B14439B2D9 /* SessionThreadView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D88DFC685E7A0F2274AD0CEB /* SessionThreadView.swift */; };
@@ -82,6 +83,7 @@
 		ACBEFFF07263BC2FA9E2947D /* WorkspaceController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9B2780604B2CE595B3263410 /* WorkspaceController.swift */; };
 		ACFD06FCC8D0113D8F97BADD /* WorkspaceController+GitFlow.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7E010ED9790E15599D83589 /* WorkspaceController+GitFlow.swift */; };
 		AF6DBD51E61D346A89C920CC /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = F93282751CCEB90CE1D71427 /* Assets.xcassets */; };
+		AFEF63F761660362A093E938 /* SartoState+Bots.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4FC67400888D810EC2341010 /* SartoState+Bots.swift */; };
 		B2FFF932DB8D22DF0BEBD940 /* SartoMacApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA1D753FDC726C09F4AB3CA9 /* SartoMacApp.swift */; };
 		B8F881A5BAC0B1DA2AA13716 /* GameTuningFlow.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD32B99BE7E4B310A1F080FB /* GameTuningFlow.swift */; };
 		BFCF7CB00EA122739F9B52C4 /* ComposerTextEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA1C9A93192EC5719BA1C7B9 /* ComposerTextEditor.swift */; };
@@ -146,10 +148,12 @@
 		3F510B857C9ABA58A4DD3DC7 /* AchievementHandbookView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AchievementHandbookView.swift; sourceTree = "<group>"; };
 		40243CE65AE343967F5231A4 /* DaemonRuntime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DaemonRuntime.swift; sourceTree = "<group>"; };
 		408DC3F30EE882EF7C0604D8 /* WeaponsReportSectionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WeaponsReportSectionView.swift; sourceTree = "<group>"; };
+		4693E20C96DA49C393B2B6B4 /* BotViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BotViews.swift; sourceTree = "<group>"; };
 		4787016FCA61C9367790DD97 /* IslandController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IslandController.swift; sourceTree = "<group>"; };
 		4ABC19CF9AAEFCEF9877C2C7 /* IslandUsageViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IslandUsageViews.swift; sourceTree = "<group>"; };
 		4C07AF04E84183A5E2AA03BE /* DesktopWindowsMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopWindowsMonitor.swift; sourceTree = "<group>"; };
 		4FC00846A8CF74C358324F2B /* RailGameStrip.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RailGameStrip.swift; sourceTree = "<group>"; };
+		4FC67400888D810EC2341010 /* SartoState+Bots.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SartoState+Bots.swift"; sourceTree = "<group>"; };
 		529CC156A8D0B2B380210FA5 /* FolderSettingsEntryCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FolderSettingsEntryCardView.swift; sourceTree = "<group>"; };
 		57911F287D767C7028EA8A51 /* SartoState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SartoState.swift; sourceTree = "<group>"; };
 		5886D34B383B30C64CE1F9B1 /* TerminalSecretPromptPanelController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalSecretPromptPanelController.swift; sourceTree = "<group>"; };
@@ -381,6 +385,7 @@
 				C22F2123D08D4044AD5B3BA0 /* AgentInstallSheet.swift */,
 				CD76702D5535D4CAD90FCE65 /* AppIconManager.swift */,
 				F93282751CCEB90CE1D71427 /* Assets.xcassets */,
+				4693E20C96DA49C393B2B6B4 /* BotViews.swift */,
 				96E80FD288C519E51AD8D86C /* ComposerOverlaysAndPreviews.swift */,
 				949F2883FAF8DCF4033FE08F /* ComposerPopoversView.swift */,
 				CA1C9A93192EC5719BA1C7B9 /* ComposerTextEditor.swift */,
@@ -446,6 +451,7 @@
 				D06BC03D60916F0B4C66377B /* PrismPreviewStageView.swift */,
 				57911F287D767C7028EA8A51 /* SartoState.swift */,
 				85C2A422633CB24769BDDF5C /* SartoState+AgentAvailability.swift */,
+				4FC67400888D810EC2341010 /* SartoState+Bots.swift */,
 				F36D967EF11E87BC3FCFBF6D /* SartoState+MultiHost.swift */,
 				5A13A053ABC104FF18DA711D /* SessionMarkdownExporter.swift */,
 				A595FDCDC12819E3DD014710 /* SessionOverlayViews.swift */,
@@ -587,6 +593,7 @@
 				FC18771931395248F643AD34 /* BalatroCardView.swift in Sources */,
 				D239ADDD56FDAD509AA6A8EB /* BalatroLoadoutSection.swift in Sources */,
 				15B4859A228CCA9A5F04EBA5 /* BalatroScoringAnimator.swift in Sources */,
+				8A7D6B5032381693FEC59ACE /* BotViews.swift in Sources */,
 				E95AC424F576944094662472 /* ChipPackShopSection.swift in Sources */,
 				5B42EF668C5ADFD683A0591F /* ComposerAttachments.swift in Sources */,
 				9508E55FFEF66943F14B7BE5 /* ComposerOverlaysAndPreviews.swift in Sources */,
@@ -650,6 +657,7 @@
 				B2FFF932DB8D22DF0BEBD940 /* SartoMacApp.swift in Sources */,
 				A9B78AC12BA642B555475C78 /* SartoSoundManager.swift in Sources */,
 				5B10054F5ABEF726B43867BE /* SartoState+AgentAvailability.swift in Sources */,
+				AFEF63F761660362A093E938 /* SartoState+Bots.swift in Sources */,
 				F32E69A32A44071ED8DE5BF3 /* SartoState+MultiHost.swift in Sources */,
 				7CA9E3524D365CD66430EDAE /* SartoState.swift in Sources */,
 				E92893E2BCD51CC09577B2B2 /* SartoUpdater.swift in Sources */,

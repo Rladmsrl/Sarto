@@ -960,6 +960,16 @@ public extension SartoState {
                 remoteClaudeActiveRuns = active
             }
 
+        case .botsChanged(let nextBots):
+            if hostId == Self.localHostID {
+                bots = nextBots
+            }
+
+        case .botEscalation:
+            if hostId == Self.localHostID {
+                Task { await refreshBots() }
+            }
+
         default:
             break
         }

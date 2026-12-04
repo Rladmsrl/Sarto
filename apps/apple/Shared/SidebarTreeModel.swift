@@ -286,7 +286,7 @@ public struct SidebarSessionIndex: Sendable {
         for s in sessions {
             let listed = SidebarTreeBuilder.isListedOrigin(s)
             let subagent = SidebarTreeBuilder.isSubagent(s)
-            guard listed else { continue }
+            guard listed, s.bot?.role != .main else { continue }
 
             if s.archivedAt == nil, let rootID = topLevelAncestorID(of: s) {
                 if subagent {

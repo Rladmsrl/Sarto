@@ -10,6 +10,8 @@ export interface WorktreeRequest {
   root: string | null
   /** The ref to cut from, as the user or the caller named it. */
   base: string
+  /** When true, runs `git fetch --prune` on the base's remote (or `origin`) before resolving `base`. */
+  fetchRemote?: boolean
   /** A branch name the user wrote, used as it is once it passes the checks. */
   branch?: string
   template: string

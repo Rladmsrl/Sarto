@@ -77,6 +77,8 @@ import {
   SESSION_TOOLS,
   type SessionToolsDeps,
 } from './session-tools'
+import { BOT_ADMIN_TOOLS, BotAdminTools, isBotAdminToolName } from './bots/tools'
+import type { BotManager } from './bots/manager'
 import {
   CHANGE_SETTINGS,
   isSettingsToolName,
@@ -218,6 +220,8 @@ export interface McpServiceDeps {
   reports?: boolean
   /** Sarto's settings tools; without them the service lists none. */
   settings?: SettingsTools
+  /** Commander Bot manager; exposes Fleet Commander & Digital Twin tools exclusively to Bot main sessions. */
+  bots?: BotManager
   /** The proxy to the Marketplace's OAuth servers, under its own paths; without it none. */
   proxy?: {
     handle(req: http.IncomingMessage, res: http.ServerResponse, path: string): Promise<void>
@@ -334,6 +338,8 @@ export class McpService {
   private readonly browserTools: BrowserTools
   private readonly deviceTools: DeviceTools | null
   private readonly terminalTools: TerminalTools | null
+  private bots: BotManager | null = null
+  private botAdminTools: BotAdminTools | null = null
   private sdk: Promise<Sdk> | null = null
   /** Why the last `start()` could not listen; cleared once it does. */
   private startError: string | null = null
@@ -347,6 +353,10 @@ export class McpService {
     this.reportTools = new ReportTools(deps.report)
     this.suggestTools = deps.suggest ? new SuggestTools(deps.suggest) : null
     this.memoryTools = deps.memory ? new MemoryTools(deps.memory) : null
+    if (deps.bots) {
+      this.bots = deps.bots
+      this.botAdminTools = new BotAdminTools(deps.bots)
+    }
     const hidden = new Set(this.reportsOn ? [] : REPORT_TOOLS)
     const listed = SERVICE_TOOLS.filter((tool) => !hidden.has(tool))
     this.serviceTools = deps.computer ? [...listed, ...COMPUTER_TOOLS] : listed
@@ -487,14 +497,37 @@ export class McpService {
     return suggests && this.suggestTools ? `${text}\n\n${SUGGEST_PROMPT}` : text
   }
 
+  setBots(bots: BotManager): void {
+    this.bots = bots
+    this.botAdminTools = new BotAdminTools(bots)
+  }
+
+  private isBotMainGrant(grant?: Grant): boolean {
+    if (!grant || !this.bots) return false
+    if ('sessionId' in grant) return this.bots.isBotMainSession(grant.sessionId)
+    for (const id of grant.sessions) {
+      if (this.bots.isBotMainSession(id)) return true
+    }
+    return false
+  }
+
   /** What `tools/list` answers now: for an agent that drops tools, the core and the gateway. */
   private listedTools(grant?: Grant): Tool[] {
     const tools = this.allTools(grant)
+    if (this.isBotMainGrant(grant)) return tools
     return grant?.gateway ? gatewayList(tools) : tools
   }
 
   /** Every tool the session may use now. */
   private allTools(grant?: Grant): Tool[] {
+    if (this.isBotMainGrant(grant)) {
+      return [
+        ...BOT_ADMIN_TOOLS,
+        ...PLAN_TOOLS,
+        ...(this.suggestTools && grant?.suggests ? SUGGEST_TOOLS : []),
+        ...(this.memoryOn ? MEMORY_TOOLS : []),
+      ]
+    }
     return [
       guideTool(this.guideFlags),
       ...(this.terminalTools?.listed(this.serviceTools) ?? this.serviceTools),
@@ -819,6 +852,18 @@ export class McpService {
     flags: GuideFlags,
   ): Promise<CallToolResult> {
     const { ErrorCode, McpError } = sdk
+    if (
+      this.botAdminTools &&
+      this.bots?.isBotMainSession(caller.sessionId) &&
+      isBotAdminToolName(name)
+    ) {
+      try {
+        return await this.botAdminTools.call(name, input, caller)
+      } catch (error) {
+        this.deps.log('error', `${name} failed: ${(error as Error).message}`)
+        throw new McpError(ErrorCode.InternalError, `${name} failed: ${(error as Error).message}`)
+      }
+    }
     if (name === GUIDE_TOOL) return this.guideCall(grant, input, flags)
     if (isSessionToolName(name)) {
       try {

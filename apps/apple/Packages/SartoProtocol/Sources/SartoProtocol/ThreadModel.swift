@@ -942,12 +942,14 @@ public struct SessionSummary: Codable, Sendable, Equatable, Identifiable {
     public let stillRunning: StillRunningInfo?
     /// Set when this local session runs Claude Code on another computer of the same account.
     public let modelHost: ModelHostRef?
+    /// Set when this session belongs to a Commander Bot (`main` chat or dispatched `work`).
+    public let bot: BotSessionRef?
 
     enum CodingKeys: String, CodingKey {
         case id, agentId, projectPath, scratch, title, description, status, attention
         case permissionCount, createdAt, updatedAt, parentId, origin, branch, model
         case pinnedAt, archivedAt, acpSessionId, missing, worktree, prepared, prs
-        case plan, turnStartedAt, activity, phase, cache, lastTurn, stillRunning, modelHost
+        case plan, turnStartedAt, activity, phase, cache, lastTurn, stillRunning, modelHost, bot
     }
 
     public init(
@@ -980,7 +982,8 @@ public struct SessionSummary: Codable, Sendable, Equatable, Identifiable {
         cache: PromptCacheInfo? = nil,
         lastTurn: LastTurn? = nil,
         stillRunning: StillRunningInfo? = nil,
-        modelHost: ModelHostRef? = nil
+        modelHost: ModelHostRef? = nil,
+        bot: BotSessionRef? = nil
     ) {
         self.id = id
         self.agentId = agentId
@@ -1012,6 +1015,7 @@ public struct SessionSummary: Codable, Sendable, Equatable, Identifiable {
         self.lastTurn = lastTurn
         self.stillRunning = stillRunning
         self.modelHost = modelHost
+        self.bot = bot
     }
 
     public init(from decoder: Decoder) throws {
@@ -1046,6 +1050,7 @@ public struct SessionSummary: Codable, Sendable, Equatable, Identifiable {
         self.lastTurn = try c.decodeIfPresent(LastTurn.self, forKey: .lastTurn)
         self.stillRunning = (try? c.decodeIfPresent(StillRunningInfo.self, forKey: .stillRunning)) ?? nil
         self.modelHost = try c.decodeIfPresent(ModelHostRef.self, forKey: .modelHost)
+        self.bot = (try? c.decodeIfPresent(BotSessionRef.self, forKey: .bot)) ?? nil
     }
 }
 
@@ -1290,17 +1295,26 @@ public struct FromSessionEnded: Codable, Sendable, Equatable {
 public struct FromSession: Codable, Sendable, Equatable {
     public let sessionId: String
     public let title: String
+    public let hostId: String?
+    public let hostName: String?
+    public let bot: FromBot?
     public let report: Bool?
     public let ended: FromSessionEnded?
 
     public init(
         sessionId: String,
         title: String,
+        hostId: String? = nil,
+        hostName: String? = nil,
+        bot: FromBot? = nil,
         report: Bool? = nil,
         ended: FromSessionEnded? = nil
     ) {
         self.sessionId = sessionId
         self.title = title
+        self.hostId = hostId
+        self.hostName = hostName
+        self.bot = bot
         self.report = report
         self.ended = ended
     }
@@ -3641,6 +3655,10 @@ public enum HostEvent: Sendable, Equatable {
     case gameFrame(GameFrame)
     /// Active remote Claude Code runs hosted by this computer changed (`remoteClaude.activeChanged`).
     case remoteClaudeActiveChanged([RemoteClaudeActiveRun])
+    /// Commander Bots list or status changed (`bots.changed`).
+    case botsChanged([BotView])
+    /// A Commander Bot escalated a pending session request to the owner (`bot.escalation`).
+    case botEscalation(BotEscalation)
     case resync
     case unknown(type: String)
 
@@ -3865,7 +3883,7 @@ public enum HostEvent: Sendable, Equatable {
                     error: env.event.error
                 )
             }
-        case "hosts.updated", "hosts.pairing", "remoteClaude.activeChanged":
+        case "hosts.updated", "hosts.pairing", "remoteClaude.activeChanged", "bots.changed", "bot.escalation":
             if let event = (try? JSONValue(jsonData: data))?.objectValue?["event"] {
                 return decode(from: event)
             }
@@ -4019,6 +4037,14 @@ public enum HostEvent: Sendable, Equatable {
         case "remoteClaude.activeChanged":
             if let list = obj["active"], let decoded = try? list.decode([RemoteClaudeActiveRun].self) {
                 return .remoteClaudeActiveChanged(decoded)
+            }
+        case "bots.changed":
+            if let list = obj["bots"], let decoded = try? list.decode([BotView].self) {
+                return .botsChanged(decoded)
+            }
+        case "bot.escalation":
+            if let raw = obj["escalation"], let decoded = try? raw.decode(BotEscalation.self) {
+                return .botEscalation(decoded)
             }
         default:
             if DeviceEvent.knownEventTypes.contains(type) {

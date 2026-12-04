@@ -239,6 +239,13 @@ struct MacWorkbenchView: View {
                             DrawerLeaf(host: self, activeTab: $activeWorkbenchTab)
                                 .frame(width: workbenchWidth)
                                 .transition(.move(edge: .trailing).combined(with: .opacity))
+                        } else if let selectedBot = state.selectedBot, state.showBotInspector {
+                            Rectangle()
+                                .fill(tokens.borderEtched)
+                                .frame(width: 1)
+                                .ignoresSafeArea()
+                            BotCommanderInspectorView(state: state, bot: selectedBot)
+                                .transition(.move(edge: .trailing).combined(with: .opacity))
                         }
 
                         RunningRailSlotLeaf(
@@ -392,6 +399,14 @@ struct MacWorkbenchView: View {
         }
         .sheet(isPresented: $state.showImportSessionsSheet) {
             ImportCLISessionsSheet(state: state)
+                .focusEffectDisabled()
+                .environment(\.prismTokens, tokens)
+                .environment(\.prismL10n, l10n)
+                .environment(\.locale, state.language.resolvedLocale)
+                .preferredColorScheme(state.palette.colorScheme)
+        }
+        .sheet(isPresented: $state.showingNewBotSheet) {
+            BotCreateOrEditSheet(state: state, editing: state.editingBot)
                 .focusEffectDisabled()
                 .environment(\.prismTokens, tokens)
                 .environment(\.prismL10n, l10n)
@@ -960,6 +975,14 @@ struct MacWorkbenchView: View {
                         .padding(.top, 10)
                         .padding(.trailing, 18)
                         .transition(.opacity.combined(with: .move(edge: .top)))
+                } else if summary.bot?.role != .main, !state.bots.isEmpty {
+                    SessionBotWatchPill(
+                        state: state,
+                        hostId: state.activeHostID,
+                        sessionId: summary.id
+                    )
+                    .padding(.top, 10)
+                    .padding(.trailing, 18)
                 }
             }
         } else {

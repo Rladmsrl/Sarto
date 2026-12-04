@@ -458,8 +458,33 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
     return canonical(fallback)
   }
 
+  async function remoteForBase(cwd: string, base: string): Promise<string> {
+    const remotes = await git(cwd, ['remote'])
+    if (!ok(remotes)) return 'origin'
+    const names = remotes.stdout
+      .split(/\r?\n/)
+      .map((name) => name.trim())
+      .filter(Boolean)
+    const slash = base.indexOf('/')
+    if (slash > 0) {
+      const candidate = base.slice(0, slash)
+      if (names.includes(candidate)) return candidate
+    }
+    if (names.includes('origin')) return 'origin'
+    return names[0] ?? 'origin'
+  }
+
   async function create(request: WorktreeRequest): Promise<WorktreeRecord> {
     const project = request.projectPath
+    if (request.fetchRemote) {
+      const remote = await remoteForBase(project, request.base)
+      const fetched = await git(
+        project,
+        ['fetch', '--prune', '--', remote],
+        WORKTREE_ADD_TIMEOUT_MS,
+      )
+      if (!ok(fetched)) throw gitError('git fetch', fetched)
+    }
     const baseOid = await resolveCommit(project, request.base)
     if (baseOid === null)
       throw invalidParams(t('worktree.baseNotFound', { base: JSON.stringify(request.base) }))

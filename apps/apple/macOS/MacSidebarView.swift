@@ -412,6 +412,8 @@ struct MacSidebarView: View {
                             )
                         }
 
+                        BotSidebarSectionView(state: state)
+
                         ForEach(Array(visibleHostIDs.enumerated()), id: \.element) { idx, hostId in
                             MacSidebarHostLeaf(state: state, hostId: hostId) { host in
                                 hostSectionView(
@@ -516,6 +518,8 @@ struct MacSidebarView: View {
                     nowMs: nowMs
                 )
             }
+
+            BotSidebarSectionView(state: state)
 
             projectsSectionHeader()
 

@@ -10,6 +10,9 @@ import {
   type TerminalCallErrorCode,
 } from '@shared/terminal-agent'
 import { DeviceAccessStore } from './devices/access'
+import { BotManager } from './bots/manager'
+import { inspectGitRepository } from './git/inspect'
+import { HostBridge } from './host-bridge'
 import os from 'node:os'
 import path from 'node:path'
 import { mkdir } from 'node:fs/promises'
@@ -458,6 +461,10 @@ export class AgentHost {
   /** Own-account remote Claude Code: hosts runs for paired devices and dials remote hosts. */
   readonly remoteClaudeHost: RemoteClaudeHost
   readonly remoteClaudeManager: RemoteClaudeManager
+  /** Daemon-native multi-host RPC & event bridge for Commander Bots. */
+  readonly hostBridge: HostBridge
+  /** Digital Twin / Fleet Commander Bot coordinator. */
+  readonly bots: BotManager
   /** Sarto's memory of the user and of each project, which every session is handed. */
   readonly memory: MemoryService
   /** Agents using the desktop apps of this computer; null on a host without the driver. */
@@ -1128,6 +1135,8 @@ export class AgentHost {
         }),
       idleRelease: this.idleRelease,
       remoteClaude: this.remoteClaudeManager,
+      botContext: (botId) => this.bots?.botSystemContext(botId) ?? null,
+      localHostName: () => os.hostname(),
       diagnostics: this.diagnostics,
       git: () => this.git,
       options: this.agentOptions,
@@ -1150,6 +1159,7 @@ export class AgentHost {
             return
           }
           this.hub.broadcast({ type: 'session.summary', summary })
+          this.bots?.handleLocalSessionSummary(summary)
           if (summary.scratch || summary.worktree) this.sendFoldersSoon()
           // Only the daemon's game link takes these: a port must select them, and no device may.
           const facts = this.workFacts.observe(summary)
@@ -1163,9 +1173,22 @@ export class AgentHost {
             return
           }
           this.hub.broadcast({ type: 'session.removed', sessionId })
+          this.bots?.handleLocalSessionRemoved(sessionId)
           this.workFacts.forget(sessionId)
           this.sendFolders()
           this.scheduleActivity()
+        },
+        permissionAdded: (request) => {
+          this.hub.broadcast({
+            type: 'session.permissionAdded',
+            sessionId: request.sessionId,
+            request,
+          })
+          this.bots?.handleLocalPermissionAdded(request)
+        },
+        permissionSettled: (sessionId, requestId) => {
+          this.hub.broadcast({ type: 'session.permissionSettled', sessionId, requestId })
+          this.bots?.handleLocalPermissionSettled(sessionId, requestId)
         },
         ended: (sessionIds) => {
           this.htmlPreviews.end(sessionIds)
@@ -1233,6 +1256,89 @@ export class AgentHost {
       },
       log,
     })
+    this.hostBridge = new HostBridge({
+      localHostName: () => os.hostname(),
+      log,
+    })
+    this.bots = new BotManager({
+      userDataPath: options.userDataPath,
+      platform,
+      localHostName: () => os.hostname(),
+      hostBridge: this.hostBridge,
+      projects: () => this.projects.list(),
+      agents: () => this.agents.statuses(),
+      agentOptions: (agentId) => this.agentOptions.get(agentId),
+      readAgentOptions: (agentId) => this.agents.readFirstOptions(agentId),
+      inspectLocalGit: async (projectPath) => {
+        await this.env.ready()
+        const canonical = await this.projects.resolveDirectory(projectPath)
+        return inspectGitRepository(this.execRunner.exec, canonical)
+      },
+      listLocalSessions: (params) => this.sessions.fleetSessions(params),
+      inspectLocalSession: async (sessionId) => {
+        const summary = this.sessions.summaryOfId(sessionId)
+        if (!summary) throw new HostError('not_found', `Session "${sessionId}" not found.`)
+        const [lastReply, mode, choices] = await Promise.all([
+          this.sessions.lastReply(sessionId),
+          this.sessions.toolMode(sessionId),
+          this.sessions.toolChoices(sessionId),
+        ])
+        return {
+          summary,
+          lastReply,
+          mode,
+          choices,
+          pendingRequests: this.sessions.pendingPermissionSnapshots(sessionId),
+        }
+      },
+      historyLocalSession: async (sessionId, before, limit) => {
+        const all = await this.sessions.historyTurns(sessionId)
+        const take = Math.min(Math.max(limit ?? 5, 1), 20)
+        const end =
+          before !== undefined ? Math.min(all.length, Math.max(0, before - 1)) : all.length
+        const start = Math.max(0, end - take)
+        const slice = all.slice(start, end)
+        return {
+          turns: slice.map((turn) => ({
+            number: turn.number,
+            agentId: turn.agentId,
+            agentName: this.agents.name(turn.agentId),
+            text: `User:\n${turn.user}\n\nAssistant:\n${turn.assistant}`,
+          })),
+          moreBefore: start > 0 ? start + 1 : null,
+        }
+      },
+      createLocalSession: async (params) => {
+        if (params.worktree) await this.env.ready()
+        return this.sessions.create(params)
+      },
+      sendLocalSession: (sessionId, text, from, now) =>
+        this.sessions.sendFromTool(sessionId, text, from, now),
+      stopLocalSession: (sessionId) => this.sessions.stopFromTool(sessionId),
+      respondLocalPermission: (sessionId, requestId, answer, bot) =>
+        this.sessions.respond(sessionId, requestId, answer, undefined, bot),
+      setLocalKeepWarm: (sessionId, holderId, hold) =>
+        this.sessions.setKeepWarm(sessionId, holderId, hold),
+      localSessionSummary: (sessionId) => this.sessions.summaryOfId(sessionId),
+      deleteBotSessions: (botId) => this.sessions.deleteBotSessions(botId),
+      onBotsChanged: (bots) => this.hub.broadcast({ type: 'bots.changed', bots }),
+      onEscalation: (escalation) => {
+        this.hub.broadcast({ type: 'bot.escalation', escalation })
+        const bot = this.bots.get(escalation.botId)
+        if (bot?.mainSessionId) {
+          options.send({
+            type: 'host:attention',
+            sessionId: bot.mainSessionId,
+            kind: 'permission',
+            title: `${bot.name} · ${escalation.hostName}`,
+            body: escalation.summary,
+            front: this.front(bot.mainSessionId),
+          })
+        }
+      },
+      log,
+    })
+    this.mcpService.setBots(this.bots)
     // Hosted runs keep their agent alive against idle stops and auto-updates, as local sessions do.
     this.agents.addLiveSessions((agentId) => this.remoteClaudeHost.liveCount(agentId))
     // Earlier runs' shadow workspaces go before a device's first open makes one of its own.
@@ -1295,6 +1401,7 @@ export class AgentHost {
       host.attachments.load(),
       host.mcpService.start(),
       host.memory.load(),
+      host.bots.load(),
     ])
     host.agents.restore(remembered)
     host.agents.restoreRegistry(listing)
@@ -1495,11 +1602,13 @@ export class AgentHost {
   /** `host:hosts-socket`: where `remote-host` listens for outbound connections to paired hosts. */
   setHostsSocket(socketPath: string | null): void {
     this.remoteClaudeManager.setHostsSocket(socketPath)
+    this.hostBridge.setHostsSocket(socketPath)
   }
 
   /** `host:remote-hosts`: live statuses of known paired/mesh hosts from `remote-host`. */
   setRemoteHosts(hosts: import('@shared/remote/hosts').HostStatus[]): void {
     this.remoteClaudeManager.setRemoteHosts(hosts)
+    this.hostBridge.setRemoteHosts(hosts)
   }
 
   /** `host:battery`: whether the computer is on battery power. */
@@ -2755,6 +2864,8 @@ export class AgentHost {
       if (this.foldersTimer) clearTimeout(this.foldersTimer)
       this.foldersTimer = null
       this.sessions.shutdown()
+      this.bots.dispose()
+      this.hostBridge.dispose()
       await this.remoteClaudeHost.shutdown()
       this.remoteClaudeManager.shutdown()
       this.failPendingCalls()
@@ -3201,7 +3312,7 @@ export class AgentHost {
         this.options.send({ type: 'host:media-revoke', sessionId: null })
       },
       'permissions.respond': (
-        { sessionId, requestId, optionId, note, answers, values },
+        { sessionId, requestId, optionId, note, answers, values, bot },
         { device },
       ) =>
         sessions.respond(
@@ -3213,6 +3324,7 @@ export class AgentHost {
               ? { values }
               : { optionId: optionId!, ...(note === undefined ? {} : { note }) },
           fromDevice(device),
+          bot,
         ),
       'git.status': async ({ projectPath, watcher }, { portId }) => {
         const git = this.requireGit()
@@ -3580,6 +3692,81 @@ export class AgentHost {
         }
         this.remoteClaudeHost.permissionAnswer(portId, params)
       },
+      'sessions.toolList': (params) => sessions.fleetSessions(params),
+      'sessions.toolInspect': async ({ sessionId }) => {
+        const summary = sessions.summaryOfId(sessionId)
+        if (!summary) throw new HostError('not_found', `Session "${sessionId}" not found.`)
+        const [lastReply, mode, choices] = await Promise.all([
+          sessions.lastReply(sessionId),
+          sessions.toolMode(sessionId),
+          sessions.toolChoices(sessionId),
+        ])
+        return {
+          summary,
+          lastReply,
+          mode,
+          choices,
+          pendingRequests: sessions.pendingPermissionSnapshots(sessionId),
+        }
+      },
+      'sessions.toolHistory': async ({ sessionId, before, limit }) => {
+        const all = await sessions.historyTurns(sessionId)
+        const take = Math.min(Math.max(limit ?? 5, 1), 20)
+        const end =
+          before !== undefined ? Math.min(all.length, Math.max(0, before - 1)) : all.length
+        const start = Math.max(0, end - take)
+        const slice = all.slice(start, end)
+        return {
+          turns: slice.map((turn) => ({
+            number: turn.number,
+            agentId: turn.agentId,
+            agentName: this.agents.name(turn.agentId),
+            text: `User:\n${turn.user}\n\nAssistant:\n${turn.assistant}`,
+          })),
+          moreBefore: start > 0 ? start + 1 : null,
+        }
+      },
+      'sessions.toolSend': ({ sessionId, text, from, now }) =>
+        sessions.sendFromTool(
+          sessionId,
+          text,
+          from ?? { sessionId, title: 'Sarto', report: false },
+          now === true,
+        ),
+      'sessions.toolStop': ({ sessionId }) => sessions.stopFromTool(sessionId),
+      'sessions.keepWarm': ({ sessionId, hold, holderId }) => {
+        sessions.setKeepWarm(sessionId, holderId, hold)
+      },
+      'git.inspect': async ({ projectPath }) => {
+        await this.env.ready()
+        const canonical = await projects.resolveDirectory(projectPath)
+        return inspectGitRepository(this.execRunner.exec, canonical)
+      },
+      'bots.list': async () => {
+        await this.bots.load()
+        return this.bots.list()
+      },
+      'bots.create': (draft) => this.bots.create(draft),
+      'bots.update': ({ id, patch }) => this.bots.update(id, patch),
+      'bots.delete': ({ id }) => this.bots.delete(id),
+      'bots.openMain': ({ id }) => this.bots.openMainSession(id),
+      'bots.readFiles': ({ id }) => this.bots.readFiles(id),
+      'bots.writeFile': ({ id, file, content }) => this.bots.writeFile(id, file, content),
+      'bots.watchSession': ({ botId, hostId, sessionId, on, proxy, keepWarm, oneShot, note }) =>
+        this.bots.watchSession(botId, {
+          host: hostId,
+          sessionId,
+          on,
+          proxy,
+          keepWarm,
+          oneShot,
+          note,
+        }),
+      'bots.unwatchSession': async ({ botId, watchId }) => {
+        await this.bots.unwatchSession(botId, watchId)
+      },
+      'bots.respondEscalation': ({ botId, escalationId, answer }) =>
+        this.bots.respondEscalation(botId, escalationId, answer),
     }
   }
 

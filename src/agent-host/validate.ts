@@ -16,6 +16,20 @@ import {
   type HostParams,
   type PinnedSessionSortMode,
 } from '@shared/agent-host'
+import {
+  BOT_DESCRIPTION_MAX_CHARS,
+  BOT_FILE_MAX_CHARS,
+  BOT_NAME_MAX_CHARS,
+  BOT_NOTE_MAX_CHARS,
+  isBotId,
+  isBotProxyPolicy,
+  isBotSessionRef,
+  parseFromBot,
+  type BotDraft,
+  type BotPatch,
+  type BotRequestAnswer,
+  type BotWatchTrigger,
+} from '@shared/bots'
 import { MAX_TERMINAL_COMMAND, replyCommandProblem } from '@shared/terminal-agent'
 import { longer } from '@shared/strings'
 import type { BrowserCallAnswer, BrowserOriginAnswer, BrowserOriginDecision } from '@shared/browser'
@@ -66,6 +80,7 @@ import {
   harnessOf,
   isAgentId,
   isQueuedComments,
+  parseFromSession,
   type AgentId,
   type ContentRef,
   type FormValues,
@@ -371,10 +386,17 @@ function baseRef(o: Fields, key: string): string {
 }
 
 /** `sessions.create`'s new worktree: where it is cut from, and the user's branch name. */
-function worktreeRequest(value: unknown): { base: string; branch?: string } {
+function worktreeRequest(value: unknown): { base: string; branch?: string; fetchRemote?: boolean } {
   const o = fields(value)
   const branch = o.branch === undefined ? undefined : checkWorktreeBranch(string(o, 'branch', 100))
-  return { base: baseRef(o, 'base'), ...(branch === undefined ? {} : { branch }) }
+  if (o.fetchRemote !== undefined && typeof o.fetchRemote !== 'boolean') {
+    throw invalidParams('worktree.fetchRemote must be a boolean')
+  }
+  return {
+    base: baseRef(o, 'base'),
+    ...(branch === undefined ? {} : { branch }),
+    ...(o.fetchRemote === true ? { fetchRemote: true } : {}),
+  }
 }
 
 function count(o: Fields, key: string): number {
@@ -1358,6 +1380,10 @@ export function createValidators(platform: Platform): Validators {
           throw invalidParams('modelHostId is only supported for Claude Code')
         }
       }
+      const title = optionalString(o, 'title', 200)
+      const from = o.from === undefined ? undefined : parseFromSession(o.from)
+      if (o.from !== undefined && !from) throw invalidParams('from is invalid')
+      if (o.bot !== undefined && !isBotSessionRef(o.bot)) throw invalidParams('bot is invalid')
       return {
         agentId: aid,
         // null: no project, so the host makes a scratch folder.
@@ -1368,6 +1394,9 @@ export function createValidators(platform: Platform): Validators {
         ...(preparedId !== undefined ? { preparedId } : {}),
         ...(o.worktree !== undefined ? { worktree: worktreeRequest(o.worktree) } : {}),
         ...(modelHostId !== undefined ? { modelHostId } : {}),
+        ...(title !== undefined ? { title } : {}),
+        ...(from !== undefined ? { from } : {}),
+        ...(o.bot !== undefined ? { bot: o.bot } : {}),
       }
     },
     'sessions.prepare': (params) => {
@@ -1637,7 +1666,13 @@ export function createValidators(platform: Platform): Validators {
     'sessions.removeAll': none,
     'permissions.respond': (params) => {
       const o = fields(params)
-      const base = { sessionId: sessionId(o), requestId: string(o, 'requestId', ID_CHARS) }
+      const bot = o.bot === undefined ? undefined : parseFromBot(o.bot)
+      if (o.bot !== undefined && !bot) throw invalidParams('bot is invalid')
+      const base = {
+        sessionId: sessionId(o),
+        requestId: string(o, 'requestId', ID_CHARS),
+        ...(bot ? { bot } : {}),
+      }
       const given = [o.optionId, o.answers, o.values].filter((value) => value !== undefined)
       if (given.length !== 1) throw invalidParams('Give one of optionId, answers and values')
       if (o.note !== undefined && o.optionId === undefined) {
@@ -2433,6 +2468,234 @@ export function createValidators(platform: Platform): Validators {
         }
       }
       return { runId, requestId, answer }
+    },
+    'sessions.toolList': (params) => {
+      const o = params === undefined || params === null ? {} : fields(params)
+      if (o.includeArchived !== undefined && typeof o.includeArchived !== 'boolean') {
+        throw invalidParams('includeArchived must be a boolean')
+      }
+      return {
+        ...(o.projectPath !== undefined
+          ? { projectPath: absolutePath(o, 'projectPath', platform) }
+          : {}),
+        ...(o.includeArchived === true ? { includeArchived: true } : {}),
+      }
+    },
+    'sessions.toolInspect': (params) => ({ sessionId: sessionId(fields(params)) }),
+    'sessions.toolHistory': (params) => {
+      const o = fields(params)
+      const before =
+        o.before === undefined
+          ? undefined
+          : typeof o.before === 'number' && Number.isSafeInteger(o.before) && o.before >= 1
+            ? o.before
+            : (() => {
+                throw invalidParams('before must be an integer >= 1')
+              })()
+      const limit =
+        o.limit === undefined
+          ? undefined
+          : typeof o.limit === 'number' &&
+              Number.isSafeInteger(o.limit) &&
+              o.limit >= 1 &&
+              o.limit <= 20
+            ? o.limit
+            : (() => {
+                throw invalidParams('limit must be an integer from 1 to 20')
+              })()
+      return {
+        sessionId: sessionId(o),
+        ...(before !== undefined ? { before } : {}),
+        ...(limit !== undefined ? { limit } : {}),
+      }
+    },
+    'sessions.toolSend': (params) => {
+      const o = fields(params)
+      const text = string(o, 'text', 100_000)
+      const from = o.from === undefined ? undefined : parseFromSession(o.from)
+      if (o.from !== undefined && !from) throw invalidParams('from is invalid')
+      if (o.now !== undefined && typeof o.now !== 'boolean') {
+        throw invalidParams('now must be a boolean')
+      }
+      return {
+        sessionId: sessionId(o),
+        text,
+        ...(from ? { from } : {}),
+        ...(o.now === true ? { now: true } : {}),
+      }
+    },
+    'sessions.toolStop': (params) => ({ sessionId: sessionId(fields(params)) }),
+    'sessions.keepWarm': (params) => {
+      const o = fields(params)
+      if (typeof o.hold !== 'boolean') throw invalidParams('hold must be a boolean')
+      return {
+        sessionId: sessionId(o),
+        hold: o.hold,
+        holderId: string(o, 'holderId', ID_CHARS),
+      }
+    },
+    'git.inspect': project,
+    'bots.list': none,
+    'bots.create': (params): BotDraft => {
+      const o = fields(params)
+      const name = string(o, 'name', BOT_NAME_MAX_CHARS)
+      const aid = agentId(o)
+      const handle = optionalString(o, 'handle', 64)
+      const description =
+        o.description === undefined
+          ? undefined
+          : typeof o.description === 'string'
+            ? o.description.slice(0, BOT_DESCRIPTION_MAX_CHARS)
+            : (() => {
+                throw invalidParams('description must be a string')
+              })()
+      const model =
+        o.model === undefined || o.model === null ? o.model : string(o, 'model', ID_CHARS)
+      const effort =
+        o.effort === undefined || o.effort === null ? o.effort : string(o, 'effort', ID_CHARS)
+      if (o.proxyPolicy !== undefined && !isBotProxyPolicy(o.proxyPolicy)) {
+        throw invalidParams('proxyPolicy must be questions_only, safe_auto, or full_proxy')
+      }
+      const soulMarkdown =
+        o.soulMarkdown === undefined
+          ? undefined
+          : typeof o.soulMarkdown === 'string' && o.soulMarkdown.length <= BOT_FILE_MAX_CHARS
+            ? o.soulMarkdown
+            : (() => {
+                throw invalidParams('soulMarkdown is invalid or too long')
+              })()
+      return {
+        name,
+        agentId: aid,
+        ...(handle !== undefined ? { handle } : {}),
+        ...(description !== undefined ? { description } : {}),
+        ...(model !== undefined ? { model } : {}),
+        ...(effort !== undefined ? { effort } : {}),
+        ...(o.proxyPolicy !== undefined ? { proxyPolicy: o.proxyPolicy } : {}),
+        ...(soulMarkdown !== undefined ? { soulMarkdown } : {}),
+      }
+    },
+    'bots.update': (params): { id: string; patch: BotPatch } => {
+      const o = fields(params)
+      const id = string(o, 'id', ID_CHARS)
+      if (!isBotId(id)) throw invalidParams('id is not a valid bot id')
+      const p = fields(o.patch)
+      const patch: BotPatch = {}
+      if (p.name !== undefined) patch.name = string(p, 'name', BOT_NAME_MAX_CHARS)
+      if (p.handle !== undefined) patch.handle = string(p, 'handle', 64)
+      if (p.description !== undefined) {
+        if (typeof p.description !== 'string') throw invalidParams('description must be a string')
+        patch.description = p.description.slice(0, BOT_DESCRIPTION_MAX_CHARS)
+      }
+      if (p.agentId !== undefined) patch.agentId = agentId(p)
+      if (p.model !== undefined) {
+        patch.model = p.model === null ? null : string(p, 'model', ID_CHARS)
+      }
+      if (p.effort !== undefined) {
+        patch.effort = p.effort === null ? null : string(p, 'effort', ID_CHARS)
+      }
+      if (p.proxyPolicy !== undefined) {
+        if (!isBotProxyPolicy(p.proxyPolicy)) {
+          throw invalidParams('proxyPolicy must be questions_only, safe_auto, or full_proxy')
+        }
+        patch.proxyPolicy = p.proxyPolicy
+      }
+      if (p.paused !== undefined) {
+        if (typeof p.paused !== 'boolean') throw invalidParams('paused must be a boolean')
+        patch.paused = p.paused
+      }
+      return { id, patch }
+    },
+    'bots.delete': (params) => {
+      const id = string(fields(params), 'id', ID_CHARS)
+      if (!isBotId(id)) throw invalidParams('id is not a valid bot id')
+      return { id }
+    },
+    'bots.openMain': (params) => {
+      const id = string(fields(params), 'id', ID_CHARS)
+      if (!isBotId(id)) throw invalidParams('id is not a valid bot id')
+      return { id }
+    },
+    'bots.readFiles': (params) => {
+      const id = string(fields(params), 'id', ID_CHARS)
+      if (!isBotId(id)) throw invalidParams('id is not a valid bot id')
+      return { id }
+    },
+    'bots.writeFile': (params) => {
+      const o = fields(params)
+      const id = string(o, 'id', ID_CHARS)
+      if (!isBotId(id)) throw invalidParams('id is not a valid bot id')
+      if (o.file !== 'soul' && o.file !== 'memory') {
+        throw invalidParams('file must be soul or memory')
+      }
+      if (typeof o.content !== 'string' || o.content.length > BOT_FILE_MAX_CHARS) {
+        throw invalidParams('content must be a string within size limit')
+      }
+      return { id, file: o.file, content: o.content }
+    },
+    'bots.watchSession': (params) => {
+      const o = fields(params)
+      const botId = string(o, 'botId', ID_CHARS)
+      if (!isBotId(botId)) throw invalidParams('botId is not a valid bot id')
+      const sid = sessionId(o)
+      const hostId =
+        o.hostId === undefined || o.hostId === null ? o.hostId : string(o, 'hostId', ID_CHARS)
+      let on: BotWatchTrigger | undefined
+      if (o.on !== undefined) {
+        if (o.on !== 'turn_end' && o.on !== 'settled') {
+          throw invalidParams('on must be turn_end or settled')
+        }
+        on = o.on
+      }
+      if (o.proxy !== undefined && typeof o.proxy !== 'boolean') {
+        throw invalidParams('proxy must be a boolean')
+      }
+      if (o.keepWarm !== undefined && typeof o.keepWarm !== 'boolean') {
+        throw invalidParams('keepWarm must be a boolean')
+      }
+      if (o.oneShot !== undefined && typeof o.oneShot !== 'boolean') {
+        throw invalidParams('oneShot must be a boolean')
+      }
+      const note =
+        o.note === undefined || o.note === null ? o.note : string(o, 'note', BOT_NOTE_MAX_CHARS)
+      return {
+        botId,
+        sessionId: sid,
+        ...(hostId !== undefined ? { hostId } : {}),
+        ...(on !== undefined ? { on } : {}),
+        ...(o.proxy !== undefined ? { proxy: o.proxy } : {}),
+        ...(o.keepWarm !== undefined ? { keepWarm: o.keepWarm } : {}),
+        ...(o.oneShot !== undefined ? { oneShot: o.oneShot } : {}),
+        ...(note !== undefined ? { note } : {}),
+      }
+    },
+    'bots.unwatchSession': (params) => {
+      const o = fields(params)
+      const botId = string(o, 'botId', ID_CHARS)
+      if (!isBotId(botId)) throw invalidParams('botId is not a valid bot id')
+      return { botId, watchId: string(o, 'watchId', ID_CHARS) }
+    },
+    'bots.respondEscalation': (
+      params,
+    ): { botId: string; escalationId: string; answer: BotRequestAnswer } => {
+      const o = fields(params)
+      const botId = string(o, 'botId', ID_CHARS)
+      if (!isBotId(botId)) throw invalidParams('botId is not a valid bot id')
+      const escalationId = string(o, 'escalationId', ID_CHARS)
+      const a = fields(o.answer)
+      let answer: BotRequestAnswer
+      if ('optionId' in a) {
+        const optionId = string(a, 'optionId', ID_CHARS)
+        const note = a.note === undefined ? undefined : noteText(a.note)
+        answer = { optionId, ...(note !== undefined ? { note } : {}) }
+      } else if ('answers' in a) {
+        answer = { answers: questionAnswers(a.answers) }
+      } else if ('values' in a) {
+        answer = { values: formValues(a.values) }
+      } else {
+        throw invalidParams('answer must carry optionId, answers, or values')
+      }
+      return { botId, escalationId, answer }
     },
   }
 }

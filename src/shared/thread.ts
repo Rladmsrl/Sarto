@@ -2,6 +2,7 @@
 // It never imports ACP types; only the mapper in src/agent-host/acp/ does.
 
 import { isStoredAgentId, type AgentId } from './agents'
+import { parseFromBot, type FromBot } from './bots'
 import type { ModelHostRef } from './remote-claude'
 import type { LastRequest } from './model-requests'
 import type { BrowserOriginAnswer } from './browser'
@@ -191,6 +192,11 @@ export function isQueuedComments(value: unknown): value is QueuedComments {
 export interface FromSession {
   sessionId: string
   title: string
+  /** Originating remote host id/name when sent across paired computers. */
+  hostId?: string | null
+  hostName?: string
+  /** Set when a Commander Bot sent or proxied this message on behalf of the owner. */
+  bot?: FromBot
   /** The sender asked not to be told when the turn this message begins ends. */
   report?: false
   /**
@@ -262,9 +268,19 @@ export function parseFromSession(value: unknown): FromSession | undefined {
   const raw = value as Record<string, unknown>
   if (typeof raw.sessionId !== 'string' || typeof raw.title !== 'string') return undefined
   const ended = parseFromSessionEnded(raw.ended)
+  const bot = parseFromBot(raw.bot)
+  const hostId =
+    raw.hostId === null || (typeof raw.hostId === 'string' && raw.hostId.trim() !== '')
+      ? raw.hostId
+      : undefined
+  const hostName =
+    typeof raw.hostName === 'string' && raw.hostName.trim() !== '' ? raw.hostName.trim() : undefined
   return {
     sessionId: raw.sessionId,
     title: raw.title,
+    ...(hostId !== undefined ? { hostId } : {}),
+    ...(hostName !== undefined ? { hostName } : {}),
+    ...(bot ? { bot } : {}),
     ...(raw.report === false ? { report: false as const } : {}),
     ...(ended ? { ended } : {}),
   }
@@ -867,8 +883,9 @@ export interface ToolEntry {
     | {
         optionId: string
         kind: PermissionKind
-        by?: 'routine' | 'task'
+        by?: 'routine' | 'task' | 'bot'
         device?: FromDevice
+        bot?: FromBot
         name?: string
         questions?: AnsweredQuestion[]
         // The note sent with the answer, such as what to change in a plan

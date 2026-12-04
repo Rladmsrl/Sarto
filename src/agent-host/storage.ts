@@ -20,6 +20,7 @@ import {
   type VersionMoveReason,
 } from '@shared/agent-host'
 import { isStoredAgentId } from '@shared/agents'
+import { isBotSessionRef, type BotSessionRef } from '@shared/bots'
 import { GITHUB_PULL_REQUEST_URL, type ProjectWorktreeSettings } from '@shared/git'
 import type { ModelHostRef } from '@shared/remote-claude'
 import {
@@ -490,6 +491,8 @@ export interface SessionRecord {
   noRewind?: true
   /** When set, this local session runs its Claude Code process on another same-account computer. */
   modelHost?: ModelHostRef
+  /** When set, this session belongs to a Commander Bot (`main` chat or dispatched `work`). */
+  bot?: BotSessionRef
 }
 
 /** An edit from a message, until the next send cuts the agent's own session or Put back undoes it. */
@@ -1235,6 +1238,7 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
             },
           }
         : {}),
+      ...(isBotSessionRef(item.bot) ? { bot: item.bot } : {}),
     })
   }
   return {

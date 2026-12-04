@@ -257,6 +257,23 @@ export const HOST_REQUEST_LIMITS: Readonly<Record<HostMethod, number | null>> = 
   'remoteClaude.close': HOST_MS,
   'remoteClaude.mcpAnswer': HOST_MS,
   'remoteClaude.permissionAnswer': HOST_MS,
+  'sessions.toolList': HOST_MS,
+  'sessions.toolInspect': HOST_MS,
+  'sessions.toolHistory': HOST_MS,
+  'sessions.toolSend': AGENT_MS,
+  'sessions.toolStop': AGENT_MS,
+  'sessions.keepWarm': HOST_MS,
+  'git.inspect': HOST_MS,
+  'bots.list': HOST_MS,
+  'bots.create': HOST_MS,
+  'bots.update': HOST_MS,
+  'bots.delete': AGENT_MS,
+  'bots.openMain': AGENT_MS,
+  'bots.readFiles': HOST_MS,
+  'bots.writeFile': HOST_MS,
+  'bots.watchSession': HOST_MS,
+  'bots.unwatchSession': HOST_MS,
+  'bots.respondEscalation': HOST_MS,
 }
 
 /** How long to wait for `method`'s answer; null to wait as long as it takes. */
