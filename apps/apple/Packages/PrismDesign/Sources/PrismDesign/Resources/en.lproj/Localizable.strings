@@ -44,6 +44,8 @@
 "sidebar.expandTooltip" = "Expand Sidebar";
 "sidebar.untitledSession" = "Untitled session";
 "sidebar.rename" = "Rename";
+"sidebar.regenerateTitle" = "Regenerate Title with AI";
+"sidebar.regeneratingTitle" = "Regenerating title…";
 "sidebar.pin" = "Pin Session";
 "sidebar.unpin" = "Unpin";
 "sidebar.archive" = "Archive";
@@ -180,8 +182,11 @@
 "popover.speed.title" = "Output speed";
 "popover.speed.live" = "Generating · live";
 "popover.speed.lastRequest" = "Latest request";
+"popover.speed.thisTurn" = "This turn · %d requests";
 "popover.speed.recent" = "Recent requests";
 "popover.speed.ttft" = "Time to first token";
+"popover.speed.endToEnd" = "End-to-end";
+"popover.speed.latestStep" = "Last request";
 "popover.speed.lastOutput" = "Last output";
 "popover.speed.tokensIn" = "%@ tok · %@";
 "popover.speed.turnAvg" = "This turn";
@@ -190,10 +195,13 @@
 "popover.speed.empty" = "Shows once the model starts writing";
 "popover.cache.title" = "Prompt cache";
 "popover.cache.mode.liveRequest" = "Hit rate of the latest request";
+"popover.cache.mode.turnCumulative" = "This turn · %d requests";
 "popover.cache.mode.lastTurn" = "Hit rate of the last turn";
 "popover.cache.mode.pendingTurn" = "Last turn · updates when this turn ends";
 "popover.cache.mode.session" = "Session hit rate";
 "popover.cache.requestInput" = "Latest request's input";
+"popover.cache.turnInput" = "This turn's input";
+"popover.cache.lastRequestHit" = "Last request hit";
 "popover.cache.read" = "Cache read";
 "popover.cache.write" = "Cache write";
 "popover.cache.uncached" = "Uncached";
@@ -202,7 +210,10 @@
 "popover.cache.sessionWrite" = "Session cache write";
 "popover.cache.expiry" = "Cache lifetime";
 "popover.cache.remaining" = "%@ left";
+"popover.cache.remainingApprox" = "~%@ left";
+"popover.cache.expiredShort" = "Expired";
 "popover.cache.expired" = "Expired, rewritten on next request";
+"popover.cache.estimateNote" = "Retention is the provider's documented minimum, so no live countdown is shown on the bar.";
 "popover.cache.renewing" = "Renewed with each request";
 "popover.cache.lastRequest" = "Last request";
 "popover.cache.justNow" = "Just now";

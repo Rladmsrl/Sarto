@@ -338,4 +338,89 @@ struct LiveTelemetryTests {
         #expect(caps.additionalDirectories == true)
         #expect(caps.forkSession == false)
     }
+
+    @Test("TurnCacheTotalsInfo, OutputSpeedInfo.displaySpeed, and SpeedSampleInfo.endToEndRate match #4146 semantics")
+    func turnCacheAndUnifiedSpeedSemantics() throws {
+        let json = """
+        {
+          "id": "sess-multi-step",
+          "agentId": "claude-code",
+          "projectPath": "/repo",
+          "status": "ready",
+          "config": [],
+          "usage": {
+            "used": 100000,
+            "size": 200000,
+            "cache": { "lastRequestAt": 1795274235000, "ttl": 3600000 }
+          },
+          "speed": {
+            "last": { "tokens": 200, "ms": 2000, "approx": false, "firstTokenMs": 2000 },
+            "recent": [{ "rate": 60.0, "approx": false }, { "rate": 100.0, "approx": false }],
+            "turn": { "tokens": 800, "ms": 10000, "requests": 2, "approx": 0, "since": 1795274200000 },
+            "session": { "tokens": 1600, "ms": 20000, "requests": 4, "approx": 0 }
+          },
+          "lastRequest": { "at": 1795274235000, "input": 1000, "cacheRead": 9000, "cacheWrite": 0, "output": 200, "ms": 2000 },
+          "turnCache": {
+            "since": 1795274200000,
+            "at": 1795274235000,
+            "input": 2000,
+            "cacheRead": 18000,
+            "cacheWrite": 0,
+            "requests": 2,
+            "lastStep": { "at": 1795274235000, "input": 1000, "cacheRead": 9000, "cacheWrite": 0 }
+          },
+          "createdAt": 1795274000000,
+          "updatedAt": 1795274235000
+        }
+        """
+        let session = try JSONDecoder().decode(SessionView.self, from: Data(json.utf8))
+        #expect(session.usage?.cache?.authoritativeEndingWindowMs == 300_000)
+        // Turn-weighted speed (800 / 10s = 80 tok/s) smooths single-step jitter (200 / 2s = 100 tok/s)
+        let display = session.speed?.displaySpeed
+        #expect(display?.isTurnScoped == true)
+        #expect(display?.requests == 2)
+        #expect(abs((display?.rate ?? 0) - 80.0) < 0.01)
+        // End-to-end speed includes TTFT: 200 / (2s + 2s) = 50 tok/s
+        #expect(abs((session.speed?.last?.endToEndRate ?? 0) - 50.0) < 0.01)
+        // Approximate samples do not report a duplicate end-to-end speed
+        let approxSample = SpeedSampleInfo(tokens: 200, ms: 4000, approx: true, firstTokenMs: 1000)
+        #expect(approxSample.endToEndRate == nil)
+        // Cumulative turn cache hit rate (18000 / 20000 = 90%)
+        #expect(session.turnCache?.requests == 2)
+        #expect(abs((session.turnCache?.cacheHitPercent ?? 0) - 90.0) < 0.01)
+
+        var tracker = LiveSessionTelemetryTracker()
+        var replica = ThreadReplica(snapshot: SessionSnapshot(session: session, entries: [], seq: 1, older: nil))
+        tracker.syncSnapshot(replica: replica, at: 100.0)
+        let snap = tracker.snapshot(for: replica, at: 100.0)
+        #expect(abs((snap.tps ?? 0) - 80.0) < 0.01)
+        #expect(abs((snap.primaryCacheHitPercent ?? 0) - 90.0) < 0.01)
+
+        // Verify incremental turnCache patch updates replica cleanly
+        let patchJSON = """
+        {
+          "sessionId": "sess-multi-step",
+          "seq": 2,
+          "patches": [
+            {
+              "op": "session.update",
+              "changes": {
+                "turnCache": {
+                  "since": 1795274200000,
+                  "at": 1795274240000,
+                  "input": 2000,
+                  "cacheRead": 38000,
+                  "cacheWrite": 0,
+                  "requests": 3
+                }
+              }
+            }
+          ]
+        }
+        """
+        let batch = try JSONDecoder().decode(PatchBatch.self, from: Data(patchJSON.utf8))
+        replica.apply(batch)
+        #expect(replica.session.turnCache?.requests == 3)
+        #expect(abs((replica.session.turnCache?.cacheHitPercent ?? 0) - 95.0) < 0.01)
+    }
 }

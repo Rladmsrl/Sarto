@@ -711,9 +711,24 @@ public final class WorkspaceController {
             fileTreeRevision &+= 1
         }
     }
+    public struct RevealedFolderRequest: Equatable, Sendable {
+        public let path: String
+        public let sequence: UInt64
+
+        public init(path: String, sequence: UInt64) {
+            self.path = path
+            self.sequence = sequence
+        }
+    }
+
     public var isUploadingFiles: Bool = false
     public var fileFilter: String = ""
     public var selectedFilePath: String?
+    public var selectedFolderPath: String?
+    public private(set) var revealedFolderRequest: RevealedFolderRequest? = nil
+    @ObservationIgnored private var revealedFolderSequence: UInt64 = 0
+    @ObservationIgnored private var openFileRequestSeq: UInt64 = 0
+    @ObservationIgnored private var knownFoldersCache: (generation: UInt64, revision: UInt64, all: Set<String>, nonIgnored: Set<String>)? = nil
     public var openFileText: String = "" {
         didSet { openFileTextRevision &+= 1 }
     }
@@ -940,6 +955,9 @@ public final class WorkspaceController {
         ignoredFolders.removeAll()
         loadedIgnoredFolders.removeAll()
         loadingIgnoredFolders.removeAll()
+        selectedFolderPath = nil
+        revealedFolderRequest = nil
+        knownFoldersCache = nil
         filesRefreshPending = false
         filesRefreshPendingOpenFile = false
         fileTreeRevision &+= 1
@@ -947,6 +965,7 @@ public final class WorkspaceController {
 
     private func resetOpenFileState() {
         selectedFilePath = nil
+        selectedFolderPath = nil
         isFileDirty = false
         isEditingFile = false
         openFileText = ""
@@ -1801,11 +1820,65 @@ public final class WorkspaceController {
         error.code == "conflict" || error.message.localizedCaseInsensitiveContains("already exists")
     }
 
+    /// Canonicalizes a relative path (`./`, `//`, `..` segments), returning `nil` if it escapes root.
+    private nonisolated static func canonicalRelativePath(_ path: String) -> String? {
+        let trimmed = path
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\\", with: "/")
+        var parts: [String] = []
+        for raw in trimmed.split(separator: "/", omittingEmptySubsequences: true) {
+            let segment = String(raw)
+            if segment == "." { continue }
+            if segment == ".." {
+                guard !parts.isEmpty else { return nil }
+                parts.removeLast()
+                continue
+            }
+            parts.append(segment)
+        }
+        return parts.joined(separator: "/")
+    }
+
     private nonisolated static func normalizeRelativePath(_ path: String) -> String {
+        if let canonical = canonicalRelativePath(path) {
+            return canonical
+        }
         var trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         while trimmed.hasPrefix("/") { trimmed.removeFirst() }
         while trimmed.hasSuffix("/") { trimmed.removeLast() }
         return trimmed
+    }
+
+    /// Resolves `path` to a canonical project-relative path ("" for project root) when it lies inside
+    /// `projectPath`; returns `nil` for absolute paths outside the project or paths escaping root.
+    private nonisolated static func projectRelativePath(
+        for rawPath: String,
+        projectPath: String,
+        isRemote: Bool
+    ) -> String? {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if !trimmed.hasPrefix("/") {
+            return canonicalRelativePath(trimmed)
+        }
+        guard !projectPath.isEmpty else { return nil }
+        let normalizedTarget = normalizeProjectPath(trimmed)
+        let normalizedRoot = normalizeProjectPath(projectPath)
+        if normalizedTarget == normalizedRoot { return "" }
+        let rootPrefix = normalizedRoot.hasSuffix("/") ? normalizedRoot : "\(normalizedRoot)/"
+        if normalizedTarget.hasPrefix(rootPrefix) {
+            return canonicalRelativePath(String(normalizedTarget.dropFirst(rootPrefix.count)))
+        }
+        if !isRemote {
+            let resolvedRoot = URL(fileURLWithPath: normalizedRoot).resolvingSymlinksInPath().path
+            let resolvedTarget = URL(fileURLWithPath: normalizedTarget).resolvingSymlinksInPath().path
+            if resolvedTarget == resolvedRoot { return "" }
+            let resolvedPrefix = resolvedRoot.hasSuffix("/") ? resolvedRoot : "\(resolvedRoot)/"
+            if resolvedTarget.hasPrefix(resolvedPrefix) {
+                return canonicalRelativePath(String(resolvedTarget.dropFirst(resolvedPrefix.count)))
+            }
+        }
+        return nil
     }
 
     private struct PreparedUploadFile: Sendable {
@@ -1843,16 +1916,129 @@ public final class WorkspaceController {
         await openFile(path: path, force: true)
     }
 
-    /// Opens `path`. Unsaved edits of the file being left are kept in memory and come back when it is
-    /// reopened; `force` drops the edits of `path` itself and reads it again.
-    public func openFile(path: String, force: Bool = false) async {
-        // Never overwrite unsaved editor contents when re-selecting or refreshing the same file.
-        if !force && isFileDirty && selectedFilePath == path {
+    /// Marks `revealedFolderRequest` as handled by `FilesWorkbenchView` so later tab switches do not
+    /// replay a stale folder scroll.
+    public func consumeRevealedFolderRequest(sequence: UInt64) {
+        if revealedFolderRequest?.sequence == sequence {
+            revealedFolderRequest = nil
+        }
+    }
+
+    public func clearRevealedFolderRequest() {
+        revealedFolderRequest = nil
+    }
+
+    private func ensureKnownFoldersCache() -> (all: Set<String>, nonIgnored: Set<String>) {
+        if let cached = knownFoldersCache,
+           cached.generation == projectGeneration,
+           cached.revision == fileTreeRevision {
+            return (cached.all, cached.nonIgnored)
+        }
+        var nonIgnored = Set<String>()
+        var all = Set<String>()
+
+        func addWithAncestors(_ folder: String, into set: inout Set<String>) {
+            var current = folder
+            while !current.isEmpty, !set.contains(current) {
+                set.insert(current)
+                if let slash = current.lastIndex(of: "/") {
+                    current = String(current[..<slash])
+                } else {
+                    break
+                }
+            }
+        }
+
+        func parentOf(_ path: String) -> String {
+            guard let slash = path.lastIndex(of: "/") else { return "" }
+            return String(path[..<slash])
+        }
+
+        for file in filePaths {
+            let parent = parentOf(file)
+            addWithAncestors(parent, into: &nonIgnored)
+            addWithAncestors(parent, into: &all)
+        }
+        for folder in folderPaths {
+            let clean = Self.normalizeRelativePath(folder)
+            addWithAncestors(clean, into: &nonIgnored)
+            addWithAncestors(clean, into: &all)
+        }
+        for file in ignoredPaths {
+            addWithAncestors(parentOf(file), into: &all)
+        }
+        for folder in ignoredFolders {
+            addWithAncestors(Self.normalizeRelativePath(folder), into: &all)
+        }
+
+        knownFoldersCache = (projectGeneration, fileTreeRevision, all, nonIgnored)
+        return (all, nonIgnored)
+    }
+
+    /// Returns all ancestor folder paths of `path`, ordered from shallowest to deepest.
+    public nonisolated static func ancestorFolders(of path: String) -> [String] {
+        let normalized = normalizeRelativePath(path)
+        guard !normalized.isEmpty else { return [] }
+        let parts = normalized.split(separator: "/").map(String.init)
+        guard parts.count > 1 else { return [] }
+        var result: [String] = []
+        result.reserveCapacity(parts.count - 1)
+        var current = ""
+        for part in parts.dropLast() {
+            current = current.isEmpty ? part : "\(current)/\(part)"
+            result.append(current)
+        }
+        return result
+    }
+
+    /// O(1) check against indexed files, empty folders, and ignored folders to know if `path` is a folder.
+    public func isKnownFolder(_ path: String) -> Bool {
+        let normalized = Self.normalizeRelativePath(path)
+        guard !normalized.isEmpty else { return false }
+        return ensureKnownFoldersCache().all.contains(normalized)
+    }
+
+    /// Reveals and expands `path` in the Files tree without opening or disturbing any file editor tab.
+    public func revealFolder(path: String) async {
+        guard let normalized = Self.canonicalRelativePath(path) else { return }
+        let gen = projectGeneration
+        fileFilter = ""
+        if normalized.isEmpty {
+            selectedFolderPath = nil
+            revealedFolderRequest = nil
             return
         }
 
-        let gen = projectGeneration
-        let projectPath = activeProjectPath
+        let cache = ensureKnownFoldersCache()
+        let insideIgnored = ignoredFolders.contains { folder in
+            normalized == folder || normalized.hasPrefix(folder + "/")
+        }
+        let ignoredOnly = !insideIgnored && cache.all.contains(normalized) && !cache.nonIgnored.contains(normalized)
+        if (insideIgnored || ignoredOnly) && !showIgnoredFiles {
+            showIgnoredFiles = true
+        }
+
+        // Load any ignored ancestor folders lazily from shallowest to deepest so nested folders materialize in the tree.
+        let chain = Self.ancestorFolders(of: normalized) + [normalized]
+        for folder in chain {
+            guard projectGeneration == gen else { return }
+            if ignoredFolders.contains(folder) && loadedIgnoredFolders[folder] == nil {
+                await loadIgnoredFolder(folder)
+            }
+        }
+        guard projectGeneration == gen else { return }
+
+        if !ensureKnownFoldersCache().all.contains(normalized) {
+            folderPaths.append(normalized)
+            fileTreeRevision &+= 1
+        }
+
+        selectedFolderPath = normalized
+        revealedFolderSequence &+= 1
+        revealedFolderRequest = RevealedFolderRequest(path: normalized, sequence: revealedFolderSequence)
+    }
+
+    private func beginCommittingFileSelection(path: String, projectPath: String, force: Bool) -> FileDraft? {
         if selectedFilePath != path {
             stashOpenFileDraftIfDirty()
         }
@@ -1860,6 +2046,8 @@ public final class WorkspaceController {
         if force {
             removeFileDraft(for: key)
         }
+        selectedFolderPath = nil
+        revealedFolderRequest = nil
         selectedFilePath = path
         isFileDirty = false
         isEditingFile = false
@@ -1869,8 +2057,125 @@ public final class WorkspaceController {
         openFileIsExternal = false
         openFileStatusNote = nil
         openFileHasSaveConflict = false
+        return removeFileDraft(for: key)
+    }
 
-        if let draft = removeFileDraft(for: key) {
+    private func isIndexedProjectFile(_ relPath: String) -> Bool {
+        filePaths.contains(relPath) || ignoredPaths.contains(relPath)
+    }
+
+    /// Opens `path`. Unsaved edits of the file being left are kept in memory and come back when it is
+    /// reopened; `force` drops the edits of `path` itself and reads it again.
+    public func openFile(path rawPath: String, force: Bool = false) async {
+        let gen = projectGeneration
+        let projectPath = activeProjectPath
+
+        // Normalize project-relative paths AND absolute paths inside `projectPath` up front so
+        // canonical folder checks and tree highlights always operate on normalized relative paths.
+        let path: String
+        let isProjectRelative: Bool
+        if let rel = Self.projectRelativePath(for: rawPath, projectPath: projectPath, isRemote: isRemoteWorkspace) {
+            if rel.isEmpty {
+                await revealFolder(path: "")
+                return
+            }
+            if isKnownFolder(rel) {
+                await revealFolder(path: rel)
+                return
+            }
+            path = rel
+            isProjectRelative = true
+        } else {
+            path = rawPath
+            isProjectRelative = false
+        }
+
+        // Never overwrite unsaved editor contents when re-selecting or refreshing the same file.
+        if !force && isFileDirty && selectedFilePath == path {
+            return
+        }
+
+        openFileRequestSeq &+= 1
+        let reqSeq = openFileRequestSeq
+        let draftKeyForTarget = draftKey(for: path, in: projectPath)
+        let hasSavedDraft = !force && fileDrafts[draftKeyForTarget] != nil
+
+        // When opening an unindexed project-relative path (no draft, not in filePaths/ignoredPaths),
+        // probe BEFORE mutating `selectedFilePath` or stashing dirty drafts so concurrent folder
+        // clicks never race or corrupt the currently open file.
+        let shouldProbeBeforeCommit = isProjectRelative && !hasSavedDraft && !isIndexedProjectFile(path)
+
+        if shouldProbeBeforeCommit {
+            if let host = hostSession {
+                do {
+                    let content = try await host.filesRead(projectPath: projectPath, path: path)
+                    guard projectGeneration == gen, openFileRequestSeq == reqSeq else { return }
+                    _ = beginCommittingFileSelection(path: path, projectPath: projectPath, force: force)
+                    applyFileContent(content)
+                    await attachLocalPreviewIfAllowed(path: path, rootPath: projectPath, generation: gen)
+                    return
+                } catch {
+                    guard projectGeneration == gen, openFileRequestSeq == reqSeq else { return }
+                    if let rpcError = error as? PortRPCError, rpcError.isDirectoryReadError {
+                        await revealFolder(path: path)
+                        return
+                    }
+                    _ = beginCommittingFileSelection(path: path, projectPath: projectPath, force: force)
+                    openFileText = ""
+                    openFileVersion = nil
+                    openFileEditable = false
+                    openFileImageData = nil
+                    openFileLocalURL = nil
+                    openFileStatusNote = error.localizedDescription
+                    return
+                }
+            }
+            if allowsLocalFallback {
+                let maxBytes = Self.maxDiffOrFileBytes
+                enum LocalProbeOutcome: Sendable {
+                    case content(ProjectFileContent)
+                    case directory
+                    case failed
+                }
+                let outcome = await Task.detached { () -> LocalProbeOutcome in
+                    guard let fullURL = Self.safeProjectFileURL(rootPath: projectPath, relativePath: path) else { return .failed }
+                    let values = try? fullURL.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
+                    if values?.isDirectory == true { return .directory }
+                    if let size = values?.fileSize, size > maxBytes {
+                        return .content(.tooLarge(path: path, size: size, limit: maxBytes))
+                    }
+                    guard let data = try? Data(contentsOf: fullURL) else { return .failed }
+                    if data.count > maxBytes {
+                        return .content(.tooLarge(path: path, size: data.count, limit: maxBytes))
+                    }
+                    if !data.prefix(8000).contains(0), let text = String(data: data, encoding: .utf8) {
+                        return .content(.text(path: path, size: data.count, text: text, version: Self.contentVersion(data), editable: true))
+                    }
+                    return .content(.binary(path: path, size: data.count))
+                }.value
+                guard projectGeneration == gen, openFileRequestSeq == reqSeq else { return }
+                switch outcome {
+                case .directory:
+                    await revealFolder(path: path)
+                    return
+                case .content(let result):
+                    _ = beginCommittingFileSelection(path: path, projectPath: projectPath, force: force)
+                    applyFileContent(result)
+                    await attachLocalPreviewIfAllowed(path: path, rootPath: projectPath, generation: gen)
+                    return
+                case .failed:
+                    _ = beginCommittingFileSelection(path: path, projectPath: projectPath, force: force)
+                    openFileText = ""
+                    openFileEditable = false
+                    openFileImageData = nil
+                    openFileLocalURL = nil
+                    openFileStatusNote = l10n.tr("workbench.notice.readFailed", path)
+                    return
+                }
+            }
+        }
+
+        if let draft = beginCommittingFileSelection(path: path, projectPath: projectPath, force: force) {
             openFileText = draft.text
             openFileVersion = draft.baseVersion
             openFileEditable = true
@@ -1895,14 +2200,14 @@ public final class WorkspaceController {
                     } else {
                         folder = nil
                     }
-                    guard projectGeneration == gen, selectedFilePath == path else { return }
+                    guard projectGeneration == gen, openFileRequestSeq == reqSeq, selectedFilePath == path else { return }
                     if isFileDirty { return }
                     openFileAgentFolder = folder
                     applyFileContent(content)
                     await attachLocalPreviewIfAllowed(path: path, rootPath: folder, generation: gen)
                     return
                 } catch {
-                    guard projectGeneration == gen, selectedFilePath == path else { return }
+                    guard projectGeneration == gen, openFileRequestSeq == reqSeq, selectedFilePath == path else { return }
                     openFileText = ""
                     openFileVersion = nil
                     openFileEditable = false
@@ -1916,13 +2221,18 @@ public final class WorkspaceController {
             }
             do {
                 let content = try await host.filesRead(projectPath: projectPath, path: path)
-                guard projectGeneration == gen, selectedFilePath == path else { return }
+                guard projectGeneration == gen, openFileRequestSeq == reqSeq, selectedFilePath == path else { return }
                 if isFileDirty { return }
                 applyFileContent(content)
                 await attachLocalPreviewIfAllowed(path: path, rootPath: projectPath, generation: gen)
                 return
             } catch {
-                guard projectGeneration == gen, selectedFilePath == path else { return }
+                guard projectGeneration == gen, openFileRequestSeq == reqSeq, selectedFilePath == path else { return }
+                if isProjectRelative, let rpcError = error as? PortRPCError, rpcError.isDirectoryReadError {
+                    selectedFilePath = nil
+                    await revealFolder(path: path)
+                    return
+                }
                 openFileText = ""
                 openFileVersion = nil
                 openFileEditable = false
@@ -1944,27 +2254,40 @@ public final class WorkspaceController {
         }
 
         let maxBytes = Self.maxDiffOrFileBytes
-        let result = await Task.detached { () -> ProjectFileContent? in
-            guard let fullURL = Self.safeProjectFileURL(rootPath: projectPath, relativePath: path) else { return nil }
-            if let size = (try? fullURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size > maxBytes {
-                return .tooLarge(path: path, size: size, limit: maxBytes)
+        enum LocalReadOutcome: Sendable {
+            case content(ProjectFileContent)
+            case directory
+            case failed
+        }
+        let outcome = await Task.detached { () -> LocalReadOutcome in
+            guard let fullURL = Self.safeProjectFileURL(rootPath: projectPath, relativePath: path) else { return .failed }
+            let values = try? fullURL.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
+            if values?.isDirectory == true {
+                return .directory
             }
-            guard let data = try? Data(contentsOf: fullURL) else { return nil }
+            if let size = values?.fileSize, size > maxBytes {
+                return .content(.tooLarge(path: path, size: size, limit: maxBytes))
+            }
+            guard let data = try? Data(contentsOf: fullURL) else { return .failed }
             if data.count > maxBytes {
-                return .tooLarge(path: path, size: data.count, limit: maxBytes)
+                return .content(.tooLarge(path: path, size: data.count, limit: maxBytes))
             }
             if !data.prefix(8000).contains(0), let text = String(data: data, encoding: .utf8) {
-                return .text(path: path, size: data.count, text: text, version: Self.contentVersion(data), editable: true)
+                return .content(.text(path: path, size: data.count, text: text, version: Self.contentVersion(data), editable: true))
             }
-            return .binary(path: path, size: data.count)
+            return .content(.binary(path: path, size: data.count))
         }.value
 
-        guard projectGeneration == gen, selectedFilePath == path else { return }
+        guard projectGeneration == gen, openFileRequestSeq == reqSeq, selectedFilePath == path else { return }
         if isFileDirty { return }
-        if let result {
+        switch outcome {
+        case .directory:
+            selectedFilePath = nil
+            await revealFolder(path: path)
+        case .content(let result):
             applyFileContent(result)
             await attachLocalPreviewIfAllowed(path: path, rootPath: projectPath, generation: gen)
-        } else {
+        case .failed:
             openFileText = ""
             openFileEditable = false
             openFileImageData = nil
@@ -1998,11 +2321,12 @@ public final class WorkspaceController {
     private func attachExternalLocalFileOnUserClick(path: String, generation gen: UInt64) async {
         guard !isRemoteWorkspace, path.hasPrefix("/") else { return }
         let fileURL = URL(fileURLWithPath: path).standardizedFileURL
-        guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: fileURL.path, isDirectory: &isDir) else { return }
         guard projectGeneration == gen, selectedFilePath == path else { return }
         openFileLocalURL = fileURL
         openFileIsExternal = true
-        guard Self.isImagePath(path) else {
+        guard !isDir.boolValue, Self.isImagePath(path) else {
             openFileStatusNote = nil
             return
         }

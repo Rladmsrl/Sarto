@@ -1196,19 +1196,33 @@ public struct FilesWorkbenchView: View {
 
             // File tree (hierarchical when unfiltered, flat when searching) + drop target
             ZStack {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 1.5) {
-                        if hasActiveFilter {
-                            ForEach(workspace.filteredFilePaths, id: \.self) { path in
-                                filteredFileRow(path: path)
-                            }
-                        } else {
-                            ForEach(visibleTreeRows) { row in
-                                treeRowView(row)
+                ScrollViewReader { scrollProxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 1.5) {
+                            if hasActiveFilter {
+                                ForEach(workspace.filteredFilePaths, id: \.self) { path in
+                                    filteredFileRow(path: path)
+                                }
+                            } else {
+                                ForEach(visibleTreeRows) { row in
+                                    treeRowView(row)
+                                        .id(row.id)
+                                }
                             }
                         }
+                        .padding(6)
                     }
-                    .padding(6)
+                    .onAppear {
+                        if let req = workspace.revealedFolderRequest {
+                            revealFolderInTree(req, scrollProxy: scrollProxy)
+                        } else if let path = workspace.selectedFilePath, !path.hasPrefix("/") {
+                            expandedFolders.formUnion(WorkspaceController.ancestorFolders(of: path))
+                        }
+                    }
+                    .onChange(of: workspace.revealedFolderRequest) { _, req in
+                        guard let req else { return }
+                        revealFolderInTree(req, scrollProxy: scrollProxy)
+                    }
                 }
 
                 if isRootDropTargeted && dropTargetedFolder == nil {
@@ -1239,8 +1253,11 @@ public struct FilesWorkbenchView: View {
                 dropTargetedFolder = nil
                 clearSelectionState()
             }
-            .onChange(of: workspace.selectedFilePath) { _, _ in
+            .onChange(of: workspace.selectedFilePath) { _, newPath in
                 clearSelectionState()
+                if let newPath, !newPath.hasPrefix("/") {
+                    expandedFolders.formUnion(WorkspaceController.ancestorFolders(of: newPath))
+                }
             }
             .onChange(of: workspace.isEditingFile) { _, _ in
                 clearSelectionState()
@@ -1498,7 +1515,10 @@ public struct FilesWorkbenchView: View {
         switch row.kind {
         case .folder(let isExpanded):
             let isDropTarget = dropTargetedFolder == row.path
+            let isSelectedFolder = workspace.selectedFolderPath == row.path
             Button {
+                workspace.selectedFolderPath = nil
+                workspace.clearRevealedFolderRequest()
                 toggleFolder(row.path)
             } label: {
                 HStack(spacing: 5) {
@@ -1511,8 +1531,12 @@ public struct FilesWorkbenchView: View {
                         .font(.system(size: 11))
                         .foregroundStyle(row.isIgnored ? tokens.mutedForeground : tokens.prismCobalt)
                     Text(row.name)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(row.isIgnored ? tokens.mutedForeground : tokens.secondaryForeground)
+                        .font(.system(size: 12, weight: isSelectedFolder ? .semibold : .medium))
+                        .foregroundStyle(
+                            row.isIgnored
+                                ? tokens.mutedForeground
+                                : (isSelectedFolder ? tokens.foreground : tokens.secondaryForeground)
+                        )
                         .lineLimit(1)
                     Spacer()
                 }
@@ -1522,7 +1546,7 @@ public struct FilesWorkbenchView: View {
                 .padding(.vertical, 4.5)
                 .background(
                     RoundedRectangle(cornerRadius: tokens.rXS, style: .continuous)
-                        .fill(isDropTarget ? tokens.primarySoft : Color.clear)
+                        .fill(isDropTarget ? tokens.primarySoft : (isSelectedFolder ? tokens.activeWash : Color.clear))
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: tokens.rXS, style: .continuous)
@@ -1776,6 +1800,21 @@ public struct FilesWorkbenchView: View {
             expandedFolders.remove(folderPath)
         } else {
             expandedFolders.insert(folderPath)
+        }
+    }
+
+    private func revealFolderInTree(
+        _ request: WorkspaceController.RevealedFolderRequest,
+        scrollProxy: ScrollViewProxy
+    ) {
+        expandedFolders.formUnion(WorkspaceController.ancestorFolders(of: request.path))
+        expandedFolders.insert(request.path)
+        workspace.consumeRevealedFolderRequest(sequence: request.sequence)
+        let targetID = "dir:\(request.path)"
+        Task { @MainActor in
+            // Allow SwiftUI one layout pass to materialize expanded LazyVStack rows before scrolling.
+            try? await Task.sleep(for: .milliseconds(32))
+            scrollProxy.scrollTo(targetID, anchor: .center)
         }
     }
 

@@ -281,6 +281,8 @@ public final class SartoState {
     }
 
     public var pendingTerminalCommand: PendingTerminalCommand? = nil
+    /// Sessions currently running an AI title regeneration (`"<hostId>::<sessionId>"`).
+    public private(set) var regeneratingTitleKeys: Set<String> = []
 
     public func requestTerminalCommand(_ command: String, run: Bool = true) {
         pendingTerminalCommand = PendingTerminalCommand(command: command, run: run)
@@ -2356,12 +2358,24 @@ public final class SartoState {
             return modelOpt.value.stringValue
         }()
 
-        return baseConfig.map { opt in
+        var effectiveBaseConfig = baseConfig
+        if !effectiveBaseConfig.contains(where: { $0.category == "thought_level" }),
+           let mVal = resolvedModelVal,
+           entry?.hasNoLevels(for: mVal) != true,
+           let modelSpecific = entry?.levels?[mVal] {
+            effectiveBaseConfig.append(modelSpecific)
+        }
+
+        return effectiveBaseConfig.compactMap { opt in
             var working = opt
             if opt.category == "thought_level",
-               let mVal = resolvedModelVal,
-               let modelSpecific = entry?.levels?[mVal] {
-                working = modelSpecific
+               let mVal = resolvedModelVal {
+                if entry?.hasNoLevels(for: mVal) == true {
+                    return nil
+                }
+                if let modelSpecific = entry?.levels?[mVal] {
+                    working = modelSpecific
+                }
             }
             let effectiveVal: JSONValue
             if let pick = overrides[working.id], let str = pick.stringValue, let canonical = Self.resolvedChoiceValue(str, for: working) {
@@ -6101,6 +6115,27 @@ public final class SartoState {
         let normalized = (cleaned?.isEmpty == false) ? cleaned : nil
         do {
             try await host.renameSession(sessionId: id, title: normalized)
+        } catch {
+            reportConnectionError(error)
+        }
+    }
+
+    public func isRegeneratingSessionTitle(id: String, onHost hostId: String? = nil) -> Bool {
+        let targetHost = hostId ?? activeHostID
+        return regeneratingTitleKeys.contains("\(targetHost)::\(id)")
+    }
+
+    public func regenerateSessionTitle(id: String, onHost hostId: String? = nil) async {
+        let targetHost = hostId ?? activeHostID
+        let key = "\(targetHost)::\(id)"
+        guard !regeneratingTitleKeys.contains(key) else { return }
+        guard let host = resolveHostSession(for: hostId) else { return }
+        regeneratingTitleKeys.insert(key)
+        defer { regeneratingTitleKeys.remove(key) }
+        let resolvedCode = language.resolvedLprojCode
+        let wireLanguage = resolvedCode == "zh-Hans" ? "zh-CN" : resolvedCode
+        do {
+            _ = try await host.regenerateSessionTitle(sessionId: id, language: wireLanguage)
         } catch {
             reportConnectionError(error)
         }

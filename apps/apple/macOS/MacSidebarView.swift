@@ -1838,6 +1838,7 @@ struct MacSidebarView: View {
             && host.agents.first(where: { $0.id == summary.agentId })?.capabilities?.forkSession == true
         let renameKey = "\(sectionTag)::\(host.id)::\(summary.id)"
         let isRenaming = inlineRenamingKey == renameKey
+        let isRegeneratingTitle = state.isRegeneratingSessionTitle(id: summary.id, onHost: host.id)
         let previewHostName: String? = (state.hasMultipleHosts && !host.isLocal) ? host.name : nil
 
         return MacSidebarCompactSessionRow(
@@ -1854,6 +1855,7 @@ struct MacSidebarView: View {
             isExpanded: isExpanded,
             canFork: canFork,
             isRenaming: isRenaming,
+            isRegeneratingTitle: isRegeneratingTitle,
             renameText: $inlineRenameDraft,
             showFinishedSubagents: $showFinishedSubagents,
             onToggleExpand: onToggleExpand,
@@ -1881,6 +1883,10 @@ struct MacSidebarView: View {
             },
             onCancelInlineRename: {
                 inlineRenamingKey = nil
+            },
+            onRegenerateTitle: {
+                onHoverPreviewChanged(nil)
+                Task { await state.regenerateSessionTitle(id: summary.id, onHost: host.id) }
             },
             onStop: {
                 Task { await state.cancelTurn(sessionId: summary.id, onHost: host.id) }
@@ -3389,6 +3395,7 @@ private struct MacSidebarCompactSessionRow: View {
     let isExpanded: Bool
     let canFork: Bool
     let isRenaming: Bool
+    let isRegeneratingTitle: Bool
     @Binding var renameText: String
     @Binding var showFinishedSubagents: Bool
     let onToggleExpand: (() -> Void)?
@@ -3397,6 +3404,7 @@ private struct MacSidebarCompactSessionRow: View {
     let onStartInlineRename: () -> Void
     let onCommitInlineRename: () -> Void
     let onCancelInlineRename: () -> Void
+    let onRegenerateTitle: () -> Void
     let onStop: () -> Void
     let onRetry: () -> Void
     let onTogglePin: () -> Void
@@ -3466,6 +3474,12 @@ private struct MacSidebarCompactSessionRow: View {
                 title: l10n.tr("sidebar.rename"),
                 symbolName: "pencil",
                 action: onStartInlineRename
+            ))
+            list.append(SidebarRowMenuItem(
+                title: isRegeneratingTitle ? l10n.tr("sidebar.regeneratingTitle") : l10n.tr("sidebar.regenerateTitle"),
+                symbolName: "sparkles",
+                isEnabled: !isRegeneratingTitle,
+                action: onRegenerateTitle
             ))
         }
 
@@ -3583,14 +3597,25 @@ private struct MacSidebarCompactSessionRow: View {
                                     .strokeBorder(tokens.primaryBorder, lineWidth: 1)
                             )
                     } else {
-                        Text(summary.title ?? l10n.tr("sidebar.untitledSession"))
-                            .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular))
-                            .foregroundStyle(
-                                isArchived ? tokens.mutedForeground
-                                    : (isSelected ? tokens.foreground : tokens.secondaryForeground)
-                            )
-                            .lineLimit(1)
-                            .truncationMode(.tail)
+                        if isRegeneratingTitle {
+                            HStack(spacing: 5) {
+                                PrismTurnDotsView(phase: .working, size: 11)
+                                Text(l10n.tr("sidebar.regeneratingTitle"))
+                                    .font(.system(size: 12, weight: .regular))
+                                    .foregroundStyle(tokens.mutedForeground)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                        } else {
+                            Text(summary.title ?? l10n.tr("sidebar.untitledSession"))
+                                .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular))
+                                .foregroundStyle(
+                                    isArchived ? tokens.mutedForeground
+                                        : (isSelected ? tokens.foreground : tokens.secondaryForeground)
+                                )
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
 
                         if !node.subagents.isEmpty {
                             SidebarSubagentBadgeView(
@@ -3776,6 +3801,13 @@ private struct MacSidebarCompactSessionRow: View {
             Button(action: onStartInlineRename) {
                 Label(l10n.tr("sidebar.rename"), systemImage: "pencil")
             }
+            Button(action: onRegenerateTitle) {
+                Label(
+                    isRegeneratingTitle ? l10n.tr("sidebar.regeneratingTitle") : l10n.tr("sidebar.regenerateTitle"),
+                    systemImage: "sparkles"
+                )
+            }
+            .disabled(isRegeneratingTitle)
             Divider()
             if canFork {
                 Button(action: onFork) {
@@ -4439,6 +4471,7 @@ struct SidebarRowMenuItem {
     var isDestructive: Bool = false
     var isSeparatorBefore: Bool = false
     var isChecked: Bool = false
+    var isEnabled: Bool = true
     var children: [SidebarRowMenuItem] = []
     let action: () -> Void
 
@@ -4448,6 +4481,7 @@ struct SidebarRowMenuItem {
         isDestructive: Bool = false,
         isSeparatorBefore: Bool = false,
         isChecked: Bool = false,
+        isEnabled: Bool = true,
         children: [SidebarRowMenuItem] = [],
         action: @escaping () -> Void = {}
     ) {
@@ -4456,6 +4490,7 @@ struct SidebarRowMenuItem {
         self.isDestructive = isDestructive
         self.isSeparatorBefore = isSeparatorBefore
         self.isChecked = isChecked
+        self.isEnabled = isEnabled
         self.children = children
         self.action = action
     }
@@ -4560,7 +4595,7 @@ final class SidebarRightClickNSView: NSView {
             )
             menuItem.target = self
             menuItem.tag = tagIndex
-            menuItem.isEnabled = true
+            menuItem.isEnabled = spec.isEnabled
             menuItem.state = spec.isChecked ? .on : .off
 
             if !spec.symbolName.isEmpty,

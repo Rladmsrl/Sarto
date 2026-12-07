@@ -49,6 +49,7 @@ struct MacWorkbenchView: View {
     @State private var pasteKeyMonitor: Any? = nil
     @State private var splitterDragStartWidth: CGFloat? = nil
     @State private var sidebarDragStartWidth: CGFloat? = nil
+    @State private var composerFooterCompact: Bool = false
     /// Composer, thread and find state lives in an observable object so a change re-renders
     /// only the leaf views that read it, never this whole body.
     @State private var ui = WorkbenchUIModel()
@@ -343,7 +344,11 @@ struct MacWorkbenchView: View {
                 },
                 onCancel: {
                     renamingSession = nil
-                }
+                },
+                onRegenerateWithAI: target.archivedAt == nil ? {
+                    renamingSession = nil
+                    Task { await state.regenerateSessionTitle(id: target.id) }
+                } : nil
             )
             .focusEffectDisabled()
             .environment(\.prismTokens, tokens)
@@ -1117,18 +1122,53 @@ struct MacWorkbenchView: View {
                     topBarRemoteModelPill(modelHost: modelHost, tokens: tokens, l10n: l10n)
                 }
 
+                let isRegeneratingTitle = state.isRegeneratingSessionTitle(id: summary.id)
                 Button {
+                    guard !isRegeneratingTitle else { return }
                     renamingSession = summary
                 } label: {
-                    Text(summary.title ?? l10n.tr("sidebar.untitledSession"))
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(tokens.secondaryForeground)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                    if isRegeneratingTitle {
+                        HStack(spacing: 6) {
+                            PrismTurnDotsView(phase: .working, size: 11)
+                            Text(l10n.tr("sidebar.regeneratingTitle"))
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(tokens.mutedForeground)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                    } else {
+                        Text(summary.title ?? l10n.tr("sidebar.untitledSession"))
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(tokens.secondaryForeground)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
                 }
                 .buttonStyle(.plain)
                 .layoutPriority(1)
-                .prismHoverTooltip(l10n.tr("topbar.renameHint"), alignment: .bottomLeading)
+                .prismHoverTooltip(
+                    isRegeneratingTitle ? l10n.tr("sidebar.regeneratingTitle") : l10n.tr("topbar.renameHint"),
+                    alignment: .bottomLeading
+                )
+                .contextMenu {
+                    if summary.archivedAt == nil {
+                        Button {
+                            renamingSession = summary
+                        } label: {
+                            Label(l10n.tr("sidebar.rename"), systemImage: "pencil")
+                        }
+                        .disabled(isRegeneratingTitle)
+                        Button {
+                            Task { await state.regenerateSessionTitle(id: summary.id) }
+                        } label: {
+                            Label(
+                                isRegeneratingTitle ? l10n.tr("sidebar.regeneratingTitle") : l10n.tr("sidebar.regenerateTitle"),
+                                systemImage: "sparkles"
+                            )
+                        }
+                        .disabled(isRegeneratingTitle)
+                    }
+                }
 
                 if let branch = summary.branch {
                     Text(branch)
@@ -2705,6 +2745,7 @@ struct MacWorkbenchView: View {
                 // In-Session Tray Right: Isolated leaf view so 60Hz TPS/telemetry ticks never invalidate MacWorkbenchView
                 InSessionTelemetryTrayView(
                     state: state,
+                    compact: composerFooterCompact,
                     speedExpanded: popoverBinding(.outputSpeed),
                     cacheExpanded: popoverBinding(.promptCache),
                     contextExpanded: popoverBinding(.contextTelemetry)
@@ -2715,6 +2756,16 @@ struct MacWorkbenchView: View {
         .padding(.vertical, 6)
         .frame(minHeight: 34)
         .background(tokens.surface1.opacity(tokens.palette.isDark ? 0.52 : 0.68))
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { _, width in
+            // Hysteresis prevents layout oscillation at the threshold and keeps chip popovers mounted.
+            if !composerFooterCompact && width > 0 && width < 560 {
+                composerFooterCompact = true
+            } else if composerFooterCompact && width > 600 {
+                composerFooterCompact = false
+            }
+        }
     }
 
     private func attachMenuPopover(tokens: PrismTokens, l10n: PrismL10n) -> some View {
@@ -6175,6 +6226,7 @@ private struct StageBackdropHostView: View {
 
 private struct InSessionTelemetryTrayView: View {
     var state: SartoState
+    var compact: Bool
     var speedExpanded: Binding<Bool>
     var cacheExpanded: Binding<Bool>
     var contextExpanded: Binding<Bool>
@@ -6183,10 +6235,16 @@ private struct InSessionTelemetryTrayView: View {
     @Environment(\.prismL10n) private var l10n
 
     var body: some View {
+        let cache = state.activeReplica?.session.usage?.cache
         MiniTelemetryStripView(
             tps: state.currentTPS,
+            tpsIsApprox: state.currentTPSIsApprox,
             cacheHitPercent: state.currentCacheHit,
             cacheMode: state.currentCacheMode,
+            cacheExpiresAtMs: cache?.expiresAt,
+            cacheEndingWindowMs: cache?.authoritativeEndingWindowMs ?? 60_000,
+            isTurnActive: state.isTurnBusy,
+            compact: compact,
             totalTokens: state.activeContextTotal,
             contextFill: state.activeContextFill,
             contextPending: state.activeContextPending,
@@ -6218,12 +6276,16 @@ private struct InSessionTelemetryTrayView: View {
 
     private var speedPopover: OutputSpeedPopoverView {
         let speed = state.activeReplica?.session.speed
+        let display = speed?.displaySpeed
         return OutputSpeedPopoverView(
             rate: state.currentTPS,
             isApprox: state.currentTPSIsApprox,
             isStreaming: state.activeIsStreaming,
             recentRates: speed?.recent?.map(\.rate) ?? [],
             firstTokenMs: speed?.last?.firstTokenMs ?? state.currentTTFTMs.map(Double.init),
+            endToEndRate: speed?.last?.endToEndRate,
+            lastRequestRate: speed?.last?.rate,
+            turnHeadlineRequests: (display?.isTurnScoped == true) ? display?.requests : nil,
             lastTokens: speed?.last?.tokens,
             lastMs: speed?.last?.ms,
             turnRate: speed?.turn?.rate,
@@ -6237,27 +6299,34 @@ private struct InSessionTelemetryTrayView: View {
     private var cachePopover: PromptCachePopoverView {
         let session = state.activeReplica?.session
         let request = session?.lastRequest
+        let turnCache = session?.turnCache
+        let useTurnCache = (turnCache?.requests ?? 0) > 0
         let cache = session?.usage?.cache
         let account = session.flatMap { s in state.agents.first(where: { $0.id == s.agentId })?.account }
-        let effectiveExpiresAt = cache?.expiresAt ?? session.flatMap { s in
+        let estimatedWindow = session.flatMap { s in
             IslandPromptCache.cacheWindow(
                 agentId: s.agentId,
                 cache: cache,
                 model: state.selectedSessionSummary?.model ?? state.activeModelConfigOption?.value.stringValue,
                 account: account
-            )?.expiresAt
+            )
         }
+        let effectiveExpiresAt = cache?.expiresAt ?? estimatedWindow?.expiresAt
+        let isEstimatedExpiry = (cache?.ttl == nil) && (estimatedWindow?.estimate == true)
         return PromptCachePopoverView(
             hitPercent: state.currentCacheHit,
             mode: state.currentCacheMode,
+            turnRequests: useTurnCache ? turnCache?.requests : nil,
+            lastRequestHitPercent: request?.cacheHitPercent,
             sessionHitPercent: state.currentSessionCacheHit,
-            requestCacheRead: request?.cacheRead,
-            requestCacheWrite: request?.cacheWrite,
-            requestUncached: request?.input,
+            requestCacheRead: useTurnCache ? turnCache?.cacheRead : request?.cacheRead,
+            requestCacheWrite: useTurnCache ? turnCache?.cacheWrite : request?.cacheWrite,
+            requestUncached: useTurnCache ? turnCache?.input : request?.input,
             sessionCacheRead: session?.usage?.tokens?.cacheRead,
             sessionCacheWrite: session?.usage?.tokens?.cacheWrite,
             expiresAtMs: effectiveExpiresAt,
-            lastRequestAtMs: cache?.lastRequestAt ?? request?.at,
+            isEstimatedExpiry: isEstimatedExpiry,
+            lastRequestAtMs: cache?.lastRequestAt ?? turnCache?.at ?? request?.at,
             isTurnActive: state.isTurnBusy,
             useSystemPopoverChrome: true
         )

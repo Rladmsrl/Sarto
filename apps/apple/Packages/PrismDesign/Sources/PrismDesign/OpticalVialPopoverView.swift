@@ -56,8 +56,15 @@ public struct MiniTelemetryStripView<SpeedPopover: View, CachePopover: View, Con
     @Environment(\.prismL10n) private var l10n
 
     public let tps: Double?
+    public let tpsIsApprox: Bool
     public let cacheHitPercent: Double?
     public let cacheMode: PrismCacheTelemetryMode
+    /// Authoritative prompt cache expiry timestamp in epoch milliseconds (`cache.ttl != nil`).
+    /// Nil for estimated or dynamic cache lifetimes so the tray never displays a misleading stopwatch.
+    public let cacheExpiresAtMs: Double?
+    public let cacheEndingWindowMs: Double
+    public let isTurnActive: Bool
+    public let compact: Bool
     public let totalTokens: Double
     public let contextFill: Double
     public let contextPending: Bool
@@ -74,8 +81,13 @@ public struct MiniTelemetryStripView<SpeedPopover: View, CachePopover: View, Con
 
     public init(
         tps: Double? = nil,
+        tpsIsApprox: Bool = false,
         cacheHitPercent: Double? = nil,
         cacheMode: PrismCacheTelemetryMode = .session,
+        cacheExpiresAtMs: Double? = nil,
+        cacheEndingWindowMs: Double = 60_000,
+        isTurnActive: Bool = false,
+        compact: Bool = false,
         totalTokens: Double = 0,
         contextFill: Double,
         contextPending: Bool = false,
@@ -87,8 +99,13 @@ public struct MiniTelemetryStripView<SpeedPopover: View, CachePopover: View, Con
         @ViewBuilder contextPopover: @escaping () -> ContextPopover
     ) {
         self.tps = tps
+        self.tpsIsApprox = tpsIsApprox
         self.cacheHitPercent = cacheHitPercent
         self.cacheMode = cacheMode
+        self.cacheExpiresAtMs = cacheExpiresAtMs
+        self.cacheEndingWindowMs = cacheEndingWindowMs
+        self.isTurnActive = isTurnActive
+        self.compact = compact
         self.totalTokens = totalTokens
         self.contextFill = contextFill
         self.contextPending = contextPending
@@ -101,48 +118,81 @@ public struct MiniTelemetryStripView<SpeedPopover: View, CachePopover: View, Con
     }
 
     public var body: some View {
+        // Keep a single persistent strip so `.popover(isPresented:)`, `.onHover`, and
+        // `CacheTrayTTLView` never unmount when width crosses the compact threshold.
+        stripContent(compact: compact)
+    }
+
+    @ViewBuilder
+    private func stripContent(compact: Bool) -> some View {
         let hasMeasuredContext = totalTokens > 0 && !contextPending
         let warn = hasMeasuredContext && contextFill >= 0.80
+        let showCacheChip = cacheHitPercent != nil || cacheExpiresAtMs != nil
         HStack(spacing: 1) {
             if let tps, tps > 0 {
-                chip(.speed, isOpen: $speedExpanded) {
-                    HStack(spacing: 3) {
-                        Text(String(format: "%.1f", tps))
+                chip(.speed, isOpen: $speedExpanded, compact: compact) {
+                    HStack(spacing: compact ? 1.5 : 3) {
+                        Text((tpsIsApprox ? "~" : "") + String(format: "%.1f", tps))
                             .font(.system(size: 11, design: .monospaced))
+                            .monospacedDigit()
                             .foregroundStyle(chipForeground(.speed, isOpen: speedExpanded))
-                        Text("tok/s")
+                        Text(compact ? "/s" : "tok/s")
                             .font(.system(size: 10.5))
                             .foregroundStyle(tokens.mutedForeground.opacity(0.68))
                     }
+                    .fixedSize()
                 }
                 .popover(isPresented: $speedExpanded, arrowEdge: .bottom, content: speedPopover)
 
                 separatorDot
             }
 
-            if let cacheHitPercent {
-                chip(.cache, isOpen: $cacheExpanded) {
-                    HStack(spacing: 3) {
-                        if cacheMode == .liveRequest {
-                            Circle()
-                                .fill(tokens.success)
-                                .frame(width: 4.5, height: 4.5)
+            if showCacheChip {
+                chip(.cache, isOpen: $cacheExpanded, compact: compact) {
+                    HStack(spacing: compact ? 3 : 4) {
+                        if let cacheHitPercent {
+                            HStack(spacing: compact ? 2 : 3) {
+                                if cacheMode == .liveRequest && !compact {
+                                    Circle()
+                                        .fill(tokens.success)
+                                        .frame(width: 4.5, height: 4.5)
+                                }
+                                if !compact {
+                                    Text(l10n.tr("popover.cacheLabel"))
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(tokens.mutedForeground.opacity(0.68))
+                                }
+                                Text(String(format: "%.0f%%", cacheHitPercent))
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(chipForeground(.cache, isOpen: cacheExpanded))
+                            }
                         }
-                        Text(l10n.tr("popover.cacheLabel"))
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(tokens.mutedForeground.opacity(0.68))
-                        Text(String(format: "%.0f%%", cacheHitPercent))
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(chipForeground(.cache, isOpen: cacheExpanded))
+
+                        if cacheHitPercent != nil && cacheExpiresAtMs != nil {
+                            Text("·")
+                                .font(.system(size: 10))
+                                .foregroundStyle(tokens.mutedForeground.opacity(0.45))
+                        }
+
+                        if let cacheExpiresAtMs {
+                            CacheTrayTTLView(
+                                expiresAtMs: cacheExpiresAtMs,
+                                endingWindowMs: cacheEndingWindowMs,
+                                isTurnActive: isTurnActive,
+                                compact: compact
+                            )
+                        }
                     }
+                    .fixedSize()
                 }
                 .popover(isPresented: $cacheExpanded, arrowEdge: .bottom, content: cachePopover)
 
                 separatorDot
             }
 
-            chip(.context, isOpen: $contextExpanded) {
-                HStack(spacing: 5) {
+            chip(.context, isOpen: $contextExpanded, compact: compact) {
+                HStack(spacing: compact ? 4 : 5) {
                     ZStack {
                         Circle()
                             .stroke(tokens.borderStrong.opacity(0.6), lineWidth: 1.75)
@@ -158,8 +208,10 @@ public struct MiniTelemetryStripView<SpeedPopover: View, CachePopover: View, Con
 
                     Text(hasMeasuredContext ? "\(Int(round(contextFill * 100)))%" : "—")
                         .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                        .monospacedDigit()
                         .foregroundStyle(warn ? tokens.warning : chipForeground(.context, isOpen: contextExpanded))
                 }
+                .fixedSize()
             }
             .popover(isPresented: $contextExpanded, arrowEdge: .bottom, content: contextPopover)
         }
@@ -172,6 +224,7 @@ public struct MiniTelemetryStripView<SpeedPopover: View, CachePopover: View, Con
     private func chip<Label: View>(
         _ chip: Chip,
         isOpen: Binding<Bool>,
+        compact: Bool,
         @ViewBuilder label: () -> Label
     ) -> some View {
         let active = isOpen.wrappedValue || hovered == chip
@@ -179,7 +232,7 @@ public struct MiniTelemetryStripView<SpeedPopover: View, CachePopover: View, Con
             isOpen.wrappedValue.toggle()
         } label: {
             label()
-                .padding(.horizontal, 6)
+                .padding(.horizontal, compact ? 4 : 6)
                 .frame(height: 24)
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -216,6 +269,99 @@ public enum PrismTelemetryFormat {
         if ms < 60_000 { return String(format: "%.1f s", ms / 1_000.0) }
         let secs = Int((ms / 1_000.0).rounded())
         return String(format: "%d:%02d", secs / 60, secs % 60)
+    }
+
+    /// Compact 3-state cache TTL countdown (`4:12`, `52m`, `1h 05m`).
+    public static func cacheCountdown(ms: Double) -> String {
+        let totalSeconds = max(0, Int((ms / 1_000.0).rounded(.up)))
+        if totalSeconds >= 3_600 {
+            let hours = totalSeconds / 3_600
+            let mins = (totalSeconds % 3_600) / 60
+            return mins > 0 ? String(format: "%dh %02dm", hours, mins) : "\(hours)h"
+        }
+        if totalSeconds >= 600 {
+            return "\(totalSeconds / 60)m"
+        }
+        return String(format: "%d:%02d", totalSeconds / 60, totalSeconds % 60)
+    }
+}
+
+/// Finite SwiftUI TimelineSchedule that stops ticking automatically once `expiresAt` is reached,
+/// keeping idle expired sessions at zero timer wakes.
+private struct CacheCountdownSchedule: TimelineSchedule {
+    let expiresAt: Date
+
+    func entries(from startDate: Date, mode: Mode) -> Entries {
+        Entries(
+            current: startDate,
+            expiresAt: expiresAt,
+            interval: mode == .lowFrequency ? 15 : 1
+        )
+    }
+
+    struct Entries: Sequence, IteratorProtocol {
+        var current: Date
+        let expiresAt: Date
+        let interval: TimeInterval
+        var finished = false
+
+        mutating func next() -> Date? {
+            guard !finished else { return nil }
+            if current >= expiresAt {
+                finished = true
+                return current
+            }
+            let emitted = current
+            let remaining = expiresAt.timeIntervalSince(current)
+            let step: TimeInterval
+            if interval > 1 {
+                step = interval
+            } else if remaining > 600 {
+                // Minute-granularity display above 10m: wake once per minute and land cleanly on 600s.
+                let remainder = remaining.truncatingRemainder(dividingBy: 60)
+                let toNextMinute = remainder > 0.05 ? remainder : 60
+                step = Swift.min(toNextMinute, remaining - 600)
+            } else {
+                step = 1
+            }
+            current = Swift.min(current.addingTimeInterval(Swift.max(1, step)), expiresAt)
+            return emitted
+        }
+    }
+}
+
+/// Isolated 3-state TTL indicator (active / warning / expired) for `MiniTelemetryStripView`.
+private struct CacheTrayTTLView: View {
+    @Environment(\.prismTokens) private var tokens
+    @Environment(\.prismL10n) private var l10n
+
+    let expiresAtMs: Double
+    let endingWindowMs: Double
+    let isTurnActive: Bool
+    let compact: Bool
+
+    var body: some View {
+        let expiresDate = Date(timeIntervalSince1970: expiresAtMs / 1000.0)
+        TimelineView(CacheCountdownSchedule(expiresAt: expiresDate)) { context in
+            let remainingMs = expiresAtMs - context.date.timeIntervalSince1970 * 1000.0
+            let expired = remainingMs <= 0
+            let warn = !expired && !isTurnActive && remainingMs <= endingWindowMs
+            HStack(spacing: 2.5) {
+                if !expired && !compact {
+                    Image(systemName: "timer")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(warn ? tokens.warning : tokens.mutedForeground.opacity(0.75))
+                }
+                Text(expired ? l10n.tr("popover.cache.expiredShort") : PrismTelemetryFormat.cacheCountdown(ms: remainingMs))
+                    .font(.system(size: 10.5, weight: (warn || expired) ? .medium : .regular, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(
+                        expired
+                            ? tokens.mutedForeground.opacity(0.78)
+                            : (warn ? tokens.warning : tokens.mutedForeground)
+                    )
+            }
+        }
     }
 }
 
@@ -314,6 +460,9 @@ public struct OutputSpeedPopoverView: View {
     public let isStreaming: Bool
     public let recentRates: [Double]
     public let firstTokenMs: Double?
+    public let endToEndRate: Double?
+    public let lastRequestRate: Double?
+    public let turnHeadlineRequests: Int?
     public let lastTokens: Double?
     public let lastMs: Double?
     public let turnRate: Double?
@@ -328,6 +477,9 @@ public struct OutputSpeedPopoverView: View {
         isStreaming: Bool = false,
         recentRates: [Double] = [],
         firstTokenMs: Double? = nil,
+        endToEndRate: Double? = nil,
+        lastRequestRate: Double? = nil,
+        turnHeadlineRequests: Int? = nil,
         lastTokens: Double? = nil,
         lastMs: Double? = nil,
         turnRate: Double? = nil,
@@ -341,6 +493,9 @@ public struct OutputSpeedPopoverView: View {
         self.isStreaming = isStreaming
         self.recentRates = recentRates
         self.firstTokenMs = firstTokenMs
+        self.endToEndRate = endToEndRate
+        self.lastRequestRate = lastRequestRate
+        self.turnHeadlineRequests = turnHeadlineRequests
         self.lastTokens = lastTokens
         self.lastMs = lastMs
         self.turnRate = turnRate
@@ -350,10 +505,20 @@ public struct OutputSpeedPopoverView: View {
         self.useSystemPopoverChrome = useSystemPopoverChrome
     }
 
+    private var headerCaption: String {
+        if isStreaming {
+            return l10n.tr("popover.speed.live")
+        }
+        if let reqs = turnHeadlineRequests, reqs > 1 {
+            return l10n.tr("popover.speed.thisTurn", reqs)
+        }
+        return l10n.tr("popover.speed.lastRequest")
+    }
+
     public var body: some View {
         TelemetryPopoverChrome(
             title: l10n.tr("popover.speed.title"),
-            caption: l10n.tr(isStreaming ? "popover.speed.live" : "popover.speed.lastRequest"),
+            caption: headerCaption,
             figure: rate.map { (isApprox ? "≈" : "") + String(format: "%.1f", $0) } ?? "—",
             unit: "tok/s",
             figureColor: nil,
@@ -470,6 +635,12 @@ public struct OutputSpeedPopoverView: View {
         if let firstTokenMs {
             rows.append((l10n.tr("popover.speed.ttft"), PrismTelemetryFormat.duration(ms: firstTokenMs)))
         }
+        if let endToEndRate, endToEndRate > 0 {
+            rows.append((l10n.tr("popover.speed.endToEnd"), String(format: "%.1f tok/s", endToEndRate)))
+        }
+        if let reqs = turnHeadlineRequests, reqs > 1, let lastRequestRate, lastRequestRate > 0 {
+            rows.append((l10n.tr("popover.speed.latestStep"), String(format: "%.1f tok/s", lastRequestRate)))
+        }
         if let lastTokens, let lastMs, lastMs > 0 {
             rows.append((
                 l10n.tr("popover.speed.lastOutput"),
@@ -504,6 +675,8 @@ public struct PromptCachePopoverView: View {
 
     public let hitPercent: Double?
     public let mode: PrismCacheTelemetryMode
+    public let turnRequests: Int?
+    public let lastRequestHitPercent: Double?
     public let sessionHitPercent: Double?
     public let requestCacheRead: Double?
     public let requestCacheWrite: Double?
@@ -511,6 +684,7 @@ public struct PromptCachePopoverView: View {
     public let sessionCacheRead: Double?
     public let sessionCacheWrite: Double?
     public let expiresAtMs: Double?
+    public let isEstimatedExpiry: Bool
     public let lastRequestAtMs: Double?
     public let isTurnActive: Bool
     public let useSystemPopoverChrome: Bool
@@ -518,6 +692,8 @@ public struct PromptCachePopoverView: View {
     public init(
         hitPercent: Double?,
         mode: PrismCacheTelemetryMode,
+        turnRequests: Int? = nil,
+        lastRequestHitPercent: Double? = nil,
         sessionHitPercent: Double? = nil,
         requestCacheRead: Double? = nil,
         requestCacheWrite: Double? = nil,
@@ -525,12 +701,15 @@ public struct PromptCachePopoverView: View {
         sessionCacheRead: Double? = nil,
         sessionCacheWrite: Double? = nil,
         expiresAtMs: Double? = nil,
+        isEstimatedExpiry: Bool = false,
         lastRequestAtMs: Double? = nil,
         isTurnActive: Bool = false,
         useSystemPopoverChrome: Bool = false
     ) {
         self.hitPercent = hitPercent
         self.mode = mode
+        self.turnRequests = turnRequests
+        self.lastRequestHitPercent = lastRequestHitPercent
         self.sessionHitPercent = sessionHitPercent
         self.requestCacheRead = requestCacheRead
         self.requestCacheWrite = requestCacheWrite
@@ -538,6 +717,7 @@ public struct PromptCachePopoverView: View {
         self.sessionCacheRead = sessionCacheRead
         self.sessionCacheWrite = sessionCacheWrite
         self.expiresAtMs = expiresAtMs
+        self.isEstimatedExpiry = isEstimatedExpiry
         self.lastRequestAtMs = lastRequestAtMs
         self.isTurnActive = isTurnActive
         self.useSystemPopoverChrome = useSystemPopoverChrome
@@ -555,7 +735,7 @@ public struct PromptCachePopoverView: View {
             let parts = requestParts
             if !parts.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(l10n.tr("popover.cache.requestInput"))
+                    Text(l10n.tr((turnRequests ?? 0) > 1 ? "popover.cache.turnInput" : "popover.cache.requestInput"))
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(tokens.placeholder)
                     compositionBar(parts)
@@ -580,6 +760,14 @@ public struct PromptCachePopoverView: View {
                     }
                     expiryRow
                 }
+                if isEstimatedExpiry && expiresAtMs != nil {
+                    Text(l10n.tr("popover.cache.estimateNote"))
+                        .font(.system(size: 10))
+                        .foregroundStyle(tokens.placeholder)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 7)
+                        .padding(.top, 2)
+                }
             } else if parts.isEmpty {
                 Text(l10n.tr("popover.cache.empty"))
                     .font(.system(size: 11))
@@ -589,6 +777,9 @@ public struct PromptCachePopoverView: View {
     }
 
     private var modeCaption: String {
+        if let reqs = turnRequests, reqs > 1 {
+            return l10n.tr("popover.cache.mode.turnCumulative", reqs)
+        }
         switch mode {
         case .liveRequest: return l10n.tr("popover.cache.mode.liveRequest")
         case .lastTurn: return l10n.tr("popover.cache.mode.lastTurn")
@@ -633,6 +824,9 @@ public struct PromptCachePopoverView: View {
 
     private var sessionRows: [(String, String)] {
         var rows: [(String, String)] = []
+        if let reqs = turnRequests, reqs > 1, let lastRequestHitPercent {
+            rows.append((l10n.tr("popover.cache.lastRequestHit"), String(format: "%.0f%%", lastRequestHitPercent)))
+        }
         // The header already shows the session's rate when that is all there is.
         if mode != .session, let sessionHitPercent {
             rows.append((l10n.tr("popover.cache.sessionHit"), String(format: "%.1f%%", sessionHitPercent)))
@@ -651,12 +845,14 @@ public struct PromptCachePopoverView: View {
         if isTurnActive {
             TelemetryValueRow(label: l10n.tr("popover.cache.expiry"), value: l10n.tr("popover.cache.renewing"))
         } else if let expiresAtMs {
-            TimelineView(.periodic(from: .now, by: 1)) { context in
+            let expiresDate = Date(timeIntervalSince1970: expiresAtMs / 1000.0)
+            TimelineView(CacheCountdownSchedule(expiresAt: expiresDate)) { context in
                 let remaining = expiresAtMs - context.date.timeIntervalSince1970 * 1000.0
+                let remainingKey = isEstimatedExpiry ? "popover.cache.remainingApprox" : "popover.cache.remaining"
                 TelemetryValueRow(
                     label: l10n.tr("popover.cache.expiry"),
                     value: remaining > 0
-                        ? l10n.tr("popover.cache.remaining", PrismTelemetryFormat.duration(ms: remaining))
+                        ? l10n.tr(remainingKey, PrismTelemetryFormat.duration(ms: remaining))
                         : l10n.tr("popover.cache.expired")
                 )
             }

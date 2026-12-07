@@ -44,6 +44,8 @@
 "sidebar.expandTooltip" = "展开侧栏";
 "sidebar.untitledSession" = "未命名会话";
 "sidebar.rename" = "重命名";
+"sidebar.regenerateTitle" = "用 AI 重新生成标题";
+"sidebar.regeneratingTitle" = "正在重新生成标题…";
 "sidebar.pin" = "置顶会话";
 "sidebar.unpin" = "取消置顶";
 "sidebar.archive" = "归档";
@@ -180,8 +182,11 @@
 "popover.speed.title" = "输出速度";
 "popover.speed.live" = "生成中 · 实时";
 "popover.speed.lastRequest" = "最近一次请求";
+"popover.speed.thisTurn" = "本轮 · %d 次请求";
 "popover.speed.recent" = "近期请求";
 "popover.speed.ttft" = "首字延迟";
+"popover.speed.endToEnd" = "端到端吞吐";
+"popover.speed.latestStep" = "上次单步";
 "popover.speed.lastOutput" = "上次输出";
 "popover.speed.tokensIn" = "%@ tok · %@";
 "popover.speed.turnAvg" = "本轮平均";
@@ -190,10 +195,13 @@
 "popover.speed.empty" = "模型开始输出后显示速度";
 "popover.cache.title" = "提示缓存";
 "popover.cache.mode.liveRequest" = "最近一次请求的命中率";
+"popover.cache.mode.turnCumulative" = "本轮累计 · %d 次请求";
 "popover.cache.mode.lastTurn" = "上一轮的命中率";
 "popover.cache.mode.pendingTurn" = "上一轮的命中率 · 本轮结束后更新";
 "popover.cache.mode.session" = "会话累计命中率";
 "popover.cache.requestInput" = "最近一次请求的输入";
+"popover.cache.turnInput" = "本轮累计输入";
+"popover.cache.lastRequestHit" = "上次单步";
 "popover.cache.read" = "缓存读取";
 "popover.cache.write" = "缓存写入";
 "popover.cache.uncached" = "未缓存";
@@ -202,7 +210,10 @@
 "popover.cache.sessionWrite" = "会话缓存写入";
 "popover.cache.expiry" = "缓存有效期";
 "popover.cache.remaining" = "剩余 %@";
+"popover.cache.remainingApprox" = "约剩 %@";
+"popover.cache.expiredShort" = "过期";
 "popover.cache.expired" = "已过期，下次请求重新写入";
+"popover.cache.estimateNote" = "保留期为服务商文档最低值，底栏不挂倒计时，实际以服务端为准。";
 "popover.cache.renewing" = "运行中，随请求续期";
 "popover.cache.lastRequest" = "最近请求";
 "popover.cache.justNow" = "刚刚";

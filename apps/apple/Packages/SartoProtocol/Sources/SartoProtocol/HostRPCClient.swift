@@ -20,6 +20,14 @@ public struct PortRPCError: Error, LocalizedError, Codable, Sendable, Equatable 
         }
         return PortRPCError(code: "host_offline", message: "Disconnected")
     }
+
+    /// True when `files.read` rejected the target path because it is a directory (`data.reason == "is_directory"`).
+    public var isDirectoryReadError: Bool {
+        guard case .object(let dict) = data, case .string(let reason) = dict["reason"] else {
+            return false
+        }
+        return reason == "is_directory"
+    }
 }
 
 public typealias HostRPCError = PortRPCError
@@ -2242,6 +2250,19 @@ public actor SartoHostSession {
             "sessionId": .string(sessionId),
             "title": title.map(JSONValue.string) ?? .null,
         ]))
+    }
+
+    private struct RegenerateTitleResponse: Decodable, Sendable {
+        let title: String
+    }
+
+    public func regenerateSessionTitle(sessionId: String, language: String? = nil) async throws -> String {
+        var obj: [String: JSONValue] = ["sessionId": .string(sessionId)]
+        if let language, !language.isEmpty {
+            obj["language"] = .string(language)
+        }
+        let result = try await request("sessions.regenerateTitle", params: .object(obj), as: RegenerateTitleResponse.self)
+        return result.title
     }
 
     public func deleteSession(sessionId: String) async throws {

@@ -40,18 +40,66 @@ enum IslandPromptCache {
         ttl >= hourMs ? 5 * minuteMs : minuteMs
     }
 
+    private static let claudeCodeAliases: Set<String> = [
+        "default", "opus", "sonnet", "haiku", "fable", "opusplan",
+    ]
+
+    private static func harnessOf(_ agentId: String) -> String {
+        if let tilde = agentId.firstIndex(of: "~") {
+            return String(agentId[..<tilde])
+        }
+        return agentId
+    }
+
+    /// Matches `/^(?:[^/]+\/)?claude-/i` in `src/shared/prompt-cache.ts`.
+    private static func isClaudeModel(_ model: String) -> Bool {
+        let lower = model.lowercased()
+        let base: Substring
+        if let slash = lower.firstIndex(of: "/") {
+            base = lower[lower.index(after: slash)...]
+        } else {
+            base = lower[...]
+        }
+        return base.hasPrefix("claude-")
+    }
+
+    /// Matches `/^(?:default|opus|sonnet|haiku|fable|opusplan)(?:\[[^\]]*\])?$/i` in `src/shared/prompt-cache.ts`.
+    private static func isClaudeCodeAlias(_ model: String) -> Bool {
+        let lower = model.lowercased()
+        let base: Substring
+        if let bracket = lower.firstIndex(of: "[") {
+            guard lower.hasSuffix("]") else { return false }
+            let inside = lower[lower.index(after: bracket)..<lower.index(before: lower.endIndex)]
+            guard !inside.contains("]") else { return false }
+            base = lower[..<bracket]
+        } else {
+            base = lower[...]
+        }
+        return claudeCodeAliases.contains(String(base))
+    }
+
     private static func providerOf(agentId: String, model: String?, account: AgentAccountInfo?) -> String? {
-        if agentId == "codex" {
+        let harness = harnessOf(agentId)
+        if harness == "claude-code" {
+            if account?.kind == "gateway" { return nil }
+            if let model, !model.isEmpty, !isClaudeModel(model), !isClaudeCodeAlias(model) {
+                return nil
+            }
+            return "anthropic"
+        }
+        if harness == "codex" {
             return (account?.kind == "account" || account?.kind == "api_key") ? "openai" : nil
         }
-        if agentId == "claude-code" {
+        if harness == "antigravity" {
+            guard let model, isClaudeModel(model) else { return nil }
             return "anthropic"
         }
-        if agentId == "antigravity", let model, model.lowercased().contains("claude") {
-            return "anthropic"
-        }
-        if agentId == "opencode", let model, let slash = model.firstIndex(of: "/"), slash > model.startIndex {
-            return String(model[..<slash]).lowercased()
+        if (harness == "opencode" || harness == "pi"),
+           let model,
+           let slash = model.firstIndex(of: "/"),
+           slash > model.startIndex {
+            let provider = String(model[..<slash]).lowercased()
+            return provider == "openai-codex" ? "openai" : provider
         }
         return nil
     }

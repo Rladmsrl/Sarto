@@ -673,4 +673,38 @@ struct M2ProtocolTests {
 
         await host.close()
     }
+
+    @Test("PortRPCError detects is_directory read errors and SartoHostSession regenerates titles")
+    func directoryErrorAndRegenerateTitle() async throws {
+        let dirErr = PortRPCError(
+            code: "invalid_params",
+            message: "Not a file",
+            data: .object(["reason": .string("is_directory")])
+        )
+        #expect(dirErr.isDirectoryReadError == true)
+
+        let otherErr = PortRPCError(
+            code: "invalid_params",
+            message: "Bad path",
+            data: .object(["reason": .string("not_found")])
+        )
+        #expect(otherErr.isDirectoryReadError == false)
+
+        let transport = MockPortTransport { raw in
+            let req = try! JSONDecoder().decode(JSONValue.self, from: raw).objectValue!
+            let id = Int(req["id"]!.doubleValue!)
+            let method = req["method"]!.stringValue!
+            let params = req["params"]?.objectValue ?? [:]
+            if method == "sessions.regenerateTitle" {
+                #expect(params["sessionId"]?.stringValue == "s-1")
+                #expect(params["language"]?.stringValue == "zh-CN")
+                return [Data("{\"type\":\"response\",\"id\":\(id),\"result\":{\"title\":\"修复目录链接\"}}".utf8)]
+            }
+            return [Data("{\"type\":\"response\",\"id\":\(id),\"result\":null}".utf8)]
+        }
+        let host = SartoHostSession(transport: transport)
+        let title = try await host.regenerateSessionTitle(sessionId: "s-1", language: "zh-CN")
+        #expect(title == "修复目录链接")
+        await host.close()
+    }
 }

@@ -1014,7 +1014,24 @@ public struct SessionThreadView: View {
                 .padding(.top, 6)
 
         case .agent(let id, let markdown, let streaming, _, let attachments):
-            agentReplyBlock(entryID: id, markdown: markdown, streaming: streaming, attachments: attachments)
+            PrismSmoothStreamView(
+                markdown: markdown,
+                streaming: streaming,
+                onDrainingStep: {
+                    if isFollowingBottom && !tracker.isUserScrolling && !isJumpAnimating {
+                        let now = ProcessInfo.processInfo.systemUptime
+                        followGrowthUntil = max(followGrowthUntil, now + 0.35)
+                    }
+                }
+            ) { displayedMarkdown, activeStreaming, _ in
+                agentReplyBlock(
+                    entryID: id,
+                    markdown: displayedMarkdown,
+                    fullReplyMarkdown: markdown,
+                    streaming: activeStreaming,
+                    attachments: attachments
+                )
+            }
 
         case .workRun(let run):
             workRunView(run)
@@ -2267,8 +2284,15 @@ public struct SessionThreadView: View {
         return segments
     }
 
-    private func agentReplyBlock(entryID: String, markdown: String, streaming: Bool, attachments: [ContentRef]) -> some View {
+    private func agentReplyBlock(
+        entryID: String,
+        markdown: String,
+        fullReplyMarkdown: String? = nil,
+        streaming: Bool,
+        attachments: [ContentRef]
+    ) -> some View {
         let blocks = MarkdownBlockParser.parseCached(entryID: entryID, markdown: markdown)
+        let copyMarkdown = fullReplyMarkdown ?? markdown
         return VStack(alignment: .leading, spacing: 10) {
             let segments = Self.groupedReplySegments(blocks)
             ForEach(segments) { segment in
@@ -2286,7 +2310,7 @@ public struct SessionThreadView: View {
                             motionTier: motionTier,
                             reduceMotion: reduceMotion,
                             entryID: entryID,
-                            fullReplyMarkdown: markdown,
+                            fullReplyMarkdown: copyMarkdown,
                             isRemoteConnection: isRemoteConnection,
                             onOpenURLInBrowser: onOpenURLInBrowser,
                             onQuoteReply: onQuoteReply,

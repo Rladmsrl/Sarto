@@ -740,6 +740,8 @@ public struct AgentOptionsInfo: Codable, Sendable, Equatable, Identifiable {
     public let agentId: String
     public let config: [ConfigOption]
     public let levels: [String: ConfigOption]?
+    /// Models observed without a `thought_level` option.
+    public let noLevels: [String]?
     public let remembered: [String: JSONValue]?
     public let defaults: [String: [String: JSONValue]]?
     public let observedAt: Double?
@@ -751,13 +753,14 @@ public struct AgentOptionsInfo: Codable, Sendable, Equatable, Identifiable {
     public let recent: [String]?
 
     enum CodingKeys: String, CodingKey {
-        case agentId, config, levels, remembered, defaults, observedAt, provisional, startMode, pinned, recent
+        case agentId, config, levels, noLevels, remembered, defaults, observedAt, provisional, startMode, pinned, recent
     }
 
     public init(
         agentId: String,
         config: [ConfigOption] = [],
         levels: [String: ConfigOption]? = nil,
+        noLevels: [String]? = nil,
         remembered: [String: JSONValue]? = nil,
         defaults: [String: [String: JSONValue]]? = nil,
         observedAt: Double? = nil,
@@ -769,6 +772,7 @@ public struct AgentOptionsInfo: Codable, Sendable, Equatable, Identifiable {
         self.agentId = agentId
         self.config = config
         self.levels = levels
+        self.noLevels = noLevels
         self.remembered = remembered
         self.defaults = defaults
         self.observedAt = observedAt
@@ -783,6 +787,7 @@ public struct AgentOptionsInfo: Codable, Sendable, Equatable, Identifiable {
         self.agentId = try c.decode(String.self, forKey: .agentId)
         self.config = (try? c.decode([ConfigOption].self, forKey: .config)) ?? []
         self.levels = try? c.decodeIfPresent([String: ConfigOption].self, forKey: .levels)
+        self.noLevels = Self.modelList(try? c.decodeIfPresent([JSONValue].self, forKey: .noLevels))
         self.remembered = try? c.decodeIfPresent([String: JSONValue].self, forKey: .remembered)
         self.defaults = try? c.decodeIfPresent([String: [String: JSONValue]].self, forKey: .defaults)
         self.observedAt = try c.decodeIfPresent(Double.self, forKey: .observedAt)
@@ -1537,6 +1542,7 @@ public struct SessionView: Codable, Sendable, Equatable, Identifiable {
     public var usage: SessionUsage?
     public var speed: OutputSpeedInfo?
     public var lastRequest: LastRequestInfo?
+    public var turnCache: TurnCacheTotalsInfo?
     public var error: SessionErrorInfo?
     public var turnStartedAt: Double?
     public var turnStartUsed: Double?
@@ -1560,7 +1566,7 @@ public struct SessionView: Codable, Sendable, Equatable, Identifiable {
 
     enum CodingKeys: String, CodingKey {
         case id, agentId, projectPath, status, title, config, commands, usage
-        case speed, lastRequest, error, turnStartedAt, turnStartUsed, createdAt, updatedAt
+        case speed, lastRequest, turnCache, error, turnStartedAt, turnStartUsed, createdAt, updatedAt
         case parentId, origin, subagent, background, queue, queuePaused, heldOutside
         case rewound, noRewind, suggestion, modelHost
     }
@@ -1576,6 +1582,7 @@ public struct SessionView: Codable, Sendable, Equatable, Identifiable {
         usage: SessionUsage? = nil,
         speed: OutputSpeedInfo? = nil,
         lastRequest: LastRequestInfo? = nil,
+        turnCache: TurnCacheTotalsInfo? = nil,
         error: SessionErrorInfo? = nil,
         turnStartedAt: Double? = nil,
         turnStartUsed: Double? = nil,
@@ -1603,6 +1610,7 @@ public struct SessionView: Codable, Sendable, Equatable, Identifiable {
         self.usage = usage
         self.speed = speed
         self.lastRequest = lastRequest
+        self.turnCache = turnCache
         self.error = error
         self.turnStartedAt = turnStartedAt
         self.turnStartUsed = turnStartUsed
@@ -1633,6 +1641,7 @@ public struct SessionView: Codable, Sendable, Equatable, Identifiable {
         self.usage = try? c.decodeIfPresent(SessionUsage.self, forKey: .usage)
         self.speed = try? c.decodeIfPresent(OutputSpeedInfo.self, forKey: .speed)
         self.lastRequest = try? c.decodeIfPresent(LastRequestInfo.self, forKey: .lastRequest)
+        self.turnCache = try? c.decodeIfPresent(TurnCacheTotalsInfo.self, forKey: .turnCache)
         self.error = try? c.decodeIfPresent(SessionErrorInfo.self, forKey: .error)
         self.turnStartedAt = try c.decodeIfPresent(Double.self, forKey: .turnStartedAt)
         self.turnStartUsed = try c.decodeIfPresent(Double.self, forKey: .turnStartUsed)
@@ -3051,6 +3060,9 @@ public struct ThreadReplica: Sendable, Equatable {
             }
             if let lastReqVal = changes["lastRequest"] {
                 session.lastRequest = lastReqVal == .null ? nil : (try? lastReqVal.decode(LastRequestInfo.self))
+            }
+            if let turnCacheVal = changes["turnCache"] {
+                session.turnCache = turnCacheVal == .null ? nil : (try? turnCacheVal.decode(TurnCacheTotalsInfo.self))
             }
             if let configVal = changes["config"],
                let decoded = try? configVal.decode([ConfigOption].self) {

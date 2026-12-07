@@ -2054,11 +2054,18 @@ public struct RenameSessionSheetView: View {
     @State private var text: String
     public let onSave: (String?) -> Void
     public let onCancel: () -> Void
+    public let onRegenerateWithAI: (() -> Void)?
 
-    public init(initialTitle: String?, onSave: @escaping (String?) -> Void, onCancel: @escaping () -> Void) {
+    public init(
+        initialTitle: String?,
+        onSave: @escaping (String?) -> Void,
+        onCancel: @escaping () -> Void,
+        onRegenerateWithAI: (() -> Void)? = nil
+    ) {
         self._text = State(initialValue: initialTitle ?? "")
         self.onSave = onSave
         self.onCancel = onCancel
+        self.onRegenerateWithAI = onRegenerateWithAI
     }
 
     public var body: some View {
@@ -2081,6 +2088,23 @@ public struct RenameSessionSheetView: View {
                 }
 
             HStack {
+                if let onRegenerateWithAI {
+                    Button(action: onRegenerateWithAI) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 10.5, weight: .medium))
+                            Text(l10n.tr("sidebar.regenerateTitle"))
+                                .font(.system(size: 11.5, weight: .medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(tokens.primary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Capsule().fill(tokens.primarySoft))
+                        .overlay(Capsule().strokeBorder(tokens.primaryBorder, lineWidth: 0.75))
+                    }
+                    .buttonStyle(.plain)
+                }
                 Spacer()
                 Button(l10n.tr("rename.cancel"), action: onCancel)
                     .buttonStyle(.plain)
@@ -2105,7 +2129,7 @@ public struct RenameSessionSheetView: View {
             }
         }
         .padding(18)
-        .frame(width: 360)
+        .frame(width: 420)
         .background(tokens.background)
     }
 }

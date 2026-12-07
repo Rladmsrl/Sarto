@@ -11,9 +11,68 @@ public struct PromptCacheInfo: Codable, Sendable, Equatable {
         ttl.map { lastRequestAt + $0 }
     }
 
+    /// Warning lead window before an authoritative TTL expires (5 min for >=1h caches, else 1 min).
+    public var authoritativeEndingWindowMs: Double? {
+        guard let ttl else { return nil }
+        return ttl >= 3_600_000 ? 300_000 : 60_000
+    }
+
     public init(lastRequestAt: Double, ttl: Double? = nil) {
         self.lastRequestAt = lastRequestAt
         self.ttl = ttl
+    }
+}
+
+/// One request's contribution folded into `TurnCacheTotalsInfo`.
+public struct TurnCacheStepInfo: Codable, Sendable, Equatable {
+    public let at: Double
+    public let input: Double
+    public let cacheRead: Double
+    public let cacheWrite: Double?
+
+    public init(at: Double, input: Double, cacheRead: Double, cacheWrite: Double? = nil) {
+        self.at = at
+        self.input = input
+        self.cacheRead = cacheRead
+        self.cacheWrite = cacheWrite
+    }
+}
+
+/// Cumulative prompt cache totals across main-thread requests in the current or latest turn.
+public struct TurnCacheTotalsInfo: Codable, Sendable, Equatable {
+    public let since: Double?
+    public let at: Double
+    public let input: Double
+    public let cacheRead: Double
+    public let cacheWrite: Double?
+    public let requests: Int
+    public let lastStep: TurnCacheStepInfo?
+
+    public init(
+        since: Double? = nil,
+        at: Double,
+        input: Double,
+        cacheRead: Double,
+        cacheWrite: Double? = nil,
+        requests: Int,
+        lastStep: TurnCacheStepInfo? = nil
+    ) {
+        self.since = since
+        self.at = at
+        self.input = input
+        self.cacheRead = cacheRead
+        self.cacheWrite = cacheWrite
+        self.requests = requests
+        self.lastStep = lastStep
+    }
+
+    public var totalInput: Double {
+        max(0, input) + max(0, cacheRead) + max(0, cacheWrite ?? 0)
+    }
+
+    public var cacheHitPercent: Double? {
+        guard requests > 0, totalInput > 0 else { return nil }
+        return max(0, min(100, (max(0, cacheRead) / totalInput) * 100.0))
     }
 }
 
@@ -83,6 +142,14 @@ public struct SpeedSampleInfo: Codable, Sendable, Equatable {
     public var rate: Double {
         ms > 0 ? (tokens * 1000.0) / ms : 0
     }
+
+    /// End-to-end throughput (output tokens divided by waiting + streaming time) for a streamed sample
+    /// whose first-token wait is known. Nil when already approximate (since `ms` already includes waiting).
+    public var endToEndRate: Double? {
+        guard approx != true, let ttft = firstTokenMs, ttft > 0 else { return nil }
+        let totalMs = ms + ttft
+        return totalMs > 0 ? (tokens * 1000.0) / totalMs : nil
+    }
 }
 
 public struct SpeedTotalsInfo: Codable, Sendable, Equatable {
@@ -105,6 +172,20 @@ public struct SpeedTotalsInfo: Codable, Sendable, Equatable {
     }
 }
 
+public struct OutputSpeedDisplay: Sendable, Equatable {
+    public let rate: Double
+    public let approx: Bool
+    public let isTurnScoped: Bool
+    public let requests: Int
+
+    public init(rate: Double, approx: Bool, isTurnScoped: Bool, requests: Int) {
+        self.rate = rate
+        self.approx = approx
+        self.isTurnScoped = isTurnScoped
+        self.requests = requests
+    }
+}
+
 public struct OutputSpeedInfo: Codable, Sendable, Equatable {
     public let last: SpeedSampleInfo?
     public let recent: [SpeedReadingInfo]?
@@ -121,6 +202,28 @@ public struct OutputSpeedInfo: Codable, Sendable, Equatable {
         self.recent = recent
         self.turn = turn
         self.session = session
+    }
+
+    /// Primary headline speed matching `displaySpeed()` in `src/shared/output-speed.ts`:
+    /// weighted turn average when the turn has counted requests, falling back to the latest sample.
+    public var displaySpeed: OutputSpeedDisplay? {
+        if let turn, let reqs = turn.requests, reqs > 0, turn.ms > 0 {
+            return OutputSpeedDisplay(
+                rate: turn.rate,
+                approx: (turn.approx ?? 0) == reqs,
+                isTurnScoped: true,
+                requests: reqs
+            )
+        }
+        if let last, last.ms > 0 {
+            return OutputSpeedDisplay(
+                rate: last.rate,
+                approx: last.approx ?? false,
+                isTurnScoped: false,
+                requests: 1
+            )
+        }
+        return nil
     }
 }
 
@@ -426,10 +529,11 @@ public struct LiveSessionTelemetryTracker: Sendable {
         }()
 
         let hostLastSample = session.speed?.last
+        let hostDisplay = session.speed?.displaySpeed
         let hostSessionRate = session.speed?.session?.rate
         let hostSampleIsFromPreviousTurn = isRunning && (st != nil) && (hostLastSample != nil) && (hostLastSample == st?.preTurnHostSpeedSample)
         let hostHasFreshSample: Bool = {
-            guard let sample = hostLastSample, sample.rate > 0, !hostSampleIsFromPreviousTurn else { return false }
+            guard let display = hostDisplay, display.rate > 0, !hostSampleIsFromPreviousTurn else { return false }
             if activeBurstRate == nil { return true }
             if let hostAt = st?.lastHostSpeedUpdatedAt, let chunkAt = st?.lastChunkAt, hostAt >= chunkAt {
                 return true
@@ -439,21 +543,21 @@ public struct LiveSessionTelemetryTracker: Sendable {
 
         let resolvedTPS: Double?
         let resolvedApprox: Bool
-        if hostHasFreshSample, let sample = hostLastSample {
-            resolvedTPS = sample.rate
-            resolvedApprox = sample.approx ?? false
+        if hostHasFreshSample, let display = hostDisplay {
+            resolvedTPS = display.rate
+            resolvedApprox = display.approx
         } else if let burst = activeBurstRate {
             resolvedTPS = burst
             resolvedApprox = true
-        } else if let sample = hostLastSample, sample.rate > 0, !hostSampleIsFromPreviousTurn {
-            resolvedTPS = sample.rate
-            resolvedApprox = sample.approx ?? false
+        } else if let display = hostDisplay, display.rate > 0, !hostSampleIsFromPreviousTurn {
+            resolvedTPS = display.rate
+            resolvedApprox = display.approx
         } else if let lastBurst = st?.lastBurstTPS, lastBurst > 0 {
             resolvedTPS = lastBurst
             resolvedApprox = true
-        } else if let sample = hostLastSample, sample.rate > 0 {
-            resolvedTPS = sample.rate
-            resolvedApprox = sample.approx ?? false
+        } else if let display = hostDisplay, display.rate > 0 {
+            resolvedTPS = display.rate
+            resolvedApprox = display.approx
         } else if let sessRate = hostSessionRate, sessRate > 0 {
             resolvedTPS = sessRate
             resolvedApprox = (session.speed?.session?.approx ?? 0) > 0
@@ -492,7 +596,10 @@ public struct LiveSessionTelemetryTracker: Sendable {
 
         let primaryCachePct: Double?
         let cacheSource: LiveCacheSource
-        if let liveReqPct = session.lastRequest?.cacheHitPercent {
+        if let turnCachePct = session.turnCache?.cacheHitPercent {
+            primaryCachePct = turnCachePct
+            cacheSource = .liveRequest
+        } else if let liveReqPct = session.lastRequest?.cacheHitPercent {
             primaryCachePct = liveReqPct
             cacheSource = .liveRequest
         } else if isRunning {

@@ -74,6 +74,10 @@ public extension AgentOptionsInfo {
         pinned?.contains(model) == true
     }
 
+    func hasNoLevels(for model: String) -> Bool {
+        noLevels?.contains(model) == true
+    }
+
     /// The pinned list after pinning `model` (after the ones pinned before) or unpinning it, the
     /// way the host's `AgentOptionsStore.pin` changes it. Nil stands for no pins at all.
     func pinnedModels(setting model: String, pinned isPinned: Bool) throws(ModelPinRefusal) -> [String]? {
@@ -92,6 +96,7 @@ public extension AgentOptionsInfo {
             agentId: agentId,
             config: config,
             levels: levels,
+            noLevels: noLevels,
             remembered: remembered,
             defaults: defaults,
             observedAt: observedAt,
