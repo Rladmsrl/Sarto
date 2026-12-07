@@ -20,11 +20,15 @@ import { foldAll, type ModelRequestsReader } from './reader'
 
 /** What one session keeps, oldest dropped first. */
 export const SESSION_MESSAGES = 2_000
-export const SESSION_BYTES = 8 << 20
+/** Cap per-session budget at 2 MiB across at most 20 sessions (~40 MiB max vs 400 MiB). */
+export const SESSION_BYTES = 2 << 20
 /** How many sessions keep messages, the least recently active dropped first. */
-export const SESSIONS = 50
+export const SESSIONS = 20
 /** A message longer than this is kept with its long strings folded. */
 const MESSAGE_CHARS = 256 * 1024
+const ESTIMATE_OVER_LIMIT = MESSAGE_CHARS + 1
+const MAX_ESTIMATE_DEPTH = 12
+const MAX_ESTIMATE_BREADTH = 64
 
 type Rec = Record<string, unknown>
 
@@ -33,12 +37,87 @@ export interface StoredMessage {
   at: number
   direction: 'in' | 'out'
   method: string | null
-  /** The message as JSON text. */
-  text: string
+  /** The message as JSON text, serialized lazily on read. */
+  readonly text: string
+}
+
+/** Lightweight JSON size estimate using zero-allocation traversal on the streaming hot path. */
+function estimateMessageBytes(value: unknown, depth = 0, limit = MESSAGE_CHARS): number {
+  if (value === null || value === undefined) return 4
+  if (typeof value === 'string') return value.length + 2
+  if (typeof value === 'number' || typeof value === 'boolean') return 8
+  if (depth >= MAX_ESTIMATE_DEPTH) return ESTIMATE_OVER_LIMIT
+  if (Array.isArray(value)) {
+    if (value.length > MAX_ESTIMATE_BREADTH) return ESTIMATE_OVER_LIMIT
+    let sum = 2
+    for (let i = 0; i < value.length; i++) {
+      sum += estimateMessageBytes(value[i], depth + 1, limit - sum) + 1
+      if (sum > limit) return ESTIMATE_OVER_LIMIT
+    }
+    return sum
+  }
+  if (typeof value === 'object') {
+    const rec = value as Record<string, unknown>
+    let sum = 2
+    let count = 0
+    for (const k in rec) {
+      if (!Object.prototype.hasOwnProperty.call(rec, k)) continue
+      if (++count > MAX_ESTIMATE_BREADTH) return ESTIMATE_OVER_LIMIT
+      sum += k.length + 4 + estimateMessageBytes(rec[k], depth + 1, limit - sum)
+      if (sum > limit) return ESTIMATE_OVER_LIMIT
+    }
+    return sum
+  }
+  return 16
+}
+
+/** Keeps `get text()` on the prototype for monomorphic V8 allocation and lazy JSON serialization. */
+class LazyStoredMessage implements StoredMessage {
+  seq: number
+  at: number
+  direction: 'in' | 'out'
+  method: string | null
+  raw: Rec | null
+  serialized: string | null
+  readonly accountedBytes: number
+
+  constructor(
+    seq: number,
+    at: number,
+    direction: 'in' | 'out',
+    method: string | null,
+    raw: Rec | null,
+    serialized: string | null,
+    accountedBytes: number,
+  ) {
+    this.seq = seq
+    this.at = at
+    this.direction = direction
+    this.method = method
+    this.raw = raw
+    this.serialized = serialized
+    this.accountedBytes = accountedBytes
+  }
+
+  get text(): string {
+    if (this.serialized !== null) return this.serialized
+    const raw = this.raw
+    this.raw = null
+    if (!raw) {
+      this.serialized = '{}'
+      return this.serialized
+    }
+    let text = JSON.stringify(raw)
+    if (text.length > MESSAGE_CHARS) text = JSON.stringify(foldLongStrings(raw).value)
+    this.serialized = text
+    return text
+  }
 }
 
 interface SessionLog {
-  messages: StoredMessage[]
+  messages: (LazyStoredMessage | undefined)[]
+  /** Head pointer avoiding O(N) `Array.shift()` copies when evicting oldest entries. */
+  head: number
   bytes: number
 }
 
@@ -66,25 +145,53 @@ export class AcpMessages {
       if (this.pending.size > 10_000) this.pending.delete(this.pending.keys().next().value!)
     }
     if (!sessionId) return
-    let text = JSON.stringify(m)
-    if (text.length > MESSAGE_CHARS) text = JSON.stringify(foldLongStrings(m).value)
+    const estimated = estimateMessageBytes(m)
+    // Eagerly fold oversized messages to release large string references; serialize ordinary chunks lazily.
+    let raw: Rec | null = m
+    let serialized: string | null = null
+    let byteLen = estimated
+    if (estimated > MESSAGE_CHARS) {
+      let text = JSON.stringify(m)
+      if (text.length > MESSAGE_CHARS) text = JSON.stringify(foldLongStrings(m).value)
+      serialized = text
+      raw = null
+      byteLen = text.length
+    }
+    const entry = new LazyStoredMessage(
+      ++this.seq,
+      this.now(),
+      direction,
+      method,
+      raw,
+      serialized,
+      byteLen,
+    )
     const key = `${agentId}\n${sessionId}`
-    const log = this.sessions.get(key) ?? { messages: [], bytes: 0 }
+    const log = this.sessions.get(key) ?? { messages: [], head: 0, bytes: 0 }
     this.sessions.delete(key)
     this.sessions.set(key, log)
-    log.messages.push({ seq: ++this.seq, at: this.now(), direction, method, text })
-    log.bytes += text.length
+    log.messages.push(entry)
+    log.bytes += byteLen
     while (
-      log.messages.length > SESSION_MESSAGES ||
-      (log.bytes > SESSION_BYTES && log.messages.length > 1)
+      log.messages.length - log.head > SESSION_MESSAGES ||
+      (log.bytes > SESSION_BYTES && log.messages.length - log.head > 1)
     ) {
-      log.bytes -= log.messages.shift()!.text.length
+      const dropped = log.messages[log.head]!
+      log.messages[log.head] = undefined
+      log.head += 1
+      log.bytes -= dropped.accountedBytes
+    }
+    if (log.head >= 256 && log.head * 2 >= log.messages.length) {
+      log.messages = log.messages.slice(log.head)
+      log.head = 0
     }
     while (this.sessions.size > SESSIONS) this.sessions.delete(this.sessions.keys().next().value!)
   }
 
   of(agentId: AgentId, sessionId: string): readonly StoredMessage[] {
-    return this.sessions.get(`${agentId}\n${sessionId}`)?.messages ?? []
+    const log = this.sessions.get(`${agentId}\n${sessionId}`)
+    if (!log) return []
+    return log.messages.slice(log.head) as StoredMessage[]
   }
 }
 

@@ -67,3 +67,14 @@ export const FILE_LIST_LIMIT = 50_000
 export const FILE_READ_LIMIT = 1024 * 1024
 export const FILE_SEARCH_LIMIT = 500
 export const FILE_MATCH_CHARS = 300
+
+/** Whether a file read error indicates the requested path is actually a directory. */
+export function isDirectoryReadError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null || !('data' in error)) return false
+  const data = (error as { data?: unknown }).data
+  return (
+    typeof data === 'object' &&
+    data !== null &&
+    (data as { reason?: unknown }).reason === 'is_directory'
+  )
+}

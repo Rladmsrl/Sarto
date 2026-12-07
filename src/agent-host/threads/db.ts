@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, renameSync, statfsSync } from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync, type SQLOutputValue, type StatementSync } from 'node:sqlite'
+import { gunzipSync, gzipSync } from 'node:zlib'
 import type { SessionOutputs } from '@shared/agent-host'
 import { githubReferenceFromLink } from '@shared/git'
 import { OUTLINE_TEXT } from '@shared/outline'
@@ -39,9 +40,38 @@ import {
 } from './model'
 import { originOf, type MessageOrigin, type StoredOrigin } from './origins'
 import type { HostMessage } from '../i18n'
-import type { ThreadDbStatus, ThreadErrorCode } from './protocol'
+import type { EncodedThreadLoad, ThreadDbStatus, ThreadErrorCode } from './protocol'
+import { TRANSFER_THRESHOLD_BYTES } from './transfer'
 
 export const SCHEMA_VERSION = 14
+
+/** Tool entries above this length without media blob refs are stored as gzip+base64 (`KTGZ:`), staying valid STRICT TEXT alongside plain JSON rows. */
+const COMPRESS_TOOL_MIN_CHARS = 16 * 1024
+const ENTRY_GZIP_PREFIX = 'KTGZ:'
+/** Upper bound on decompressed entry JSON to guard against decompression bombs. */
+const MAX_DECOMPRESSED_ENTRY_BYTES = 64 * 1024 * 1024
+
+function encodeStoredEntryJson(entry: ThreadEntry, json: string): string {
+  if (entry.kind !== 'tool' || json.length < COMPRESS_TOOL_MIN_CHARS || json.includes('"blob"')) {
+    return json
+  }
+  const raw = Buffer.from(json, 'utf8')
+  const compressed = gzipSync(raw, { level: 3 })
+  const encoded = `${ENTRY_GZIP_PREFIX}${compressed.toString('base64')}`
+  return encoded.length < json.length * 0.85 ? encoded : json
+}
+
+function decodeStoredEntryJson(value: SQLOutputValue | undefined): string | null {
+  if (typeof value !== 'string') return null
+  if (!value.startsWith(ENTRY_GZIP_PREFIX)) return value
+  try {
+    return gunzipSync(Buffer.from(value.slice(ENTRY_GZIP_PREFIX.length), 'base64'), {
+      maxOutputLength: MAX_DECOMPRESSED_ENTRY_BYTES,
+    }).toString('utf8')
+  } catch {
+    return null
+  }
+}
 
 // `turn` is the position of the entry that opened the entry's turn, so a page that starts at a
 // turn is one range of the primary key.
@@ -120,6 +150,8 @@ function githubLinks(markdown: string): string[] {
 
 // The content refs that carry bytes, which a large one keeps in the blobs table.
 const CARRIED_KINDS: ReadonlySet<string> = new Set(['image', 'audio', 'video'])
+
+const utf8Encoder = new TextEncoder()
 
 export type ThreadDbLog = (level: 'info' | 'warn' | 'error', message: string) => void
 
@@ -336,13 +368,14 @@ export class ThreadDb {
     store.reader = true
     const db = new DatabaseSync(file)
     try {
+      db.exec('PRAGMA busy_timeout = 5000')
       const version = Number(db.prepare('PRAGMA user_version').get()?.user_version ?? 0)
       if (version !== SCHEMA_VERSION) {
         throw new Error(
           `${path.basename(file)} is at schema version ${version}, not ${SCHEMA_VERSION}`,
         )
       }
-      db.exec('PRAGMA query_only = ON')
+      db.exec('PRAGMA query_only = ON;')
       store.sql = prepareAll(db)
       store.db = db
     } catch (error) {
@@ -355,6 +388,7 @@ export class ThreadDb {
   private connect(): void {
     const db = new DatabaseSync(this.file)
     try {
+      db.exec('PRAGMA busy_timeout = 5000')
       const version = Number(db.prepare('PRAGMA user_version').get()?.user_version ?? 0)
       if (version > SCHEMA_VERSION) {
         db.close()
@@ -489,9 +523,19 @@ export class ThreadDb {
     row: Row,
     images: ImageMode,
   ): ThreadEntry | null {
+    return this.entryOfDecoded(sql, sessionId, row.pos, decodeStoredEntryJson(row.json), images)
+  }
+
+  private entryOfDecoded(
+    sql: Statements,
+    sessionId: string,
+    pos: SQLOutputValue | undefined,
+    raw: string | null,
+    images: ImageMode,
+  ): ThreadEntry | null {
     let value: unknown
     try {
-      value = JSON.parse(String(row.json))
+      value = raw === null ? null : JSON.parse(raw)
     } catch {
       value = null
     }
@@ -519,7 +563,7 @@ export class ThreadDb {
       })
     }
     if (isThreadEntry(value)) return value
-    this.log('error', `Entry ${String(row.pos)} of session ${sessionId} does not parse`)
+    this.log('error', `Entry ${String(pos)} of session ${sessionId} does not parse`)
     return null
   }
 
@@ -549,6 +593,8 @@ export class ThreadDb {
     const head = this.headOf(sql, sessionId)
     if (!head) return null
     const rows = sql.range.all(sessionId, from, before)
+    const digest = budget?.digest === true
+    let allDigested = digest
     let entries: ThreadEntry[] | null
     let effectiveFrom = from
     if (budget?.maxBytes !== undefined && rows.length > 0) {
@@ -557,26 +603,30 @@ export class ThreadDb {
       let firstIndex = rows.length
       for (let i = rows.length - 1; i >= 0; i--) {
         const row = rows[i]!
-        if (!budget.digest && images === 'refs') {
-          const rawBytes = Buffer.byteLength(String(row.json))
+        const raw = decodeStoredEntryJson(row.json)
+        const rawBytes = raw === null ? 0 : Buffer.byteLength(raw)
+        if (!digest && images === 'refs') {
           if (kept.length > 0 && used + rawBytes + 1 > budget.maxBytes) break
-          const entry = this.entryOf(sql, sessionId, row, images)
+          const entry = this.entryOfDecoded(sql, sessionId, row.pos, raw, images)
           if (!entry) return null
           kept.push(entry)
           used += rawBytes + 1
           firstIndex = i
           continue
         }
-        const entry = this.entryOf(sql, sessionId, row, images)
+        const entry = this.entryOfDecoded(sql, sessionId, row.pos, raw, images)
         if (!entry) return null
+        // Digest long tool outputs/diffs in the reader worker so large payloads are not cloned across threads.
+        const outEntry = digest ? (digestEntry(entry) as unknown as ThreadEntry) : entry
         const size =
-          budget.digest && entry.kind === 'tool'
-            ? entryJsonBytes(digestEntry(settled(entry)))
+          digest && entry.kind === 'tool'
+            ? entryJsonBytes(entry.permission !== null ? digestEntry(settled(entry)) : outEntry)
             : images === 'refs'
-              ? Buffer.byteLength(String(row.json))
-              : entryJsonBytes(entry)
+              ? rawBytes
+              : entryJsonBytes(outEntry)
         if (kept.length > 0 && used + size + 1 > budget.maxBytes) break
-        kept.push(entry)
+        if (digest && entry.kind === 'tool' && entry.permission !== null) allDigested = false
+        kept.push(outEntry)
         used += size + 1
         firstIndex = i
       }
@@ -585,6 +635,12 @@ export class ThreadDb {
       if (firstIndex < rows.length) effectiveFrom = Number(rows[firstIndex]!.pos)
     } else {
       entries = this.entriesOf(sql, sessionId, rows, images)
+      if (entries && digest) {
+        entries = entries.map((entry) => {
+          if (entry.kind === 'tool' && entry.permission !== null) allDigested = false
+          return digestEntry(entry) as unknown as ThreadEntry
+        })
+      }
     }
     if (!entries) return null
     const older = sql.previous.get(sessionId, effectiveFrom) ? effectiveFrom : null
@@ -595,7 +651,15 @@ export class ThreadDb {
       if (entry?.kind === 'plan') plan = entry
     }
     const { session, ...rest } = head
-    return { head: rest, session, entries, from: effectiveFrom, older, plan }
+    return {
+      head: rest,
+      session,
+      entries,
+      from: effectiveFrom,
+      older,
+      plan,
+      ...(allDigested ? { digested: true as const } : {}),
+    }
   }
 
   /**
@@ -625,7 +689,15 @@ export class ThreadDb {
         if (!head) return null
         const { session, ...rest } = head
         const end = before ?? Number(sql.thread.get(sessionId)?.next_pos ?? 0)
-        return { head: rest, session, entries: [], from: end, older: null, plan: null }
+        return {
+          head: rest,
+          session,
+          entries: [],
+          from: end,
+          older: null,
+          plan: null,
+          ...(budget?.digest ? { digested: true as const } : {}),
+        }
       }
       let from = Number(start)
       const floor = sql.pageFloor.get(sessionId, bound, PAGE_LIMIT - 1)?.pos
@@ -736,11 +808,17 @@ export class ThreadDb {
         // The latest write decides: a deleted artifact is gone even if earlier turns wrote it.
         if (row.action !== 'delete') artifacts.push({ id, title: optionalText(row.title) ?? '' })
       }
+      // Stream via cursor iterator and stop once OUTPUT_REFERENCES unique links are collected.
       const references: string[] = []
-      for (const row of sql.linkingReplies.all(sessionId)) {
+      const seenRefs = new Set<string>()
+      for (const row of sql.linkingReplies.iterate(sessionId)) {
         const links = githubLinks(optionalText(row.markdown) ?? '')
         for (let i = links.length - 1; i >= 0; i--) {
-          if (!references.includes(links[i]!)) references.push(links[i]!)
+          const link = links[i]!
+          if (seenRefs.has(link)) continue
+          seenRefs.add(link)
+          references.push(link)
+          if (references.length >= OUTPUT_REFERENCES) break
         }
         if (references.length >= OUTPUT_REFERENCES) break
       }
@@ -752,7 +830,7 @@ export class ThreadDb {
         head: { agentId: stored.agentId, acpSessionId: stored.acpSessionId },
         outputs: {
           artifacts,
-          references: references.slice(0, OUTPUT_REFERENCES),
+          references,
           reply,
           turnMs: typeof ms === 'number' || typeof ms === 'bigint' ? Number(ms) : null,
           plan: planEntry?.kind === 'plan' ? planEntry.items : null,
@@ -823,12 +901,87 @@ export class ThreadDb {
     }, null)
   }
 
+  /**
+   * Worker -> host `load` read:
+   * - Small threads (< 16 KB raw JSON): parsed directly and returned as an object;
+   * - Large threads (>= 16 KB): skips worker-side `JSON.parse` for entries without blob refs and
+   *   joins raw UTF-8 JSON into a `Uint8Array` transferred zero-copy to the host for one parse.
+   */
+  loadEncoded(
+    sessionId: string,
+  ): { kind: 'raw'; payload: EncodedThreadLoad } | { kind: 'parsed'; thread: StoredThread } | null {
+    return this.guard((sql) => {
+      const head = this.headOf(sql, sessionId)
+      if (!head) return null
+      const rows = sql.range.all(sessionId, 0, END)
+      const decodedRows: (string | null)[] = new Array(rows.length)
+      let totalChars = 0
+      for (let i = 0; i < rows.length; i++) {
+        const raw = decodeStoredEntryJson(rows[i]!.json)
+        decodedRows[i] = raw
+        if (raw !== null) totalChars += raw.length
+      }
+
+      // What does not parse of set-aside is only gone from Put back; the thread opens without it.
+      const setAside: PositionedEntry[] = []
+      for (const row of sql.setAside.all(sessionId)) {
+        const entry = this.entryOf(sql, sessionId, row, 'refs')
+        if (entry) setAside.push({ pos: Number(row.pos), entry })
+      }
+      const { session, ...rest } = head
+
+      if (totalChars < TRANSFER_THRESHOLD_BYTES) {
+        const entries: PositionedEntry[] = []
+        for (let i = 0; i < rows.length; i++) {
+          const row = rows[i]!
+          const entry = this.entryOfDecoded(sql, sessionId, row.pos, decodedRows[i]!, 'refs')
+          if (!entry) return null
+          entries.push({ pos: Number(row.pos), entry })
+        }
+        return { kind: 'parsed', thread: { head: rest, session, entries, setAside } }
+      }
+
+      const parts: string[] = ['[']
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i]!
+        const raw = decodedRows[i]!
+        if (raw === null) {
+          this.log('error', `Entry ${String(row.pos)} of session ${sessionId} does not parse`)
+          return null
+        }
+        let entryJson = raw
+        // Entries naming a stored blob need SQLite lookup (image existence check or audio/video restore).
+        if (raw.includes('"blob"')) {
+          const entry = this.entryOfDecoded(sql, sessionId, row.pos, raw, 'refs')
+          if (!entry) return null
+          entryJson = JSON.stringify(entry)
+        }
+        parts.push(`${i > 0 ? ',' : ''}{"pos":${Number(row.pos)},"entry":${entryJson}}`)
+      }
+      parts.push(']')
+      const entriesJson = utf8Encoder.encode(parts.join(''))
+      return {
+        kind: 'raw',
+        payload: {
+          sessionId,
+          head: rest,
+          session,
+          entriesJson,
+          entryCount: rows.length,
+          setAside,
+        },
+      }
+    }, null)
+  }
+
   /** The entries an edit set aside as stored, parsed only for the bytes they name. */
   private storedSetAside(sql: Statements, sessionId: string): PositionedEntry[] {
     const out: PositionedEntry[] = []
     for (const row of sql.setAside.all(sessionId)) {
       try {
-        const value: unknown = JSON.parse(String(row.json))
+        const raw = decodeStoredEntryJson(row.json)
+        if (raw === null) continue
+        const value: unknown = JSON.parse(raw)
         if (isThreadEntry(value)) out.push({ pos: Number(row.pos), entry: value })
       } catch {
         // Unreadable, so it names nothing that could be kept.
@@ -878,7 +1031,7 @@ export class ThreadDb {
       delete moved.data
       return moved
     })
-    return JSON.stringify(stored)
+    return encodeStoredEntryJson(entry, JSON.stringify(stored))
   }
 
   /**
@@ -984,7 +1137,8 @@ export class ThreadDb {
           sql.deleteOrigins.run(sessionId)
         }
       })
-      db.exec('PRAGMA incremental_vacuum')
+      // Cap pages reclaimed per call so bulk session deletion does not stall the writer worker.
+      db.exec('PRAGMA incremental_vacuum(200)')
     }, undefined)
   }
 

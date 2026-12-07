@@ -549,8 +549,12 @@ export interface AgentConnection {
 
   /** Routes a session's updates to `target`, first replaying any that arrived early. */
   register(sessionId: string, target: SessionTarget): void
-  /** Stops routing a session's updates; with `target`, only while it is the one registered. */
-  unregister(sessionId: string, target?: SessionTarget): void
+  /**
+   * Stops routing a session's updates; with `target`, only while it is the one registered.
+   * When `options.unload` is true, detaches from live memory without marking permanently closed so
+   * a subagent can re-attach cleanly if woken again.
+   */
+  unregister(sessionId: string, target?: SessionTarget, options?: { unload?: boolean }): void
   /** Updates for a session Sarto closed wait for its next register again, like early ones. */
   reopen(sessionId: string): void
   /** The session `id` runs under: its own if Sarto has it, else the one the agent named. */

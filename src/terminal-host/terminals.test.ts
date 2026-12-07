@@ -866,3 +866,68 @@ describe('a terminal waiting for a password', () => {
     })
   })
 })
+
+describe('auth terminal custom proxy passthrough', () => {
+  it('passes custom proxy env vars (with loopback NO_PROXY) only to auth login terminals without leaking credentials in command text', async () => {
+    vi.useFakeTimers()
+    try {
+      const spawnedEnvs: Record<string, string>[] = []
+      const ptys: FakePty[] = []
+      const projects = new ProjectRegistry('darwin', async (p) => p)
+      projects.set(['/work/app'])
+      const manager = new TerminalManager({
+        platform: 'darwin',
+        appVersion: '0.1.54',
+        env: { SHELL: '/bin/zsh', PATH: '/usr/bin' },
+        projects,
+        loadPty: async () => (_file, _args, options) => {
+          spawnedEnvs.push(options.env)
+          const pty = new FakePty()
+          ptys.push(pty)
+          return pty
+        },
+        sink: {
+          data: () => undefined,
+          replay: () => undefined,
+          info: () => undefined,
+          removed: () => undefined,
+        },
+      })
+
+      const loginCmd = 'CODEX_HOME=/tmp/codex-new /usr/local/bin/codex login'
+      manager.setAuthCommands([loginCmd])
+      manager.setProxy({
+        mode: 'custom',
+        url: 'http://alice:secret@127.0.0.1:7890',
+        noProxy: '.corp.local',
+      })
+
+      // 1. Regular terminals are not overridden by Sarto's custom proxy.
+      await manager.create('window', { projectPath: '/work/app', cols: 80, rows: 24 })
+      expect(spawnedEnvs[0]?.HTTPS_PROXY).toBeUndefined()
+
+      // 2. Agent login terminals inherit custom proxy env vars with loopback NO_PROXY,
+      // while the command typed into the PTY never includes proxy credentials.
+      await manager.create('window', {
+        projectPath: '/work/app',
+        cols: 80,
+        rows: 24,
+        command: { text: loginCmd, run: true },
+      })
+      expect(spawnedEnvs[1]?.HTTP_PROXY).toBe('http://alice:secret@127.0.0.1:7890')
+      expect(spawnedEnvs[1]?.HTTPS_PROXY).toBe('http://alice:secret@127.0.0.1:7890')
+      expect(spawnedEnvs[1]?.https_proxy).toBe('http://alice:secret@127.0.0.1:7890')
+      expect(spawnedEnvs[1]?.NO_PROXY).toBe('.corp.local,localhost,127.0.0.1,::1')
+      expect(spawnedEnvs[1]?.no_proxy).toBe('.corp.local,localhost,127.0.0.1,::1')
+
+      ptys[1]!.emit('% ')
+      await vi.advanceTimersByTimeAsync(200)
+      expect(ptys[1]!.written.join('')).toBe(`${loginCmd}\r`)
+      expect(ptys[1]!.written.join('')).not.toContain('alice:secret')
+
+      manager.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})

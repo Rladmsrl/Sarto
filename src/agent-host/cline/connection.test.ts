@@ -45,7 +45,14 @@ interface Rpc {
 }
 
 /** The host process as a pair of streams, which answers as the recording says. */
-function fakeHost(options: { hello?: 'fail' | 'ok'; signedOut?: boolean } = {}) {
+function fakeHost(
+  options: {
+    hello?: 'fail' | 'ok'
+    signedOut?: boolean
+    helloReply?: () => unknown
+    signInReply?: () => unknown
+  } = {},
+) {
   const stdin = new PassThrough()
   const stdout = new PassThrough()
   const child = Object.assign(new EventEmitter(), {
@@ -101,7 +108,10 @@ function fakeHost(options: { hello?: 'fail' | 'ok'; signedOut?: boolean } = {}) 
     switch (message.method) {
       case METHOD.hello:
         if (options.hello === 'fail') child.kill()
-        else reply(recorded.hello)
+        else reply(options.helloReply ? options.helloReply() : recorded.hello)
+        break
+      case METHOD.signIn:
+        reply(options.signInReply ? options.signInReply() : { providers: recorded.hello.providers })
         break
       case METHOD.open:
         if (options.signedOut)
@@ -269,6 +279,7 @@ describe('Cline connection', () => {
     expect(init.capabilities).toMatchObject({
       resumeSession: true,
       loadSession: false,
+      authStatus: true,
       steering: true,
       mcpHttp: true,
       mcpStdio: true,
@@ -443,6 +454,59 @@ describe('Cline connection', () => {
     await expect(turn).rejects.toMatchObject({ kind: 'closed' })
     await connection.closed
     expect(connection.isClosed).toBe(true)
+  })
+
+  it('reuses the initial hello on first readAuthStatus and reloads providers afterwards', async () => {
+    let signedIn = false
+    const host = fakeHost({
+      helloReply: () => ({
+        core: recorded.hello.core,
+        provider: signedIn ? 'cline' : null,
+        providers: [
+          { id: 'cline', name: 'Cline', ready: signedIn, oauth: true },
+          { id: 'openai-codex', name: 'OpenAI Codex', ready: false, oauth: true },
+        ],
+      }),
+      signInReply: () => {
+        signedIn = true
+        return {
+          providers: [
+            { id: 'cline', name: 'Cline', ready: true, oauth: true },
+            { id: 'openai-codex', name: 'OpenAI Codex', ready: false, oauth: true },
+          ],
+        }
+      },
+    })
+    const { connection, logs } = await started(host)
+    const helloCount = () => host.requests.filter((r) => r.method === METHOD.hello).length
+
+    expect(helloCount()).toBe(1)
+    expect(logs).toContain('auth unauthenticated')
+
+    // First readAuthStatus right after initialize reuses the initial hello without another RPC.
+    await connection.readAuthStatus()
+    expect(helloCount()).toBe(1)
+
+    // Subsequent readAuthStatus sends hello and reports the updated signed-in account.
+    signedIn = true
+    await connection.readAuthStatus()
+    expect(helloCount()).toBe(2)
+    expect(logs.at(-2)).toBe('auth authenticated')
+    expect(logs.at(-1)).toBe('account account Cline')
+
+    // First readAuthStatus right after authenticate also reuses the fresh provider state.
+    signedIn = false
+    await connection.authenticate('cline')
+    await connection.readAuthStatus()
+    expect(helloCount()).toBe(2)
+  })
+
+  it('reports refreshed account state when opening a session', async () => {
+    const host = fakeHost()
+    const { connection, logs } = await started(host)
+    const before = logs.length
+    await connection.newSession('/work/app')
+    expect(logs.slice(before)).toEqual(['auth authenticated', 'account api_key OpenAI Compatible'])
   })
 })
 

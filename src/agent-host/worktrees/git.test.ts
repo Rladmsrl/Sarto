@@ -1,5 +1,16 @@
 import { execFileSync } from 'node:child_process'
-import { chmod, mkdir, mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -7,7 +18,7 @@ import type { Platform } from '@shared/platform'
 import { createExec } from '../git/exec'
 import type { WorktreeRecord } from '../storage'
 import type { WorktreeGit } from './api'
-import { createWorktreeGit } from './git'
+import { createWorktreeGit, removeWorktreeDirSafely } from './git'
 
 const PLATFORM = process.platform as Platform
 const ENV = {
@@ -313,4 +324,285 @@ describe('createWorktreeGit', () => {
       }
     },
   )
+
+  it('recovers leftover managed worktree dirs while rejecting unrelated outside paths', async () => {
+    const record = await create('leftover recovery')
+    const savedPath = record.path
+    git(project, 'worktree', 'remove', '--force', savedPath)
+    git(project, 'branch', '-D', record.branch)
+    await mkdir(path.join(savedPath, 'node_modules'), { recursive: true })
+    await writeFile(path.join(savedPath, 'node_modules', 'pkg.json'), '{}')
+
+    const state = await worktrees.inspect(project, record)
+    expect(state).toMatchObject({ exists: true, branchExists: false, uncommitted: 0 })
+
+    const removed = await worktrees.remove(project, record, { branch: 'delete', expected: state })
+    expect(removed).toEqual({ branchDeleted: true })
+    expect(await isThere(savedPath)).toBe(false)
+
+    // Unrelated outside folders must still be rejected.
+    const outside = path.join(dir, 'unrelated-outside-folder')
+    await mkdir(outside, { recursive: true })
+    await writeFile(path.join(outside, 'keep.txt'), 'safe')
+    const forged: WorktreeRecord = { ...record, path: outside }
+    const forgedState = await worktrees.inspect(project, forged)
+    expect(forgedState.exists).toBe(false)
+    await expect(
+      worktrees.remove(project, forged, {
+        branch: 'keep',
+        expected: { ...forgedState, exists: true },
+      }),
+    ).rejects.toMatchObject({ code: 'conflict' })
+    expect(await isThere(path.join(outside, 'keep.txt'))).toBe(true)
+  })
+
+  it('retries git worktree remove with backoff after transient EBUSY/permission errors', async () => {
+    const record = await create('retry busy')
+    const state = await worktrees.inspect(project, record)
+    let removeAttempts = 0
+    const retryableWorktrees = createWorktreeGit({
+      exec: async (cmd, args, opts) => {
+        if (cmd === 'git' && args.includes('worktree') && args.includes('remove')) {
+          removeAttempts += 1
+          if (removeAttempts < 3) {
+            return {
+              stdout: '',
+              stderr: "error: failed to delete '" + record.path + "': Permission denied",
+              code: 128,
+              failure: null,
+              message: '',
+            }
+          }
+        }
+        return exec(cmd, args, opts)
+      },
+      platform: PLATFORM,
+      homeDir: path.join(dir, 'home'),
+      removeRetryDelaysMs: [1, 1, 1],
+    })
+
+    const result = await retryableWorktrees.remove(project, record, {
+      branch: 'delete',
+      expected: state,
+    })
+    expect(removeAttempts).toBe(3)
+    expect(result).toEqual({ branchDeleted: true })
+    expect(await isThere(record.path)).toBe(false)
+  })
+
+  it('removeWorktreeDirSafely strips symlinks before retry and protects outside targets', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'sarto-worktree-retry-'))
+    try {
+      const outside = path.join(root, 'outside-secret.txt')
+      const target = path.join(root, 'leftover-dir')
+      await writeFile(outside, 'must-keep', 'utf8')
+      await mkdir(target, { recursive: true })
+      await writeFile(path.join(target, 'inside.txt'), 'temp', 'utf8')
+      await symlink(outside, path.join(target, 'shared-link.txt'))
+
+      let attempts = 0
+      await removeWorktreeDirSafely(target, PLATFORM, {
+        retryDelaysMs: [1, 1, 1],
+        removeDir: async (folder) => {
+          attempts += 1
+          if (attempts < 3) {
+            const err = new Error(
+              `EBUSY: resource busy or locked, rmdir '${folder}'`,
+            ) as NodeJS.ErrnoException
+            err.code = 'EBUSY'
+            throw err
+          }
+          await rm(folder, { recursive: true, force: true })
+        },
+      })
+
+      expect(attempts).toBe(3)
+      expect(await isThere(target)).toBe(false)
+      expect(await readFile(outside, 'utf8')).toBe('must-keep')
+
+      const locked = path.join(root, 'still-busy')
+      await mkdir(locked, { recursive: true })
+      let exhausted = 0
+      await expect(
+        removeWorktreeDirSafely(locked, PLATFORM, {
+          retryDelaysMs: [1, 1],
+          removeDir: async (folder) => {
+            exhausted += 1
+            const err = new Error(
+              `EBUSY: resource busy or locked, rmdir '${folder}'`,
+            ) as NodeJS.ErrnoException
+            err.code = 'EBUSY'
+            throw err
+          },
+        }),
+      ).rejects.toMatchObject({ code: 'EBUSY' })
+      expect(exhausted).toBe(3)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it.skipIf(PLATFORM === 'win32')(
+    'removeWorktreeDirSafely unlinks a top-level symlink without following it into external directories',
+    async () => {
+      const root = await mkdtemp(path.join(tmpdir(), 'sarto-worktree-toplink-'))
+      try {
+        const externalDir = path.join(root, 'external-dir')
+        const linkPath = path.join(root, 'worktree-link')
+        await mkdir(externalDir, { recursive: true })
+        await writeFile(path.join(externalDir, 'important.txt'), 'do-not-delete', 'utf8')
+        await symlink(externalDir, linkPath)
+
+        let removeDirCalled = false
+        await removeWorktreeDirSafely(linkPath, PLATFORM, {
+          removeDir: async () => {
+            removeDirCalled = true
+          },
+        })
+
+        expect(removeDirCalled).toBe(false)
+        await expect(lstat(linkPath)).rejects.toMatchObject({ code: 'ENOENT' })
+        expect(await readFile(path.join(externalDir, 'important.txt'), 'utf8')).toBe(
+          'do-not-delete',
+        )
+        // Missing path and non-directory regular file are safely ignored.
+        await expect(
+          removeWorktreeDirSafely(path.join(root, 'does-not-exist'), PLATFORM),
+        ).resolves.toBeUndefined()
+        const regularFile = path.join(root, 'plain.txt')
+        await writeFile(regularFile, 'keep', 'utf8')
+        await removeWorktreeDirSafely(regularFile, PLATFORM)
+        expect(await readFile(regularFile, 'utf8')).toBe('keep')
+      } finally {
+        await rm(root, { recursive: true, force: true })
+      }
+    },
+  )
+
+  it('validates custom leftover .git pointers strictly against this repo worktrees and handles symlinked managed roots', async () => {
+    const baseRecord = await create('leftover validation base')
+    const baseOid = baseRecord.baseOid
+    const commonGitDir = path.join(project, '.git')
+
+    // 1. Submodule directory pointing at `<repo>/.git/modules/sub` must be REJECTED.
+    const submoduleDir = path.join(dir, 'custom-submodule')
+    await mkdir(submoduleDir, { recursive: true })
+    await writeFile(
+      path.join(submoduleDir, '.git'),
+      `gitdir: ${path.join(commonGitDir, 'modules', 'sub')}\n`,
+    )
+    await writeFile(path.join(submoduleDir, 'keep.txt'), 'submodule', 'utf8')
+    const subRecord: WorktreeRecord = {
+      path: submoduleDir,
+      branch: 'sarto/submodule-fake',
+      base: 'main',
+      baseOid,
+    }
+    expect((await worktrees.inspect(project, subRecord)).exists).toBe(false)
+    await expect(
+      worktrees.remove(project, subRecord, {
+        branch: 'keep',
+        expected: {
+          exists: true,
+          branchExists: false,
+          head: null,
+          uncommitted: 0,
+          unpushed: 0,
+          merged: false,
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'conflict' })
+    expect(await readFile(path.join(submoduleDir, 'keep.txt'), 'utf8')).toBe('submodule')
+
+    // 2. Unrelated repository's worktree must be REJECTED.
+    const otherRepo = path.join(dir, 'other-repo')
+    await mkdir(otherRepo, { recursive: true })
+    git(otherRepo, 'init', '-q', '-b', 'main')
+    await commit(otherRepo, 'other.txt', 'other\n')
+    const otherWtDir = path.join(dir, 'other-repo-wt')
+    await mkdir(otherWtDir, { recursive: true })
+    await writeFile(
+      path.join(otherWtDir, '.git'),
+      `gitdir: ${path.join(otherRepo, '.git', 'worktrees', 'other-wt')}\n`,
+    )
+    await writeFile(path.join(otherWtDir, 'keep.txt'), 'other-wt', 'utf8')
+    const otherRecord: WorktreeRecord = {
+      path: otherWtDir,
+      branch: 'sarto/other-fake',
+      base: 'main',
+      baseOid,
+    }
+    expect((await worktrees.inspect(project, otherRecord)).exists).toBe(false)
+    expect(await readFile(path.join(otherWtDir, 'keep.txt'), 'utf8')).toBe('other-wt')
+
+    // 3. Same-repo custom worktree (even after admin dir was pruned) must be ACCEPTED.
+    const customRoot = path.join(dir, 'custom-wt-root')
+    const customRecord = await create('custom leftover', { root: customRoot })
+    const customDotGit = await readFile(path.join(customRecord.path, '.git'), 'utf8')
+    git(project, 'worktree', 'remove', '--force', customRecord.path)
+    git(project, 'branch', '-D', customRecord.branch)
+    // Recreate leftover dir with the same `.git` gitdir pointer file targeting `<repo>/.git/worktrees/...`.
+    await mkdir(customRecord.path, { recursive: true })
+    await writeFile(path.join(customRecord.path, '.git'), customDotGit)
+    await writeFile(path.join(customRecord.path, 'leftover.txt'), 'stale', 'utf8')
+    const customState = await worktrees.inspect(project, customRecord)
+    expect(customState).toMatchObject({ exists: true, branchExists: false })
+    await worktrees.remove(project, customRecord, { branch: 'keep', expected: customState })
+    expect(await isThere(customRecord.path)).toBe(false)
+
+    // 4. Symlinked managed root (`~/.sarto/worktrees` -> real folder) must be ACCEPTED.
+    if (PLATFORM !== 'win32') {
+      const linkHome = path.join(dir, 'symlinked-home')
+      const realManagedRoot = path.join(dir, 'real-managed-worktrees')
+      await mkdir(path.join(linkHome, '.sarto'), { recursive: true })
+      await mkdir(realManagedRoot, { recursive: true })
+      await symlink(realManagedRoot, path.join(linkHome, '.sarto', 'worktrees'))
+      const linkedWt = createWorktreeGit({
+        exec,
+        platform: PLATFORM,
+        homeDir: linkHome,
+        removeRetryDelaysMs: [1],
+      })
+      const leftoverUnderLinkedRoot = path.join(realManagedRoot, 'leftover-wt')
+      await mkdir(leftoverUnderLinkedRoot, { recursive: true })
+      await writeFile(path.join(leftoverUnderLinkedRoot, 'temp.txt'), 'temp', 'utf8')
+      const linkedRecord: WorktreeRecord = {
+        path: leftoverUnderLinkedRoot,
+        branch: 'sarto/linked-root-leftover',
+        base: 'main',
+        baseOid,
+      }
+      const linkedState = await linkedWt.inspect(project, linkedRecord)
+      expect(linkedState.exists).toBe(true)
+      await linkedWt.remove(project, linkedRecord, { branch: 'keep', expected: linkedState })
+      expect(await isThere(leftoverUnderLinkedRoot)).toBe(false)
+    }
+
+    // 5. Locked worktree error phrasing `cannot remove a locked working tree` is never retried.
+    let lockedAttempts = 0
+    const lockedWt = createWorktreeGit({
+      exec: async (cmd, args, opts) => {
+        if (cmd === 'git' && args.includes('worktree') && args.includes('remove')) {
+          lockedAttempts += 1
+          return {
+            stdout: '',
+            stderr: 'fatal: cannot remove a locked working tree; failed to delete',
+            code: 128,
+            failure: null,
+            message: '',
+          }
+        }
+        return exec(cmd, args, opts)
+      },
+      platform: PLATFORM,
+      homeDir: path.join(dir, 'home'),
+      removeRetryDelaysMs: [1, 1, 1],
+    })
+    const lockedState = await lockedWt.inspect(project, baseRecord)
+    await expect(
+      lockedWt.remove(project, baseRecord, { branch: 'keep', expected: lockedState }),
+    ).rejects.toMatchObject({ code: 'git_error' })
+    expect(lockedAttempts).toBe(1)
+    await worktrees.remove(project, baseRecord, { branch: 'delete', expected: lockedState })
+  })
 })

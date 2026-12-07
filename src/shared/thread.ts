@@ -25,6 +25,7 @@ import type {
 import { isComputerSetupStep } from './computer-use'
 import type { ContextReport } from './context'
 import type { OutputSpeed } from './output-speed'
+import type { TurnCacheTotals } from './prompt-cache'
 import type { MemoryAction, MemoryDraft, MemoryLayer, MemoryWriteStatus } from './memory'
 import { isTurnUsage, type TurnModelUsage, type TurnUsage } from './turn-usage'
 import type { SettingScalar, SettingsSection } from './settings-catalog'
@@ -86,6 +87,8 @@ export interface SessionView {
   speed?: OutputSpeed
   /** Latest main-thread request, used for real cache hit rate and usage details. */
   lastRequest?: LastRequest | null
+  /** Cumulative prompt cache totals across requests in the current or latest turn. */
+  turnCache?: TurnCacheTotals | null
   /**
    * Ephemeral: the agent's guess at the user's next message after a turn, which the empty
    * composer offers; null once the next turn starts.

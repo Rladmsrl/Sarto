@@ -50,6 +50,11 @@
     "worktreeGone": "This session's worktree and its branch were removed, so it can't continue.",
     "worktreeInterrupted": "The worktree's preparation was interrupted. Run it again or go on without it.",
     "untitled": "Untitled session",
+    "title": {
+      "noContent": "This session has no conversation content to title yet",
+      "noAgent": "No agent is available to generate a session title; configure a lightweight model in Settings",
+      "failed": "{{agent}} could not regenerate the session title: {{reason}}"
+    },
     "subagent": {
       "noPrompt": "A subagent session takes its instructions from its parent",
       "noRetry": "A subagent session cannot be retried on its own; retry from its parent session",
@@ -656,6 +661,7 @@
   "content": {
     "audioTooLarge": "Audio, {{size}}, too large to show",
     "videoTooLarge": "Video, {{size}}, too large to show",
+    "imageTooLarge": "Image, {{size}}, too large to show",
     "image": "Image {{number}}",
     "resource": "Embedded resource {{uri}}",
     "text": "Text",
@@ -849,6 +855,10 @@
       "findInPage": "Find in {{url}}",
       "viewImage": "View image '{{path}}'",
       "generateImage": "Generate image",
+      "imageUnavailable": "Generated image is unavailable",
+      "imageInvalid": "Generated image data is invalid",
+      "imageGenerationUsageLimit": "Image generation usage limit reached",
+      "imageGenerationUsageLimitReset": "Image generation usage limit reached · resets {{time}}",
       "agent": {
         "spawnAgent": "Start subagent",
         "sendInput": "Message subagent",
@@ -1504,7 +1514,8 @@
     "noRemoval": "the agent's hidden sessions cannot be removed without a trace",
     "noAnswer": "no answer within {{seconds}} s",
     "noCommitMessage": "its reply held no commit message",
-    "noPullRequestDraft": "its reply held no pull request title"
+    "noPullRequestDraft": "its reply held no pull request title",
+    "noTitle": "its reply held no title"
   },
   "threadDb": {
     "notOpen": "The thread database is not open",

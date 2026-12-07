@@ -81,6 +81,16 @@ export function createReferenceWatcher(deps: ReferenceWatchDeps): ReferenceWatch
     timer.unref()
   }
 
+  function pausePolling(): void {
+    if (timer !== null) clearTimeout(timer)
+    timer = null
+    // Drop expired backoffs while keeping active ones so 1->0->1 subscriber churn does not reset backoff.
+    const now = deps.now()
+    for (const [url, entry] of failures) {
+      if (now >= entry.retryAt) failures.delete(url)
+    }
+  }
+
   function stop(): void {
     subscribers.clear()
     failures.clear()
@@ -94,7 +104,7 @@ export function createReferenceWatcher(deps: ReferenceWatchDeps): ReferenceWatch
       if (next.length === 0) subscribers.delete(subscriberId)
       else subscribers.set(subscriberId, next)
       if (subscribers.size === 0) {
-        stop()
+        pausePolling()
         return
       }
       arm()
@@ -105,7 +115,7 @@ export function createReferenceWatcher(deps: ReferenceWatchDeps): ReferenceWatch
     },
     release(subscriberId) {
       if (!subscribers.delete(subscriberId)) return
-      if (subscribers.size === 0) stop()
+      if (subscribers.size === 0) pausePolling()
     },
     stop,
   }

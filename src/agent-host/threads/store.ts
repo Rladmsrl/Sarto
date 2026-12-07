@@ -3,6 +3,7 @@
 
 import type { Worker } from 'node:worker_threads'
 import type { OutlineTitle } from '@shared/agent-host'
+import { isThreadEntry } from '@shared/thread'
 import { translate, type HostMessage } from '../i18n'
 import type { FindAnswer, SearchAnswer } from '../search/reads'
 import type { Snippet, SnippetPick } from '../search/index'
@@ -10,6 +11,7 @@ import type { LogFn } from '../storage'
 import type {
   ImageMode,
   PageBudget,
+  PositionedEntry,
   StoredBlob,
   StoredEntry,
   StoredOutline,
@@ -20,6 +22,7 @@ import type {
 } from './model'
 import type { StoredOrigin } from './origins'
 import type {
+  EncodedThreadLoad,
   ThreadDbStatus,
   ThreadErrorCode,
   ThreadReply,
@@ -82,6 +85,40 @@ type Pending = { resolve: (value: unknown) => void; reject: (error: Error) => vo
 
 type WithoutId<T> = T extends unknown ? Omit<T, 'id'> : never
 type Request = WithoutId<ThreadRequest>
+
+const utf8Decoder = new TextDecoder()
+
+/** Parses and validates raw UTF-8 JSON entries transferred zero-copy from the thread worker. */
+function decodeThreadLoad(payload: EncodedThreadLoad, log: LogFn): StoredThread | null {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(utf8Decoder.decode(payload.entriesJson))
+  } catch {
+    log('error', `Thread database: Entries of session ${payload.sessionId} do not parse`)
+    return null
+  }
+  if (!Array.isArray(parsed) || parsed.length !== payload.entryCount) {
+    log('error', `Thread database: Entries of session ${payload.sessionId} do not parse`)
+    return null
+  }
+  const entries = parsed as PositionedEntry[]
+  for (let i = 0; i < entries.length; i++) {
+    const item = entries[i] as Partial<PositionedEntry> | null | undefined
+    if (!item || typeof item.pos !== 'number' || !isThreadEntry(item.entry)) {
+      log(
+        'error',
+        `Thread database: Entry ${String(item?.pos ?? i)} of session ${payload.sessionId} does not parse`,
+      )
+      return null
+    }
+  }
+  return {
+    head: payload.head,
+    session: payload.session,
+    entries,
+    setAside: payload.setAside,
+  }
+}
 
 /** A worker that stops more often than this within a minute is not started again. */
 const MAX_RESTARTS = 3
@@ -148,9 +185,14 @@ export class ThreadStore {
         case 'log':
           this.options.log(reply.level, `Thread database: ${reply.message}`)
           break
-        case 'result':
-          this.settle(slot, reply.id)?.resolve(reply.value)
+        case 'result': {
+          const value =
+            reply.encoding === 'thread-load'
+              ? decodeThreadLoad(reply.value as EncodedThreadLoad, this.options.log)
+              : reply.value
+          this.settle(slot, reply.id)?.resolve(value)
           break
+        }
         case 'error':
           this.settle(slot, reply.id)?.reject(
             new ThreadStoreError(reply.message, reply.code, reply.text),
@@ -359,6 +401,7 @@ export class ThreadStore {
   }
 
   write(sessionId: string, change: ThreadWrite): Promise<void> {
+    // Keep structured clone on host -> worker so retry logic can re-read `change.blobs` on failure.
     return this.sessionWrite({ op: 'write', sessionId, change }, [sessionId])
   }
 
@@ -424,19 +467,29 @@ export class ThreadStore {
   /** Waits for the requests in flight, folds the WAL into the file and stops the workers. */
   close(): Promise<void> {
     this.closing ??= (async () => {
-      const wasStopped = this.stopped !== null
-      this.stopped ??= 'The thread store is closed'
       const reader = this.reader
       this.reader = null
-      if (!wasStopped) {
-        // The reader closes first, so the writer folds the whole WAL into the file.
-        if (reader) await this.closeSlot(reader)
-        await this.closeSlot(this.writer)
+      if (reader) reader.retired = true
+      this.writer.retired = true
+      const slots = reader ? [reader, this.writer] : [this.writer]
+      if (!this.stopped) {
+        // Post close to the reader first so an idle reader releases its snapshot ahead of the
+        // writer's WAL checkpoint, while bounding both workers under one timeout window.
+        const closing = slots.map((slot) => this.closeSlot(slot))
+        this.stopped = 'The thread store is closed'
+        await Promise.all(
+          slots.map(async (slot, index) => {
+            await closing[index]
+            this.fail(slot, new ThreadStoreError('The thread store is closed', 'unavailable'))
+            await slot.worker.terminate()
+          }),
+        )
+        return
       }
       this.stop('The thread store is closed')
       if (reader)
         this.fail(reader, new ThreadStoreError('The thread store is closed', 'unavailable'))
-      await Promise.all([this.writer.worker.terminate(), reader?.worker.terminate()])
+      await Promise.all(slots.map((slot) => slot.worker.terminate()))
     })()
     return this.closing
   }

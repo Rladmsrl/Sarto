@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import { AcpMessages, SESSION_MESSAGES, SESSIONS, acpModelRequests, acpTurns } from './acp-messages'
+import {
+  AcpMessages,
+  SESSION_BYTES,
+  SESSION_MESSAGES,
+  SESSIONS,
+  acpModelRequests,
+  acpTurns,
+} from './acp-messages'
 
 const AGENT = 'pi' as const
 
@@ -247,5 +254,121 @@ describe('AcpMessages', () => {
       requests: 1,
       tokens: { input: 1200 },
     })
+  })
+
+  it('keeps log.bytes exact after lazy .text reads and clears evicted slots immediately', () => {
+    const store = new AcpMessages()
+    const sessions = (
+      store as unknown as {
+        sessions: Map<
+          string,
+          {
+            messages: Array<
+              { accountedBytes: number; raw: unknown; serialized: string | null } | undefined
+            >
+            head: number
+            bytes: number
+          }
+        >
+      }
+    ).sessions
+
+    // Mix messages where estimated size differs from actual JSON length (small ints vs long floats/escapes).
+    for (let i = 0; i < SESSION_MESSAGES; i++) {
+      store.add(AGENT, 'in', {
+        method: 'session/update',
+        params: {
+          sessionId: 's-exact',
+          update: { n: i, flag: i % 2 === 0, ratio: 0.1234567890123456, quote: '"\\"\\n' },
+        },
+      })
+    }
+
+    // Trigger lazy JSON serialization on every message before eviction.
+    for (const msg of store.of(AGENT, 's-exact')) {
+      expect(msg.text.length).toBeGreaterThan(0)
+    }
+
+    // Push 10 more messages (below the 256 compaction threshold) to evict the oldest 10.
+    for (let i = 0; i < 10; i++) {
+      store.add(AGENT, 'in', {
+        method: 'session/update',
+        params: { sessionId: 's-exact', update: { extra: i } },
+      })
+    }
+
+    const log = sessions.get(`${AGENT}\ns-exact`)!
+    expect(log.head).toBe(10)
+    for (let i = 0; i < log.head; i++) {
+      expect(log.messages[i]).toBeUndefined()
+    }
+    const liveEntries = log.messages.slice(log.head)
+    expect(liveEntries).toHaveLength(SESSION_MESSAGES)
+    const expectedBytes = liveEntries.reduce((sum, entry) => sum + entry!.accountedBytes, 0)
+    expect(log.bytes).toBe(expectedBytes)
+    expect(log.bytes).toBeGreaterThan(0)
+    expect(store.of(AGENT, 's-exact')).toHaveLength(SESSION_MESSAGES)
+  })
+
+  it('eagerly folds deeply nested and overly wide oversized payloads instead of bypassing byte limits', () => {
+    const store = new AcpMessages()
+    const sessions = (
+      store as unknown as {
+        sessions: Map<
+          string,
+          {
+            messages: Array<
+              { accountedBytes: number; raw: unknown; serialized: string | null } | undefined
+            >
+            head: number
+            bytes: number
+          }
+        >
+      }
+    ).sessions
+
+    // 1. Deeply nested (>12 levels) object hiding a 400 KiB string leaf.
+    let nested: Record<string, unknown> = { payload: 'x'.repeat(400 * 1024) }
+    for (let d = 0; d < 14; d++) nested = { child: nested }
+    store.add(AGENT, 'in', {
+      method: 'session/update',
+      params: { sessionId: 's-deep', update: nested },
+    })
+
+    const deepLog = sessions.get(`${AGENT}\ns-deep`)!
+    const deepEntry = deepLog.messages[0]!
+    // Eagerly folded at add() time so the multi-hundred-KB raw object is released immediately.
+    expect(deepEntry.raw).toBeNull()
+    expect(deepEntry.serialized).not.toBeNull()
+    expect(deepEntry.serialized!.length).toBeLessThan(10_000)
+    expect(deepLog.bytes).toBe(deepEntry.accountedBytes)
+    expect(deepLog.bytes).toBeLessThan(SESSION_BYTES)
+
+    // 2. Wide object (>64 keys) hiding a 400 KiB string in key #70.
+    const wideObj: Record<string, unknown> = {}
+    for (let i = 0; i < 70; i++) wideObj[`k${i}`] = i === 69 ? 'y'.repeat(400 * 1024) : i
+    store.add(AGENT, 'in', {
+      method: 'session/update',
+      params: { sessionId: 's-wide', update: wideObj },
+    })
+
+    const wideLog = sessions.get(`${AGENT}\ns-wide`)!
+    const wideEntry = wideLog.messages[0]!
+    expect(wideEntry.raw).toBeNull()
+    expect(wideEntry.serialized).not.toBeNull()
+    expect(wideEntry.serialized!.length).toBeLessThan(10_000)
+
+    // 3. Wide array (>64 items) hiding a 400 KiB string at index 68.
+    const wideArr: unknown[] = Array.from({ length: 70 }, (_, i) =>
+      i === 68 ? 'z'.repeat(400 * 1024) : i,
+    )
+    store.add(AGENT, 'in', {
+      method: 'session/update',
+      params: { sessionId: 's-wide-arr', update: wideArr },
+    })
+    const wideArrEntry = sessions.get(`${AGENT}\ns-wide-arr`)!.messages[0]!
+    expect(wideArrEntry.raw).toBeNull()
+    expect(wideArrEntry.serialized).not.toBeNull()
+    expect(wideArrEntry.serialized!.length).toBeLessThan(10_000)
   })
 })

@@ -3,6 +3,9 @@
 
 import type { SessionOutputs } from '@shared/agent-host'
 import type { ContextBreakdown } from '@shared/context'
+import type { LastRequest } from '@shared/model-requests'
+import type { OutputSpeed, SpeedReading, SpeedSample, SpeedTotals } from '@shared/output-speed'
+import type { TurnCacheStep, TurnCacheTotals } from '@shared/prompt-cache'
 import type {
   AgentId,
   ConfigOption,
@@ -31,9 +34,9 @@ export const INLINE_MEDIA_LIMIT = 32 * 1024
 /** How a read gives an image the store keeps apart: by its hash, or with its bytes. */
 export type ImageMode = 'refs' | 'inline'
 
-/** Optional byte budget for a page or snapshot read over a bounded transport. */
+/** Optional byte budget / worker-side digesting for a page or snapshot read. */
 export interface PageBudget {
-  /** Measure each entry after tool-output digesting (for devices with `tool-digests`). */
+  /** Digest long tool outputs and inputs in the reader worker (sets `ThreadPage.digested`). */
   digest?: boolean
   /** Maximum UTF-8 JSON bytes for `entries`; older entries are cut with `older` updated. */
   maxBytes?: number
@@ -51,6 +54,12 @@ export type StoredSession = Pick<
 > & {
   /** The last context breakdown read, so a closed session shows it without asking its agent. */
   context: ContextBreakdown | null
+  /** The latest output speed readings, preserved across session releases and restarts. */
+  speed?: OutputSpeed | null
+  /** The latest completed main-thread request, preserved for cache hit rate and usage details. */
+  lastRequest?: LastRequest | null
+  /** Cumulative prompt cache totals for the latest turn, preserved across restarts. */
+  turnCache?: TurnCacheTotals | null
 }
 
 export const EMPTY_SESSION: StoredSession = {
@@ -60,10 +69,29 @@ export const EMPTY_SESSION: StoredSession = {
   usage: null,
   subagent: null,
   context: null,
+  speed: null,
+  lastRequest: null,
+  turnCache: null,
 }
 
-export function storedSession(view: SessionView): StoredSession {
+export function storedSession(
+  view: SessionView,
+  fallbackLastRequest: LastRequest | null = null,
+  fallbackTurnCache: TurnCacheTotals | null = null,
+): StoredSession {
   const { title, config, commands, usage, subagent } = view
+  const inFlight =
+    view.lastRequest !== null && view.lastRequest !== undefined && view.lastRequest.output === null
+  // Never persist an in-flight request (`output === null`); keep the previous completed one instead.
+  const lastRequest =
+    view.lastRequest === null || view.lastRequest === undefined
+      ? null
+      : !inFlight
+        ? view.lastRequest
+        : fallbackLastRequest !== null && fallbackLastRequest.output !== null
+          ? fallbackLastRequest
+          : null
+  const turnCache = inFlight ? (fallbackTurnCache ?? null) : (view.turnCache ?? null)
   return {
     title,
     // Pending switches only live in memory; strip them on save so reopened sessions stay clean.
@@ -77,17 +105,25 @@ export function storedSession(view: SessionView): StoredSession {
     usage,
     subagent,
     context: view.context?.breakdown ?? null,
+    speed: view.speed ?? null,
+    lastRequest,
+    turnCache,
   }
 }
 
 /** Whether a `session.update` changes what is stored of the session. */
 export function changesStored(changes: Partial<SessionView>): boolean {
+  const inFlightRequest = 'lastRequest' in changes && changes.lastRequest?.output === null
   return (
     'title' in changes ||
     'config' in changes ||
     'commands' in changes ||
     'usage' in changes ||
     'subagent' in changes ||
+    'speed' in changes ||
+    // An in-flight request (`output === null`) and its provisional turnCache are not persisted until it finishes.
+    ('turnCache' in changes && !inFlightRequest) ||
+    ('lastRequest' in changes && !inFlightRequest) ||
     // A read that starts or fails keeps the breakdown it had.
     ('context' in changes && !changes.context?.loading && !changes.context?.error)
   )
@@ -127,6 +163,75 @@ const isBreakdown = (value: unknown): value is ContextBreakdown =>
       ),
   )
 
+const isFiniteNonNeg = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isFinite(value) && value >= 0
+
+const isFinitePos = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0
+
+const isNullableFiniteNonNeg = (value: unknown): value is number | null =>
+  value === null || isFiniteNonNeg(value)
+
+const isSpeedSample = (value: unknown): value is SpeedSample =>
+  isRecord(value) &&
+  isFinitePos(value.tokens) &&
+  isFinitePos(value.ms) &&
+  typeof value.approx === 'boolean' &&
+  isNullableFiniteNonNeg(value.firstTokenMs)
+
+const isSpeedReading = (value: unknown): value is SpeedReading =>
+  isRecord(value) && isFiniteNonNeg(value.rate) && typeof value.approx === 'boolean'
+
+const isSpeedTotals = (value: unknown): value is SpeedTotals =>
+  isRecord(value) &&
+  isFiniteNonNeg(value.tokens) &&
+  isFinitePos(value.ms) &&
+  isFinitePos(value.requests) &&
+  Number.isSafeInteger(value.requests) &&
+  isFiniteNonNeg(value.approx) &&
+  Number.isSafeInteger(value.approx)
+
+const isTurnSpeedTotals = (value: unknown): value is OutputSpeed['turn'] =>
+  isRecord(value) &&
+  (value.since === null || (typeof value.since === 'number' && Number.isFinite(value.since))) &&
+  isSpeedTotals(value)
+
+const isOutputSpeed = (value: unknown): value is OutputSpeed =>
+  isRecord(value) &&
+  isSpeedSample(value.last) &&
+  Array.isArray(value.recent) &&
+  value.recent.length > 0 &&
+  value.recent.every(isSpeedReading) &&
+  isTurnSpeedTotals(value.turn) &&
+  isSpeedTotals(value.session)
+
+const isCompletedLastRequest = (value: unknown): value is LastRequest =>
+  isRecord(value) &&
+  isFiniteNonNeg(value.at) &&
+  isNullableFiniteNonNeg(value.input) &&
+  isNullableFiniteNonNeg(value.cacheRead) &&
+  isNullableFiniteNonNeg(value.cacheWrite) &&
+  isFiniteNonNeg(value.output) &&
+  isNullableFiniteNonNeg(value.ms)
+
+const isTurnCacheStep = (value: unknown): value is TurnCacheStep =>
+  isRecord(value) &&
+  isFiniteNonNeg(value.at) &&
+  isFiniteNonNeg(value.input) &&
+  isFiniteNonNeg(value.cacheRead) &&
+  isNullableFiniteNonNeg(value.cacheWrite)
+
+const isTurnCacheTotals = (value: unknown): value is TurnCacheTotals =>
+  isRecord(value) &&
+  (value.since === null || (typeof value.since === 'number' && Number.isFinite(value.since))) &&
+  isFiniteNonNeg(value.at) &&
+  isFiniteNonNeg(value.input) &&
+  isFiniteNonNeg(value.cacheRead) &&
+  isNullableFiniteNonNeg(value.cacheWrite) &&
+  isFinitePos(value.requests) &&
+  Number.isSafeInteger(value.requests) &&
+  (value.lastStep === undefined || isTurnCacheStep(value.lastStep))
+
 export function parseStoredSession(value: unknown): StoredSession | null {
   if (
     !isRecord(value) ||
@@ -148,6 +253,10 @@ export function parseStoredSession(value: unknown): StoredSession | null {
     subagent: value.subagent as SubagentInfo | null,
     // Absent from sessions stored before it was kept; only a cache, so a damaged one is dropped.
     context: isBreakdown(value.context) ? value.context : null,
+    // Absent from sessions stored before metrics were kept; damaged or in-flight ones are dropped.
+    speed: isOutputSpeed(value.speed) ? value.speed : null,
+    lastRequest: isCompletedLastRequest(value.lastRequest) ? value.lastRequest : null,
+    turnCache: isTurnCacheTotals(value.turnCache) ? value.turnCache : null,
   }
 }
 
@@ -192,6 +301,8 @@ export interface ThreadPage {
   older: number | null
   /** The latest plan when it lies before the page, for the plan in the top bar. */
   plan: Extract<ThreadEntry, { kind: 'plan' }> | null
+  /** Set when entries were already digested in the reader worker, so the host can skip re-traversing. */
+  digested?: true
 }
 
 export interface StoredEntry {

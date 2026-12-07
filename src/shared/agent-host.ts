@@ -602,6 +602,8 @@ export interface AgentOptions {
   agentId: AgentId
   config: ConfigOption[] // from the agent's last `session/new`, at the agent's own values
   levels: Record<string, ConfigOption> // the `thought_level` option each model offered, by model
+  /** Models observed without a `thought_level` option, so UIs do not fall back to the default model's levels. */
+  noLevels?: string[]
   remembered: Record<string, string | boolean> // the user's last values, by option id
   // The agent's own values in each folder, by `pathKey`, as its last `session/new` there gave them.
   defaults?: Record<string, Record<string, string | boolean>>
@@ -1157,7 +1159,10 @@ export interface HostContract {
     params: { agentId: AgentId; change: CodebuddySiteChange }
     result: void
   }
-  'agents.refreshAccount': { params: { agentId: AgentId; force?: boolean }; result: void }
+  'agents.refreshAccount': {
+    params: { agentId: AgentId; force?: boolean; afterSignIn?: boolean }
+    result: void
+  }
   'agents.listSessions': {
     params: { agentId: AgentId; projectPath: string; cursor?: string }
     result: { sessions: ImportableSession[]; nextCursor: string | null }
@@ -1511,6 +1516,12 @@ export interface HostContract {
   'sessions.refreshModels': { params: { sessionId: string }; result: void }
   // title null: back to the agent's title.
   'sessions.rename': { params: { sessionId: string; title: string | null }; result: void }
+  // Regenerates the session's title with the configured lightweight model from its conversation
+  // context in `language` (or the host's UI language when omitted), overriding any previous title.
+  'sessions.regenerateTitle': {
+    params: { sessionId: string; language?: string }
+    result: { title: string }
+  }
   'sessions.close': { params: { sessionId: string }; result: void }
   'sessions.pin': { params: { sessionId: string; pinned: boolean }; result: void }
   /**
@@ -2040,6 +2051,7 @@ export const HOST_METHODS = [
   'sessions.setConfigOption',
   'sessions.refreshModels',
   'sessions.rename',
+  'sessions.regenerateTitle',
   'sessions.close',
   'sessions.pin',
   'sessions.archive',

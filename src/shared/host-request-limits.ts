@@ -144,6 +144,7 @@ export const HOST_REQUEST_LIMITS: Readonly<Record<HostMethod, number | null>> = 
   'sessions.setConfigOption': AGENT_MS,
   'sessions.refreshModels': AGENT_MS,
   'sessions.rename': AGENT_MS,
+  'sessions.regenerateTitle': AGENT_MS,
   'sessions.close': AGENT_MS,
   'sessions.pin': HOST_MS,
   'sessions.archive': AGENT_MS,

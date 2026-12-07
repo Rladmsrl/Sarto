@@ -199,3 +199,54 @@ describe('parseAgentOptionsFile', () => {
     expect(parsed.agents.codex).not.toHaveProperty('recent')
   })
 })
+
+describe('noLevels tracking for models without thought_level (#4120)', () => {
+  const agyModel = (value: string): ConfigOption => ({
+    id: 'model',
+    name: 'Model',
+    category: 'model',
+    type: 'select',
+    value,
+    choices: [
+      { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+      { value: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+    ],
+  })
+  const agyLevel: ConfigOption = {
+    id: 'thought_level',
+    name: 'Thinking Level',
+    category: 'thought_level',
+    type: 'select',
+    value: 'high',
+    choices: [
+      { value: 'low', name: 'Low' },
+      { value: 'medium', name: 'Medium' },
+      { value: 'high', name: 'High' },
+    ],
+  }
+
+  it('records noLevels when a model omits thought_level and clears it when thought_level reappears', () => {
+    const { options, saved } = store()
+    options.started('antigravity', [agyModel('gemini-4-neon'), agyLevel], '/repo')
+    expect(options.get('antigravity')?.levels['gemini-4-neon']).toEqual(agyLevel)
+    expect(options.get('antigravity')?.noLevels).toBeUndefined()
+
+    const beforeWrites = saved.length
+    const orchestrator = agyModel('gemini-pro-orchestrator-neon')
+    options.chose('antigravity', orchestrator, 'gemini-pro-orchestrator-neon', [orchestrator])
+    expect(options.get('antigravity')?.noLevels).toEqual(['gemini-pro-orchestrator-neon'])
+    expect(saved.length).toBeGreaterThan(beforeWrites)
+
+    const parsed = parseAgentOptionsFile(
+      structuredClone(saved.at(-1)) as unknown as Record<string, unknown>,
+    )
+    expect(typeof parsed).not.toBe('string')
+    if (typeof parsed !== 'string') {
+      expect(parsed.agents.antigravity?.noLevels).toEqual(['gemini-pro-orchestrator-neon'])
+    }
+
+    options.seen('antigravity', [orchestrator, agyLevel])
+    expect(options.get('antigravity')?.levels['gemini-pro-orchestrator-neon']).toEqual(agyLevel)
+    expect(options.get('antigravity')?.noLevels).toBeUndefined()
+  })
+})

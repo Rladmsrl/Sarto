@@ -1,7 +1,7 @@
 // Entry of the `sarto` CLI under Node.js, built into out/daemon/main.cjs beside the hosts' bundles.
 
 import { logProcessFailures, openProcessLog, redactLogText } from '@shared/log/process-log'
-import { execFile, spawn } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { constants } from 'node:fs'
 import { access, copyFile, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
@@ -37,11 +37,11 @@ import { devicesReport, directReport, runningReport, stoppedReport, terminalRepo
 import {
   installService,
   restartService,
+  runTool,
   serviceCommand,
   ServiceError,
   serviceFile,
   uninstallService,
-  type CommandResult,
   type ServiceDeps,
 } from './service'
 import { daemonUserAgent, RELEASES_ENV, releaseSources, update, UpdateError } from './update'
@@ -73,20 +73,6 @@ function systemUser(): string | undefined {
   } catch {
     return undefined
   }
-}
-
-function runTool(command: string, args: string[], env?: NodeJS.ProcessEnv): Promise<CommandResult> {
-  return new Promise((resolve) => {
-    execFile(
-      command,
-      args,
-      { timeout: 30_000, ...(env ? { env } : {}) },
-      (error, stdout, stderr) => {
-        const code = error ? (typeof error.code === 'number' ? error.code : 127) : 0
-        resolve({ code, stdout, stderr: stderr || (error && code === 127 ? error.message : '') })
-      },
-    )
-  })
 }
 
 /** The daemon's status, or null when it is not running. */

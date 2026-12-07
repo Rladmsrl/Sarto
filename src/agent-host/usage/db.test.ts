@@ -4,7 +4,11 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { SyncedHostUsageSection } from '@shared/sync/protocol'
+import { inUsageWorker } from '../testing/usage-worker'
 import { SCHEMA_VERSION, UsageDb } from './db'
+import { UsageManager } from './manager'
+import type { LogReader } from './model'
+import { UsageStore } from './store'
 
 const dirs: string[] = []
 
@@ -208,6 +212,285 @@ describe('UsageDb.sessionTurnUsage', () => {
       expect(byTurn['e:1']!.models[0]).toMatchObject({ input: 1000, output: 400 })
       expect(byTurn['e:1:sub']!.models).toHaveLength(1)
       expect(byTurn['e:1:sub']!.models[0]).toMatchObject({ input: 250, output: 50 })
+    } finally {
+      db.close()
+    }
+  })
+})
+
+describe('Antigravity multi-account usage deduplication and v8 migration', () => {
+  it('migrates v7 to v8 by re-attributing misattributed added-account log rows, rebuilding buckets, and clearing cursors', () => {
+    const file = tempFile()
+    UsageDb.open(file, () => {}).close()
+    const raw = new DatabaseSync(file)
+    try {
+      const at = Date.UTC(2026, 11, 6, 2, 0, 0)
+      const quarter = Math.floor(at / 900_000)
+      const insertUsage = raw.prepare(
+        `INSERT INTO usage (key, source, agent_id, session_id, project, model, at, input, output,
+          reasoning, cache_read, cache_write, cache_write_1h, turn)
+        VALUES (?, ?, ?, ?, '/repo', 'gemini-4-neon', ?, ?, 100, NULL, 500, 0, 0, ?)`,
+      )
+      const insertBucket = raw.prepare(
+        `INSERT INTO buckets (quarter, source, agent_id, model, project, rows, input, output,
+          reasoning, cache_read, cache_write, cache_write_1h, turns)
+        VALUES (?, ?, ?, 'gemini-4-neon', '/repo', 1, ?, 100, 0, 500, 0, 0, ?)`,
+      )
+      // 1. Added account session: previously attributed to primary `antigravity` in log and `antigravity~work` in sarto.
+      insertUsage.run('antigravity:sess-extra:1', 'log', 'antigravity', 'sess-extra', at, 2_000, 0)
+      insertUsage.run(
+        'ob:k1:e1:gemini-4-neon',
+        'sarto',
+        'antigravity~work',
+        'sess-extra',
+        at,
+        2_000,
+        1,
+      )
+      // 2. Primary account session: stays on primary `antigravity`.
+      insertUsage.run('antigravity:sess-main:1', 'log', 'antigravity', 'sess-main', at, 1_000, 0)
+      insertBucket.run(quarter, 'log', 'antigravity', 3_000, 0)
+      insertBucket.run(quarter, 'sarto', 'antigravity~work', 2_000, 1)
+      raw
+        .prepare(
+          'INSERT INTO cursors (id, agent_id, size, mtime_ns, offset, tail, state, seen_at) VALUES (?, ?, 10, 10, 10, NULL, NULL, 10)',
+        )
+        .run('/tmp/sess-extra.db', 'antigravity')
+      raw.exec('PRAGMA user_version = 7')
+    } finally {
+      raw.close()
+    }
+
+    const db = UsageDb.open(file, () => {})
+    try {
+      expect(db.status).toBe('ok')
+      const totals = db.totals(0, Date.UTC(2026, 11, 7), {
+        antigravity: 'log',
+        'antigravity~work': 'log',
+      })
+      const byAgent = Object.fromEntries(totals.map((t) => [t.agentId, t]))
+      expect(byAgent.antigravity?.input).toBe(1_000)
+      expect(byAgent['antigravity~work']?.input).toBe(2_000)
+      expect(db.cursor('/tmp/sess-extra.db')).toBeNull()
+    } finally {
+      db.close()
+    }
+  })
+
+  it('moves buckets when a log row changes agentId and counts added accounts from log without double-counting', async () => {
+    const file = tempFile()
+    const at = Date.UTC(2026, 11, 6, 4, 0, 0)
+    const fakeReader: LogReader = {
+      agentId: 'antigravity',
+      locations: () => [],
+      async scan(context) {
+        context.commit(
+          [
+            {
+              key: 'antigravity:extra-1:1',
+              source: 'log',
+              agentId: 'antigravity~work',
+              sessionId: 'extra-1',
+              project: '/repo',
+              model: 'gemini-4-neon',
+              at,
+              input: 4_000,
+              output: 300,
+              reasoning: null,
+              cacheRead: 1_000,
+              cacheWrite: 0,
+              cacheWrite1h: 0,
+              turn: 0,
+            },
+          ],
+          {
+            id: '/extra/extra-1.db',
+            agentId: 'antigravity~work',
+            size: 100,
+            mtimeNs: 100n,
+            offset: 100,
+            tail: null,
+            state: null,
+          },
+        )
+        return true
+      },
+    }
+
+    const directDb = UsageDb.open(file, () => {})
+    try {
+      directDb.write([
+        {
+          key: 'antigravity:extra-1:1',
+          source: 'log',
+          agentId: 'antigravity',
+          sessionId: 'extra-1',
+          project: '/repo',
+          model: 'gemini-4-neon',
+          at,
+          input: 4_000,
+          output: 300,
+          reasoning: null,
+          cacheRead: 1_000,
+          cacheWrite: 0,
+          cacheWrite1h: 0,
+          turn: 0,
+        },
+        {
+          key: 'ob:s1:e1:gemini-4-neon',
+          source: 'sarto',
+          agentId: 'antigravity~work',
+          sessionId: 'extra-1',
+          project: '/repo',
+          model: 'gemini-4-neon',
+          at,
+          input: 4_000,
+          output: 300,
+          reasoning: null,
+          cacheRead: 1_000,
+          cacheWrite: 0,
+          cacheWrite1h: 0,
+          turn: 1,
+        },
+      ])
+    } finally {
+      directDb.close()
+    }
+
+    const store = new UsageStore({
+      file,
+      createWorker: (dbFile) => inUsageWorker(dbFile, [fakeReader]),
+      log: () => {},
+      onChanged: () => {},
+      onProgress: () => {},
+      onStatus: () => {},
+    })
+    const manager = new UsageManager({
+      store,
+      readers: [fakeReader],
+      fromComputer: true,
+      platform: 'darwin',
+      home: '/home/u',
+      env: async () => ({}),
+      isScratch: () => false,
+      log: () => {},
+      changed: () => {},
+      status: () => {},
+    })
+    try {
+      await store.ready
+      await manager.sync()
+      expect(manager.sources('computer')).toMatchObject({
+        antigravity: 'log',
+        'antigravity~work': 'log',
+      })
+      const dayStart = Date.UTC(2026, 11, 6, 0, 0, 0)
+      const dayEnd = Date.UTC(2026, 11, 7, 0, 0, 0)
+      const summary = await manager.summary([dayStart, dayEnd], dayStart, dayEnd, 'computer')
+      expect(summary.days).toHaveLength(1)
+      expect(summary.days[0]).toMatchObject({
+        agentId: 'antigravity~work',
+        input: 4_000,
+        output: 300,
+        cacheRead: 1_000,
+      })
+
+      await manager.reimport('antigravity')
+      expect(manager.sources('computer')['antigravity~work']).toBe('log')
+    } finally {
+      await manager.close()
+    }
+  })
+
+  it('preserves newer stored metrics when re-attributing a log row to another agentId', () => {
+    const file = tempFile()
+    const at = Date.UTC(2026, 11, 6, 6, 0, 0)
+    const db = UsageDb.open(file, () => {})
+    try {
+      db.write([
+        {
+          key: 'antigravity:reattrib:1',
+          source: 'log',
+          agentId: 'antigravity',
+          sessionId: 'reattrib',
+          project: '/repo',
+          model: 'gemini-4-neon',
+          at,
+          input: 4_000,
+          output: 300,
+          reasoning: null,
+          cacheRead: 1_000,
+          cacheWrite: 0,
+          cacheWrite1h: 0,
+          turn: 0,
+        },
+      ])
+
+      // Stale/smaller metrics with a changed agentId must move the bucket without regressing counts.
+      const changed = db.write([
+        {
+          key: 'antigravity:reattrib:1',
+          source: 'log',
+          agentId: 'antigravity~work',
+          sessionId: 'reattrib',
+          project: '/repo',
+          model: 'gemini-4-neon',
+          at,
+          input: 1_000,
+          output: 50,
+          reasoning: null,
+          cacheRead: 100,
+          cacheWrite: 0,
+          cacheWrite1h: 0,
+          turn: 0,
+        },
+      ])
+      expect(changed).toBe(1)
+
+      const totals = db.totals(0, Date.UTC(2026, 11, 7), {
+        antigravity: 'log',
+        'antigravity~work': 'log',
+      })
+      expect(totals).toHaveLength(1)
+      expect(totals[0]).toMatchObject({
+        agentId: 'antigravity~work',
+        input: 4_000,
+        output: 300,
+        cacheRead: 1_000,
+      })
+
+      // Newer/larger metrics with another agentId change update both agentId and metrics.
+      const upgraded = db.write([
+        {
+          key: 'antigravity:reattrib:1',
+          source: 'log',
+          agentId: 'antigravity~personal',
+          sessionId: 'reattrib',
+          project: '/repo',
+          model: 'gemini-4-neon',
+          at,
+          input: 5_000,
+          output: 450,
+          reasoning: null,
+          cacheRead: 1_500,
+          cacheWrite: 0,
+          cacheWrite1h: 0,
+          turn: 0,
+        },
+      ])
+      expect(upgraded).toBe(1)
+      const upgradedTotals = db.totals(0, Date.UTC(2026, 11, 7), {
+        antigravity: 'log',
+        'antigravity~work': 'log',
+        'antigravity~personal': 'log',
+      })
+      expect(upgradedTotals).toHaveLength(1)
+      expect(upgradedTotals[0]).toMatchObject({
+        agentId: 'antigravity~personal',
+        input: 5_000,
+        output: 450,
+        cacheRead: 1_500,
+      })
     } finally {
       db.close()
     }

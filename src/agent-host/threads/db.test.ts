@@ -3,6 +3,7 @@ import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { gzipSync } from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { ContextBreakdown } from '@shared/context'
 import type { ContentRef, SessionView, ThreadEntry } from '@shared/thread'
@@ -379,6 +380,69 @@ describe('the thread database', () => {
       }),
     )
     expect(stored.config[0]).not.toHaveProperty('pending')
+  })
+
+  it('persists and validates speed, completed lastRequest, and turnCache across reopens', () => {
+    const file = tempFile()
+    const speed = {
+      last: { tokens: 240, ms: 2_000, approx: false, firstTokenMs: 500 },
+      recent: [{ rate: 120, approx: false }],
+      turn: { since: 1_000, tokens: 240, ms: 2_000, requests: 1, approx: 0 },
+      session: { tokens: 240, ms: 2_000, requests: 1, approx: 0 },
+    }
+    const lastRequest = {
+      at: 1_000,
+      input: 800,
+      cacheRead: 9_200,
+      cacheWrite: 0,
+      output: 240,
+      ms: 2_500,
+    }
+    const turnCache = {
+      since: 1_000,
+      at: 1_000,
+      input: 800,
+      cacheRead: 9_200,
+      cacheWrite: 0,
+      requests: 1,
+      lastStep: { at: 1_000, input: 800, cacheRead: 9_200, cacheWrite: 0 },
+    }
+
+    expect(changesStored({ speed })).toBe(true)
+    expect(changesStored({ turnCache })).toBe(true)
+    expect(changesStored({ lastRequest })).toBe(true)
+    expect(changesStored({ lastRequest: { ...lastRequest, output: null } })).toBe(false)
+    expect(
+      storedSession(view({ lastRequest: { ...lastRequest, output: null } }), lastRequest)
+        .lastRequest,
+    ).toEqual(lastRequest)
+
+    const db = open(file)
+    db.write('s1', {
+      head,
+      session: { ...EMPTY_SESSION, speed, lastRequest, turnCache },
+      entries: [],
+    })
+    db.write('s2', {
+      head,
+      session: {
+        ...EMPTY_SESSION,
+        speed: { last: { tokens: -1 } },
+        lastRequest: { ...lastRequest, output: null },
+        turnCache: { since: 1, at: 1, input: -5, cacheRead: 0, cacheWrite: null, requests: 0 },
+      } as unknown as StoredSession,
+      entries: [],
+    })
+    db.close()
+
+    const again = open(file)
+    expect(again.page('s1', null)!.session).toMatchObject({ speed, lastRequest, turnCache })
+    expect(again.page('s2', null)!.session).toMatchObject({
+      speed: null,
+      lastRequest: null,
+      turnCache: null,
+    })
+    again.close()
   })
 
   it('reads everything from a position with tail', () => {
@@ -1014,5 +1078,195 @@ describe('the thread database', () => {
     const check = new DatabaseSync(file)
     expect(check.prepare('SELECT COUNT(*) AS n FROM threads').get()!.n).toBe(0)
     check.close()
+  })
+
+  it('outputs() streams linkingReplies via iterate() and stops once 50 unique GitHub references are collected', () => {
+    const db = open()
+    const entries: PositionedEntry[] = []
+    for (let i = 1; i <= 80; i++) {
+      entries.push({
+        pos: i - 1,
+        entry: {
+          kind: 'agent',
+          id: `a-${i}`,
+          markdown: `Merged https://github.com/Rladmsrl/Sarto/pull/${i} and duplicate https://github.com/Rladmsrl/Sarto/pull/${i}`,
+          attachments: [],
+          streaming: false,
+        },
+      })
+    }
+    db.write('many-links', { head, entries })
+
+    const out = db.outputs('many-links')
+    expect(out?.outputs.references).toHaveLength(50)
+    // Newest replies first (pos DESC), from #80 down to #31.
+    expect(out?.outputs.references[0]).toBe('https://github.com/Rladmsrl/Sarto/pull/80')
+    expect(out?.outputs.references[49]).toBe('https://github.com/Rladmsrl/Sarto/pull/31')
+    db.close()
+  })
+
+  it('transparently compresses large text-only tool entries as KTGZ blobs while reading back losslessly across all paths', () => {
+    const file = tempFile()
+    const db = open(file)
+    const bigLog = 'BUILD_LOG_TOKEN compiling module alpha-beta-gamma\n'.repeat(1_800)
+    const bigTool: ThreadEntry = {
+      ...(tool('tool-big') as Extract<ThreadEntry, { kind: 'tool' }>),
+      title: 'Run full build',
+      toolKind: 'execute',
+      rawInput: 'pnpm build',
+      content: [{ type: 'markdown', markdown: bigLog }],
+    }
+    const bigReply: ThreadEntry = {
+      kind: 'agent',
+      id: 'reply-big',
+      markdown: 'Summary sentence.\n'.repeat(1_200),
+      attachments: [],
+      streaming: false,
+    }
+    db.write('s-gz', {
+      head,
+      entries: [
+        { pos: 0, entry: bigTool },
+        { pos: 1, entry: bigReply },
+      ],
+    })
+
+    // All read APIs decompress transparently and losslessly.
+    expect(db.page('s-gz', null)?.entries).toEqual([bigTool, bigReply])
+    expect(db.entry('s-gz', 'tool-big')?.entry).toEqual(bigTool)
+    expect(db.load('s-gz')?.entries.map((item) => item.entry)).toEqual([bigTool, bigReply])
+
+    // Worker-side digesting digests the large tool entry and marks the page digested.
+    const digested = db.page('s-gz', null, null, 'refs', { digest: true })
+    expect(digested?.digested).toBe(true)
+    expect(
+      (digested?.entries[0] as Extract<ThreadEntry, { kind: 'tool' }>).content[0],
+    ).toMatchObject({ type: 'digest', of: 'markdown' })
+
+    // Raw byte budget accounts for the uncompressed JSON size of compressed rows.
+    const rawTrimmed = db.page('s-gz', null, null, 'refs', { maxBytes: 40_000 })
+    expect(rawTrimmed?.entries.map((e) => e.id)).toEqual(['reply-big'])
+    expect(rawTrimmed?.older).toBe(1)
+
+    const encoded = db.loadEncoded('s-gz')
+    expect(encoded?.kind).toBe('raw')
+    if (encoded?.kind === 'raw') {
+      const parsed = JSON.parse(
+        new TextDecoder().decode(encoded.payload.entriesJson),
+      ) as PositionedEntry[]
+      expect(parsed.map((item) => item.entry)).toEqual([bigTool, bigReply])
+    }
+    const indexed = db.messagesIn('s-gz', 0, 10)
+    expect(indexed.some((m) => m.entryId === 'reply-big' && m.text.includes('Summary'))).toBe(true)
+    db.close()
+
+    // Underlying SQLite check: large text-only tool entry stored as KTGZ:, agent entry remains plain JSON for json_extract.
+    const raw = new DatabaseSync(file)
+    const rawTool = raw.prepare("SELECT json FROM entries WHERE entry_id = 'tool-big'").get()!.json
+    const rawReply = raw.prepare("SELECT json FROM entries WHERE entry_id = 'reply-big'").get()!
+      .json
+    raw.close()
+    expect(typeof rawTool).toBe('string')
+    const compressedTool = rawTool as string
+    expect(compressedTool.startsWith('KTGZ:')).toBe(true)
+    expect(compressedTool.length).toBeLessThan(bigLog.length * 0.15)
+    expect(typeof rawReply).toBe('string')
+    expect((rawReply as string).startsWith('{')).toBe(true)
+  })
+
+  it('omits digested: true when a page contains a pending-permission tool entry, and sets it otherwise', () => {
+    const db = open()
+    const pendingTool: ThreadEntry = {
+      ...(tool('tool-pending') as Extract<ThreadEntry, { kind: 'tool' }>),
+      content: [{ type: 'markdown', markdown: 'p'.repeat(4_000) }],
+      permission: {
+        requestId: 'req-1',
+        options: [{ id: 'allow', name: 'Allow', kind: 'allow_once' }],
+      },
+    }
+    const settledTool: ThreadEntry = {
+      ...(tool('tool-settled') as Extract<ThreadEntry, { kind: 'tool' }>),
+      content: [{ type: 'markdown', markdown: 's'.repeat(4_000) }],
+    }
+    const newerSettledTool: ThreadEntry = {
+      ...(tool('tool-newer') as Extract<ThreadEntry, { kind: 'tool' }>),
+      content: [{ type: 'markdown', markdown: 'n'.repeat(4_000) }],
+    }
+
+    db.write('s-pending', {
+      head,
+      entries: [
+        { pos: 0, entry: user('u0') },
+        { pos: 1, entry: pendingTool },
+        { pos: 2, entry: settledTool },
+      ],
+    })
+    // Unbudgeted digested read containing a pending-permission tool entry must omit `digested`.
+    const unbudgetedPending = db.page('s-pending', null, null, 'refs', { digest: true })!
+    expect(unbudgetedPending.digested).toBeUndefined()
+    expect('digested' in unbudgetedPending).toBe(false)
+    expect(
+      (unbudgetedPending.entries[1] as Extract<ThreadEntry, { kind: 'tool' }>).content[0],
+    ).toEqual({ type: 'markdown', markdown: 'p'.repeat(4_000) })
+    expect(
+      (unbudgetedPending.entries[2] as Extract<ThreadEntry, { kind: 'tool' }>).content[0],
+    ).toMatchObject({ type: 'digest', of: 'markdown' })
+
+    // Budgeted digested read including the pending-permission tool entry must also omit `digested`.
+    const budgetedPending = db.page('s-pending', null, null, 'refs', {
+      digest: true,
+      maxBytes: 50_000,
+    })!
+    expect(budgetedPending.digested).toBeUndefined()
+    expect('digested' in budgetedPending).toBe(false)
+
+    // Budgeted read so tight that the older pending-permission entry is trimmed out keeps `digested: true`.
+    const trimmedOutPending = db.page('s-pending', null, null, 'refs', {
+      digest: true,
+      maxBytes: 400,
+    })!
+    expect(ids(trimmedOutPending.entries)).toEqual(['tool-settled'])
+    expect(trimmedOutPending.digested).toBe(true)
+
+    // A page with only settled tool entries sets `digested: true` in both budgeted and unbudgeted paths.
+    db.write('s-settled', {
+      head,
+      entries: [
+        { pos: 0, entry: user('u0') },
+        { pos: 1, entry: settledTool },
+        { pos: 2, entry: newerSettledTool },
+      ],
+    })
+    expect(db.page('s-settled', null, null, 'refs', { digest: true })?.digested).toBe(true)
+    expect(
+      db.page('s-settled', null, null, 'refs', { digest: true, maxBytes: 50_000 })?.digested,
+    ).toBe(true)
+    db.close()
+  })
+
+  it('sets busy_timeout=5000 on writer and reader connections and rejects oversized KTGZ bombs', () => {
+    const file = tempFile()
+    const db = open(file)
+    const writerConn = (db as unknown as { db: DatabaseSync }).db
+    expect(writerConn.prepare('PRAGMA busy_timeout').get()).toEqual({ timeout: 5000 })
+
+    db.write('s-bomb', { head, entries: [{ pos: 0, entry: tool('t0') }] })
+    const reader = ThreadDb.openReader(file, (level, message) => logs.push({ level, message }))
+    const readerConn = (reader as unknown as { db: DatabaseSync }).db
+    expect(readerConn.prepare('PRAGMA busy_timeout').get()).toEqual({ timeout: 5000 })
+    expect(reader.page('s-bomb', null)?.entries).toHaveLength(1)
+    reader.close()
+    db.close()
+
+    // Overwrite the entry JSON with a gzip payload that expands past the 64 MiB cap.
+    const bomb = `KTGZ:${gzipSync(Buffer.alloc(65 * 1024 * 1024), { level: 1 }).toString('base64')}`
+    const raw = new DatabaseSync(file)
+    raw.prepare("UPDATE entries SET json = ? WHERE entry_id = 't0'").run(bomb)
+    raw.close()
+
+    const reopened = open(file)
+    expect(reopened.entry('s-bomb', 't0')).toBeNull()
+    expect(reopened.page('s-bomb', null)).toBeNull()
+    reopened.close()
   })
 })

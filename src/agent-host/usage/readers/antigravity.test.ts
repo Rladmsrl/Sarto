@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { memoryContext } from '../testing'
 import {
+  AGY_EXTRA_HOMES_ENV,
   antigravityReader,
   conversationCalls,
   decodeFields,
@@ -225,5 +226,74 @@ describe("Antigravity's reader", () => {
   it('finds no logs where neither conversations folder exists', async () => {
     rmSync(path.join(home, '.gemini'), { recursive: true })
     expect(await antigravityReader.scan(memoryContext({ home }))).toBe(false)
+  })
+
+  it('attributes extra Antigravity home logs to their mapped agentId instead of primary antigravity', async () => {
+    const extraHome = mkdtempSync(path.join(tmpdir(), 'usage-agy-extra-'))
+    try {
+      const extraFolder = path.join(extraHome, '.gemini', 'antigravity-cli', 'conversations')
+      mkdirSync(extraFolder, { recursive: true })
+
+      const primaryId = 'aaaaaaaa-1111-1111-1111-111111111111'
+      const extraId = 'bbbbbbbb-2222-2222-2222-222222222222'
+      const primaryFile = conversation(
+        primaryId,
+        [gen({ call: 'c1', model: 'gemini-4-neon', input: 1_000, output: 100, cache: 200 })],
+        [step('c1', 1795200000)],
+      )
+
+      const extraFile = path.join(extraFolder, `${extraId}.db`)
+      const db = new DatabaseSync(extraFile)
+      db.exec(`PRAGMA journal_mode = WAL;
+        CREATE TABLE steps (idx integer, step_type integer NOT NULL DEFAULT 0, metadata blob);
+        CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob, size integer NOT NULL DEFAULT 0);`)
+      db.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(0, step('c2', 1795200060))
+      db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(
+        0,
+        gen({ call: 'c2', model: 'gemini-4-neon', input: 2_500, output: 100, cache: 200 }),
+      )
+      db.close()
+
+      const context = memoryContext({
+        home,
+        env: {
+          [AGY_EXTRA_HOMES_ENV]: JSON.stringify([{ agentId: 'antigravity~work', home: extraHome }]),
+        },
+      })
+      expect(await antigravityReader.scan(context)).toBe(true)
+      expect(context.rows.get(`antigravity:${primaryId}:c1`)).toMatchObject({
+        agentId: 'antigravity',
+        input: 1_000,
+      })
+      expect(context.rows.get(`antigravity:${extraId}:c2`)).toMatchObject({
+        agentId: 'antigravity~work',
+        input: 2_500,
+      })
+      expect(context.cursors.get(primaryFile)?.agentId).toBe('antigravity')
+      expect(context.cursors.get(extraFile)?.agentId).toBe('antigravity~work')
+    } finally {
+      rmSync(extraHome, { recursive: true, force: true })
+    }
+  })
+
+  it('deduplicates locations synchronously by resolved path without touching the filesystem', () => {
+    const duplicateHome = path.join(home, '.', 'sub', '..')
+    const distinctMissing = path.join(home, 'nonexistent-extra-home')
+    const locations = antigravityReader.locations(
+      {
+        [AGY_EXTRA_HOMES_ENV]: JSON.stringify([
+          { agentId: 'antigravity~dup', home: duplicateHome },
+          { agentId: 'antigravity~work', home: distinctMissing },
+          { agentId: 'antigravity~work2', home: path.join(distinctMissing, '.') },
+        ]),
+      },
+      home,
+    )
+    expect(locations).toEqual([
+      path.join(home, '.gemini', 'antigravity', 'conversations'),
+      path.join(home, '.gemini', 'antigravity-cli', 'conversations'),
+      path.join(distinctMissing, '.gemini', 'antigravity', 'conversations'),
+      path.join(distinctMissing, '.gemini', 'antigravity-cli', 'conversations'),
+    ])
   })
 })

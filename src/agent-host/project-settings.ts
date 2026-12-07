@@ -6,6 +6,7 @@
 
 import { createHash } from 'node:crypto'
 import { lstat, readdir, readFile, readlink, realpath, stat } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import path from 'node:path'
 import { parse as parseToml } from '@decimalturn/toml-patch'
 import { parse as parseJsonc, type ParseError } from 'jsonc-parser'
@@ -18,6 +19,11 @@ const MAX_FILE_BYTES = 1024 * 1024
 const MAX_LISTED = 200
 const PRIORITY_DEPTH = 4
 const PRIORITY_DIRS = new Set(['plugin', 'plugins', 'tool', 'tools', 'hooks', 'rules'])
+/** Matches OpenCode `SkillScan.scan` maximum directory traversal depth. */
+const SKILL_SCAN_MAX_DEPTH = 6
+/** Global directory visit budget for skill scanning to prevent symlink-diamond blowups. */
+const MAX_SKILL_DIRS = 500
+const SKILL_FILE = 'SKILL.md'
 
 /** A server a folder's own files declare for a harness, by a digest of its whole content. */
 export interface FolderServer extends DeclaredMcpServer {
@@ -455,6 +461,7 @@ async function filesUnder(
   base: string,
   platform: Platform,
   depth = 2,
+  skipTopDirs?: ReadonlySet<string>,
 ): Promise<ListedFiles> {
   const p = platform === 'win32' ? path.win32 : path.posix
   const out: string[] = []
@@ -606,7 +613,9 @@ async function filesUnder(
     if (rootInfo.isSymbolicLink()) out.push(rootRel)
     return { files: out, sentinels }
   }
-  const sortedTop = [...topEntries].sort((a, b) => a.name.localeCompare(b.name))
+  const sortedTop = [...topEntries]
+    .filter((entry) => !skipTopDirs?.has(entry.name))
+    .sort((a, b) => a.name.localeCompare(b.name))
   const priority = sortedTop.filter(
     (entry) => PRIORITY_DIRS.has(entry.name) && (entry.isDirectory() || entry.isSymbolicLink()),
   )
@@ -679,6 +688,101 @@ async function filesUnder(
   }
   if (rootInfo.isSymbolicLink() && out.length === 0) out.push(rootRel)
   return { files: out, sentinels }
+}
+
+/** Normalizes paths to determine whether two directories point to the same physical location. */
+async function sameFolder(a: string, b: string, platform: Platform): Promise<boolean> {
+  const p = platform === 'win32' ? path.win32 : path.posix
+  const normalize = async (dir: string): Promise<string> => {
+    const resolved = p.resolve(await realpath(dir).catch(() => dir))
+    return platform === 'win32' ? resolved.toLowerCase() : resolved
+  }
+  return (await normalize(a)) === (await normalize(b))
+}
+
+/**
+ * Scans a project skill directory matching OpenCode `SkillScan.scan`:
+ * - collects root-level (depth 0) `*.md` single-file skills;
+ * - stops descending when a directory contains `SKILL.md` (skipping scripts/references);
+ * - skips hidden entries and `node_modules`, follows symlinks with global realpath deduplication
+ *   and directory budget guards, and caps traversal at depth 6.
+ */
+async function skillFilesUnder(
+  dir: string,
+  base: string,
+  platform: Platform,
+  limit = MAX_LISTED,
+): Promise<string[]> {
+  if (limit <= 0) return []
+  const p = platform === 'win32' ? path.win32 : path.posix
+  const keyOf = (resolved: string): string =>
+    platform === 'win32' ? resolved.toLowerCase() : resolved
+  const rootReal = await realpath(dir).catch(() => null)
+  if (rootReal === null) return []
+  const rootInfo = await stat(rootReal).catch(() => null)
+  if (!rootInfo?.isDirectory()) return []
+
+  const out: string[] = []
+  const visited = new Set<string>([keyOf(rootReal)])
+  const queue: { folder: string; depth: number }[] = [{ folder: dir, depth: 0 }]
+  let dirsVisited = 0
+  for (const item of queue) {
+    if (out.length >= limit || dirsVisited >= MAX_SKILL_DIRS) break
+    dirsVisited++
+    let entries
+    try {
+      entries = await readdir(item.folder, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    const visible = entries
+      .filter((entry) => !entry.name.startsWith('.') && entry.name !== 'node_modules')
+      .sort((a, b) => a.name.localeCompare(b.name))
+
+    // Resolve symlink targets and skip broken symlinks safely.
+    const children: { name: string; full: string; kind: 'file' | 'dir' }[] = []
+    for (const entry of visible) {
+      const full = p.join(item.folder, entry.name)
+      if (entry.isDirectory()) {
+        children.push({ name: entry.name, full, kind: 'dir' })
+      } else if (entry.isFile()) {
+        children.push({ name: entry.name, full, kind: 'file' })
+      } else if (entry.isSymbolicLink()) {
+        const info = await stat(full).catch(() => null)
+        if (info?.isDirectory()) children.push({ name: entry.name, full, kind: 'dir' })
+        else if (info?.isFile()) children.push({ name: entry.name, full, kind: 'file' })
+      }
+    }
+
+    const skillMd = children.find((child) => child.kind === 'file' && child.name === SKILL_FILE)
+    if (skillMd) {
+      out.push(p.relative(base, skillMd.full))
+      continue
+    }
+
+    if (item.depth === 0) {
+      for (const child of children) {
+        if (out.length >= limit) break
+        if (child.kind === 'file' && child.name.endsWith('.md')) {
+          out.push(p.relative(base, child.full))
+        }
+      }
+    }
+
+    if (item.depth < SKILL_SCAN_MAX_DEPTH) {
+      for (const child of children) {
+        if (child.kind !== 'dir') continue
+        if (queue.length >= MAX_SKILL_DIRS) break
+        const real = await realpath(child.full).catch(() => null)
+        if (real === null) continue
+        const key = keyOf(real)
+        if (visited.has(key)) continue
+        visited.add(key)
+        queue.push({ folder: child.full, depth: item.depth + 1 })
+      }
+    }
+  }
+  return out.sort((a, b) => a.localeCompare(b))
 }
 
 /** A digest of files by name and content, for a settings digest that any change changes. */
@@ -810,18 +914,21 @@ export async function folderNotice(
 /**
  * What `cwd`'s own files make `harness` run or change besides MCP servers, for the harnesses
  * whose project settings Sarto holds behind a switch; null when they declare nothing.
+ * Pass `home` to exclude user-global skill folders (such as `~/.claude/skills` and
+ * `~/.agents/skills`) from being misclassified as project settings.
  */
 export async function folderSettings(
   harness: HarnessId,
   cwd: string,
   platform: Platform,
+  home?: string,
 ): Promise<FolderSettings | null> {
   switch (harness) {
     case 'codex':
       return codexSettings(cwd, platform)
     case 'opencode':
     case 'kilo':
-      return openCodeSettings(harness, cwd, platform)
+      return openCodeSettings(harness, cwd, platform, home)
     case 'qwen':
       return qwenSettings(cwd, platform)
     default:
@@ -1035,26 +1142,55 @@ async function qwenSettings(cwd: string, platform: Platform): Promise<FolderSett
 }
 
 const OPENCODE_CODE_FOLDERS = new Set(['plugin', 'plugins', 'tool', 'tools'])
+/** Singular and plural skill directories scanned inside `.opencode` / `.kilo`. */
+const OPENCODE_SKILL_FOLDERS = new Set(['skill', 'skills'])
+/** Cross-tool project skill directories that OpenCode / Kilo also scan (disabled when project config is off). */
+const OPENCODE_COMPAT_SKILL_ROOTS = [
+  ['.claude', 'skills'],
+  ['.agents', 'skills'],
+] as const
 
 /**
- * OpenCode's project config: `opencode.json[c]` and `.opencode` from the repository's root down to
- * `cwd`, with plugins, provider addresses, shell, formatter and language server commands, remote
- * instructions and references named, and every file under `.opencode`, whose plugins and tools
- * run as code; Kilo Code's adds `kilo.json[c]` and `.kilo`. Neither loads any of it with its
- * project config turned off.
+ * OpenCode and Kilo Code project config & skills:
+ * - `opencode.json[c]` and `.opencode` (Kilo also adds `kilo.json[c]` and `.kilo`);
+ * - `.opencode/skill(s)` (Kilo adds `.kilo/skill(s)`) plus compatibility roots `.claude/skills`
+ *   and `.agents/skills`, since `OPENCODE_DISABLE_PROJECT_CONFIG=1` / `KILO_DISABLE_PROJECT_CONFIG=1`
+ *   disables those project-level skills as well.
  */
 async function openCodeSettings(
   harness: keyof typeof OPENCODE_FAMILY,
   cwd: string,
   platform: Platform,
+  home = homedir(),
 ): Promise<FolderSettings | null> {
   const { configs: names, folders } = OPENCODE_FAMILY[harness]
   const isConfig = (file: string): boolean => (names as readonly string[]).includes(file)
   const p = platform === 'win32' ? path.win32 : path.posix
   const base = p.resolve(cwd)
+  const globalCompatRoots = home
+    ? OPENCODE_COMPAT_SKILL_ROOTS.map((parts) => p.join(home, ...parts))
+    : []
   const items: DeclaredItem[] = []
   const files: string[] = []
   const parts: unknown[] = []
+  const seenSkills = new Set<string>()
+  let remainingSkills = MAX_LISTED
+
+  const collectSkillRoot = async (skillDir: string): Promise<void> => {
+    if (remainingSkills <= 0) return
+    const found = (await skillFilesUnder(skillDir, base, platform, remainingSkills)).filter(
+      (file) => !seenSkills.has(file),
+    )
+    if (found.length === 0) return
+    remainingSkills -= found.length
+    for (const file of found) {
+      seenSkills.add(file)
+      items.push({ kind: 'setting', target: clip(file) })
+      files.push(file)
+    }
+    parts.push(await filesDigest(base, found, platform))
+  }
+
   for (const root of await scanRoots(cwd, platform)) {
     const configs = [
       ...names.map((name) => p.join(root, name)),
@@ -1099,7 +1235,7 @@ async function openCodeSettings(
     for (const name of folders) {
       const folder = p.join(root, name)
       const folderRel = p.relative(base, folder) || '.'
-      const listed = await filesUnder(folder, base, platform)
+      const listed = await filesUnder(folder, base, platform, 2, OPENCODE_SKILL_FOLDERS)
       const under = listed.files.filter(
         (file) => !isConfig(p.basename(file)) || p.dirname(file) !== folderRel,
       )
@@ -1113,6 +1249,16 @@ async function openCodeSettings(
       }
       parts.push(await filesDigest(base, under, platform))
       if (listed.sentinels.length > 0) parts.push(listed.sentinels)
+      for (const skillFolder of OPENCODE_SKILL_FOLDERS) {
+        await collectSkillRoot(p.join(folder, skillFolder))
+      }
+    }
+    for (let i = 0; i < OPENCODE_COMPAT_SKILL_ROOTS.length; i++) {
+      const compatDir = p.join(root, ...OPENCODE_COMPAT_SKILL_ROOTS[i]!)
+      const globalDir = globalCompatRoots[i]
+      // Skip user-global directories (e.g. ~/.claude/skills and ~/.agents/skills when opening in $HOME).
+      if (globalDir && (await sameFolder(compatDir, globalDir, platform))) continue
+      await collectSkillRoot(compatDir)
     }
   }
   if (items.length === 0) return null

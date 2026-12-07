@@ -1,7 +1,9 @@
-import type { PlanLimit, ProviderBalance } from '@shared/agent-host'
+import type { AgentAccount, PlanLimit, ProviderBalance } from '@shared/agent-host'
 
 export interface VendorUsage {
   tier?: string
+  /** Account display info returned alongside usage/status by the vendor (never contains credentials). */
+  account?: AgentAccount
   limits: PlanLimit[]
   balances: ProviderBalance[]
 }

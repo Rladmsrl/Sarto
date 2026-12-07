@@ -8,6 +8,8 @@ import {
   digestEntry,
   entryJsonBytes,
   fitSingleEntry,
+  isPageDigested,
+  markPageDigested,
 } from './digest'
 
 const tool = (changes: Partial<ToolEntry> = {}): ToolEntry => ({
@@ -114,6 +116,24 @@ describe('tool digests', () => {
     expect(digested.older).toBe(3)
     expect(digested.entries[0]).toHaveProperty('rawInputDigest')
     expect(page.entries[0]).toBe(long)
+  })
+
+  it('skips redundant host-side digest traversal when marked digested by reader worker', () => {
+    const long = tool({ rawInput: 'x'.repeat(DIGEST_INPUT_BYTES + 1) })
+    const preDigested = markPageDigested({ entries: [digestEntry(long)], older: 5 })
+    expect(isPageDigested(preDigested)).toBe(true)
+    expect(digestEntries(preDigested as unknown as { entries: ThreadEntry[]; older: number })).toBe(
+      preDigested,
+    )
+  })
+
+  it('is idempotent when digestEntry runs on an already-digested tool entry', () => {
+    const long = tool({
+      rawInput: 'x'.repeat(DIGEST_INPUT_BYTES + 1),
+      content: [{ type: 'markdown', markdown: 'y'.repeat(DIGEST_OUTPUT_BYTES + 1) }],
+    })
+    const once = digestEntry(long)
+    expect(digestEntry(once as unknown as ThreadEntry)).toBe(once)
   })
 })
 

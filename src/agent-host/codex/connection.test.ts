@@ -2,7 +2,9 @@
 // each turn carries, streaming into the thread, approvals, steering, forks, hidden sessions,
 // limits and sign-in.
 
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
+import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AgentAccount } from '@shared/agent-host'
 import {
@@ -208,6 +210,7 @@ describe('the handshake', () => {
       steering: true,
       ownTitles: null,
       logout: true,
+      authStatus: true,
       mcpHttp: true,
     })
     expect(init.authMethods.map((m) => [m.id, m.type, m.command, m.args])).toEqual([
@@ -2111,6 +2114,97 @@ describe('a replay', () => {
     expect(pages).toBe(2)
     expect(t.entries()).toHaveLength(2)
   })
+
+  it('hydrates fileId-only imageGeneration replays only from the thread folder under CODEX_HOME', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'sarto-codex-img-replay-'))
+    try {
+      const codexHome = path.join(dir, '.codex')
+      const threadDir = path.join(codexHome, 'generated_images', 'thread-img')
+      await mkdir(threadDir, { recursive: true })
+      const pngBytes = Buffer.from([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+      ])
+      const ownedFile = path.join(threadDir, 'exec-1.png')
+      const outsideFile = path.join(dir, 'outside.png')
+      const escapeLink = path.join(threadDir, 'escape.png')
+      await writeFile(ownedFile, pngBytes)
+      await writeFile(outsideFile, pngBytes)
+      await symlink(outsideFile, escapeLink)
+
+      const server = new FakeAppServer()
+      server.on('initialize', () => ({
+        userAgent: 'Sarto/0.173.0 (Mac OS 27.0.1; arm64) unknown (Sarto; 0.0.0-test)',
+        codexHome,
+        platformFamily: 'unix',
+        platformOs: 'macos',
+      }))
+      const h = hooks()
+      const connection = new CodexConnection(server.transport, h.value, {
+        spec: SPEC,
+        env: { HOME: dir },
+        platform: process.platform,
+      })
+      await connection.initialize('1.2.3')
+      server.history.set('thread-img', [
+        {
+          turnId: 'turn-1',
+          item: {
+            type: 'imageGeneration',
+            id: 'ig-owned',
+            status: 'completed',
+            revisedPrompt: 'Owned image',
+            fileId: 'file_owned',
+            savedPath: ownedFile,
+          },
+        },
+        {
+          turnId: 'turn-1',
+          item: {
+            type: 'imageGeneration',
+            id: 'ig-escape',
+            status: 'completed',
+            revisedPrompt: 'Escaped symlink',
+            fileId: 'file_escape',
+            savedPath: escapeLink,
+          },
+        },
+      ])
+
+      const t = threadTarget()
+      t.state.replaying = true
+      connection.register('thread-img', t.target)
+      await connection.loadSession('thread-img', '/project')
+
+      expect(t.entries()).toMatchObject([
+        {
+          kind: 'tool',
+          id: 't:ig-owned',
+          status: 'completed',
+          content: [
+            {
+              type: 'ref',
+              ref: { kind: 'image', mimeType: 'image/png', data: pngBytes.toString('base64') },
+            },
+          ],
+          locations: [{ path: ownedFile }],
+        },
+        {
+          kind: 'tool',
+          id: 't:ig-escape',
+          status: 'completed',
+          content: [
+            {
+              type: 'ref',
+              ref: { kind: 'unsupported', label: 'Generated image is unavailable' },
+            },
+          ],
+          locations: [{ path: escapeLink }],
+        },
+      ])
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('hidden sessions', () => {
@@ -3351,5 +3445,168 @@ describe('inter-session notifications', () => {
     })
     await vi.waitFor(() => expect(target.entries()).toHaveLength(1))
     expect(target.entries()[0]).toMatchObject({ kind: 'tool', status: 'failed' })
+  })
+
+  it('reuses the initial account/read once and re-reads account + models on readAuthStatus after external login', async () => {
+    const server = new FakeAppServer()
+    let signedIn = false
+    let accountReads = 0
+    let modelReads = 0
+    server.on('account/read', () => {
+      accountReads++
+      if (!signedIn) return { account: null, requiresOpenaiAuth: true }
+      return {
+        account: { type: 'chatgpt', email: 'after@example.com', planType: 'pro' },
+        requiresOpenaiAuth: true,
+      }
+    })
+    server.on('model/list', () => {
+      modelReads++
+      return { data: FAKE_MODELS, nextCursor: null }
+    })
+
+    const h = hooks()
+    const connection = new CodexConnection(server.transport, h.value, {
+      spec: SPEC,
+      env: { HOME: '/home' },
+      platform: 'darwin',
+    })
+    const init = await connection.initialize('1.2.3')
+    expect(init.capabilities.authStatus).toBe(true)
+
+    // Startup readAuthStatus right after initialize reuses the initial account/read without extra RPC.
+    await connection.readAuthStatus()
+    expect(accountReads).toBe(1)
+    expect(h.accounts.at(-1)).toMatchObject({ kind: 'none', email: null })
+
+    // Simulate external terminal `codex login` updating auth.json without an `account/updated` push.
+    signedIn = true
+    await connection.readAuthStatus()
+    expect(accountReads).toBe(2)
+    expect(h.accounts.at(-1)).toEqual({
+      kind: 'account',
+      label: 'ChatGPT Pro',
+      email: 'after@example.com',
+    })
+    // Changing from none to ChatGPT invalidates the model cache and re-fetches model/list.
+    await until(() => modelReads > 0)
+    expect(modelReads).toBe(1)
+  })
+
+  it('ignores stale out-of-order account/read replies during concurrent readAuthStatus calls', async () => {
+    const server = new FakeAppServer()
+    const resolvers: Array<(value: unknown) => void> = []
+    server.on('account/read', () => new Promise((resolve) => resolvers.push(resolve)))
+
+    const h = hooks()
+    const connection = new CodexConnection(server.transport, h.value, {
+      spec: SPEC,
+      env: { HOME: '/home' },
+      platform: 'darwin',
+    })
+    await connection.initialize('1.2.3')
+    const initialDone = connection.readAuthStatus()
+    await until(() => resolvers.length === 1)
+    resolvers[0]!({ account: null, requiresOpenaiAuth: true })
+    await initialDone
+
+    const stale = connection.readAuthStatus()
+    await until(() => resolvers.length === 2)
+    const fresh = connection.readAuthStatus()
+    await until(() => resolvers.length === 3)
+
+    resolvers[2]!({
+      account: { type: 'chatgpt', email: 'fresh@example.com', planType: 'plus' },
+      requiresOpenaiAuth: true,
+    })
+    await fresh
+    resolvers[1]!({ account: null, requiresOpenaiAuth: true })
+    await stale
+
+    expect(h.accounts.at(-1)).toEqual({
+      kind: 'account',
+      label: 'ChatGPT Plus',
+      email: 'fresh@example.com',
+    })
+  })
+
+  it('invalidates cached models when requireSignIn detects an external account switch', async () => {
+    const server = new FakeAppServer()
+    let activePlan: 'plus' | 'pro' = 'plus'
+    let modelReads = 0
+    const plusModels = [
+      {
+        id: 'gpt-5-plus',
+        model: 'gpt-5-plus',
+        displayName: 'GPT-5 Plus',
+        description: '',
+        hidden: false,
+        supportedReasoningEfforts: [],
+        defaultReasoningEffort: 'medium',
+        isDefault: true,
+      },
+    ]
+    const proModels = [
+      {
+        id: 'gpt-5-pro',
+        model: 'gpt-5-pro',
+        displayName: 'GPT-5 Pro',
+        description: '',
+        hidden: false,
+        supportedReasoningEfforts: [],
+        defaultReasoningEffort: 'medium',
+        isDefault: true,
+      },
+    ]
+    server.on('account/read', () => ({
+      account: {
+        type: 'chatgpt',
+        email: activePlan === 'plus' ? 'plus@example.com' : 'pro@example.com',
+        planType: activePlan,
+      },
+      requiresOpenaiAuth: true,
+    }))
+    server.on('model/list', () => {
+      modelReads++
+      return { data: activePlan === 'plus' ? plusModels : proModels, nextCursor: null }
+    })
+    let threadSeq = 0
+    server.on('thread/start', () => ({
+      thread: { id: `t-${++threadSeq}` },
+      model: activePlan === 'plus' ? 'gpt-5-plus' : 'gpt-5-pro',
+      approvalPolicy: 'on-request',
+      sandbox: { type: 'workspaceWrite' },
+      reasoningEffort: 'medium',
+    }))
+
+    const h = hooks()
+    const connection = new CodexConnection(server.transport, h.value, {
+      spec: SPEC,
+      env: { HOME: '/home' },
+      platform: 'darwin',
+    })
+    await connection.initialize('1.2.3')
+    await connection.readAuthStatus()
+
+    const first = await connection.newSession('/repo', {})
+    expect(modelReads).toBe(1)
+    expect(first.config.find((opt) => opt.id === 'model')?.choices?.map((o) => o.value)).toEqual([
+      'gpt-5-plus',
+    ])
+
+    // Switch account externally without calling readAuthStatus(); requireSignIn() during newSession
+    // must detect the account change, invalidate modelsReadAt, and re-fetch model/list.
+    activePlan = 'pro'
+    const second = await connection.newSession('/repo', {})
+    expect(modelReads).toBe(2)
+    expect(h.accounts.at(-1)).toEqual({
+      kind: 'account',
+      label: 'ChatGPT Pro',
+      email: 'pro@example.com',
+    })
+    expect(second.config.find((opt) => opt.id === 'model')?.choices?.map((o) => o.value)).toEqual([
+      'gpt-5-pro',
+    ])
+    connection.close()
   })
 })

@@ -4,6 +4,7 @@ import type { BusyTerminal } from '@shared/host-control'
 import { t, tEnglish } from '@shared/hosts-text'
 import type { Platform } from '@shared/platform'
 import type { PortErrorCode } from '@shared/port-rpc'
+import type { ProxySettings } from '@shared/settings'
 import {
   replyCommandProblem,
   TERMINAL_QUIET_MS,
@@ -24,6 +25,7 @@ import { plainTail } from '@shared/terminal-text'
 import type { ProjectRegistry } from './projects'
 import { ReplayBuffer } from './replay'
 import {
+  applyTerminalProxy,
   type Environment,
   type FindOnPath,
   resolveShell,
@@ -211,6 +213,8 @@ interface Terminal {
   command: TerminalCommand | null // typed once the shell is ready
   lastCommand: string | null // last non-secret command typed, to filter its shell echo from prompt context
   agentCommand: boolean // the command is an agent's, which runs: Enter follows it
+  /** Whether this terminal was opened for a Sarto agent login command (receives custom proxy env). */
+  authCommand: boolean
   readyTimer: NodeJS.Timeout | null
   readyLimit: NodeJS.Timeout | null
   /** Resolves once the command is typed, false when it could not be. */
@@ -241,6 +245,7 @@ export class TerminalManager {
   private readonly terminals = new Map<string, Terminal>()
   private shellPath: string | null = null
   private authCommands = new Set<string>()
+  private proxy: ProxySettings = { mode: 'environment' }
   private spawnPty: Promise<PtySpawn> | null = null
   // Who uses each terminal an agent started, by terminal id, for the owner's running turn.
   private readonly controls: SurfaceControls
@@ -278,6 +283,11 @@ export class TerminalManager {
     this.authCommands = new Set(commands)
   }
 
+  /** Updates Sarto's proxy settings so subsequent agent login terminals inherit proxy env vars. */
+  setProxy(proxy: ProxySettings): void {
+    this.proxy = proxy
+  }
+
   create(port: string, params: TerminalParams<'terminals.create'>): Promise<TerminalInfo> {
     return this.open(params, port, null)
   }
@@ -304,6 +314,8 @@ export class TerminalManager {
       throw new TerminalError('restricted', t('terminal.outsideProject'))
     }
     const shell = await resolveShell(this.options.platform, this.options.env, this.shellPath)
+    const authCommand =
+      owner === null && Boolean(params.command?.run && this.authCommands.has(params.command.text))
     const terminal: Terminal = {
       info: {
         id: randomUUID(),
@@ -343,6 +355,7 @@ export class TerminalManager {
       command: params.command ?? null,
       lastCommand: null,
       agentCommand: owner !== null && params.command !== undefined,
+      authCommand,
       readyTimer: null,
       readyLimit: null,
       typed: null,
@@ -847,6 +860,7 @@ export class TerminalManager {
     // The new shell is the user's: no agent started it, and the user allowed none to use it yet.
     this.controls.forget(id)
     terminal.agentCommand = false
+    terminal.authCommand = false
     terminal.command = null
     terminal.lastCommand = null
     terminal.shellProcess = null
@@ -909,12 +923,20 @@ export class TerminalManager {
     const generation = ++terminal.generation
     let pty: PtyProcess
     try {
+      const baseEnv = shellEnvironment(
+        this.options.env,
+        this.options.platform,
+        this.options.appVersion,
+      )
+      const env = terminal.authCommand
+        ? applyTerminalProxy(baseEnv, this.proxy, this.options.platform)
+        : baseEnv
       pty = spawnPty(terminal.shell.file, terminal.shell.args, {
         name: 'xterm-256color',
         cols: terminal.cols,
         rows: terminal.rows,
         cwd: terminal.cwd,
-        env: shellEnvironment(this.options.env, this.options.platform, this.options.appVersion),
+        env,
       })
     } catch (error) {
       const params = { shell: terminal.shell.file, reason: (error as Error).message }

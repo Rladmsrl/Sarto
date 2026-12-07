@@ -644,9 +644,10 @@ export class PiConnection implements AgentConnection {
     }
   }
 
-  unregister(sessionId: string, target?: SessionTarget): void {
+  unregister(sessionId: string, target?: SessionTarget, options?: { unload?: boolean }): void {
     if (target && this.targets.get(sessionId) !== target) return
     this.targets.delete(sessionId)
+    if (options?.unload) return
     this.unregistered.add(sessionId)
   }
 
@@ -741,7 +742,10 @@ export class PiConnection implements AgentConnection {
     ])
     session.models = Array.isArray(models?.models) ? models.models : []
     session.levels = Array.isArray(levels?.levels) ? levels.levels : []
-    if (!session.hidden) this.hooks.modelProviders?.(modelProviders(session.models))
+    // Sync model providers for regular sessions and hidden options/auth-probe sessions; keep other hidden sessions quiet.
+    if (!session.hidden || session.options.hidden === 'options') {
+      this.hooks.modelProviders?.(modelProviders(session.models))
+    }
     this.took(session, state)
   }
 

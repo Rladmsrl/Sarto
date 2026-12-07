@@ -120,6 +120,7 @@ import {
   type AgyStore,
 } from './agy-subagents'
 import { PromptChain, steersAgy, type ChainAnswer } from './agy-steering'
+import { AcpMetrics } from './acp-metrics'
 import {
   AgyTelemetry,
   agyConversationsFolder,
@@ -496,6 +497,8 @@ export class AcpConnection implements AgentConnection {
   private subagents: AgySubagents | null = null
   /** agy's per-request speed and cache telemetry from its local conversation database. */
   private telemetry: AgyTelemetry | null = null
+  /** Generic stream timing and token metrics tracker for all non-agy ACP harnesses. */
+  private readonly acpMetrics: AcpMetrics | null = null
   /** Where each agy session was opened and with which servers, for sub-agents and context estimates. */
   private readonly agyOpened = new Map<string, { cwd: string; options: SessionOptions }>()
   /** The session each of agy's sub-agents was loaded under. */
@@ -629,6 +632,11 @@ export class AcpConnection implements AgentConnection {
         if (!ctx.method.startsWith('$/')) hooks.ignored(null, `notification ${ctx.method}`)
       })
     this.connection = app.connect(this.tap(transport.stream))
+    if (!this.agy) {
+      this.acpMetrics = new AcpMetrics({
+        target: (id) => this.targets.get(id),
+      })
+    }
   }
 
   static connect(transport: AcpTransport | AgentTransport, hooks: AcpHooks): AcpConnection {
@@ -719,12 +727,14 @@ export class AcpConnection implements AgentConnection {
     const tokens = chunkTokens(update)
     if (!tokens) return
     this.chunkUsage.set(sessionId, addTokenTotals(this.chunkUsage.get(sessionId) ?? null, tokens))
+    this.acpMetrics?.onStepTokens(sessionId, tokens)
   }
 
   /** Sums per-model-call usage reported on goose's custom session notifications. */
   private countGooseCall(params: unknown): void {
     const sessionId = (params as { sessionId?: unknown } | null | undefined)?.sessionId
     if (typeof sessionId !== 'string' || !this.prompting.has(sessionId)) return
+    if (this.targets.get(sessionId)?.context().replaying) return
     const call = gooseCallUsage(params)
     if (!call) return
     const tokens = mapTokenTotals(call.usage)
@@ -739,6 +749,7 @@ export class AcpConnection implements AgentConnection {
       state.ids.add(call.messageId)
     }
     state.tokens = addTokenTotals(state.tokens, tokens)
+    this.acpMetrics?.onStepTokens(sessionId, tokens)
   }
 
   private map(update: SessionUpdate, ctx: MapperContext): MapperOutput {
@@ -872,7 +883,6 @@ export class AcpConnection implements AgentConnection {
       this.notePlanWrite(sessionId, update)
       const ctx = target.context()
       const replaying = ctx.replaying
-      this.countChunk(sessionId, update, replaying)
       const out = this.withAccess(sessionId, this.map(update, ctx))
       target.apply(out)
       if (!replaying && this.agy) {
@@ -901,6 +911,22 @@ export class AcpConnection implements AgentConnection {
       }
       this.noteCommand(sessionId, update, target)
       this.subagents?.noted(sessionId, update, replaying)
+      if (!replaying && this.acpMetrics) {
+        if (
+          (update.sessionUpdate === 'agent_message_chunk' ||
+            update.sessionUpdate === 'agent_thought_chunk') &&
+          (update.content.type !== 'text' || update.content.text !== '')
+        ) {
+          this.acpMetrics.onOutput(sessionId)
+        } else if (
+          update.sessionUpdate === 'tool_call' ||
+          update.sessionUpdate === 'tool_call_update'
+        ) {
+          const done = update.status === 'completed' || update.status === 'failed'
+          this.acpMetrics.onToolState(sessionId, update.toolCallId, done)
+        }
+      }
+      this.countChunk(sessionId, update, replaying)
       if (
         this.telemetry &&
         update.sessionUpdate === 'usage_update' &&
@@ -973,9 +999,10 @@ export class AcpConnection implements AgentConnection {
     }
   }
 
-  unregister(sessionId: string, target?: SessionTarget): void {
+  unregister(sessionId: string, target?: SessionTarget, options?: { unload?: boolean }): void {
     if (target && this.targets.get(sessionId) !== target) return
     this.targets.delete(sessionId)
+    if (options?.unload) return
     this.pending.delete(sessionId)
     this.agyPlans.delete(sessionId)
     this.agyBuildModes.delete(sessionId)
@@ -1018,6 +1045,7 @@ export class AcpConnection implements AgentConnection {
     this.agyTurnNotice.clear()
     this.agyPendingCompact.clear()
     this.agySuppressedMessages.clear()
+    this.acpMetrics?.stop()
     this.connection.close()
     this.transport.close()
   }
@@ -1475,6 +1503,7 @@ export class AcpConnection implements AgentConnection {
     this.subagentParents.delete(sessionId)
     this.subagents?.forget(sessionId)
     this.telemetry?.forget(sessionId)
+    this.acpMetrics?.forget(sessionId)
   }
 
   async listSessions(
@@ -1517,6 +1546,7 @@ export class AcpConnection implements AgentConnection {
     this.prompting.add(sessionId)
     this.chunkUsage.delete(sessionId)
     this.gooseCalls.delete(sessionId)
+    this.acpMetrics?.onPromptStart(sessionId)
     if (this.agy) {
       this.agyTurnNotice.delete(sessionId)
       if (sentCompact(prompt)) this.agyPendingCompact.add(sessionId)
@@ -1579,6 +1609,7 @@ export class AcpConnection implements AgentConnection {
       if (this.telemetry) {
         await this.telemetry.sync(sessionId, this.targets.get(sessionId)).catch(() => {})
       }
+      if (failed) this.acpMetrics?.onPromptEnd(sessionId, 'cancelled', null)
       await this.switchPending(sessionId)
     }
     const { response, tokens, models } = answer!
@@ -1587,6 +1618,7 @@ export class AcpConnection implements AgentConnection {
       tokens: (this.goose ? called : null) ?? tokens ?? (models.length === 0 ? chunked : null),
       models,
     }
+    this.acpMetrics?.onPromptEnd(sessionId, result.stopReason, result.tokens)
     if (planning && result.stopReason === 'end_turn') await this.showPlan(sessionId)
     if (this.agy && result.stopReason === 'end_turn' && compactsAgy(this.version)) {
       if (ranCompact) this.showCompaction(sessionId)

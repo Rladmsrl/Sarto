@@ -3,11 +3,12 @@
 // whether a Claude Code process outside an SDK host still has it open. Only settings, usage and
 // that writer are read, never what was said.
 
-import { readdir, readFile } from 'node:fs/promises'
+import { readdir, readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
 import type { Platform } from '@shared/platform'
 import { canonicalClaudeModel } from '@shared/agents'
 import { harnessOf, type AgentId } from '@shared/thread'
+import { findSessionFile as findPiSessionFile, piFolders } from './pi/session-files'
 import { cacheTtlOfLine, findClaudeTranscript, scanBackwards } from './prompt-cache'
 import { projectsFolder } from './usage/readers/claude'
 
@@ -40,6 +41,8 @@ export interface TranscriptTail {
   uuid: string
   /** A program outside an SDK host wrote it, such as a terminal. */
   outside: boolean
+  /** File modification time (ms), used as a fallback comparison for Pi sessions without a baseline. */
+  updatedAt?: number
 }
 
 /** `configDir`: the configuration folder the session belongs to, null for the default. */
@@ -203,6 +206,42 @@ export async function readTail(
   return found
 }
 
+/**
+ * Scans a Pi session JSONL file backwards and returns the last non-header entry's id and file
+ * modification time, so the host can detect turns appended by a native Pi CLI while released.
+ */
+export async function readPiTail(
+  file: string,
+  options: { limit?: number; chunk?: number } = {},
+): Promise<TranscriptTail | null> {
+  let uuid: string | null = null
+  await scanBackwards(
+    file,
+    (line) => {
+      if (!line.includes('"id"')) return false
+      let json: unknown
+      try {
+        json = JSON.parse(line.toString('utf8'))
+      } catch {
+        return false
+      }
+      if (!isRecord(json) || json.type === 'session') return false
+      const id = stringOr(json.id)
+      if (!id) return false
+      uuid = id
+      return true
+    },
+    options,
+  )
+  if (!uuid) return null
+  const info = await stat(file).catch(() => null)
+  return {
+    uuid,
+    outside: true,
+    ...(info ? { updatedAt: info.mtimeMs } : {}),
+  }
+}
+
 /** Whether a process runs, as far as signal 0 can tell; one of another user's runs too. */
 function alive(pid: number): boolean {
   try {
@@ -250,6 +289,8 @@ export function claudeOutside(deps: {
   platform: Platform
   home: string
   env(): Promise<Record<string, string | undefined>>
+  /** Callback to read a Pi agent's environment for locating externally modified Pi JSONL files. */
+  piEnv?: (agentId: AgentId) => Promise<Record<string, string | undefined>>
   log(level: 'info' | 'warn' | 'error', message: string): void
 }): OutsideReader {
   const root = async (configDir: string | null): Promise<string> =>
@@ -272,7 +313,26 @@ export function claudeOutside(deps: {
       return findHolder(folder, acpSessionId)
     },
     async tail(agentId, projectPath, acpSessionId, configDir) {
-      if (harnessOf(agentId) !== 'claude-code') return null
+      const harness = harnessOf(agentId)
+      if (harness === 'pi') {
+        try {
+          const baseEnv = deps.piEnv ? await deps.piEnv(agentId) : await deps.env()
+          const homeKey = deps.platform === 'win32' ? 'USERPROFILE' : 'HOME'
+          const env: Record<string, string | undefined> = {
+            [homeKey]: deps.home,
+            ...baseEnv,
+            ...(configDir?.trim() ? { PI_CODING_AGENT_DIR: configDir.trim() } : {}),
+          }
+          const folders = await piFolders(env, deps.platform)
+          const file = await findPiSessionFile(folders, projectPath, acpSessionId)
+          if (!file) return null
+          return await readPiTail(file)
+        } catch (error) {
+          deps.log('warn', `Could not read Pi session ${acpSessionId}: ${(error as Error).message}`)
+          return null
+        }
+      }
+      if (harness !== 'claude-code') return null
       const file = await findClaudeTranscript(await root(configDir), projectPath, acpSessionId)
       if (!file) return null
       try {

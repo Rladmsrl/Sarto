@@ -2,7 +2,14 @@
 
 import type { OutlineTitle } from '@shared/agent-host'
 import type { HostMessage } from '../i18n'
-import type { ImageMode, PageBudget, ThreadWrite } from './model'
+import type {
+  ImageMode,
+  PageBudget,
+  PositionedEntry,
+  StoredSession,
+  ThreadHead,
+  ThreadWrite,
+} from './model'
 import type { StoredOrigin } from './origins'
 
 /**
@@ -62,12 +69,22 @@ export type ThreadRequest =
   | { id: number; op: 'putOrigin'; sessionId: string; origin: StoredOrigin }
   | { id: number; op: 'close' }
 
+/** Raw UTF-8 JSON payload for a large `load` response, moved zero-copy via Transferable and parsed once on the host. */
+export interface EncodedThreadLoad {
+  sessionId: string
+  head: ThreadHead
+  session: StoredSession
+  entriesJson: Uint8Array
+  entryCount: number
+  setAside: PositionedEntry[]
+}
+
 export type ThreadReply =
   | { type: 'ready'; status: ThreadDbStatus }
   // The database was damaged and replaced by an empty one, which a reader must open again.
   | { type: 'recovered' }
   | { type: 'log'; level: 'info' | 'warn' | 'error'; message: string }
-  | { type: 'result'; id: number; value: unknown }
+  | { type: 'result'; id: number; value: unknown; encoding?: 'thread-load' }
   | {
       type: 'error'
       id: number

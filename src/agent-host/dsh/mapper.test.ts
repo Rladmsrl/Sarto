@@ -271,6 +271,12 @@ describe('dsh mapper', () => {
       }),
     ])
     expect(thread.session.usage).toMatchObject({ used: 1542, size: 1048576 })
+    expect(thread.session.lastRequest).toMatchObject({
+      input: 1200,
+      cacheRead: 300,
+      cacheWrite: null,
+      output: 42,
+    })
     expect(effects.some((effect) => effect.kind === 'request')).toBe(true)
   })
 

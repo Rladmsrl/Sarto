@@ -144,6 +144,18 @@ function optionalString(o: Fields, key: string, max: number): string | undefined
   return o[key] === undefined ? undefined : string(o, key, max)
 }
 
+const LANGUAGE_TAG = /^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/
+
+function languageTag(o: Fields): string {
+  const value = string(o, 'language', 35)
+  if (!LANGUAGE_TAG.test(value)) throw invalidParams('language must be a language tag')
+  return value
+}
+
+function optionalLanguageTag(o: Fields): string | undefined {
+  return o.language === undefined ? undefined : languageTag(o)
+}
+
 function agentId(o: Fields, key = 'agentId'): AgentId {
   const value = string(o, key, ID_CHARS)
   if (!isAgentId(value)) throw invalidParams(t('agent.unknown', { agent: value }))
@@ -1029,7 +1041,16 @@ export function createValidators(platform: Platform): Validators {
       }
       return { agentId: agentId(o), change: { site: change.site } }
     },
-    'agents.refreshAccount': agentWithForce,
+    'agents.refreshAccount': (params) => {
+      const o = fields(params)
+      const force = optionalFlag(o, 'force')
+      const afterSignIn = optionalFlag(o, 'afterSignIn')
+      return {
+        agentId: agentId(o),
+        ...(force !== undefined ? { force } : {}),
+        ...(afterSignIn !== undefined ? { afterSignIn } : {}),
+      }
+    },
     'agents.options': none,
     'agents.pinModel': (params) => {
       const o = fields(params)
@@ -1052,9 +1073,7 @@ export function createValidators(platform: Platform): Validators {
       const error = o.error
       if (!absent('error') && (typeof error !== 'string' || error.length > REPORT_ERROR_MAX))
         throw invalidParams(`error must be text of at most ${REPORT_ERROR_MAX} characters`)
-      const language = string(o, 'language', 35)
-      if (!/^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/.test(language))
-        throw invalidParams('language must be a language tag')
+      const language = languageTag(o)
       const optAgentId = (key: string): AgentId | null => {
         if (absent(key)) return null
         return agentId({ agentId: o[key] })
@@ -1574,6 +1593,11 @@ export function createValidators(platform: Platform): Validators {
     'sessions.rename': (params) => {
       const o = fields(params)
       return { sessionId: sessionId(o), title: o.title === null ? null : string(o, 'title', 200) }
+    },
+    'sessions.regenerateTitle': (params) => {
+      const o = fields(params)
+      const language = optionalLanguageTag(o)
+      return { sessionId: sessionId(o), ...(language === undefined ? {} : { language }) }
     },
     'sessions.close': session,
     'sessions.pin': (params) => {

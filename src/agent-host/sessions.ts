@@ -252,10 +252,13 @@ import type { LastRequest, OutsideReader } from './outside-sessions'
 import type { CacheTtlReader } from './prompt-cache'
 import type { ModelRequestsReader, RequestsTarget } from './model-requests/reader'
 import type {
+  LastRequest as SessionLastRequest,
   ModelRequestRaw,
   ModelRequestsOverview,
   ModelRequestsPage,
 } from '@shared/model-requests'
+import type { OutputSpeed } from '@shared/output-speed'
+import { addTurnCacheSample, type TurnCacheTotals } from '@shared/prompt-cache'
 import { missedCache, type IdleRelease } from './idle-release'
 import {
   combineReportTexts,
@@ -291,6 +294,7 @@ import {
   MAX_SESSION_PULL_REQUESTS,
   type EarlierAgent,
   type JsonFile,
+  type JsonFileSaveOptions,
   type OutsideValues,
   type PendingCarry,
   type ReturnedFile,
@@ -313,8 +317,10 @@ import {
   expectsNonLatinScript,
   listedTitle,
   localizeSessionTitle,
+  regenerateSessionTitle,
   sanitizeSessionTitleConstraints,
   shouldLocalizeUpstreamTitle,
+  titleConversationContext,
   titleMessageText,
   writeBranchSlug,
   writeSessionTitle,
@@ -333,10 +339,12 @@ import {
   type SubagentState,
   type TurnScope,
 } from './session-updates'
-import { digestEntry, entryJsonBytes } from './threads/digest'
+import { digestEntry, entryJsonBytes, markPageDigested } from './threads/digest'
 import {
   changesStored,
   imageBlobs,
+  INLINE_MEDIA_LIMIT,
+  mapRefs,
   opensTurn,
   pageStart,
   settled,
@@ -893,6 +901,10 @@ interface Live {
   contextUsageVersion: number
   /** Latest accepted disk breakdown, preserved across pending clears to detect stale pre-compaction reads. */
   lastBreakdown: ContextBreakdown | null
+  /** Latest completed main-thread request, preserved when checkpointing mid-request. */
+  lastCompletedRequest: SessionLastRequest | null
+  /** Latest completed turn cache totals, preserved when checkpointing mid-request. */
+  lastCompletedTurnCache: TurnCacheTotals | null
   /** Context revision that produced `lastBreakdown`; prevents late older reads from rewinding it. */
   lastBreakdownRevision: number
   /** Pre-compaction `used` token count remembered while `usage.pending` is active and `lastBreakdown` is null. */
@@ -925,6 +937,10 @@ interface Live {
   switching: boolean
   /** Set while `rewind` stops the session or copies composer attachments. */
   rewindingTurn: boolean
+  /** Whether `cachedPlanProgress` needs recomputing (invalidated on plan changes, replay, or fill). */
+  planProgressDirty: boolean
+  /** Cached latest plan progress so `summary()` does not scan the entire thread on every call. */
+  cachedPlanProgress: PlanProgress | null
 }
 
 const TITLE_LENGTH = 60
@@ -1454,6 +1470,10 @@ export class SessionManager {
   /** Sessions whose outline titles are being written, and when the last failed for others. */
   private readonly titling = new Set<string>()
   private readonly summaryFailedAt = new Map<string, number>()
+  /** In-flight manual AI title regenerations, coalesced per session id. */
+  private readonly regeneratingTitles = new Map<string, Promise<{ title: string }>>()
+  /** Monotonic per-session counter bumped on explicit title mutations to prevent stale AI overwrites. */
+  private readonly titleMutationSeq = new Map<string, number>()
   /** The last `seq` of sessions that are not live, so a reopened session continues it. */
   private readonly seqs = new Map<string, number>()
   private readonly listed = new Map<string, { title: string | null; updatedAt: string | null }>()
@@ -1506,6 +1526,19 @@ export class SessionManager {
   private diskFullAttentionAt = 0
   /** Stops hearing the writes of the files this manager keeps. */
   private readonly fileWatchers: (() => void)[] = []
+  /** Per-session compact JSON cache for incremental `sessions.json` serialization. */
+  private readonly serializedRecords = new Map<string, string>()
+  private readonly dirtySerializedIds = new Set<string>()
+  private dirtyAllSerialized = true
+  /** Reverse indexes for O(children) `children()` and `startedBy()` queries. */
+  private readonly childrenByParent = new Map<string, Set<string>>()
+  private readonly childrenByStarter = new Map<string, Set<string>>()
+  private readonly indexedLinks = new Map<
+    string,
+    { parentId: string | null; startedBy: string | null }
+  >()
+  /** Monotonic per-session stop epoch used to cancel in-flight report microtasks after stop. */
+  private readonly reportStopEpoch = new Map<string, number>()
 
   constructor(private readonly deps: SessionManagerDeps) {
     this.timings = { ...SESSION_TIMINGS, ...deps.timings }
@@ -1534,12 +1567,14 @@ export class SessionManager {
     }
     watchFile(deps.file)
     watchFile(deps.returned)
+    deps.file.setSerializeRaw?.((data) => this.serializeSessionsFile(data))
   }
 
   async load(): Promise<void> {
     const file = await this.deps.file.load()
     for (const record of file.sessions) {
       this.records.set(record.id, record)
+      this.indexRecordLinks(record)
       this.atLaunch.add(record.id)
     }
     this.emptySessionsRemovedAt = file.emptySessionsRemovedAt ?? null
@@ -1673,17 +1708,90 @@ export class SessionManager {
     return record?.projectPath ?? null
   }
 
-  private children(parentId: string): SessionRecord[] {
-    const ids = new Set<string>()
-    const out: SessionRecord[] = []
-    for (const record of [
-      ...this.records.values(),
-      ...[...this.live.values()].map((l) => l.record),
-    ]) {
-      if (record.parentId === parentId && !ids.has(record.id)) {
-        ids.add(record.id)
-        out.push(record)
+  private indexRecordLinks(record: SessionRecord): void {
+    const nextParent = record.parentId ?? null
+    const nextStarter = record.startedBy ?? null
+    const prev = this.indexedLinks.get(record.id)
+    if (prev && prev.parentId === nextParent && prev.startedBy === nextStarter) return
+    if (prev) {
+      if (prev.parentId !== null) {
+        const set = this.childrenByParent.get(prev.parentId)
+        if (set) {
+          set.delete(record.id)
+          if (set.size === 0) this.childrenByParent.delete(prev.parentId)
+        }
       }
+      if (prev.startedBy !== null) {
+        const set = this.childrenByStarter.get(prev.startedBy)
+        if (set) {
+          set.delete(record.id)
+          if (set.size === 0) this.childrenByStarter.delete(prev.startedBy)
+        }
+      }
+    }
+    if (nextParent === null && nextStarter === null) {
+      this.indexedLinks.delete(record.id)
+      return
+    }
+    this.indexedLinks.set(record.id, { parentId: nextParent, startedBy: nextStarter })
+    if (nextParent !== null) {
+      let set = this.childrenByParent.get(nextParent)
+      if (!set) {
+        set = new Set()
+        this.childrenByParent.set(nextParent, set)
+      }
+      set.add(record.id)
+    }
+    if (nextStarter !== null) {
+      let set = this.childrenByStarter.get(nextStarter)
+      if (!set) {
+        set = new Set()
+        this.childrenByStarter.set(nextStarter, set)
+      }
+      set.add(record.id)
+    }
+  }
+
+  private unindexRecordLinks(sessionId: string): void {
+    const remaining = this.live.get(sessionId)?.record ?? this.records.get(sessionId)
+    if (remaining) {
+      this.indexRecordLinks(remaining)
+      return
+    }
+    const prev = this.indexedLinks.get(sessionId)
+    if (!prev) return
+    this.indexedLinks.delete(sessionId)
+    if (prev.parentId !== null) {
+      const set = this.childrenByParent.get(prev.parentId)
+      if (set) {
+        set.delete(sessionId)
+        if (set.size === 0) this.childrenByParent.delete(prev.parentId)
+      }
+    }
+    if (prev.startedBy !== null) {
+      const set = this.childrenByStarter.get(prev.startedBy)
+      if (set) {
+        set.delete(sessionId)
+        if (set.size === 0) this.childrenByStarter.delete(prev.startedBy)
+      }
+    }
+  }
+
+  private planProgressOf(live: Live): PlanProgress | null {
+    if (live.planProgressDirty) {
+      live.cachedPlanProgress = planProgress(live.thread)
+      live.planProgressDirty = false
+    }
+    return live.cachedPlanProgress
+  }
+
+  private children(parentId: string): SessionRecord[] {
+    const childIds = this.childrenByParent.get(parentId)
+    if (!childIds || childIds.size === 0) return []
+    const out: SessionRecord[] = []
+    for (const id of childIds) {
+      const record = this.live.get(id)?.record ?? this.records.get(id)
+      if (record && record.parentId === parentId) out.push(record)
     }
     return out
   }
@@ -1738,6 +1846,7 @@ export class SessionManager {
   // Summaries and patches.
 
   private persistedUnread(record: SessionRecord): boolean {
+    if (record.origin === 'subagent') return false
     return record.lastViewedAt !== null && record.updatedAt > record.lastViewedAt
   }
 
@@ -1751,7 +1860,8 @@ export class SessionManager {
     if (permissionCount > 0) attention = 'permission'
     else if (status === 'failed' || (session?.error && status !== 'running' && !live?.errorSeen))
       attention = 'error'
-    else if (live ? live.unread : this.persistedUnread(record)) attention = 'unread'
+    else if (record.origin !== 'subagent' && (live ? live.unread : this.persistedUnread(record)))
+      attention = 'unread'
     const git = this.deps.git()
     const pr =
       record.branch && git
@@ -1782,7 +1892,7 @@ export class SessionManager {
       pinnedAt: record.pinnedAt ?? null,
       archivedAt: record.archivedAt ?? null,
       acpSessionId: record.acpSessionId || null,
-      plan: live ? planProgress(live.thread) : null,
+      plan: live ? this.planProgressOf(live) : null,
       turnStartedAt: live?.thread.session.turnStartedAt ?? null,
       activity:
         live && (status === 'running' || status === 'awaiting_permission')
@@ -1907,8 +2017,9 @@ export class SessionManager {
     return false
   }
 
-  private allRecords(): SessionRecord[] {
-    return [...this.records.values(), ...[...this.live.values()].map((l) => l.record)]
+  private *allRecords(): IterableIterator<SessionRecord> {
+    yield* this.records.values()
+    for (const live of this.live.values()) yield live.record
   }
 
   /** The folder a session works in, for the tools that read its files; null when unknown. */
@@ -1920,6 +2031,7 @@ export class SessionManager {
   /** Sends the summary to every port if it changed, after the session's pending patches. */
   private touch(sessionId: string): void {
     if (!this.has(sessionId)) return
+    if (this.records.has(sessionId)) this.dirtySerializedIds.add(sessionId)
     const summary = this.summary(sessionId)
     const live = this.live.get(sessionId)
     if (live) live.stillShown = JSON.stringify(summary.stillRunning ?? null)
@@ -1968,10 +2080,41 @@ export class SessionManager {
     this.deps.events.busy(this.busyCounts)
   }
 
-  private emit(live: Live, patches: readonly Patch[]): void {
+  private emit(live: Live, patches: readonly Patch[], options?: { deferTouch?: boolean }): boolean {
     let plan = false
     let activity = false
-    for (const patch of patches) {
+    for (const rawPatch of patches) {
+      let patch = rawPatch
+      if (
+        patch.op === 'session.update' &&
+        'lastRequest' in patch.changes &&
+        !('turnCache' in patch.changes)
+      ) {
+        const nextReq = patch.changes.lastRequest
+        if (nextReq === null || nextReq === undefined) {
+          patch = { ...patch, changes: { ...patch.changes, turnCache: null } }
+        } else {
+          const turnSince =
+            'turnStartedAt' in patch.changes
+              ? (patch.changes.turnStartedAt ?? null)
+              : live.thread.session.turnStartedAt
+          const nextTurnCache = addTurnCacheSample(
+            live.thread.session.turnCache,
+            nextReq,
+            turnSince,
+          )
+          if (nextTurnCache) {
+            patch = { ...patch, changes: { ...patch.changes, turnCache: nextTurnCache } }
+          } else if (
+            nextReq.output !== null &&
+            live.thread.session.turnCache &&
+            (live.thread.session.turnCache.since !== turnSince ||
+              (turnSince === null && live.thread.session.turnCache.lastStep?.at !== nextReq.at))
+          ) {
+            patch = { ...patch, changes: { ...patch.changes, turnCache: null } }
+          }
+        }
+      }
       if (patch.op === 'thread.reset') {
         const keeper = new ReplayKeeper(live.thread)
         live.keeper = keeper.empty ? null : keeper
@@ -1981,7 +2124,9 @@ export class SessionManager {
         for (const entry of keeper.before(patch.entry)) this.apply(live, { op: 'entry.add', entry })
       }
       if (!this.apply(live, patch)) continue
-      plan ||= changesPlan(live.thread, patch)
+      const changedPlan = changesPlan(live.thread, patch)
+      if (changedPlan) live.planProgressDirty = true
+      plan ||= changedPlan
       activity = live.activity.follow(live.thread, patch, this.now()) || activity
       if (keeper && patch.op === 'entry.add') {
         for (const entry of keeper.after(patch.entry)) this.apply(live, { op: 'entry.add', entry })
@@ -1990,7 +2135,9 @@ export class SessionManager {
     this.scheduleFlush(live)
     this.scheduleCheckpoint(live)
     // A replay ends with a summary of its own, which carries the plan it brought back.
-    if ((plan || activity) && !live.replaying) this.touch(live.id)
+    const shouldTouch = (plan || activity) && !live.replaying
+    if (shouldTouch && !options?.deferTouch) this.touch(live.id)
+    return shouldTouch
   }
 
   /** Applies one patch and queues it to send; false for one the thread could not take. */
@@ -3056,6 +3203,18 @@ export class SessionManager {
         break
       case 'session.update':
         if (changesStored(patch.changes)) live.sessionDirty = true
+        if ('lastRequest' in patch.changes) {
+          const next = patch.changes.lastRequest
+          if (next === null || next === undefined) {
+            live.lastCompletedRequest = null
+            live.lastCompletedTurnCache = null
+          } else if (next.output !== null) {
+            live.lastCompletedRequest = next
+            live.lastCompletedTurnCache = live.thread.session.turnCache ?? null
+          }
+        } else if ('turnCache' in patch.changes) {
+          live.lastCompletedTurnCache = patch.changes.turnCache ?? null
+        }
         break
       case 'thread.reset':
         live.positions.clear()
@@ -3156,27 +3315,36 @@ export class SessionManager {
       return
     }
     const replace = live.rewrite
-    const entries: PositionedEntry[] = []
+    const rawEntries: PositionedEntry[] = []
     for (const id of replace ? live.thread.order : live.dirty) {
       const entry = live.thread.byId[id]
       const pos = live.positions.get(id)
-      if (entry && pos !== undefined) entries.push({ pos, entry })
+      if (entry && pos !== undefined) rawEntries.push({ pos, entry })
     }
     const blobs = [...live.blobs.values()]
+    const prepared = prepareEntryImagesForWrite(rawEntries, blobs)
+    const setAsidePrepared =
+      replace || live.setAsideDirty ? prepareEntryImagesForWrite(live.setAside ?? [], blobs) : null
     const change: ThreadWrite = {
       head: { agentId: live.record.agentId, acpSessionId: live.record.acpSessionId },
-      entries,
+      entries: prepared.entries,
       ...(replace ||
       live.sessionDirty ||
       (final &&
         live.thread.session.config.length > 0 &&
         !isSyntheticOnlyConfig(live.thread.session.config))
-        ? { session: storedSession(live.thread.session) }
+        ? {
+            session: storedSession(
+              live.thread.session,
+              live.lastCompletedRequest,
+              live.lastCompletedTurnCache,
+            ),
+          }
         : {}),
       ...(replace ? { replace: true } : {}),
       ...(blobs.length > 0 ? { blobs } : {}),
       ...(!replace && live.cutAt !== null ? { cut: live.cutAt } : {}),
-      ...(replace || live.setAsideDirty ? { setAside: live.setAside ?? [] } : {}),
+      ...(setAsidePrepared ? { setAside: setAsidePrepared.entries } : {}),
     }
     live.dirty = new Set()
     live.sessionDirty = false
@@ -3190,6 +3358,14 @@ export class SessionManager {
         live.writeFailures = 0
         live.retryAt = 0
         this.noteDiskWriteSucceeded(`threads:${live.id}`, live.id)
+        if (this.live.get(live.id) === live) {
+          if (prepared.downgrades.size > 0) {
+            downgradeLiveEntryImages(live.thread.byId, prepared.downgrades)
+          }
+          if (setAsidePrepared && setAsidePrepared.downgrades.size > 0 && live.setAside) {
+            downgradeSetAsideImages(live.setAside, setAsidePrepared.downgrades)
+          }
+        }
       },
       (error: unknown) => this.writeFailed(live, change, write, error),
     )
@@ -3561,14 +3737,20 @@ export class SessionManager {
   /** The view of a session that is not live, with its stored page; empty without one. */
   private storedSnapshot(record: SessionRecord, page: ThreadPage | null): SessionSnapshot {
     const view = this.closedView(record)
-    return {
+    const storedUsage = reconcileCacheTtl(page?.session.usage, record.cache)
+    const snapshot: SessionSnapshot = {
       session: page
         ? {
             ...view,
             config: page.session.config,
             commands: page.session.commands,
-            usage: page.session.usage,
+            usage: storedUsage ?? null,
             ...storedContext(page.session.context),
+            ...storedMetrics(
+              page.session.speed ?? null,
+              page.session.lastRequest ?? null,
+              page.session.turnCache ?? null,
+            ),
           }
         : view,
       entries: page ? page.entries.map(settled) : [],
@@ -3576,6 +3758,7 @@ export class SessionManager {
       older: page?.older ?? null,
       plan: page?.plan ?? null,
     }
+    return page?.digested ? markPageDigested(snapshot) : snapshot
   }
 
   /** The index of the first entry at or after a position. */
@@ -3644,9 +3827,9 @@ export class SessionManager {
       return this.page(sessionId, before, from, images, budget)
     }
     const shown = await this.pageWithTurnUsage(sessionId, page)
-    return shown
-      ? { entries: shown.entries.map(settled), older: shown.older }
-      : { entries: [], older: null }
+    if (!shown) return { entries: [], older: null }
+    const result: OlderPage = { entries: shown.entries.map(settled), older: shown.older }
+    return shown.digested ? markPageDigested(result) : result
   }
 
   /** One entry of the thread whole, as a device opens a step its page held as a digest. */
@@ -4112,6 +4295,8 @@ export class SessionManager {
       usageVersion: 0,
       contextUsageVersion: 0,
       lastBreakdown: null,
+      lastCompletedRequest: null,
+      lastCompletedTurnCache: null,
       lastBreakdownRevision: -1,
       pendingCompactionUsed: null,
       contextOverflowCompactTried: false,
@@ -4128,8 +4313,11 @@ export class SessionManager {
       rewinding: null,
       switching: false,
       rewindingTurn: false,
+      planProgressDirty: true,
+      cachedPlanProgress: null,
     }
     this.live.set(record.id, live)
+    this.indexRecordLinks(record)
     this.deps.agents.sessionsChanged(record.agentId)
     return live
   }
@@ -4626,7 +4814,7 @@ export class SessionManager {
     }
   }
 
-  private dropLive(live: Live): void {
+  private dropLive(live: Live, options?: { unload?: boolean }): void {
     this.stopSuggesting(live.id)
     // A card still waiting goes unanswered; the session's next start asks again.
     const card = this.projectCards.get(live.id)
@@ -4647,10 +4835,11 @@ export class SessionManager {
     if (live.interSessionTimer) clearTimeout(live.interSessionTimer)
     live.interSessionTimer = null
     if (live.turn?.fallback) clearTimeout(live.turn.fallback)
-    live.connection?.unregister(live.record.acpSessionId, live.target)
+    live.connection?.unregister(live.record.acpSessionId, live.target, options)
     this.deps.mcp?.detached(live.id)
     this.seqs.set(live.id, live.seq)
     this.live.delete(live.id)
+    this.unindexRecordLinks(live.id)
     this.syncIdleRelease()
     this.updateBusy()
     this.deps.agents.sessionsChanged(live.record.agentId)
@@ -4667,15 +4856,59 @@ export class SessionManager {
     idle.setActive(false)
   }
 
-  private saveIndex(): void {
+  /** Incrementally serializes `sessions.json`, only re-stringifying dirty session records. */
+  private serializeSessionsFile(data: SessionsFile): string {
+    if (this.dirtyAllSerialized) {
+      this.serializedRecords.clear()
+      this.dirtySerializedIds.clear()
+      this.dirtyAllSerialized = false
+    }
+    const parts: string[] = new Array(data.sessions.length)
+    for (let i = 0; i < data.sessions.length; i++) {
+      const record = data.sessions[i]!
+      let json = this.dirtySerializedIds.has(record.id)
+        ? undefined
+        : this.serializedRecords.get(record.id)
+      if (json === undefined) {
+        json = JSON.stringify(record)
+        this.serializedRecords.set(record.id, json)
+        this.dirtySerializedIds.delete(record.id)
+      }
+      parts[i] = json
+    }
+    if (this.serializedRecords.size > data.sessions.length) {
+      const active = new Set<string>()
+      for (const record of data.sessions) active.add(record.id)
+      for (const id of this.serializedRecords.keys()) {
+        if (!active.has(id)) this.serializedRecords.delete(id)
+      }
+    }
+    const tail =
+      data.emptySessionsRemovedAt === undefined
+        ? ''
+        : `,"emptySessionsRemovedAt":${JSON.stringify(data.emptySessionsRemovedAt)}`
+    return `{"version":${data.version},"sessions":[${parts.join(',')}]${tail}}`
+  }
+
+  private saveIndex(dirtyIds?: string | readonly string[], options?: JsonFileSaveOptions): void {
+    if (dirtyIds === undefined) {
+      this.dirtyAllSerialized = true
+    } else if (typeof dirtyIds === 'string') {
+      this.dirtySerializedIds.add(dirtyIds)
+    } else {
+      for (const id of dirtyIds) this.dirtySerializedIds.add(id)
+    }
     // JsonFile serializes when it writes, so the latest records go out without copies here.
-    this.deps.file.save({
-      version: 1,
-      sessions: [...this.records.values()],
-      ...(this.emptySessionsRemovedAt === null
-        ? {}
-        : { emptySessionsRemovedAt: this.emptySessionsRemovedAt }),
-    })
+    this.deps.file.save(
+      {
+        version: 1,
+        sessions: [...this.records.values()],
+        ...(this.emptySessionsRemovedAt === null
+          ? {}
+          : { emptySessionsRemovedAt: this.emptySessionsRemovedAt }),
+      },
+      options,
+    )
   }
 
   private persist(live: Live): void {
@@ -4703,13 +4936,15 @@ export class SessionManager {
       live.record.config = agentValues(session.config)
     }
     this.records.set(live.id, live.record)
-    this.saveIndex()
+    this.indexRecordLinks(live.record)
+    this.saveIndex(live.id)
   }
 
   private save(live: Live): void {
     const added = !this.records.has(live.id)
     live.saved = true
     this.records.set(live.id, live.record)
+    this.indexRecordLinks(live.record)
     this.persist(live)
     if (added) this.writeIndexNow()
     this.scheduleCheckpoint(live)
@@ -4743,7 +4978,16 @@ export class SessionManager {
     const hadConfigPatch =
       !live.replaying &&
       output.patches.some((patch) => patch.op === 'session.update' && 'config' in patch.changes)
-    if (output.patches.length > 0) this.emit(live, output.patches)
+    // Pure streaming text/output deltas with no effects cannot change any summary field; skip redundant touch().
+    let summaryRelevant =
+      output.effects.length > 0 ||
+      hadUsagePatch ||
+      hadConfigPatch ||
+      output.patches.some((patch) => patch.op !== 'entry.appendText')
+    if (output.patches.length > 0) {
+      const emitTouched = this.emit(live, output.patches, { deferTouch: true })
+      if (emitTouched) summaryRelevant = true
+    }
     if (hadUsagePatch) {
       live.usageVersion++
       if (!live.thread.session.usage?.pending) live.pendingCompactionUsed = null
@@ -4825,7 +5069,7 @@ export class SessionManager {
       live.contextRevision++
       this.refreshContext(live, this.timings.contextDebounceMs)
     }
-    this.touch(live.id)
+    if (summaryRelevant) this.touch(live.id)
   }
 
   private applyEffect(live: Live, effect: MapperEffect): void {
@@ -4854,6 +5098,7 @@ export class SessionManager {
           const fallback = this.firstUserText(live)
           if (fallback) this.update(live, { title: fallback })
         } else if (explicit) {
+          this.bumpTitleMutation(live.id)
           live.record.titleSource = 'given'
         } else {
           live.record.titleSource = 'agent'
@@ -4972,7 +5217,9 @@ export class SessionManager {
 
   /** Keeps the lifetime already known when the transcript names none. */
   private async readCacheTtl(live: Live): Promise<void> {
+    const sessionId = live.id
     const { agentId, acpSessionId, configDir } = live.record
+    const prevUsage = live.thread.session.usage
     let ttl: number | null
     try {
       ttl =
@@ -4985,16 +5232,66 @@ export class SessionManager {
     } catch (error) {
       this.deps.diagnostics.log(
         'warn',
-        `Session ${live.id}: could not read the prompt cache: ${(error as Error).message}`,
+        `Session ${sessionId}: could not read the prompt cache: ${(error as Error).message}`,
       )
       return
     }
-    if (this.stopped || ttl === null || live.closing || this.live.get(live.id) !== live) return
-    const usage = live.thread.session.usage
-    if (!usage?.cache || usage.cache.ttl === ttl) return
-    this.update(live, { usage: { ...usage, cache: { ...usage.cache, ttl } } })
-    this.persist(live)
-    this.touch(live.id)
+    if (this.stopped || ttl === null) return
+    const current = this.live.get(sessionId)
+    if (current && !current.closing && !current.removing) {
+      if (current.record.agentId !== agentId || current.record.acpSessionId !== acpSessionId) {
+        return
+      }
+      const usage = current.thread.session.usage
+      if (!usage?.cache || usage.cache.ttl === ttl) return
+      this.update(current, { usage: { ...usage, cache: { ...usage.cache, ttl } } })
+      this.persist(current)
+      this.touch(sessionId)
+      return
+    }
+    // If the session was released while idle during the read delay, still persist the resolved TTL.
+    if (live.removing || current?.removing) return
+    const record = this.records.get(sessionId)
+    if (!record || record.agentId !== agentId || record.acpSessionId !== acpSessionId) return
+    const baseCache = current
+      ? current.thread.session.usage?.pending
+        ? undefined
+        : current.thread.session.usage?.cache
+      : record.cache
+    if (!baseCache || baseCache.ttl === ttl) return
+    const nextCache = { ...baseCache, ttl }
+    record.cache = nextCache
+    this.saveIndex(sessionId)
+    if (current === live && current.closing && current.thread.session.usage) {
+      this.update(current, {
+        usage: { ...current.thread.session.usage, cache: nextCache },
+      })
+    } else if (
+      !current &&
+      prevUsage &&
+      !prevUsage.pending &&
+      prevUsage.cache?.lastRequestAt === baseCache.lastRequestAt
+    ) {
+      const ports = this.watchers.get(sessionId)
+      if (ports && ports.size > 0) {
+        const seq = (this.seqs.get(sessionId) ?? 0) + 1
+        this.seqs.set(sessionId, seq)
+        this.deps.events.patches(
+          {
+            sessionId,
+            seq,
+            patches: [
+              {
+                op: 'session.update',
+                changes: { usage: { ...prevUsage, cache: nextCache } },
+              },
+            ],
+          },
+          [...ports],
+        )
+      }
+    }
+    this.touch(sessionId)
   }
 
   private firstUserText(live: Live): string | null {
@@ -5142,7 +5439,6 @@ export class SessionManager {
             },
           ])
         }
-        if (!child.replaying && !this.inFront(child.id)) child.unread = true
         break
       }
       case 'unknown':
@@ -5213,7 +5509,9 @@ export class SessionManager {
       const record = this.recordOf(id)
       if (previous?.has(id) && next.has(id)) continue
       this.tellViewers(id)
-      this.markViewed(id, record)
+      if (this.inFront(id) || this.persistedUnread(record) || this.live.get(id)?.unread) {
+        this.markViewed(id, record)
+      }
       const live = this.live.get(id)
       if (!live) continue
       live.hiddenSince = this.inFront(live.id) ? null : this.now()
@@ -5336,14 +5634,22 @@ export class SessionManager {
 
   private markViewed(sessionId: string, record: SessionRecord): void {
     this.deps.events.seen(sessionId)
-    record.lastViewedAt = this.now()
     const live = this.live.get(sessionId)
+    const wasPersistedUnread = this.persistedUnread(record)
+    const needsLastViewedInit = record.lastViewedAt === null && record.origin !== 'subagent'
+    const hadLiveUnread = live?.unread === true
+    const hadUnseenError = live !== undefined && !live.errorSeen
     if (live) {
       live.unread = false
       live.errorSeen = true
     }
-    if (this.records.has(sessionId)) this.saveIndex()
-    this.touch(sessionId)
+    if (wasPersistedUnread || hadLiveUnread || needsLastViewedInit) {
+      record.lastViewedAt = Math.max(this.now(), record.updatedAt)
+      if (this.records.has(sessionId)) this.saveIndex(sessionId, { delayMs: 8_000 })
+      this.touch(sessionId)
+      return
+    }
+    if (hadUnseenError) this.touch(sessionId)
   }
 
   // Creating, opening and recovering.
@@ -6526,8 +6832,18 @@ export class SessionManager {
   private seedCache(live: Live): void {
     const usage = live.thread.session.usage
     const cache = live.record.cache
-    if (!usage || usage.pending || usage.cache || !cache) return
-    this.update(live, { usage: { ...usage, cache } })
+    if (!usage || usage.pending || !cache) return
+    if (!usage.cache) {
+      this.update(live, { usage: { ...usage, cache } })
+      return
+    }
+    if (
+      cache.ttl !== null &&
+      usage.cache.lastRequestAt === cache.lastRequestAt &&
+      usage.cache.ttl !== cache.ttl
+    ) {
+      this.update(live, { usage: { ...usage, cache: { ...usage.cache, ttl: cache.ttl } } })
+    }
   }
 
   /**
@@ -7629,13 +7945,15 @@ export class SessionManager {
     return live
   }
 
-  /** Whether a program outside Sarto may share the session: a user's Claude Code session. */
+  /** Whether a program outside Sarto may share the session: a user's Claude Code or Pi session. */
   private sharedOutside(record: SessionRecord): boolean {
+    const harness = harnessOf(record.agentId)
     return (
       this.deps.outside !== undefined &&
-      harnessOf(record.agentId) === 'claude-code' &&
+      (harness === 'claude-code' || harness === 'pi') &&
       record.origin === 'user' &&
-      record.acpSessionId !== ''
+      record.acpSessionId !== '' &&
+      this.deps.agents.has(record.agentId)
     )
   }
 
@@ -7654,13 +7972,23 @@ export class SessionManager {
     const tail = await this.deps
       .outside!.tail(record.agentId, workDir(record), record.acpSessionId, record.configDir ?? null)
       .catch(() => null)
-    return tail?.outside === true && tail.uuid !== record.outsideTail
+    if (!tail?.outside) return false
+    if (harnessOf(record.agentId) === 'pi') {
+      if (record.outsideTail === undefined) {
+        if (tail.updatedAt !== undefined && tail.updatedAt > record.updatedAt) return true
+        record.outsideTail = tail.uuid
+        this.saveIndex(record.id)
+        return false
+      }
+      return tail.uuid !== record.outsideTail
+    }
+    return tail.uuid !== record.outsideTail
   }
 
   /**
-   * Where a Claude Code session stands against a program outside Sarto: `held` while one has it
-   * open, `written` once one wrote what the stored thread lacks, else `current`. A held session is
-   * not read, since its writer is not done.
+   * Where a Claude Code or Pi session stands against a program outside Sarto: `held` while one has
+   * it open, `written` once one wrote what the stored thread lacks, else `current`. A held session
+   * is not read, since its writer is not done.
    */
   private async outsideState(record: SessionRecord): Promise<'held' | 'written' | 'current'> {
     if (await this.heldBy(record)) return 'held'
@@ -7669,13 +7997,14 @@ export class SessionManager {
 
   /** Keeps the last message an outside program wrote that the thread now holds, after a replay. */
   private async noteOutsideTail(record: SessionRecord): Promise<void> {
-    if (!this.deps.outside || harnessOf(record.agentId) !== 'claude-code') return
+    const harness = harnessOf(record.agentId)
+    if (!this.deps.outside || (harness !== 'claude-code' && harness !== 'pi')) return
     const tail = await this.deps.outside
       .tail(record.agentId, workDir(record), record.acpSessionId, record.configDir ?? null)
       .catch(() => null)
     if (!tail?.outside || tail.uuid === record.outsideTail) return
     record.outsideTail = tail.uuid
-    this.saveIndex()
+    this.saveIndex(record.id)
   }
 
   /** Puts a stored thread, settled, into a session that just went live. */
@@ -7716,18 +8045,22 @@ export class SessionManager {
       live.nextPos = Math.max(live.nextPos, pos + 1)
       live.counter = Math.max(live.counter, idNumber(entry.id))
     }
-    const { config, commands, usage, context } = stored.session
+    const { config, commands, usage, context, speed, lastRequest, turnCache } = stored.session
     live.thread = {
       session: {
         ...live.thread.session,
         config: this.deps.agents.restoreConfig(live.record.agentId, config, live.record),
         commands,
-        usage,
+        usage: reconcileCacheTtl(usage, live.record.cache),
         ...storedContext(context),
+        ...storedMetrics(speed ?? null, lastRequest ?? null, turnCache ?? null),
       },
       order,
       byId,
     }
+    live.lastCompletedRequest = lastRequest ?? null
+    live.lastCompletedTurnCache = turnCache ?? null
+    live.planProgressDirty = true
     this.scheduleCheckpoint(live)
   }
 
@@ -8721,6 +9054,7 @@ export class SessionManager {
       // Speed is the old agent's model; the new one may not be timed at all.
       speed: undefined,
       lastRequest: null,
+      turnCache: null,
       suggestion: null,
       ...(leftModelHost ? { modelHost: null } : {}),
       status: 'closed',
@@ -9292,7 +9626,29 @@ export class SessionManager {
       !live.record.modelHost &&
       this.deps.agents.status(live.record.agentId).capabilities.steering
     ) {
-      return (await this.steerItem(live, itemId)) ? 'steered' : 'queued'
+      if (await this.steerItem(live, itemId)) return 'steered'
+      if (
+        !live.turn ||
+        live.turn.ended ||
+        canSend(live.thread.session.status) ||
+        !live.thread.session.queue.some((i) => i.id === itemId)
+      ) {
+        if (
+          canSend(live.thread.session.status) &&
+          live.thread.session.queue.some((i) => i.id === itemId)
+        ) {
+          this.drainQueue(live, true)
+        }
+        return 'queued'
+      }
+      live.sendNext = true
+      try {
+        await this.cancel(live.id)
+      } catch (error) {
+        live.sendNext = false
+        throw error
+      }
+      return 'interrupted'
     }
     const { queue } = live.thread.session
     const item = queue.find((i) => i.id === itemId)
@@ -9785,6 +10141,167 @@ export class SessionManager {
     this.commitWrittenTitle(live, current, record, title)
   }
 
+  private bumpTitleMutation(sessionId: string): number {
+    const next = (this.titleMutationSeq.get(sessionId) ?? 0) + 1
+    this.titleMutationSeq.set(sessionId, next)
+    return next
+  }
+
+  /**
+   * Resolves the lightweight model target for manual session title regeneration.
+   * Honors a pinned lightweight model strictly; otherwise prefers the session's own hidden-capable
+   * agent and falls back to an available hidden-capable agent when the session's agent is disabled
+   * or cannot remove hidden sessions cleanly.
+   */
+  private resolveRegenerateTitleTarget(
+    record: SessionRecord,
+    sessionModel: string | null,
+  ): LightTarget | null {
+    const { lightModel } = this.deps.settings()
+    if (lightModel.mode === 'pinned') {
+      const target = lightTarget(lightModel, record.agentId, sessionModel)
+      const usesModelHost = Boolean(record.modelHost && harnessOf(target.agentId) === 'claude-code')
+      if (
+        !this.deps.agents.has(target.agentId) ||
+        (!usesModelHost && this.deps.agents.isDisabled?.(target.agentId))
+      ) {
+        return null
+      }
+      return target
+    }
+    const usesSessionModelHost = Boolean(
+      record.modelHost && harnessOf(record.agentId) === 'claude-code',
+    )
+    const sessionAgentAvailable =
+      this.deps.agents.has(record.agentId) &&
+      (usesSessionModelHost || !this.deps.agents.isDisabled?.(record.agentId))
+    if (sessionAgentAvailable) {
+      const existingRuntime = usesSessionModelHost ? null : this.deps.agents.runtime(record.agentId)
+      if (existingRuntime) {
+        if (existingRuntime.connection.hiddenSessions) {
+          return lightTarget(lightModel, record.agentId, sessionModel)
+        }
+      } else if (
+        (usesSessionModelHost || this.lightUsable(record.agentId)) &&
+        supportsHiddenPrompts(record.agentId)
+      ) {
+        return lightTarget(lightModel, record.agentId, sessionModel)
+      }
+    }
+    const fallback =
+      typeof this.deps.agents.ids === 'function' ? (this.lightAgents()[0]?.agentId ?? null) : null
+    if (fallback !== null) {
+      return lightTarget(lightModel, fallback, null)
+    }
+    return null
+  }
+
+  /**
+   * Manually regenerates a session's title with the configured lightweight model from its latest
+   * conversation context without inserting any messages into the main thread. Concurrent calls for
+   * the same session share one in-flight run.
+   */
+  regenerateTitle(sessionId: string, language?: string): Promise<{ title: string }> {
+    const existing = this.regeneratingTitles.get(sessionId)
+    if (existing) return existing
+    const run = this.runRegenerateTitle(sessionId, language).finally(() => {
+      if (this.regeneratingTitles.get(sessionId) === run) {
+        this.regeneratingTitles.delete(sessionId)
+      }
+    })
+    this.regeneratingTitles.set(sessionId, run)
+    return run
+  }
+
+  private async runRegenerateTitle(
+    sessionId: string,
+    language?: string,
+  ): Promise<{ title: string }> {
+    const startSeq = this.titleMutationSeq.get(sessionId) ?? 0
+    const live = this.live.get(sessionId)
+    const record = live?.record ?? this.recordOf(sessionId)
+    let entries: ThreadEntry[] = []
+    if (live) {
+      this.flushPatches(live)
+      entries = threadEntries(live.thread)
+    } else {
+      const stored = await this.readThread(record)
+      if (stored) entries = stored.entries.map((item) => item.entry)
+    }
+    const rawFallbackTitle = live ? live.thread.session.title : record.title
+    const cleanedFallback =
+      rawFallbackTitle === null ? null : titleWithoutAhead(rawFallbackTitle) || null
+    const fallbackTitle = record.customTitle ?? cleanedFallback
+    const context = titleConversationContext(entries, {
+      title: fallbackTitle,
+      description: record.description,
+    })
+    if (context === '') {
+      throw new HostError('conflict', t('session.title.noContent'))
+    }
+    const sessionModel = live
+      ? (modelOf(live.thread.session.config) ?? record.model ?? null)
+      : (record.model ?? null)
+    const target = this.resolveRegenerateTitleTarget(record, sessionModel)
+    if (target === null) {
+      throw new HostError('agent_error', t('session.title.noAgent'))
+    }
+    const agent = this.deps.agents.name(target.agentId)
+    let rawTitle: string
+    try {
+      const writer = await this.lightRuntimeFor(target.agentId, record.modelHost)
+      if (this.stopped) throw new HostError('agent_error', t('session.title.noAgent'))
+      await mkdir(this.deps.reportsDir, { recursive: true })
+      const constraints = this.sessionTitleConstraints()
+      rawTitle = await regenerateSessionTitle(writer, {
+        dir: this.deps.reportsDir,
+        model: target.model,
+        context,
+        language: language ?? this.hostTitleLanguage(),
+        ...(constraints ? { constraints } : {}),
+        log: (line) => this.deps.diagnostics.log('warn', line),
+      })
+    } catch (error) {
+      if (error instanceof HostError) throw error
+      const reason = error instanceof Error ? error.message : String(error)
+      this.deps.diagnostics.log(
+        'warn',
+        `${agent}: could not regenerate title of session ${sessionId}: ${logText(error)}`,
+      )
+      throw new HostError('agent_error', t('session.title.failed', { agent, reason }))
+    }
+    const cleaned = titleWithoutAhead(rawTitle).trim()
+    if (!cleaned) {
+      const reason = t('light.noTitle')
+      this.deps.diagnostics.log(
+        'warn',
+        `${agent}: could not regenerate title of session ${sessionId}: its reply held no title`,
+      )
+      throw new HostError('agent_error', t('session.title.failed', { agent, reason }))
+    }
+    const currentLive = this.live.get(sessionId)
+    const currentRecord = currentLive?.record ?? this.records.get(sessionId)
+    if (!currentRecord) throw notFound(t('session.notFound'))
+    // Preserve an explicit rename that happened after regeneration started instead of overwriting it.
+    if ((this.titleMutationSeq.get(sessionId) ?? 0) !== startSeq) {
+      return { title: this.title(sessionId) ?? '' }
+    }
+    this.bumpTitleMutation(sessionId)
+    delete currentRecord.customTitle
+    currentRecord.titleSource = 'written'
+    if (currentLive) {
+      currentLive.titlePrompt = null
+      currentLive.titleLocalizationAttempted = true
+      this.update(currentLive, { title: cleaned })
+      this.persist(currentLive)
+      this.touch(sessionId)
+    } else {
+      currentRecord.title = cleaned
+      this.saveRecord(sessionId)
+    }
+    return { title: cleaned }
+  }
+
   private commitWrittenTitle(
     live: Live,
     current: Live | undefined,
@@ -9954,6 +10471,7 @@ export class SessionManager {
         live.checkpointTimer = null
       }
       this.live.delete(forkId)
+      this.unindexRecordLinks(forkId)
       this.projectCards.delete(forkId)
       this.projectNotices.delete(forkId)
       const wasKnown = this.lastSummaries.has(forkId)
@@ -10263,6 +10781,7 @@ export class SessionManager {
       }
     }
     live.scope.thoughts.clear()
+    live.scope.thoughtStarts.clear()
     if (patches.length > 0) this.emit(live, patches)
   }
 
@@ -10625,6 +11144,7 @@ export class SessionManager {
     }
     this.update(live, changes)
     if (live.thread.session.usage?.cache) this.scheduleCacheRead(live)
+    if (harnessOf(live.record.agentId) === 'pi') void this.noteOutsideTail(live.record)
     const git = this.deps.git()
     if (git) {
       git.turnEnded(workDir(live.record), live.id)
@@ -10636,7 +11156,7 @@ export class SessionManager {
     const changed = !silentEmpty && stopReason === 'end_turn' ? changedFiles(live.thread) : 0
     if (!silentEmpty) {
       if (this.inFront(live.id) || startedQuietly(live.record)) live.record.lastViewedAt = now
-      else live.unread = true
+      else if (live.record.origin !== 'subagent') live.unread = true
       if (live.record.lastTurn && live.record.lastTurn.reason === stopReason) {
         if (changed > 0) live.record.lastTurn.changedFiles = changed
         if (reply) live.record.lastTurn.summary = [...reply].slice(0, 140).join('')
@@ -12530,6 +13050,7 @@ export class SessionManager {
   /** A title of the user's own, kept in the index only, since ACP has no rename. */
   rename(sessionId: string, title: string | null): void {
     const record = this.recordOf(sessionId)
+    this.bumpTitleMutation(sessionId)
     const value = title?.trim().replace(/\s+/g, ' ') || null
     if (value === null) delete record.customTitle
     else record.customTitle = value
@@ -12563,6 +13084,7 @@ export class SessionManager {
     for (const item of all) this.dropContinue(item.id)
     for (const child of left) {
       child.parentId = null
+      this.indexRecordLinks(child)
       this.saveRecord(child.id)
     }
     if (left.length > 0) record.leftSubSessions = left.map((child) => child.id)
@@ -12595,6 +13117,7 @@ export class SessionManager {
       // One deleted since stays gone, and one another tree took stays there.
       if (!child || child.parentId !== null) continue
       child.parentId = record.id
+      this.indexRecordLinks(child)
       // Only a top-level session is pinned.
       delete child.pinnedAt
       this.saveRecord(id)
@@ -12657,12 +13180,12 @@ export class SessionManager {
 
   /** The sessions in the index or in memory that the given session's agent started. */
   startedBy(callerId: string): ToolSession[] {
-    const seen = new Map<string, SessionRecord>()
-    for (const record of this.records.values()) seen.set(record.id, record)
-    for (const live of this.live.values()) seen.set(live.id, live.record)
+    const ids = this.childrenByStarter.get(callerId)
+    if (!ids || ids.size === 0) return []
     const out: ToolSession[] = []
-    for (const record of seen.values()) {
-      if (record.startedBy === callerId) out.push(this.toolSession(record))
+    for (const id of ids) {
+      const record = this.live.get(id)?.record ?? this.records.get(id)
+      if (record && record.startedBy === callerId) out.push(this.toolSession(record))
     }
     return out
   }
@@ -12840,6 +13363,7 @@ export class SessionManager {
   renameByAgent(sessionId: string, title: string): void {
     const record = this.recordOf(sessionId)
     if (record.customTitle !== undefined) return
+    this.bumpTitleMutation(sessionId)
     record.titleSource = 'given'
     const live = this.live.get(sessionId)
     if (live) {
@@ -13398,6 +13922,120 @@ export class SessionManager {
     }
   }
 
+  /** Returns the current summary for one local session, or null if not found. */
+  summaryOfId(sessionId: string): SessionSummary | null {
+    const record = this.records.get(sessionId) ?? this.live.get(sessionId)?.record
+    if (!record || record.origin === 'subagent') return null
+    return this.summary(sessionId)
+  }
+
+  /** Removes pending completion reports from `stoppedSessionIds` waiting in `targetSessionId`. */
+  dropPendingReports(targetSessionId: string, stoppedSessionIds: ReadonlySet<string>): number {
+    if (stoppedSessionIds.size === 0) return 0
+    const shouldDrop = (item: QueuedPrompt): boolean => {
+      const from = item.from
+      if (!from?.ended) return false
+      return stoppedSessionIds.has(from.sessionId)
+    }
+    const target = this.live.get(targetSessionId)
+    if (!target) {
+      const record = this.records.get(targetSessionId)
+      if (!record) return 0
+      let dropped = 0
+      if (record.pendingInterSession?.length) {
+        const rest = record.pendingInterSession.filter((item) => !shouldDrop(item))
+        if (rest.length !== record.pendingInterSession.length) {
+          dropped += record.pendingInterSession.length - rest.length
+          if (rest.length > 0) record.pendingInterSession = rest
+          else delete record.pendingInterSession
+        }
+      }
+      if (record.queue?.length) {
+        const rest = record.queue.filter((item) => !shouldDrop(item))
+        if (rest.length !== record.queue.length) {
+          dropped += record.queue.length - rest.length
+          if (rest.length > 0) record.queue = rest
+          else delete record.queue
+        }
+      }
+      if (dropped === 0) return 0
+      this.saveIndex(targetSessionId)
+      this.touch(targetSessionId)
+      return dropped
+    }
+    let dropped = 0
+    const nextPending = target.pendingInterSession.filter((item) => !shouldDrop(item))
+    if (nextPending.length !== target.pendingInterSession.length) {
+      dropped += target.pendingInterSession.length - nextPending.length
+      target.pendingInterSession = nextPending
+      if (nextPending.length === 0 && target.interSessionTimer) {
+        clearTimeout(target.interSessionTimer)
+        target.interSessionTimer = null
+      }
+    }
+    const { queue } = target.thread.session
+    const rest = queue.filter((item) => !shouldDrop(item))
+    if (rest.length !== queue.length) {
+      dropped += queue.length - rest.length
+      this.update(target, { queue: rest, ...(rest.length === 0 ? { queuePaused: false } : {}) })
+    }
+    if (dropped > 0) {
+      this.persist(target)
+      this.touch(target.id)
+    }
+    return dropped
+  }
+
+  /** Cancels an active turn and clears pending inter-session prompts for a tool-initiated stop call. */
+  async stopFromTool(sessionId: string): Promise<{ stopped: boolean; status: SessionStatus }> {
+    const record = this.recordOf(sessionId)
+    this.reportStopEpoch.set(sessionId, (this.reportStopEpoch.get(sessionId) ?? 0) + 1)
+    if (record.startedBy) {
+      this.dropPendingReports(record.startedBy, new Set([sessionId]))
+    }
+    const live = this.live.get(sessionId)
+    if (!live) {
+      if (record.pendingInterSession?.length) {
+        delete record.pendingInterSession
+        this.saveIndex(sessionId)
+      }
+      const summary = this.summaryOfId(sessionId)
+      return { stopped: false, status: summary?.status ?? 'ready' }
+    }
+    const wasActive =
+      live.turn !== null ||
+      live.thread.session.status === 'running' ||
+      live.thread.session.status === 'awaiting_permission'
+    const hadPendingInterSession = live.pendingInterSession.length > 0
+    if (hadPendingInterSession) {
+      live.pendingInterSession.length = 0
+    }
+    if (live.interSessionTimer) {
+      clearTimeout(live.interSessionTimer)
+      live.interSessionTimer = null
+    }
+    if (!wasActive && hadPendingInterSession) {
+      this.persist(live)
+    }
+    if (wasActive) {
+      const turn = live.turn
+      await this.cancel(sessionId)
+      if (live.closing || this.live.get(sessionId) !== live) {
+        return { stopped: wasActive, status: 'closed' }
+      }
+      if (!turn?.ended) {
+        const now = this.now()
+        const workedMs =
+          live.thread.session.turnStartedAt !== null
+            ? Math.max(0, now - live.thread.session.turnStartedAt)
+            : 0
+        live.record.lastTurn = { reason: 'cancelled', endedAt: now, workedMs }
+      }
+      this.persist(live)
+      this.touch(sessionId)
+    }
+    return { stopped: wasActive, status: live.thread.session.status }
+  }
   /**
    * Tells the session that started this one that a turn it asked for ended: one whose first
    * message, or a message steered into it, came from it without `report: false`. Not while the
@@ -13426,8 +14064,11 @@ export class SessionManager {
         ...(pos !== undefined ? { pos } : {}),
       },
     }
+    const stopEpoch = this.reportStopEpoch.get(live.id) ?? 0
+    const isStillValid = (): boolean => (this.reportStopEpoch.get(live.id) ?? 0) === stopEpoch
     queueMicrotask(() => {
-      void this.deliverReport(starterId, text, from).catch((error: unknown) => {
+      if (!isStillValid()) return
+      void this.deliverReport(starterId, text, from, isStillValid).catch((error: unknown) => {
         this.deps.diagnostics.log(
           'warn',
           `Could not report to session ${starterId}: ${(error as Error).message}`,
@@ -13442,12 +14083,26 @@ export class SessionManager {
    * Past the limit since the user's last message there, the thread says so once and later reports
    * go nowhere.
    */
-  private async deliverReport(sessionId: string, text: string, from: FromSession): Promise<void> {
+  private async deliverReport(
+    sessionId: string,
+    text: string,
+    from: FromSession,
+    isStillValid?: () => boolean,
+  ): Promise<void> {
+    if (isStillValid && !isStillValid()) return
     if (!this.has(sessionId) || this.isArchived(this.recordOf(sessionId))) return
     const sent = this.reportsSent.get(sessionId) ?? 0
     if (sent > REPORT_LIMIT) return
-    this.reportsSent.set(sessionId, sent + 1)
+    const nextSent = sent + 1
+    this.reportsSent.set(sessionId, nextSent)
     const live = await this.revive(sessionId)
+    if (isStillValid && !isStillValid()) {
+      if (this.reportsSent.get(sessionId) === nextSent) {
+        if (sent === 0) this.reportsSent.delete(sessionId)
+        else this.reportsSent.set(sessionId, sent)
+      }
+      return
+    }
     if (sent === REPORT_LIMIT) {
       this.emit(live, [
         {
@@ -13602,11 +14257,13 @@ export class SessionManager {
   worktreeUsers(path: string): SessionRecord[] {
     const key = pathKey(path, this.deps.platform)
     const seen = new Set<string>()
-    return this.allRecords().filter((record) => {
-      if (seen.has(record.id) || !record.worktree) return false
+    const out: SessionRecord[] = []
+    for (const record of this.allRecords()) {
+      if (seen.has(record.id) || !record.worktree) continue
       seen.add(record.id)
-      return pathKey(record.worktree.path, this.deps.platform) === key
-    })
+      if (pathKey(record.worktree.path, this.deps.platform) === key) out.push(record)
+    }
+    return out
   }
 
   /**
@@ -13830,14 +14487,19 @@ export class SessionManager {
     const users = this.worktreeUsers(worktree.path)
     const preparedUsers: Live[] = []
     const liveUsers: SessionRecord[] = []
+    const closedUsers: SessionRecord[] = []
     for (const user of users) {
       const live = this.live.get(user.id)
-      if (!live) continue
+      if (!live) {
+        if (user.origin !== 'subagent' && user.acpSessionId) closedUsers.push(user)
+        continue
+      }
       if (live.prepared) preparedUsers.push(live)
       else liveUsers.push(user)
     }
     await Promise.all(preparedUsers.map((live) => this.dropPrepared(live)))
     await this.closeAll(liveUsers, true)
+    await this.releaseClosedWorktreeSessions(closedUsers)
     manager.stop(worktree.path)
     this.dropBranchName(worktree.path)
     const result = await manager.remove(record.projectPath, worktree, { branch, expected })
@@ -13849,6 +14511,36 @@ export class SessionManager {
       delete item.pending
     })
     return this.summary(sessionId)
+  }
+
+  /**
+   * Issues a targeted `closeSession` for already-closed worktree sessions whose shared runtime
+   * is still running and supports `closeSession`, releasing leftover directory handles without
+   * disturbing other sessions.
+   */
+  private async releaseClosedWorktreeSessions(
+    closedUsers: readonly SessionRecord[],
+  ): Promise<void> {
+    if (closedUsers.length === 0) return
+    const seen = new Set<string>()
+    const tasks: Promise<void>[] = []
+    for (const user of closedUsers) {
+      if (!user.acpSessionId) continue
+      const dedupeKey = `${user.agentId}\0${user.acpSessionId}`
+      if (seen.has(dedupeKey)) continue
+      seen.add(dedupeKey)
+      const runtime = this.deps.agents.runtime(user.agentId)
+      if (!runtime?.init.capabilities.closeSession) continue
+      tasks.push(
+        runtime.connection.closeSession(user.acpSessionId).catch((error: unknown) => {
+          this.deps.diagnostics.log(
+            'warn',
+            `worktree closeSession retry failed for ${user.id}: ${(error as Error).message}`,
+          )
+        }),
+      )
+    }
+    if (tasks.length > 0) await Promise.all(tasks)
   }
 
   /** The top-level session of a sub-session's tree. */
@@ -13934,6 +14626,7 @@ export class SessionManager {
   markUnread(sessionId: string, unread: boolean): void {
     const record = this.recordOf(sessionId)
     if (!unread) return this.markViewed(sessionId, record)
+    if (record.origin === 'subagent') return
     // Earlier than any update, so it stays unread after a restart until it is shown.
     record.lastViewedAt = 0
     const live = this.live.get(sessionId)
@@ -13948,7 +14641,7 @@ export class SessionManager {
   }
 
   private saveRecord(sessionId: string): void {
-    if (this.records.has(sessionId)) this.saveIndex()
+    if (this.records.has(sessionId)) this.saveIndex(sessionId)
     this.touch(sessionId)
   }
 
@@ -14120,7 +14813,7 @@ export class SessionManager {
     }
     void this.deps.attachments?.release(queuedAttachments(all))
     for (const item of all) this.forget(item.id)
-    this.saveIndex()
+    this.saveIndex([])
     this.removeThreads(all.map((item) => item.id))
   }
 
@@ -14143,6 +14836,9 @@ export class SessionManager {
 
   private forget(sessionId: string, portIds?: readonly string[]): void {
     const known = this.records.delete(sessionId) || this.lastSummaries.has(sessionId)
+    this.unindexRecordLinks(sessionId)
+    this.serializedRecords.delete(sessionId)
+    this.dirtySerializedIds.delete(sessionId)
     this.lastSummaries.delete(sessionId)
     this.summaryRevs.delete(sessionId)
     this.missing.delete(sessionId)
@@ -14150,6 +14846,9 @@ export class SessionManager {
     this.seqs.delete(sessionId)
     this.idleReleased.delete(sessionId)
     this.cleanIdleReleased.delete(sessionId)
+    this.regeneratingTitles.delete(sessionId)
+    this.titleMutationSeq.delete(sessionId)
+    this.reportStopEpoch.delete(sessionId)
     this.clearDiskFullSource(`threads:${sessionId}`)
     if (known) this.deps.events.removed(sessionId, portIds)
   }
@@ -14166,7 +14865,7 @@ export class SessionManager {
     for (const item of live) if (this.live.has(item.id)) this.dropLive(item)
     const ids = new Set([...this.records.keys(), ...this.lastSummaries.keys()])
     for (const id of ids) this.forget(id)
-    this.saveIndex()
+    this.saveIndex([])
     this.removeThreads([...ids])
   }
 
@@ -14194,7 +14893,7 @@ export class SessionManager {
       if (live) this.dropLive(live)
       this.forget(summary.id)
     }
-    this.saveIndex()
+    this.saveIndex([])
     this.removeThreads(inProject.map((summary) => summary.id))
   }
 
@@ -14259,12 +14958,15 @@ export class SessionManager {
     const records = removed.map((id) => this.records.get(id)!)
     for (const id of removed) this.forget(id)
     this.emptySessionsRemovedAt = this.now()
-    this.saveIndex()
+    this.saveIndex([])
     // While the index on disk still lists a session, its empty thread is what lets a later run
     // remove it, so the threads go only once the index is written.
     if (!(await this.deps.file.flushWritten())) {
       // Undone, so a later write in this run does not drop them with their threads still stored.
-      for (const record of records) this.records.set(record.id, record)
+      for (const record of records) {
+        this.records.set(record.id, record)
+        this.indexRecordLinks(record)
+      }
       this.emptySessionsRemovedAt = null
       this.saveIndex()
       for (const record of records) this.touch(record.id)
@@ -14305,20 +15007,38 @@ export class SessionManager {
         t('session.cannotList', { agent: this.deps.agents.name(agentId) }),
       )
     }
-    let page
-    try {
-      page = await runtime.connection.listSessions(canonical, cursor)
-    } catch (error) {
-      throw agentError(error)
+    const matched: ListedSession[] = []
+    const seenCursors = new Set<string | null>()
+    let nextCursor: string | null = cursor
+    const MAX_FILTER_PAGES = 20
+    for (let step = 0; step < MAX_FILTER_PAGES; step++) {
+      if (seenCursors.has(nextCursor)) {
+        nextCursor = null
+        break
+      }
+      seenCursors.add(nextCursor)
+      let page
+      try {
+        page = await runtime.connection.listSessions(canonical, nextCursor)
+      } catch (error) {
+        throw agentError(error)
+      }
+      for (const item of page.sessions) this.remember(agentId, item)
+      nextCursor = page.nextCursor
+      for (const item of page.sessions) {
+        if (!item.cwd || samePath(item.cwd, canonical, this.deps.platform)) {
+          matched.push(item)
+        }
+      }
+      if (matched.length > 0 || nextCursor === null) break
     }
-    for (const item of page.sessions) this.remember(agentId, item)
     const recent = await this.outsideStates(
       agentId,
       canonical,
-      page.sessions.filter((item) => this.isRecent(item.updatedAt)).map((item) => item.sessionId),
+      matched.filter((item) => this.isRecent(item.updatedAt)).map((item) => item.sessionId),
     )
     return {
-      sessions: page.sessions.map((item) => {
+      sessions: matched.map((item) => {
         const state = recent.get(item.sessionId)
         return {
           acpSessionId: item.sessionId,
@@ -14330,7 +15050,7 @@ export class SessionManager {
           ...(state ? { cache: state.cache, held: state.held } : {}),
         }
       }),
-      nextCursor: page.nextCursor,
+      nextCursor,
     }
   }
 
@@ -14450,7 +15170,8 @@ export class SessionManager {
     }
     this.stampConfig(record)
     this.records.set(record.id, record)
-    this.saveIndex()
+    this.indexRecordLinks(record)
+    this.saveIndex(record.id)
     this.writeIndexNow()
     this.touch(record.id)
     return this.summary(record.id)
@@ -14725,6 +15446,35 @@ function storedContext(breakdown: ContextBreakdown | null): Pick<SessionView, 'c
   if (!breakdown) return {}
   const key = `${breakdown.used}/${breakdown.size}`
   return { context: { key, breakdown, loading: false, error: null } }
+}
+
+function storedMetrics(
+  speed: OutputSpeed | null,
+  lastRequest: SessionLastRequest | null,
+  turnCache: TurnCacheTotals | null = null,
+): Pick<SessionView, 'speed' | 'lastRequest' | 'turnCache'> {
+  return {
+    ...(speed ? { speed } : {}),
+    ...(lastRequest ? { lastRequest } : {}),
+    ...(turnCache ? { turnCache } : {}),
+  }
+}
+
+function reconcileCacheTtl(
+  usage: SessionView['usage'] | undefined,
+  cache: PromptCache | undefined,
+): SessionView['usage'] {
+  if (!usage) return null
+  if (
+    !usage.pending &&
+    usage.cache &&
+    cache?.ttl != null &&
+    usage.cache.lastRequestAt === cache.lastRequestAt &&
+    usage.cache.ttl !== cache.ttl
+  ) {
+    return { ...usage, cache: { ...usage.cache, ttl: cache.ttl } }
+  }
+  return usage
 }
 
 /** The number in an entry id such as `e:12`, which the session's new ids count on from. */
@@ -15035,6 +15785,11 @@ function unmetValues(
     if (option?.value === value) continue
     const known = option ?? own.find((o) => o.id === id) ?? cached.find((o) => o.id === id)
     if (!known) continue
+    // Per-model capability options (`thought_level` and `model_config`) are legitimately omitted
+    // by models that do not support them; skip `not_offered` notices just as `adoptPrepared` does.
+    if (!option && (known.category === 'thought_level' || known.category === 'model_config')) {
+      continue
+    }
     out.push({
       reason: option && isValueOf(option, value) ? 'refused' : 'not_offered',
       optionId: id,
@@ -15103,4 +15858,89 @@ function raceAbortSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T
       },
     )
   })
+}
+
+/**
+ * Extracts large inline images (> `INLINE_MEDIA_LIMIT`) into `blobs` before writing to SQLite
+ * and returns a downgrade map to release heap memory once the write commits.
+ */
+function prepareEntryImagesForWrite(
+  entries: readonly PositionedEntry[],
+  blobs: StoredBlob[],
+): {
+  entries: PositionedEntry[]
+  downgrades: Map<string, Map<string, string>>
+} {
+  const existingHashes = new Set(blobs.map((b) => b.hash))
+  const downgrades = new Map<string, Map<string, string>>()
+  let anyChanged = false
+  const outEntries = entries.map((item) => {
+    let entryDowngrades: Map<string, string> | null = null
+    const mapped = mapRefs(item.entry as unknown as Record<string, unknown>, (ref) => {
+      if (
+        ref.kind !== 'image' ||
+        typeof ref.data !== 'string' ||
+        ref.data.length <= INLINE_MEDIA_LIMIT
+      ) {
+        return ref
+      }
+      const bytes = Buffer.from(ref.data, 'base64')
+      const hash = createHash('sha256').update(bytes).digest('hex')
+      if (!existingHashes.has(hash)) {
+        existingHashes.add(hash)
+        blobs.push({ hash, mime: String(ref.mimeType), data: bytes })
+      }
+      entryDowngrades ??= new Map()
+      entryDowngrades.set(ref.data, hash)
+      const moved: Record<string, unknown> = { ...ref, blob: hash }
+      delete moved.data
+      return moved
+    }) as unknown as ThreadEntry
+    if (mapped !== item.entry) {
+      anyChanged = true
+      if (entryDowngrades) downgrades.set(item.entry.id, entryDowngrades)
+      return { pos: item.pos, entry: mapped }
+    }
+    return item
+  })
+  return { entries: anyChanged ? outEntries : [...entries], downgrades }
+}
+
+function downgradeEntryImages(
+  entry: ThreadEntry,
+  savedDataToHash: ReadonlyMap<string, string>,
+): ThreadEntry {
+  return mapRefs(entry as unknown as Record<string, unknown>, (ref) => {
+    if (ref.kind !== 'image' || typeof ref.data !== 'string') return ref
+    const hash = savedDataToHash.get(ref.data)
+    if (!hash) return ref
+    const moved: Record<string, unknown> = { ...ref, blob: hash }
+    delete moved.data
+    return moved
+  }) as unknown as ThreadEntry
+}
+
+function downgradeLiveEntryImages(
+  byId: Record<string, ThreadEntry>,
+  downgrades: ReadonlyMap<string, ReadonlyMap<string, string>>,
+): void {
+  for (const [entryId, savedDataToHash] of downgrades) {
+    const current = byId[entryId]
+    if (!current) continue
+    const downgraded = downgradeEntryImages(current, savedDataToHash)
+    if (downgraded !== current) byId[entryId] = downgraded
+  }
+}
+
+function downgradeSetAsideImages(
+  setAside: PositionedEntry[],
+  downgrades: ReadonlyMap<string, ReadonlyMap<string, string>>,
+): void {
+  for (let i = 0; i < setAside.length; i++) {
+    const item = setAside[i]!
+    const savedDataToHash = downgrades.get(item.entry.id)
+    if (!savedDataToHash) continue
+    const downgraded = downgradeEntryImages(item.entry, savedDataToHash)
+    if (downgraded !== item.entry) setAside[i] = { pos: item.pos, entry: downgraded }
+  }
 }

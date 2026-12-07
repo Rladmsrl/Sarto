@@ -11,6 +11,7 @@ import {
 } from 'node:fs/promises'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { isDirectoryReadError } from '@shared/files'
 import { copyName, FilesService } from './files'
 import { createExec, type Exec } from './git/exec'
 import { tempFolder } from './testing/temp'
@@ -465,5 +466,25 @@ describe('FilesService home and walk bounds', () => {
     // `listOnce` issues 4 parallel git commands: the first call's scan, then one more that the
     // two calls made while it ran share.
     expect(gitCalls).toBe(8)
+  })
+})
+
+describe('FilesService directory read errors', () => {
+  it('tags directory read errors with reason is_directory for client fallback', async () => {
+    const { root, files } = await setup()
+    await mkdir(path.join(root, 'internal', 'acert'), { recursive: true })
+    await writeFile(path.join(root, 'internal', 'acert', 'service.go'), 'package acert\n')
+
+    const err = await files.read(root, 'internal/acert').catch((error: unknown) => error)
+    expect(err).toMatchObject({
+      code: 'invalid_params',
+      data: { reason: 'is_directory' },
+    })
+    expect(isDirectoryReadError(err)).toBe(true)
+
+    const allowedErr = await files
+      .readAllowed(path.join(root, 'internal', 'acert'), 'internal/acert')
+      .catch((error: unknown) => error)
+    expect(isDirectoryReadError(allowedErr)).toBe(true)
   })
 })

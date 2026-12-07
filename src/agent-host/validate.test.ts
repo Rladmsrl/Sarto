@@ -1586,4 +1586,34 @@ describe('worktree requests', () => {
     expect(posix['host.load.watch'](undefined)).toBeUndefined()
     expect(posix['host.load.unwatch'](undefined)).toBeUndefined()
   })
+
+  it('validates sessions.regenerateTitle payloads strictly', () => {
+    expect(
+      posix['sessions.regenerateTitle']({
+        sessionId: 's1',
+        extra: 'ignored',
+      }),
+    ).toEqual({
+      sessionId: 's1',
+    })
+    expect(
+      posix['sessions.regenerateTitle']({
+        sessionId: 's1',
+        language: 'zh-CN',
+        extra: 'ignored',
+      }),
+    ).toEqual({
+      sessionId: 's1',
+      language: 'zh-CN',
+    })
+    expect(forbiddenToDevices('sessions.regenerateTitle', { sessionId: 's1' })).toBe(false)
+    rejects(() => posix['sessions.regenerateTitle'](null))
+    rejects(() => posix['sessions.regenerateTitle']({}))
+    rejects(() => posix['sessions.regenerateTitle']({ sessionId: '' }))
+    rejects(() => posix['sessions.regenerateTitle']({ sessionId: 's1', language: '' }))
+    rejects(() =>
+      posix['sessions.regenerateTitle']({ sessionId: 's1', language: 'zh_CN; rm -rf /' }),
+    )
+    rejects(() => posix['sessions.regenerateTitle']({ sessionId: 's1', language: 123 }))
+  })
 })

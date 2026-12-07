@@ -61,6 +61,12 @@ export function parsePs(text: string, now: number): ProcessRow[] {
 export interface ToolOptions {
   /** A quit waits for it, which main cuts short: it gets the quit's shorter limit. */
   quitting?: boolean
+  /**
+   * Whether an already-running `ps` listing started before this call may be reused.
+   * Advisory monitoring may set this; termination/reap callers leave it false so they
+   * always receive a listing started after they requested termination.
+   */
+  allowStaleInFlight?: boolean
 }
 
 /** What a quit aborts a tool's run with, so that the run's stop gets the quit's limits too. */
@@ -137,24 +143,28 @@ export interface ProcessControlOptions {
 const LIST_BATCH_MS = 50
 
 interface Listings {
-  /** The listing not yet started, which a listing asked for now joins, by time limit. */
+  /** The listing not yet started (50ms batching window), by time limit. */
   next: Map<number, Promise<ProcessRow[]>>
+  /** Active in-flight listing per time limit, so overlapping calls share one run. */
+  inFlight: Map<number, Promise<ProcessRow[]>>
   /** When a listing with that limit last timed out. */
   timedOutAt: Map<number, number>
 }
 
 /** The real tool's listings, shared by every control of the process: one `ps` serves them all. */
-const toolListings: Listings = { next: new Map(), timedOutAt: new Map() }
+const toolListings: Listings = { next: new Map(), inFlight: new Map(), timedOutAt: new Map() }
 
 /**
- * One run of the tool for the listings asked for within `LIST_BATCH_MS`, such as those of every
- * process of an agent that stops. A listing asked for within its time limit after one timed out
- * fails at once: the tool is that slow now, and a stop should not wait for it again.
+ * One run of the tool for listings asked for within `LIST_BATCH_MS`, or while an identical listing
+ * is already in flight when `allowStaleInFlight` is true. A listing asked for within its time
+ * limit after one timed out fails at once: the tool is that slow now, and a stop should not wait
+ * for it again.
  */
 function sharedListing(
   listings: Listings,
   limitMs: number,
   batchMs: number,
+  allowStaleInFlight: boolean,
   read: () => Promise<ProcessRow[]>,
 ): Promise<ProcessRow[]> {
   const timedOutAt = listings.timedOutAt.get(limitMs)
@@ -165,16 +175,26 @@ function sharedListing(
       }),
     )
   }
+  if (allowStaleInFlight) {
+    const running = listings.inFlight.get(limitMs)
+    if (running) return running
+  }
   let listing = listings.next.get(limitMs)
   if (!listing) {
     listing = new Promise<void>((resolve) => setTimeout(resolve, batchMs)).then(() => {
       listings.next.delete(limitMs)
-      return read().catch((error: unknown) => {
-        if ((error as NodeJS.ErrnoException).code === 'ETIMEDOUT') {
-          listings.timedOutAt.set(limitMs, Date.now())
-        }
-        throw error
-      })
+      const run = read()
+        .catch((error: unknown) => {
+          if ((error as NodeJS.ErrnoException).code === 'ETIMEDOUT') {
+            listings.timedOutAt.set(limitMs, Date.now())
+          }
+          throw error
+        })
+        .finally(() => {
+          if (listings.inFlight.get(limitMs) === run) listings.inFlight.delete(limitMs)
+        })
+      listings.inFlight.set(limitMs, run)
+      return run
     })
     listings.next.set(limitMs, listing)
   }
@@ -185,13 +205,16 @@ export function processControl(
   platform: Platform,
   { limits = toolLimits(), run = runTool }: ProcessControlOptions = {},
 ): ProcessControl {
-  const listings = run === runTool ? toolListings : { next: new Map(), timedOutAt: new Map() }
+  const listings =
+    run === runTool ? toolListings : { next: new Map(), inFlight: new Map(), timedOutAt: new Map() }
   return {
     platform,
-    list({ quitting = false } = {}) {
+    list({ quitting = false, allowStaleInFlight = false } = {}) {
       const limitMs = quitting ? limits.quitListMs : limits.listMs
       const batchMs = quitting ? 0 : LIST_BATCH_MS
-      return sharedListing(listings, limitMs, batchMs, () => listWith(run, limitMs))
+      return sharedListing(listings, limitMs, batchMs, allowStaleInFlight, () =>
+        listWith(run, limitMs),
+      )
     },
     kill: (target, signal) => process.kill(target, signal),
     delay: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),

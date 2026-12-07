@@ -3,8 +3,11 @@
 
 import { isAbsolute, relative, sep } from 'node:path'
 import type { AgentAccount, ContextBreakdown, ContextList, PlanLimit } from '@shared/agent-host'
+import type { Platform } from '@shared/platform'
+import { getEnv, type Env } from '../find-command'
 import { t } from '../i18n'
 import { WINDOW_LABELS } from '../session-updates'
+import { isObject } from '../settings-file'
 import type { AccountInfo, ContextUsageAnswer, UsageAnswer, UsageWindow } from './sdk'
 
 const EXTERNAL_PROVIDERS: Record<string, string> = {
@@ -14,6 +17,155 @@ const EXTERNAL_PROVIDERS: Record<string, string> = {
   anthropicAws: 'Anthropic on AWS',
   anthropicGoogleCloud: 'Anthropic on Google Cloud',
   mantle: 'Mantle',
+}
+
+const CLAUDE_PROVIDER_FLAGS: readonly (readonly [variable: string, provider: string])[] = [
+  ['CLAUDE_CODE_USE_BEDROCK', 'bedrock'],
+  ['CLAUDE_CODE_USE_VERTEX', 'vertex'],
+  ['CLAUDE_CODE_USE_FOUNDRY', 'foundry'],
+  ['CLAUDE_CODE_USE_MANTLE', 'mantle'],
+]
+
+function settingsEnvValue(
+  settings: Record<string, unknown>,
+  name: string,
+  platform: Platform,
+): string | undefined {
+  if (!isObject(settings.env)) return undefined
+  if (platform !== 'win32') {
+    const value = settings.env[name]
+    return typeof value === 'string' ? value : undefined
+  }
+  const wanted = name.toUpperCase()
+  let found: string | undefined
+  for (const [key, value] of Object.entries(settings.env)) {
+    if (key.toUpperCase() === wanted && typeof value === 'string') found = value
+  }
+  return found
+}
+
+/**
+ * Effective value of a Claude Code environment variable after overlaying `settings.json`'s `env`
+ * onto the process environment. An explicit empty string in `settings.json` clears the inherited
+ * variable, matching Claude Code's own precedence.
+ */
+function effectiveClaudeEnv(
+  env: Readonly<Env>,
+  settings: Record<string, unknown>,
+  name: string,
+  platform: Platform,
+): string | null {
+  const fromSettings = settingsEnvValue(settings, name, platform)
+  const raw = fromSettings !== undefined ? fromSettings : getEnv(env, name, platform)
+  const trimmed = raw?.trim()
+  return trimmed ? trimmed : null
+}
+
+function isTruthyFlag(value: string | null): boolean {
+  return value !== null && (value === '1' || value.toLowerCase() === 'true')
+}
+
+function nonEmptyString(value: unknown): boolean {
+  return typeof value === 'string' && value.trim() !== ''
+}
+
+/**
+ * Merges user-level `settings.json` and `settings.local.json`, with `override` taking precedence.
+ * The `env` object is merged key-by-key, preserving explicit empty strings that clear inherited
+ * environment variables.
+ */
+export function mergeClaudeSettings(
+  base: Record<string, unknown>,
+  override: Record<string, unknown>,
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...base, ...override }
+  if (isObject(base.env) || isObject(override.env)) {
+    merged.env = {
+      ...(isObject(base.env) ? base.env : {}),
+      ...(isObject(override.env) ? override.env : {}),
+    }
+  }
+  return merged
+}
+
+/** Whether Claude Code's effective environment sets a non-empty `ANTHROPIC_AUTH_TOKEN`. */
+export function hasClaudeAuthToken(
+  env: Readonly<Env>,
+  settings: Record<string, unknown>,
+  platform: Platform,
+): boolean {
+  return effectiveClaudeEnv(env, settings, 'ANTHROPIC_AUTH_TOKEN', platform) !== null
+}
+
+/**
+ * Whether Claude Code's effective configuration points `ANTHROPIC_BASE_URL` at a third-party
+ * endpoint (non-`api.anthropic.com` HTTP/HTTPS URL), used to recognize custom API or local model
+ * gateways when no official login is present.
+ */
+export function hasCustomClaudeBaseUrl(
+  env: Readonly<Env>,
+  settings: Record<string, unknown>,
+  platform: Platform,
+): boolean {
+  const raw = effectiveClaudeEnv(env, settings, 'ANTHROPIC_BASE_URL', platform)
+  if (!raw) return false
+  try {
+    const parsed = new URL(raw)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+    return parsed.hostname.toLowerCase() !== 'api.anthropic.com'
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Resolves a non-subscription Claude Code account directly from its effective environment and
+ * user `settings.json` / `settings.local.json` (cloud provider flags/helpers, API key / helper,
+ * `ANTHROPIC_AUTH_TOKEN` gateway, or custom `ANTHROPIC_BASE_URL` with `ANTHROPIC_CUSTOM_HEADERS`),
+ * following the same precedence as Claude Code and `mapAccount`. Returns null when no explicit
+ * credential override is configured.
+ */
+export function configuredClaudeAccount(
+  env: Readonly<Env>,
+  settings: Record<string, unknown>,
+  platform: Platform,
+): AgentAccount | null {
+  const info: AccountInfo = {}
+  for (const [variable, provider] of CLAUDE_PROVIDER_FLAGS) {
+    if (isTruthyFlag(effectiveClaudeEnv(env, settings, variable, platform))) {
+      info.apiProvider = provider
+      break
+    }
+  }
+  if (!info.apiProvider) {
+    if (effectiveClaudeEnv(env, settings, 'ANTHROPIC_FOUNDRY_API_KEY', platform) !== null) {
+      info.apiProvider = 'foundry'
+    } else if (
+      nonEmptyString(settings.awsAuthRefresh) ||
+      nonEmptyString(settings.awsCredentialExport)
+    ) {
+      info.apiProvider = 'bedrock'
+    }
+  }
+  if (effectiveClaudeEnv(env, settings, 'ANTHROPIC_API_KEY', platform) !== null) {
+    info.apiKeySource = 'ANTHROPIC_API_KEY'
+  } else if (nonEmptyString(settings.apiKeyHelper)) {
+    info.apiKeySource = 'apiKeyHelper'
+  }
+  if (hasClaudeAuthToken(env, settings, platform)) {
+    info.tokenSource = 'ANTHROPIC_AUTH_TOKEN'
+  }
+  // Third-party gateways often authenticate via custom headers (where `claude auth status` reports signed out).
+  if (
+    !info.apiProvider &&
+    !info.apiKeySource &&
+    !info.tokenSource &&
+    hasCustomClaudeBaseUrl(env, settings, platform) &&
+    effectiveClaudeEnv(env, settings, 'ANTHROPIC_CUSTOM_HEADERS', platform) !== null
+  ) {
+    info.apiProvider = 'gateway'
+  }
+  return mapAccount(info)
 }
 
 /** The plan with exactly one "Claude": an older CLI reports `max`, a newer one `Claude Max`. */
@@ -56,9 +208,16 @@ export const OAUTH_ACCOUNT_LABEL = 'Claude'
 
 /**
  * The account `claude auth status --json` names, which also tells when Claude Code is signed out:
- * no login, no key and no other provider. A login that names no plan still counts.
+ * no login, no key and no other provider. A login that names no plan still counts. Because
+ * `claude auth status --json` reports `ANTHROPIC_AUTH_TOKEN` as `authMethod: "oauth_token"`
+ * without `tokenSource`, callers pass `authToken: true` when the effective environment configures
+ * `ANTHROPIC_AUTH_TOKEN` so gateways are not mistaken for OAuth subscriptions.
  */
-export function mapAuthStatus(stdout: string): AgentAccount | null {
+export function mapAuthStatus(
+  stdout: string,
+  options?: { authToken?: boolean; customBaseUrl?: boolean; configured?: AgentAccount | null },
+): AgentAccount | null {
+  if (options?.configured) return options.configured
   let status: unknown
   try {
     status = JSON.parse(stdout)
@@ -66,14 +225,29 @@ export function mapAuthStatus(stdout: string): AgentAccount | null {
     return null
   }
   if (typeof status !== 'object' || status === null || Array.isArray(status)) return null
-  const fields = status as Record<string, unknown>
+  return statusAccount(status as Record<string, unknown>, options)
+}
+
+function statusAccount(
+  fields: Record<string, unknown>,
+  options?: { authToken?: boolean; customBaseUrl?: boolean },
+): AgentAccount | null {
   if (typeof fields.loggedIn !== 'boolean') return null
   const text = (name: string): string | undefined =>
     typeof fields[name] === 'string' ? fields[name] : undefined
   const info: AccountInfo = {}
-  for (const name of ['apiProvider', 'apiKeySource', 'subscriptionType', 'email'] as const) {
+  for (const name of [
+    'apiProvider',
+    'apiKeySource',
+    'subscriptionType',
+    'email',
+    'tokenSource',
+  ] as const) {
     const value = text(name)
     if (value !== undefined) info[name] = value
+  }
+  if (options?.authToken && !info.tokenSource) {
+    info.tokenSource = 'ANTHROPIC_AUTH_TOKEN'
   }
   const account = mapAccount(info)
   if (account) return account
@@ -83,6 +257,11 @@ export function mapAuthStatus(stdout: string): AgentAccount | null {
   }
   // Logged in, but not in a way this knows: leave the account unknown rather than signed out.
   if (fields.loggedIn) return null
+  // When signed out officially but pointed at a custom third-party ANTHROPIC_BASE_URL (e.g. a
+  // keyless local model gateway), classify as a custom gateway rather than signed out.
+  if (options?.customBaseUrl) {
+    return { kind: 'gateway', label: t('claude.account.gateway'), email: null }
+  }
   return { kind: 'none', label: t('claude.account.none'), email: null }
 }
 

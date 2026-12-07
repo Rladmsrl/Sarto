@@ -1,12 +1,16 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, expect, it } from 'vitest'
+import { DatabaseSync } from 'node:sqlite'
+import { afterEach, describe, expect, it } from 'vitest'
 import type { ThreadEntry } from '@shared/thread'
 import { inThreadWorker } from '../testing/thread-worker'
+import { ThreadDb } from './db'
 import type { ThreadWrite } from './model'
-import type { ThreadWorkerData } from './protocol'
+import type { ThreadReply, ThreadWorkerData } from './protocol'
+import { startThreadService } from './service'
 import { ThreadStore, type ThreadWorker } from './store'
+import { detachableBuffer, prepareTransferable, TRANSFER_THRESHOLD_BYTES } from './transfer'
 
 const dirs: string[] = []
 const stores: ThreadStore[] = []
@@ -161,4 +165,369 @@ it('rejects requests immediately once close() begins', async () => {
   })
   releaseClose()
   await closing
+})
+
+it('closes reader and writer workers in parallel and rejects new requests during close', async () => {
+  const closeOrder: ('reader' | 'writer')[] = []
+  let releaseReaderClose = (): void => {}
+  const readerHeld = new Promise<void>((resolve) => {
+    releaseReaderClose = resolve
+  })
+  let readerReadyResolve = (): void => {}
+  const readerReady = new Promise<void>((resolve) => {
+    readerReadyResolve = resolve
+  })
+  const logs: string[] = []
+  const store = new ThreadStore({
+    file: tempFile(),
+    closeTimeoutMs: 500,
+    log: (_level, message) => logs.push(message),
+    createWorker: (data) => {
+      const inner = inThreadWorker(data)
+      const kind = data.reader ? 'reader' : 'writer'
+      return {
+        ...inner,
+        onMessage: (listener) =>
+          inner.onMessage((reply) => {
+            if (kind === 'reader' && reply.type === 'ready') readerReadyResolve()
+            listener(reply)
+          }),
+        postMessage: (request) => {
+          if (request.op === 'close') {
+            closeOrder.push(kind)
+            if (kind === 'reader') {
+              // Reader close only completes once writer has also received close, proving parallelism.
+              void readerHeld.then(() => inner.postMessage(request))
+              return
+            }
+            releaseReaderClose()
+          }
+          inner.postMessage(request)
+        },
+      }
+    },
+  })
+  stores.push(store)
+  await store.ready
+  await readerReady
+  // Wait one tick so ThreadStore assigns `this.reader` after `slot.ready` resolves.
+  await new Promise((resolve) => setImmediate(resolve))
+
+  const closing = store.close()
+  await expect(store.write('s1', change('after-close'))).rejects.toThrow(
+    'The thread store is closed',
+  )
+  await closing
+  expect(closeOrder).toEqual(['reader', 'writer'])
+  expect(logs).toEqual([])
+})
+
+it('terminates a fast reader while waiting on a hung writer and bounds double hangs to one timeout', async () => {
+  let readerReadyResolve = (): void => {}
+  const readerReady = new Promise<void>((resolve) => {
+    readerReadyResolve = resolve
+  })
+  const terminated: ('reader' | 'writer')[] = []
+  const logs: string[] = []
+  let readerTerminatedBeforeWriterTimeout = false
+  let writerTimedOut = false
+  const store = new ThreadStore({
+    file: tempFile(),
+    closeTimeoutMs: 80,
+    log: (_level, message) => {
+      logs.push(message)
+      if (message.includes('thread writer did not close in time')) writerTimedOut = true
+    },
+    createWorker: (data) => {
+      const inner = inThreadWorker(data)
+      const kind = data.reader ? 'reader' : 'writer'
+      return {
+        ...inner,
+        onMessage: (listener) =>
+          inner.onMessage((reply) => {
+            if (kind === 'reader' && reply.type === 'ready') readerReadyResolve()
+            listener(reply)
+          }),
+        postMessage: (request) => {
+          // Writer ignores close so it hits closeTimeoutMs; reader closes immediately.
+          if (request.op === 'close' && kind === 'writer') return
+          inner.postMessage(request)
+        },
+        terminate: async () => {
+          terminated.push(kind)
+          if (kind === 'reader' && !writerTimedOut) readerTerminatedBeforeWriterTimeout = true
+          await inner.terminate()
+        },
+      }
+    },
+  })
+  stores.push(store)
+  await store.ready
+  await readerReady
+  await new Promise((resolve) => setImmediate(resolve))
+
+  await store.close()
+  expect(readerTerminatedBeforeWriterTimeout).toBe(true)
+  expect(terminated).toEqual(['reader', 'writer'])
+  expect(logs).toContain('The thread writer did not close in time; stopping it')
+
+  // When both workers hang on close, both time out under one closeTimeoutMs window.
+  let reader2ReadyResolve = (): void => {}
+  const reader2Ready = new Promise<void>((resolve) => {
+    reader2ReadyResolve = resolve
+  })
+  const bothLogs: string[] = []
+  const bothTerminated: ('reader' | 'writer')[] = []
+  const closeReceived: ('reader' | 'writer')[] = []
+  const store2 = new ThreadStore({
+    file: tempFile(),
+    closeTimeoutMs: 180,
+    log: (_level, message) => bothLogs.push(message),
+    createWorker: (data) => {
+      const inner = inThreadWorker(data)
+      const kind = data.reader ? 'reader' : 'writer'
+      return {
+        ...inner,
+        onMessage: (listener) =>
+          inner.onMessage((reply) => {
+            if (kind === 'reader' && reply.type === 'ready') reader2ReadyResolve()
+            listener(reply)
+          }),
+        postMessage: (request) => {
+          if (request.op === 'close') {
+            closeReceived.push(kind)
+            return
+          }
+          inner.postMessage(request)
+        },
+        terminate: async () => {
+          bothTerminated.push(kind)
+          await inner.terminate()
+        },
+      }
+    },
+  })
+  stores.push(store2)
+  await store2.ready
+  await reader2Ready
+  await new Promise((resolve) => setImmediate(resolve))
+
+  const startedAt = Date.now()
+  await store2.close()
+  const elapsedMs = Date.now() - startedAt
+  expect(closeReceived).toEqual(['reader', 'writer'])
+  expect(bothTerminated).toHaveLength(2)
+  expect(bothLogs).toContain('The thread reader did not close in time; stopping it')
+  expect(bothLogs).toContain('The thread writer did not close in time; stopping it')
+  expect(elapsedMs).toBeLessThan(320)
+})
+
+describe('Transferable zero-copy helpers and large thread/blob transfers', () => {
+  it('detachableBuffer and prepareTransferable avoid < 16KB and shared buffers (including Node Buffer slices)', () => {
+    const small = new Uint8Array(TRANSFER_THRESHOLD_BYTES - 1)
+    expect(detachableBuffer(small)).toBeNull()
+    expect(prepareTransferable(small)).toEqual({ view: small, transfer: null })
+
+    const exactOwned = new Uint8Array(TRANSFER_THRESHOLD_BYTES)
+    exactOwned[0] = 0xab
+    expect(detachableBuffer(exactOwned)).toBe(exactOwned.buffer)
+    const direct = prepareTransferable(exactOwned)
+    expect(direct.view).toBe(exactOwned)
+    expect(direct.transfer).toBe(exactOwned.buffer)
+
+    // Simulated Buffer slice from a larger pool (byteOffset > 0): must copy rather than detaching external pool.
+    const pool = new ArrayBuffer(TRANSFER_THRESHOLD_BYTES + 256)
+    const slicedBuffer = Buffer.from(pool, 64, TRANSFER_THRESHOLD_BYTES)
+    slicedBuffer[0] = 0x5c
+    expect(detachableBuffer(slicedBuffer)).toBeNull()
+    const copied = prepareTransferable(slicedBuffer)
+    expect(copied.transfer).not.toBeNull()
+    expect(copied.transfer).not.toBe(pool)
+    expect(copied.view[0]).toBe(0x5c)
+    expect(copied.view.byteOffset).toBe(0)
+    expect(copied.view.byteLength).toBe(TRANSFER_THRESHOLD_BYTES)
+
+    // SharedArrayBuffer cannot be transferred directly; must copy into an ArrayBuffer.
+    const sab = new SharedArrayBuffer(TRANSFER_THRESHOLD_BYTES)
+    const sabView = new Uint8Array(sab)
+    sabView[1] = 0x77
+    expect(detachableBuffer(sabView)).toBeNull()
+    const fromSab = prepareTransferable(sabView)
+    expect(fromSab.transfer).toBeInstanceOf(ArrayBuffer)
+    expect(fromSab.view[1]).toBe(0x77)
+  })
+
+  it('uses Transferable zero-copy for op: blob (>= 16KB) and large op: load, matching ThreadDb.load()', async () => {
+    const file = tempFile()
+    const observedTransfers: { op: string; encoding?: string; count: number }[] = []
+
+    const createObservedWorker = (data: ThreadWorkerData): ThreadWorker => {
+      let onMessage: ((reply: ThreadReply) => void) | null = null
+      let onExit: ((error: Error | null) => void) | null = null
+      let handle: ReturnType<typeof startThreadService> | null = null
+      let stopped = false
+      const pendingOps = new Map<number, string>()
+      setImmediate(() => {
+        if (stopped) return
+        handle = startThreadService(data, (reply, transfer) => {
+          if (reply.type === 'result') {
+            const op = pendingOps.get(reply.id) ?? ''
+            pendingOps.delete(reply.id)
+            observedTransfers.push({
+              op,
+              encoding: reply.encoding,
+              count: transfer?.length ?? 0,
+            })
+          }
+          const cloned = structuredClone(
+            reply,
+            transfer?.length ? { transfer: [...transfer] } : undefined,
+          )
+          setImmediate(() => {
+            if (!stopped) onMessage?.(cloned)
+          })
+        })
+      })
+      return {
+        postMessage: (request) => {
+          pendingOps.set(request.id, request.op)
+          const copy = structuredClone(request)
+          setImmediate(() => {
+            if (!stopped) handle?.(copy)
+          })
+        },
+        onMessage: (listener) => {
+          onMessage = listener
+        },
+        onExit: (listener) => {
+          onExit = listener
+        },
+        terminate: async () => {
+          if (stopped) return
+          stopped = true
+          handle?.({ id: 0, op: 'close' })
+          onExit?.(null)
+        },
+      }
+    }
+
+    const store = new ThreadStore({ file, createWorker: createObservedWorker, log: () => {} })
+    stores.push(store)
+    await store.ready
+
+    // 1) Write large and small blobs; verify only >= 16KB triggers Transferable, and write() keeps caller's buffer intact.
+    const largeHash = 'a'.repeat(64)
+    const smallHash = 'b'.repeat(64)
+    const missingHash = 'c'.repeat(64)
+    const largeBlobBytes = new Uint8Array(24 * 1024)
+    largeBlobBytes.fill(0x3a)
+    const smallBlobBytes = new Uint8Array(128)
+    smallBlobBytes.fill(0x1f)
+
+    // Construct a > 16KB thread containing plain text, image blob refs, missing blob ref, and inline audio.
+    const largeAudioBytes = Buffer.alloc(36 * 1024, 0x42)
+    const largeAudioBase64 = largeAudioBytes.toString('base64')
+
+    const entries: ThreadWrite['entries'] = [
+      {
+        pos: 0,
+        entry: {
+          kind: 'user',
+          id: 'u-media',
+          content: [
+            { type: 'ref', ref: { kind: 'image', mimeType: 'image/png', blob: largeHash } },
+            { type: 'ref', ref: { kind: 'image', mimeType: 'image/png', blob: missingHash } },
+            {
+              type: 'ref',
+              ref: {
+                kind: 'audio',
+                mimeType: 'audio/mp3',
+                data: largeAudioBase64,
+                size: largeAudioBytes.byteLength,
+                name: null,
+              },
+            },
+          ],
+        },
+      },
+    ]
+    const pad = 'x'.repeat(1_200)
+    for (let i = 0; i < 20; i++) {
+      entries.push({
+        pos: i + 1,
+        entry: {
+          kind: 'agent',
+          id: `a-${i}`,
+          markdown: `reply-${i}-${pad}`,
+          attachments: [],
+          streaming: false,
+        },
+      })
+    }
+
+    const writeChange: ThreadWrite = {
+      head: { agentId: 'fake-agent', acpSessionId: 'acp-big' },
+      entries,
+      setAside: [{ pos: 99, entry: user('aside-1') }],
+      blobs: [
+        { hash: largeHash, mime: 'image/png', data: largeBlobBytes },
+        { hash: smallHash, mime: 'image/png', data: smallBlobBytes },
+      ],
+    }
+
+    await store.write('big-session', writeChange)
+    // Caller's blob buffer stays intact for retry safety.
+    expect(largeBlobBytes.byteLength).toBe(24 * 1024)
+    expect(largeBlobBytes[0]).toBe(0x3a)
+
+    const gotLarge = await store.blob('big-session', largeHash)
+    expect(gotLarge?.data.byteLength).toBe(24 * 1024)
+    expect(gotLarge?.data[0]).toBe(0x3a)
+    expect(observedTransfers.findLast((item) => item.op === 'blob')?.count).toBe(1)
+
+    const gotSmall = await store.blob('big-session', smallHash)
+    expect(gotSmall?.data.byteLength).toBe(128)
+    expect(observedTransfers.findLast((item) => item.op === 'blob')?.count).toBe(0)
+
+    const loaded = await store.load('big-session')
+    const lastLoad = observedTransfers.findLast((item) => item.op === 'load')
+    expect(lastLoad).toEqual({ op: 'load', encoding: 'thread-load', count: 1 })
+
+    // Deep-equal to direct ThreadDb.load().
+    const directDb = ThreadDb.open(file, () => {})
+    try {
+      const expected = directDb.load('big-session')
+      expect(loaded).toEqual(expected)
+      expect(loaded?.entries[0]?.entry).toMatchObject({
+        kind: 'user',
+        content: [
+          { type: 'ref', ref: { kind: 'image', mimeType: 'image/png', blob: largeHash } },
+          { type: 'ref', ref: { kind: 'unsupported', label: 'image/png' } },
+          {
+            type: 'ref',
+            ref: {
+              kind: 'audio',
+              mimeType: 'audio/mp3',
+              data: largeAudioBase64,
+              size: largeAudioBytes.byteLength,
+              name: null,
+            },
+          },
+        ],
+      })
+    } finally {
+      directDb.close()
+    }
+
+    // Corrupting one entry JSON still causes raw UTF-8 load path to return null.
+    const rawSql = new DatabaseSync(file)
+    try {
+      rawSql
+        .prepare("UPDATE entries SET json = '{broken-json' WHERE session_id = ? AND pos = 5")
+        .run('big-session')
+    } finally {
+      rawSql.close()
+    }
+    expect(await store.load('big-session')).toBeNull()
+  })
 })

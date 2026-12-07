@@ -15,13 +15,12 @@ function git(exec: Exec, cwd: string, args: string[]): Promise<ExecResult> {
   return exec('git', args, { cwd, timeoutMs: GIT_TIMEOUT_MS })
 }
 
-/** Every configured remote with the URL it fetches from, in the config's order. */
-export async function readRemotes(exec: Exec, cwd: string): Promise<GitRemote[]> {
-  const result = await git(exec, cwd, ['config', '-z', '--get-regexp', '^remote\\..+\\.url$'])
-  // Exit code 1 means no entry matched.
-  if (result.failure === null && result.code === 1) return []
+/** Extracts every configured remote with its first fetch URL from parsed git config entries. */
+export function remotesFromConfigEntries(
+  entries: readonly (readonly [string, string])[],
+): GitRemote[] {
   const remotes = new Map<string, GitRemote>()
-  for (const [key, url] of parseConfigEntries(expectOk('git config', result).stdout)) {
+  for (const [key, url] of entries) {
     const name = /^remote\.(.+)\.url$/.exec(key)?.[1]
     // A remote with several URLs fetches from the first.
     if (name !== undefined && !remotes.has(name)) {
@@ -29,6 +28,14 @@ export async function readRemotes(exec: Exec, cwd: string): Promise<GitRemote[]>
     }
   }
   return [...remotes.values()]
+}
+
+/** Every configured remote with the URL it fetches from, in the config's order. */
+export async function readRemotes(exec: Exec, cwd: string): Promise<GitRemote[]> {
+  const result = await git(exec, cwd, ['config', '-z', '--get-regexp', '^remote\\..+\\.url$'])
+  // Exit code 1 means no entry matched.
+  if (result.failure === null && result.code === 1) return []
+  return remotesFromConfigEntries(parseConfigEntries(expectOk('git config', result).stdout))
 }
 
 async function canonical(path: string): Promise<string> {

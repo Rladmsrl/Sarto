@@ -66,10 +66,45 @@ export function startOrder(config: readonly ConfigOption[], wanted: readonly str
 /** Whether `value` is one the option takes. */
 export const isValueOf = isConfigValue
 
-function levelsOf(config: readonly ConfigOption[]): [string, ConfigOption] | null {
+function updateModelLevels(
+  levels: Record<string, ConfigOption>,
+  noLevels: readonly string[] | undefined,
+  config: readonly ConfigOption[],
+): { levels: Record<string, ConfigOption>; noLevels: string[] } {
   const model = config.find((o) => o.category === 'model' && o.type === 'select')
+  if (!model || typeof model.value !== 'string') {
+    return { levels, noLevels: noLevels ? [...noLevels] : [] }
+  }
   const level = config.find((o) => o.category === 'thought_level' && o.type === 'select')
-  return model && level && typeof model.value === 'string' ? [model.value, level] : null
+  const nextLevels = { ...levels }
+  if (level) {
+    // The model seen last goes to the end, so the oldest are dropped first.
+    delete nextLevels[model.value]
+    nextLevels[model.value] = level
+    const keys = Object.keys(nextLevels)
+    for (const key of keys.slice(0, Math.max(0, keys.length - MAX_LEVELS))) delete nextLevels[key]
+    return {
+      levels: nextLevels,
+      noLevels: (noLevels ?? []).filter((m) => m !== model.value),
+    }
+  }
+  delete nextLevels[model.value]
+  const nextNoLevels = [...(noLevels ?? []).filter((m) => m !== model.value), model.value]
+  return {
+    levels: nextLevels,
+    noLevels: nextNoLevels.slice(Math.max(0, nextNoLevels.length - MAX_LEVELS)),
+  }
+}
+
+function withModelLevels<T extends Pick<AgentOptions, 'levels' | 'noLevels'>>(
+  entry: T,
+  config: readonly ConfigOption[],
+): T {
+  const { levels, noLevels } = updateModelLevels(entry.levels, entry.noLevels, config)
+  const next = { ...entry, levels }
+  if (noLevels.length > 0) next.noLevels = noLevels
+  else delete next.noLevels
+  return next
 }
 
 export class AgentOptionsStore {
@@ -126,16 +161,22 @@ export class AgentOptionsStore {
       folderKey === undefined
         ? current?.defaults
         : withDefaults(current?.defaults ?? {}, folderKey, config)
-    this.put({
-      agentId,
-      config: [...config],
-      levels: withLevels(current?.levels ?? {}, config),
-      remembered,
-      ...(defaults ? { defaults } : {}),
-      ...(current?.pinned ? { pinned: current.pinned } : {}),
-      ...(current?.recent ? { recent: current.recent } : {}),
-      observedAt: this.now(),
-    })
+    this.put(
+      withModelLevels(
+        {
+          agentId,
+          config: [...config],
+          levels: current?.levels ?? {},
+          ...(current?.noLevels ? { noLevels: current.noLevels } : {}),
+          remembered,
+          ...(defaults ? { defaults } : {}),
+          ...(current?.pinned ? { pinned: current.pinned } : {}),
+          ...(current?.recent ? { recent: current.recent } : {}),
+          observedAt: this.now(),
+        },
+        config,
+      ),
+    )
     return replaced
   }
 
@@ -154,24 +195,33 @@ export class AgentOptionsStore {
     const current = this.byAgent.get(agentId)
     if (current) {
       // The models it lists are what the agent offers now; the values stay its own.
-      this.put({
-        ...current,
-        config: withModels(current.config, config),
-        levels: withLevels(current.levels, config),
-        observedAt: this.now(),
-      })
+      this.put(
+        withModelLevels(
+          {
+            ...current,
+            config: withModels(current.config, config),
+            observedAt: this.now(),
+          },
+          config,
+        ),
+      )
       return
     }
     const kept = config.filter((o) => REMEMBERED_CATEGORIES.has(o.category))
     if (kept.length === 0) return
-    this.put({
-      agentId,
-      config: kept,
-      levels: withLevels({}, config),
-      remembered: {},
-      observedAt: this.now(),
-      provisional: true,
-    })
+    this.put(
+      withModelLevels(
+        {
+          agentId,
+          config: kept,
+          levels: {},
+          remembered: {},
+          observedAt: this.now(),
+          provisional: true,
+        },
+        config,
+      ),
+    )
   }
 
   /** Whether the agent's own defaults are known, from a new session. */
@@ -195,7 +245,7 @@ export class AgentOptionsStore {
     const remembered = REMEMBERED_CATEGORIES.has(option.category)
       ? { ...current.remembered, [option.id]: value }
       : current.remembered
-    const next = { ...current, remembered, levels: withLevels(current.levels, config) }
+    const next = withModelLevels({ ...current, remembered }, config)
     const model = option.category === 'model' ? modelInUse(config) : null
     this.put(model ? withRecent(next, model) : next)
   }
@@ -206,7 +256,7 @@ export class AgentOptionsStore {
    */
   seen(agentId: AgentId, config: readonly ConfigOption[]): void {
     const current = this.byAgent.get(agentId)
-    if (current) this.put({ ...current, levels: withLevels(current.levels, config) })
+    if (current) this.put(withModelLevels(current, config))
   }
 
   /**
@@ -263,6 +313,7 @@ const contentOf = (o: AgentOptions): string =>
   JSON.stringify([
     o.config,
     o.levels,
+    o.noLevels ?? [],
     o.remembered,
     o.defaults ?? {},
     o.provisional === true,
@@ -349,22 +400,6 @@ export function withFreshModels(
     return { ...option, choices }
   })
   return changed ? { config, added } : null
-}
-
-function withLevels(
-  levels: Record<string, ConfigOption>,
-  config: readonly ConfigOption[],
-): Record<string, ConfigOption> {
-  const entry = levelsOf(config)
-  if (!entry) return levels
-  const [model, level] = entry
-  const next = { ...levels }
-  // The model seen last goes to the end, so the oldest are dropped first.
-  delete next[model]
-  next[model] = level
-  const keys = Object.keys(next)
-  for (const key of keys.slice(0, Math.max(0, keys.length - MAX_LEVELS))) delete next[key]
-  return next
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -461,10 +496,12 @@ export function parseAgentOptionsFile(data: Record<string, unknown>): AgentOptio
     }
     const pinned = modelList(entry.pinned, MAX_PINNED_MODELS)
     const recent = modelList(entry.recent, MAX_RECENT_MODELS)
+    const noLevels = modelList(entry.noLevels, MAX_LEVELS).filter((m) => !(m in levels))
     agents[agentId] = {
       agentId,
       config,
       levels,
+      ...(noLevels.length > 0 ? { noLevels } : {}),
       remembered,
       ...(Object.keys(defaults).length > 0 ? { defaults } : {}),
       observedAt,

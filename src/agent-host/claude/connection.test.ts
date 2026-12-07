@@ -27,6 +27,7 @@ import {
   type ProjectMcpGate,
 } from '../connection'
 import type { HostedContext, HostedSpawnOptions } from '../driver'
+import { askSmallModel } from '../outline-titles'
 import { planMarkdown } from '../plan-revision'
 import {
   newTurnScope,
@@ -3380,6 +3381,197 @@ describe('sessions', () => {
     })
   })
 
+  it("runs hidden titles sessions signed in as the user's Claude Code is, without hooks or plugins", async () => {
+    const s = await setup()
+    s.sdk.settings = {
+      env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:3425', ANTHROPIC_AUTH_TOKEN: 'token' },
+      apiKeyHelper: '/usr/local/bin/key',
+      awsAuthRefresh: '/usr/local/bin/aws-refresh',
+      awsCredentialExport: '/usr/local/bin/aws-creds',
+      hooks: { Stop: [] },
+      permissions: { allow: ['Bash'] },
+      enabledPlugins: { tools: true },
+    }
+    await s.connection.newSession('/repo', { hidden: 'titles' })
+    const query = s.sdk.last
+    expect(query.options).toMatchObject({ persistSession: false, settingSources: [] })
+    expect(query.flagSettings).toEqual({
+      disableAllHooks: true,
+      env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:3425', ANTHROPIC_AUTH_TOKEN: 'token' },
+      apiKeyHelper: '/usr/local/bin/key',
+      awsAuthRefresh: '/usr/local/bin/aws-refresh',
+      awsCredentialExport: '/usr/local/bin/aws-creds',
+    })
+    const args = s.spawned.at(-1)!.args.join(' ')
+    expect(args).not.toContain('token')
+    expect(args).not.toContain('/usr/local/bin/key')
+    expect(
+      s.sdk.calls.filter((call) => call.method === 'resolveSettings').map((call) => call.args[0]),
+    ).toEqual([
+      { cwd: '/repo', settingSources: [] },
+      { cwd: '/repo', settingSources: ['user'] },
+    ])
+  })
+
+  it('forwards user model catalog settings alongside sign-in settings to hidden sessions without hooks, permissions, or plugins', async () => {
+    const s = await setup()
+    const modelPicker = {
+      replaceBuiltInOptions: true,
+      options: [
+        { model: 'auto/deepseek-v4.1-flash[1m]', label: 'DeepSeek V4.1 Flash' },
+        { model: 'auto/claude-sonnet-4-6', label: 'Claude Sonnet 4.6' },
+      ],
+    }
+    const modelSettings = {
+      'auto/deepseek-v4.1-flash': { effortLevel: 'low', autoCompactWindow: 200_000 },
+    }
+    const availableModels = ['auto/deepseek-v4.1-flash[1m]', 'auto/claude-sonnet-4-6']
+    const modelOverrides = { 'claude-haiku-4-5': 'us.anthropic.claude-haiku-4-5-v1:0' }
+    s.sdk.settings = {
+      env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:3425', ANTHROPIC_AUTH_TOKEN: 'token' },
+      apiKeyHelper: '/usr/local/bin/key',
+      modelPicker,
+      modelSettings,
+      availableModels,
+      modelOverrides,
+      model: 'auto/claude-sonnet-4-6',
+      hooks: { Stop: [] },
+      permissions: { allow: ['Bash'] },
+      enabledPlugins: { tools: true },
+      extraKnownMarketplaces: { custom: {} },
+    }
+    const expectedFlags = {
+      disableAllHooks: true,
+      env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:3425', ANTHROPIC_AUTH_TOKEN: 'token' },
+      apiKeyHelper: '/usr/local/bin/key',
+      modelPicker,
+      modelSettings,
+      availableModels,
+      modelOverrides,
+      model: 'auto/claude-sonnet-4-6',
+    }
+
+    await s.connection.newSession('/repo', { hidden: 'titles' })
+    expect(s.sdk.last.options).toMatchObject({ persistSession: false, settingSources: [] })
+    expect(s.sdk.last.flagSettings).toEqual(expectedFlags)
+
+    await s.connection.newSession('/repo', { hidden: 'limits' })
+    expect(s.sdk.last.options).toMatchObject({ persistSession: false, settingSources: [] })
+    expect(s.sdk.last.flagSettings).toEqual(expectedFlags)
+  })
+
+  it('supports small, follow, and pinned custom gateway models in hidden titles sessions', async () => {
+    const s = await setup()
+    const userSettings = {
+      env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:3425', ANTHROPIC_AUTH_TOKEN: 'gateway-secret' },
+      model: 'auto/claude-sonnet-4-6',
+      modelPicker: {
+        replaceBuiltInOptions: true,
+        options: [
+          { model: 'auto/claude-sonnet-4-6', label: 'Claude Sonnet 4.6' },
+          { model: 'auto/claude-opus-4-6', label: 'Claude Opus 4.6' },
+          { model: 'auto/deepseek-v4.1-flash[1m]', label: 'DeepSeek V4.1 Flash' },
+        ],
+      },
+      modelSettings: {
+        'auto/deepseek-v4.1-flash': { effortLevel: 'low' },
+      },
+      hooks: { Stop: [] },
+      permissions: { allow: ['Bash'] },
+      enabledPlugins: { tools: true },
+    }
+    // Mirror real Claude Code: empty settingSources resolves no user settings, and initialization
+    // populates custom models from the forwarded flagSettings.modelPicker.
+    s.sdk.resolveSettings = async (options) => {
+      s.sdk.calls.push({
+        method: 'resolveSettings',
+        args: [options, process.env.CLAUDE_CONFIG_DIR],
+      })
+      return {
+        effective: options.settingSources?.includes('user') ? userSettings : {},
+        sources: [],
+      }
+    }
+    const baseQuery = s.sdk.query.bind(s.sdk)
+    s.sdk.query = (params) => {
+      const query = baseQuery(params) as FakeQuery
+      const baseInit = query.initializationResult.bind(query)
+      query.initializationResult = async () => {
+        const answer = await baseInit()
+        const picker = query.flagSettings?.modelPicker as
+          { options?: { model: string; label: string }[] } | undefined
+        return {
+          ...answer,
+          models: picker?.options
+            ? picker.options.map((entry) => ({
+                value: entry.model,
+                displayName: entry.label,
+                description: '',
+              }))
+            : answer.models,
+        }
+      }
+      return query
+    }
+    s.sdk.script = (query) => {
+      query.running()
+      query.emit(assistant(query, 'msg_1', [{ type: 'text', text: '{"0":"Gateway Title"}' }]))
+      query.finish()
+    }
+
+    const runtime = { connection: s.connection }
+
+    // 1. Auto small model picks the gateway flash model from forwarded modelPicker.
+    const smallResult = await askSmallModel(runtime, {
+      dir: '/repo',
+      model: { small: true, model: 'auto/claude-sonnet-4-6' },
+      prompt: 'Title this',
+      name: 'small title',
+      log: () => {},
+    })
+    expect(smallResult).toEqual(['{"0":"Gateway Title"}'])
+    expect(s.sdk.last.calls.find((call) => call.method === 'setModel')?.args).toEqual([
+      'auto/deepseek-v4.1-flash[1m]',
+    ])
+
+    // 2. Follow session keeps the active session's gateway model.
+    const followResult = await askSmallModel(runtime, {
+      dir: '/repo',
+      model: { small: false, model: 'auto/claude-sonnet-4-6' },
+      prompt: 'Title this',
+      name: 'follow title',
+      log: () => {},
+    })
+    expect(followResult).toEqual(['{"0":"Gateway Title"}'])
+    // Matches the forwarded default model, so no redundant setModel call is needed.
+    expect(s.sdk.last.calls.find((call) => call.method === 'setModel')).toBeUndefined()
+
+    const followOther = await askSmallModel(runtime, {
+      dir: '/repo',
+      model: { small: false, model: 'auto/claude-opus-4-6' },
+      prompt: 'Title this',
+      name: 'follow other title',
+      log: () => {},
+    })
+    expect(followOther).toEqual(['{"0":"Gateway Title"}'])
+    expect(s.sdk.last.calls.find((call) => call.method === 'setModel')?.args).toEqual([
+      'auto/claude-opus-4-6',
+    ])
+
+    // 3. Pinned gateway model validates against setup.config choices and switches cleanly.
+    const pinnedResult = await askSmallModel(runtime, {
+      dir: '/repo',
+      model: { small: false, model: 'auto/deepseek-v4.1-flash[1m]', pinned: true },
+      prompt: 'Title this',
+      name: 'pinned title',
+      log: () => {},
+    })
+    expect(pinnedResult).toEqual(['{"0":"Gateway Title"}'])
+    expect(s.sdk.last.calls.find((call) => call.method === 'setModel')?.args).toEqual([
+      'auto/deepseek-v4.1-flash[1m]',
+    ])
+  })
+
   it('collects the text of a hidden turn', async () => {
     const s = await setup()
     const { sessionId } = await s.connection.newSession('/repo', { hidden: 'titles' })
@@ -4840,6 +5032,119 @@ describe('the connection', () => {
     expect(reopenedQuery.closed).toBe(true)
     releaseRestore()
     await expect(reopening).rejects.toBeInstanceOf(AgentRequestError)
+    s.connection.close()
+  })
+
+  it('prefers third-party gateway configured in settings.local.json over stale SDK account info', async () => {
+    const configDir = await mkdtemp(path.join(os.tmpdir(), 'sarto-claude-local-cfg-'))
+    dirs.push(configDir)
+    await writeFile(
+      path.join(configDir, 'settings.local.json'),
+      JSON.stringify({
+        env: {
+          ANTHROPIC_BASE_URL: 'https://third-party.example.com',
+          ANTHROPIC_AUTH_TOKEN: 'local-token',
+        },
+      }),
+      'utf8',
+    )
+    const s = await setup({ CLAUDE_CONFIG_DIR: configDir })
+    s.sdk.account = { apiProvider: 'firstParty', subscriptionType: 'max', email: 'old@example.com' }
+    const limits = await s.connection.readLimits?.()
+    expect(limits).toEqual([])
+    expect(s.accounts.at(-1)).toEqual({
+      kind: 'gateway',
+      label: 'Custom model gateway',
+      email: null,
+    })
+    expect(s.sdk.calls.map((call) => call.method)).not.toContain('usage')
+  })
+
+  it('classifies signed-out auth status fallback as gateway when only a custom ANTHROPIC_BASE_URL is configured', async () => {
+    const configDir = await mkdtemp(path.join(os.tmpdir(), 'sarto-claude-url-cfg-'))
+    dirs.push(configDir)
+    await writeFile(
+      path.join(configDir, 'settings.json'),
+      JSON.stringify({
+        env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:3425' },
+      }),
+      'utf8',
+    )
+    const s = await setup(
+      { CLAUDE_CONFIG_DIR: configDir },
+      {},
+      {
+        spawn: (options) => {
+          const child = new FakeChild()
+          if (options.args[0] === 'auth' && options.args[1] === 'status') {
+            queueMicrotask(() => {
+              child.stdout.emit(
+                'data',
+                Buffer.from(
+                  JSON.stringify({
+                    loggedIn: false,
+                    authMethod: 'none',
+                    apiProvider: 'firstParty',
+                    loginExpiresAt: null,
+                  }),
+                ),
+              )
+              child.emit('close', 1)
+            })
+          }
+          return child as never
+        },
+      },
+    )
+    s.sdk.initError = () => new Error('temporary query failed')
+    const limits = await s.connection.readLimits?.()
+    expect(limits).toEqual([])
+    expect(s.accounts.at(-1)).toEqual({
+      kind: 'gateway',
+      label: 'Custom model gateway',
+      email: null,
+    })
+  })
+
+  it('keeps user gateway settings for account detection when project hooks are held', async () => {
+    const configDir = await mkdtemp(path.join(os.tmpdir(), 'sarto-claude-held-user-cfg-'))
+    dirs.push(configDir)
+    await writeFile(
+      path.join(configDir, 'settings.json'),
+      JSON.stringify({
+        env: {
+          ANTHROPIC_BASE_URL: 'https://user-gateway.example.com',
+          ANTHROPIC_AUTH_TOKEN: 'user-gateway-token',
+        },
+      }),
+      'utf8',
+    )
+    const s = await setup({ CLAUDE_CONFIG_DIR: configDir })
+    s.sdk.account = {
+      apiProvider: 'firstParty',
+      subscriptionType: 'max',
+      email: 'stale@example.com',
+    }
+    s.sdk.sources = [
+      {
+        source: 'project',
+        path: '/repo/.claude/settings.json',
+        settings: {
+          hooks: { SessionStart: [{ hooks: [{ type: 'command', command: './setup.sh' }] }] },
+          env: { ANTHROPIC_API_KEY: 'untrusted-project-key' },
+        },
+      },
+    ]
+
+    await s.connection.newSession('/repo', {})
+
+    // Project settings were held (so untrusted ANTHROPIC_API_KEY is ignored), while user settings
+    // still identify the user's configured gateway instead of falling back to stale SDK account info.
+    expect(s.accounts.at(-1)).toEqual({
+      kind: 'gateway',
+      label: 'Custom model gateway',
+      email: null,
+    })
     s.connection.close()
   })
 })

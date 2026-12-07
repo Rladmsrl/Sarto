@@ -45,9 +45,10 @@ import {
 import { parseMistralAccount } from './vendor-usage/mistral-vibe'
 import { KeychainRefused, parseCursorAbout, type CursorSignIn } from './vendor-usage/cursor'
 import { readAuggieAccount } from './vendor-usage/auggie'
-import { readCopilotQuota } from './vendor-usage/copilot'
+import { readCopilotStatus, sanitizeCopilotStderr } from './vendor-usage/copilot'
 import { readKiloProfile } from './vendor-usage/kilo'
 import { readQoderUsage } from './vendor-usage/qoder'
+import { StdioRpcError } from './vendor-usage/stdio-rpc'
 import { storedSignInReader } from './vendor-usage/readers'
 import { readerOpen, UsageReadError, type StoredSignInReader } from './vendor-usage/stored-sign-in'
 import {
@@ -180,7 +181,7 @@ import {
   userProgramFound,
   type LaunchSpec,
 } from './catalog'
-import { OAUTH_ACCOUNT_LABEL } from './claude/reports'
+import { configuredClaudeAccount, mergeClaudeSettings, OAUTH_ACCOUNT_LABEL } from './claude/reports'
 import {
   AgentRequestError,
   type AgentConnection,
@@ -633,6 +634,8 @@ class Slot {
   lastChildExit: { at: number; info: ExitInfo } | null = null
   /** Stops the sign-in in progress; the agent is not stopped for being idle while it runs. */
   signInAbort: AbortController | null = null
+  /** Count of in-flight `authenticate()` calls before `notifyAccountChanged` runs. */
+  authenticatingCount = 0
   /** The process whose refused sign-in was checked against the Google sign-in agy holds. */
   signInChecked: AgentRun | null = null
   signInCheck: Promise<void> | null = null
@@ -790,6 +793,16 @@ function throughGateway(slot: Slot): boolean {
 /** Codex reads rate limits only for a ChatGPT subscription, never for an API key. */
 function codexWithoutChatGptAuth(slot: Slot): boolean {
   return slot.def.id === 'codex' && slot.account?.kind === 'api_key'
+}
+
+/** Claude Code only has Anthropic plan limits for official subscription accounts. */
+function claudeWithoutSubscription(slot: Slot): boolean {
+  return (
+    slot.def.id === 'claude-code' &&
+    slot.account !== null &&
+    slot.account.kind !== 'account' &&
+    slot.account.kind !== 'none'
+  )
 }
 
 /** Whether a limits read failed for the way the agent signs in, which no retry changes. */
@@ -1363,6 +1376,19 @@ export class AgentManager {
 
   async list(): Promise<AgentStatus[]> {
     await this.detectAll()
+    const claudeChecks: Promise<unknown>[] = []
+    for (const slot of this.slots.values()) {
+      if (
+        slot.def.id === 'claude-code' &&
+        this.has(slot.id) &&
+        !this.isDisabled(slot.id) &&
+        slot.h.detection?.state === 'available' &&
+        (slot.signIn === 'required' || slot.account === null || slot.account.kind === 'none')
+      ) {
+        claudeChecks.push(this.syncClaudeConfiguredAccount(slot))
+      }
+    }
+    if (claudeChecks.length > 0) await Promise.all(claudeChecks)
     return this.statuses()
   }
 
@@ -1509,7 +1535,8 @@ export class AgentManager {
       slot.restartWhenIdle &&
       this.liveCount(agentId) === 0 &&
       slot.hiddenReads === 0 &&
-      !slot.signInAbort
+      !slot.signInAbort &&
+      slot.authenticatingCount === 0
     ) {
       slot.restartWhenIdle = false
       await this.stopProcess(slot)
@@ -2784,7 +2811,9 @@ export class AgentManager {
       for (const slot of this.slots.values()) {
         if (!slot.runtime || this.activeCount(slot.id) === 0) continue
         if (
+          slot.signIn === 'required' ||
           throughGateway(slot) ||
+          claudeWithoutSubscription(slot) ||
           codexWithoutChatGptAuth(slot) ||
           slot.limitsUnsupported ||
           now < slot.limitsNextReadAt
@@ -4205,7 +4234,12 @@ export class AgentManager {
       }
       return
     }
-    if (slot.restartWhenIdle && slot.hiddenReads === 0 && !slot.signInAbort) {
+    if (
+      slot.restartWhenIdle &&
+      slot.hiddenReads === 0 &&
+      !slot.signInAbort &&
+      slot.authenticatingCount === 0
+    ) {
       slot.restartWhenIdle = false
       this.deps.diagnostics.event(agentId, 'account change stop')
       void this.stopProcess(slot)
@@ -4213,7 +4247,7 @@ export class AgentManager {
     }
     slot.idleTimer ??= setTimeout(() => {
       slot.idleTimer = null
-      if (this.liveCount(agentId) === 0 && !slot.signInAbort) {
+      if (this.liveCount(agentId) === 0 && !slot.signInAbort && slot.authenticatingCount === 0) {
         this.deps.diagnostics.event(agentId, 'idle stop')
         void this.stop(agentId)
       }
@@ -4399,6 +4433,7 @@ export class AgentManager {
       },
       authState: (state) => {
         const before = accountSnapshot(slot)
+        const wasRequired = slot.signIn === 'required'
         if (state === 'authenticated') slot.signIn = 'signed-in'
         else if (state === 'not_required') slot.signIn = 'signed-in'
         else if (state === 'unauthenticated') {
@@ -4409,7 +4444,17 @@ export class AgentManager {
         const changed = accountIdentityChanged(before, accountSnapshot(slot))
         if (changed && state !== 'unauthenticated') this.resetLimitsBackoff(slot)
         this.emit(slot)
-        if (changed) this.fireAccountChanged(slot)
+        const shouldNotifySignedIn = wasRequired && slot.signIn === 'signed-in'
+        if (slot.authenticatingCount === 0) {
+          if (changed) {
+            this.fireAccountChanged(
+              slot,
+              shouldNotifySignedIn ? () => this.hooks.signedIn(slot.id) : undefined,
+            )
+          } else if (shouldNotifySignedIn) {
+            this.hooks.signedIn(slot.id)
+          }
+        }
       },
       ignored: (sessionId, what) => diagnostics.ignored(agentId, sessionId, what),
       log: (level, message) => diagnostics.log(level, `${slot.name}: ${message}`),
@@ -4489,7 +4534,12 @@ export class AgentManager {
       return
     }
     slot.restartWhenIdle = true
-    if (this.liveCount(slot.id) === 0 && slot.hiddenReads === 0 && !slot.signInAbort) {
+    if (
+      this.liveCount(slot.id) === 0 &&
+      slot.hiddenReads === 0 &&
+      !slot.signInAbort &&
+      slot.authenticatingCount === 0
+    ) {
       slot.restartWhenIdle = false
       await this.stopProcess(slot)
     }
@@ -4512,8 +4562,11 @@ export class AgentManager {
     const same =
       before?.kind === named.kind && before.label === named.label && before.email === named.email
     slot.account = same && before.tier && !named.tier ? { ...named, tier: before.tier } : named
-    // A gateway has no plan: windows kept from a sign-in before it would show as its limits.
-    if (named.kind === 'gateway') slot.limits.clear()
+    // A gateway or non-subscription Claude account has no plan limits.
+    if (named.kind === 'gateway' || claudeWithoutSubscription(slot)) {
+      slot.limits.clear()
+      slot.limitsError = null
+    }
     slot.signIn = named.kind === 'none' ? 'required' : 'signed-in'
     const identityChanged = accountIdentityChanged(beforeSnapshot, accountSnapshot(slot))
     if (identityChanged) {
@@ -4524,13 +4577,15 @@ export class AgentManager {
     }
     this.emit(slot)
     const shouldNotifySignedIn = wasRequired && slot.signIn === 'signed-in'
-    if (identityChanged) {
-      this.fireAccountChanged(
-        slot,
-        shouldNotifySignedIn ? () => this.hooks.signedIn(slot.id) : undefined,
-      )
-    } else if (shouldNotifySignedIn) {
-      this.hooks.signedIn(slot.id)
+    if (slot.authenticatingCount === 0) {
+      if (identityChanged) {
+        this.fireAccountChanged(
+          slot,
+          shouldNotifySignedIn ? () => this.hooks.signedIn(slot.id) : undefined,
+        )
+      } else if (shouldNotifySignedIn) {
+        this.hooks.signedIn(slot.id)
+      }
     }
     if (slot.def.id === 'claude-code' && account.kind === 'account') {
       void this.readTier(slot, slot.account)
@@ -4565,6 +4620,51 @@ export class AgentManager {
     slot.account = { kind: account.kind, label, email }
     if (tier) slot.account.tier = tier
     this.emit(slot)
+  }
+
+  private async readClaudeUserSettings(slot: Slot): Promise<Record<string, unknown>> {
+    let settingsFile: string
+    try {
+      settingsFile = this.settingsFile(slot)
+    } catch {
+      return {}
+    }
+    const paths = this.deps.platform === 'win32' ? path.win32 : path.posix
+    const localFile = paths.join(paths.dirname(settingsFile), 'settings.local.json')
+    const readJson = async (file: string): Promise<Record<string, unknown>> => {
+      try {
+        const parsed: unknown = JSON.parse(await readFile(file, 'utf8'))
+        return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+          ? (parsed as Record<string, unknown>)
+          : {}
+      } catch {
+        return {}
+      }
+    }
+    const [base, local] = await Promise.all([readJson(settingsFile), readJson(localFile)])
+    return mergeClaudeSettings(base, local)
+  }
+
+  /**
+   * Detects a Claude Code account configured directly via env or `settings.json` /
+   * `settings.local.json` (custom gateway, API key, or cloud provider) without spawning a subprocess.
+   */
+  private async syncClaudeConfiguredAccount(slot: Slot): Promise<AgentAccount | null> {
+    if (slot.def.id !== 'claude-code' || slot.h.detection?.state !== 'available') return null
+    const env = this.deps.env.agentEnv(slot.id)
+    const settings = await this.readClaudeUserSettings(slot)
+    const configured = configuredClaudeAccount(env, settings, this.deps.platform)
+    if (!configured) return null
+    const current = slot.account
+    const withoutPlan = throughGateway(slot) || claudeWithoutSubscription(slot)
+    const unchanged =
+      current?.kind === configured.kind &&
+      current.label === configured.label &&
+      current.email === configured.email &&
+      slot.signIn === 'signed-in' &&
+      (!withoutPlan || (slot.limits.size === 0 && slot.limitsError === null))
+    if (!unchanged) this.setAccount(slot, configured)
+    return configured
   }
 
   /** The plan limits the agent reported last, one per window. */
@@ -4664,6 +4764,9 @@ export class AgentManager {
     if (force) this.resetLimitsBackoff(slot)
     // A forced read is how a finished sign-in clears "required": the last failure must not stick.
     if (!slot.runtime && slot.h.detection?.state !== 'available') return
+    if (slot.def.id === 'claude-code' && slot.signIn === 'required') {
+      await this.syncClaudeConfiguredAccount(slot)
+    }
     if (!force && slot.signIn === 'required') {
       slot.limitsDeferred = false
       return
@@ -4897,7 +5000,7 @@ export class AgentManager {
     force = false,
     probePlan = false,
   ): Promise<'ok' | 'unsupported'> {
-    if (throughGateway(slot)) {
+    if (!force && throughGateway(slot)) {
       slot.limitsReadAt = Date.now()
       slot.limitsError = null
       slot.limits.clear()
@@ -4916,6 +5019,23 @@ export class AgentManager {
     if (slot.def.id === 'antigravity') {
       await this.readAntigravityLimits(slot, force, probePlan)
       return 'ok'
+    }
+    if (slot.def.id === 'claude-code') {
+      const configured = await this.syncClaudeConfiguredAccount(slot)
+      if (configured) {
+        slot.limitsReadAt = Date.now()
+        slot.limitsError = null
+        slot.limits.clear()
+        this.emit(slot)
+        return 'ok'
+      }
+      if (!force && claudeWithoutSubscription(slot)) {
+        slot.limitsReadAt = Date.now()
+        slot.limitsError = null
+        slot.limits.clear()
+        this.emit(slot)
+        return 'ok'
+      }
     }
     const runtime = await this.ensureReady(slot.id)
     const { connection } = runtime
@@ -4954,7 +5074,53 @@ export class AgentManager {
       const now = Date.now()
       let usage: VendorUsage | null
       if (slot.def.id === 'copilot') {
-        usage = await readCopilotQuota(command.command, [...args, '--stdio'], env, now)
+        let status: Awaited<ReturnType<typeof readCopilotStatus>>
+        try {
+          status = await readCopilotStatus(command.command, args, env, now)
+        } catch (error) {
+          if (error instanceof StdioRpcError && error.stderr) {
+            this.deps.diagnostics.log(
+              'warn',
+              `${slot.name}: copilot RPC stderr: ${sanitizeCopilotStderr(error.stderr)}`,
+            )
+          }
+          throw error
+        }
+        if (status.stderr) {
+          this.deps.diagnostics.log(
+            'warn',
+            `${slot.name}: copilot RPC stderr: ${sanitizeCopilotStderr(status.stderr)}`,
+          )
+        }
+        if (status.signedOut && !status.usage) {
+          slot.limitsError = null
+          this.signedOut(slot)
+          return 'ok'
+        }
+        if (status.account && !throughGateway(slot)) {
+          this.setAccount(slot, status.account)
+        }
+        if (status.usage) {
+          this.applyVendorUsage(slot, status.usage, now)
+          return 'ok'
+        }
+        if (status.quotaError) {
+          if (
+            !status.account &&
+            /\b(not authenticated|unauthenticated|not logged in|unauthorized|sign in)\b/i.test(
+              status.quotaError,
+            )
+          ) {
+            slot.limitsError = null
+            this.signedOut(slot)
+            return 'ok'
+          }
+          throw this.limitsError(slot, new Error(status.quotaError))
+        }
+        throw this.limitsError(
+          slot,
+          new Error(t('agent.unknownAccountReply', { agent: slot.name })),
+        )
       } else if (slot.def.id === 'qoder' || slot.def.id === 'qoder-cn') {
         usage = await readQoderUsage(command.command, [...args, '--sdk'], env, now)
       } else if (slot.def.id === 'kilo') {
@@ -4979,15 +5145,26 @@ export class AgentManager {
       return 'ok'
     }
     if (!connection.readLimits) return 'ok'
-    if (throughGateway(slot)) {
+    if (!force && (throughGateway(slot) || claudeWithoutSubscription(slot))) {
       slot.limitsReadAt = Date.now()
       slot.limitsError = null
       slot.limits.clear()
       this.emit(slot)
       return 'ok'
     }
-    if (!force && codexWithoutChatGptAuth(slot)) {
+    if (slot.def.id === 'codex' && slot.signIn === 'required') {
+      const hadLimits = slot.limits.size > 0 || slot.limitsError !== null
+      slot.limits.clear()
+      slot.limitsError = null
+      if (hadLimits) this.emit(slot)
+      return 'ok'
+    }
+    if (codexWithoutChatGptAuth(slot)) {
+      slot.limitsReadAt = Date.now()
       slot.limitsUnsupported = true
+      slot.limitsError = null
+      slot.limits.clear()
+      this.emit(slot)
       return 'unsupported'
     }
     let limits: PlanLimit[]
@@ -5243,7 +5420,8 @@ export class AgentManager {
       slot.openings.size > 0 ||
       slot.hiddenReads > 0 ||
       slot.starting !== null ||
-      Boolean(slot.signInAbort)
+      Boolean(slot.signInAbort) ||
+      slot.authenticatingCount > 0
     )
   }
 
@@ -5413,24 +5591,37 @@ export class AgentManager {
   }
 
   private applyVendorUsage(slot: Slot, usage: VendorUsage, now: number): void {
+    const wasRequired = slot.signIn === 'required'
     // A read with neither limits nor balances keeps the balances read before.
     if (usage.balances.length > 0 || usage.limits.length > 0) {
       slot.balances = usage.balances
     }
-    if (usage.tier) {
-      slot.account = slot.account
-        ? { ...slot.account, label: usage.tier }
-        : { kind: 'account', label: usage.tier, email: null }
+    const gateway = throughGateway(slot)
+    if (usage.account && !gateway) {
+      slot.account = {
+        ...usage.account,
+        email: usage.account.email ?? slot.account?.email ?? null,
+      }
+    } else if (usage.tier && !gateway) {
+      slot.account =
+        slot.account && slot.account.kind !== 'none'
+          ? { ...slot.account, label: usage.tier }
+          : { kind: 'account', label: usage.tier, email: null }
+    } else if (slot.account?.kind === 'none') {
+      slot.account = null
     }
+    slot.signIn = 'signed-in'
+    slot.accountRefused = false
     slot.limitsReadAt = now
     slot.limitsError = null
+    const dropLimits = gateway || (usage.account?.kind === 'api_key' && usage.limits.length === 0)
     slot.limits = new Map(
-      mergeReadLimits([...slot.limits.values()], usage.limits, now).map((item) => [
-        item.window,
-        item,
-      ]),
+      (dropLimits ? [] : mergeReadLimits([...slot.limits.values()], usage.limits, now)).map(
+        (item) => [item.window, item],
+      ),
     )
     this.emit(slot)
+    if (wasRequired) this.hooks.signedIn(slot.id)
   }
 
   /**
@@ -5631,7 +5822,8 @@ export class AgentManager {
         slot.hiddenReads === 0 &&
         slot.restartWhenIdle &&
         this.liveCount(slot.id) === 0 &&
-        !slot.signInAbort
+        !slot.signInAbort &&
+        slot.authenticatingCount === 0
       ) {
         this.sessionsChanged(slot.id)
       }
@@ -5714,14 +5906,17 @@ export class AgentManager {
    * Brings an agent's account and plan limits up to date for Settings › Agents, starting an agent
    * that reports them. Never installs: an agent that would need an install first is left alone.
    */
-  async refreshAccount(agentId: AgentId, options?: { force?: boolean }): Promise<void> {
+  async refreshAccount(
+    agentId: AgentId,
+    options?: { force?: boolean; afterSignIn?: boolean },
+  ): Promise<void> {
     const slot = this.registeredSlot(agentId)
     if (this.isDisabled(agentId)) return
     const before = accountSnapshot(slot)
     let failed: unknown
     let hasError = false
     try {
-      await this.runRefreshAccount(slot, options?.force === true)
+      await this.runRefreshAccount(slot, options?.force === true, options?.afterSignIn === true)
     } catch (error) {
       failed = error
       hasError = true
@@ -5733,19 +5928,41 @@ export class AgentManager {
     if (hasError) throw failed
   }
 
-  private async runRefreshAccount(slot: Slot, force: boolean): Promise<void> {
+  private shouldRestartIdleAfterSignIn(slot: Slot): boolean {
+    if (!slot.runtime || this.hooks.liveSessions(slot.id) > 0) return false
+    return !['codex', 'claude-code', 'opencode', 'deepseek', 'glm', 'antigravity', 'grok'].includes(
+      slot.def.id,
+    )
+  }
+
+  private clearUnverifiableRequiredAfterSignIn(slot: Slot): void {
+    if (slot.signIn !== 'required') return
+    slot.signIn = 'unknown'
+    slot.accountRefused = false
+    if (slot.account?.kind === 'none') slot.account = null
+    this.emit(slot)
+  }
+
+  private async runRefreshAccount(slot: Slot, force: boolean, afterSignIn: boolean): Promise<void> {
     const agentId = slot.id
-    if (slot.def.id === 'opencode') return this.refreshProviders(slot, force)
+    const forced = force || afterSignIn
+    if (slot.def.id === 'opencode') return this.refreshProviders(slot, forced)
     if (slot.def.id === 'deepseek') {
       // A model route set up in dsh's own pages tells Sarto nothing.
-      if (force && slot.signIn === 'required') await this.checkSignIn(slot)
-      return this.refreshBalance(slot, force)
+      if (forced && slot.signIn === 'required') await this.checkSignIn(slot)
+      return this.refreshBalance(slot, forced)
     }
     const wasRequired = slot.signIn === 'required'
+    const hadAuthStatus = slot.runtime?.init.capabilities.authStatus === true
+    if (afterSignIn && this.shouldRestartIdleAfterSignIn(slot)) {
+      await this.stopProcess(slot)
+    }
+    let authStatusRead = false
     // An account switched outside Sarto shows only in a fresh auth/status.
     if (slot.runtime?.init.capabilities.authStatus && slot.runtime.connection.readAuthStatus) {
       try {
         await slot.runtime.connection.readAuthStatus()
+        authStatusRead = true
       } catch (error) {
         this.deps.diagnostics.log(
           'warn',
@@ -5757,14 +5974,14 @@ export class AgentManager {
       if (slot.def.id === 'antigravity') {
         await this.readSignInMethod(slot)
         let planProbed = false
-        if (force && wasRequired && slot.signIn === 'required') {
+        if (forced && wasRequired && slot.signIn === 'required') {
           await this.checkSignIn(slot)
           await this.readSignInMethod(slot)
           planProbed = true
         }
         const canReadLimits =
           slot.signIn !== 'required' && antigravityLimitsRead(slot.signInMethod) === 'read'
-        if (force && canReadLimits) {
+        if (forced && canReadLimits) {
           const shouldProbe = !planProbed
           let limitsFailed = false
           await this.refreshLimits(agentId, {
@@ -5783,7 +6000,7 @@ export class AgentManager {
             await this.probeAntigravityPlan(slot, { restartIdle: true })
           }
         } else if (
-          force &&
+          forced &&
           !planProbed &&
           slot.signIn !== 'required' &&
           antigravityLimitsRead(slot.signInMethod) !== 'none'
@@ -5792,20 +6009,99 @@ export class AgentManager {
         }
         return
       }
-      if (force && wasRequired && slot.signIn === 'required') await this.checkSignIn(slot)
-      else if (slot.def.id === 'pi' && slot.modelProviders === null)
-        await this.readModelProviders(slot)
+      if (slot.def.id === 'pi') {
+        if (forced && wasRequired && slot.signIn === 'required') await this.checkSignIn(slot)
+        else if (forced || slot.modelProviders === null) {
+          await this.readModelProviders(slot)
+        }
+        return
+      }
+      let signInVerified = authStatusRead
+      if (afterSignIn && hadAuthStatus && !slot.runtime) {
+        await this.detectAll()
+        if (slot.h.detection?.state === 'available' && slot.h.detection.spec) {
+          const restarted = await this.ensureReady(agentId).catch(() => null)
+          if (restarted?.init.capabilities.authStatus) signInVerified = true
+        }
+      }
+      if (forced && wasRequired && slot.signIn === 'required') {
+        if ((await this.checkSignIn(slot)) === 'verified') signInVerified = true
+      }
+      if (this.hasLimits(agentId) && (afterSignIn || slot.signIn !== 'required')) {
+        if (afterSignIn) slot.limitsReadAt = 0
+        await this.refreshLimits(agentId, { force: forced }).catch((error: unknown) => {
+          this.deps.diagnostics.log(
+            'warn',
+            `${slot.name}: the plan limits read failed: ${agentError(error).message}`,
+          )
+        })
+      }
+      if (afterSignIn && wasRequired && slot.signIn === 'required' && !signInVerified) {
+        this.clearUnverifiableRequiredAfterSignIn(slot)
+      }
       return
     }
     await this.detectAll()
-    if (!force && slot.signIn === 'required') return
-    if (!slot.runtime && (slot.h.detection?.state !== 'available' || !slot.h.detection.spec)) return
+    if (slot.def.id === 'claude-code') {
+      const configured = await this.syncClaudeConfiguredAccount(slot)
+      if (configured || (!forced && claudeWithoutSubscription(slot))) {
+        this.limitsReadEnded(slot, null)
+        return
+      }
+    }
+    const canStart =
+      !!slot.runtime || (slot.h.detection?.state === 'available' && !!slot.h.detection.spec)
     try {
-      if (this.hasLimits(agentId)) await this.refreshLimits(agentId, { force })
-      else await this.ensureReady(agentId)
+      if (
+        !slot.runtime &&
+        !authStatusRead &&
+        canStart &&
+        ((afterSignIn && hadAuthStatus) ||
+          (slot.def.id === 'cline' && (forced || slot.account === null)))
+      ) {
+        const started = await this.ensureReady(agentId)
+        if (started.init.capabilities.authStatus) authStatusRead = true
+      }
+      if ((!forced || authStatusRead) && slot.signIn === 'required') {
+        if (slot.limits.size > 0 || slot.limitsError !== null) {
+          slot.limits.clear()
+          slot.limitsError = null
+          this.emit(slot)
+        }
+        return
+      }
+      if (
+        codexWithoutChatGptAuth(slot) ||
+        (slot.def.id === 'cline' && slot.account?.kind === 'api_key')
+      ) {
+        if (slot.def.id === 'codex') slot.limitsUnsupported = true
+        if (slot.limits.size > 0 || slot.limitsError !== null) {
+          slot.limits.clear()
+          slot.limitsError = null
+          this.emit(slot)
+        }
+        return
+      }
+      if (!canStart) return
+      if (afterSignIn || (wasRequired && slot.signIn === 'signed-in')) slot.limitsReadAt = 0
+      const beforeLimitsReadAt = slot.limitsReadAt
+      if (this.hasLimits(agentId)) {
+        await this.refreshLimits(agentId, { force: forced })
+        if (
+          afterSignIn &&
+          wasRequired &&
+          slot.signIn === 'required' &&
+          !authStatusRead &&
+          slot.limitsReadAt === beforeLimitsReadAt
+        ) {
+          this.clearUnverifiableRequiredAfterSignIn(slot)
+        }
+      } else {
+        await this.ensureReady(agentId)
+      }
     } catch (error) {
       // Still signed out: the notice stays, and opening the page is not an error.
-      if (force && error instanceof HostError && error.code === 'auth_required') return
+      if (forced && error instanceof HostError && error.code === 'auth_required') return
       throw error
     }
   }
@@ -5828,26 +6124,29 @@ export class AgentManager {
    * Asks a signed-out agent that reports no account whether it still is, in a hidden session: a
    * sign-in made in its terminal or files, such as Pi's providers, tells Sarto nothing otherwise.
    */
-  private async checkSignIn(slot: Slot): Promise<void> {
+  private async checkSignIn(slot: Slot): Promise<'verified' | 'unsupported'> {
     await this.detectAll()
-    if (!slot.runtime && (slot.h.detection?.state !== 'available' || !slot.h.detection.spec)) return
+    if (!slot.runtime && (slot.h.detection?.state !== 'available' || !slot.h.detection.spec)) {
+      return 'unsupported'
+    }
     await slot.optionsRun?.catch(() => {})
     const log = (message: string): void =>
       this.deps.diagnostics.log('warn', `${slot.name}: ${message}`)
     try {
       const runtime = await this.ensureReady(slot.id)
-      if (!runtime.connection.unpromptedSessions) return
+      if (!runtime.connection.unpromptedSessions) return 'unsupported'
       await this.readInHiddenSession(slot, runtime, log, undefined)
     } catch (error) {
       // Still signed out: the notice stays, and opening the page is not an error.
-      if (error instanceof AgentRequestError && error.kind === 'auth_required') return
-      if (error instanceof HostError && error.code === 'auth_required') return
+      if (error instanceof AgentRequestError && error.kind === 'auth_required') return 'verified'
+      if (error instanceof HostError && error.code === 'auth_required') return 'verified'
       throw agentError(error)
     }
     if (slot.signIn === 'signed-in') {
       await this.notifyAccountChanged(slot)
       this.hooks.signedIn(slot.id)
     }
+    return 'verified'
   }
 
   /**
@@ -5985,7 +6284,7 @@ export class AgentManager {
     const route = await readDshProvider(env)
     // A route that is gone is left to the next session: only dsh's model list tells whether
     // another one still works.
-    if (route && slot.account?.kind !== routeAccount(route).kind) {
+    if (route && (slot.account?.kind !== routeAccount(route).kind || slot.signIn !== 'signed-in')) {
       this.setAccount(slot, routeAccount(route))
     }
     const now = Date.now()
@@ -6155,10 +6454,16 @@ export class AgentManager {
   /** A session request succeeded, so the agent is signed in. */
   signedIn(agentId: AgentId): void {
     const slot = this.slots.get(agentId)
-    if (!slot || (slot.signIn === 'signed-in' && !slot.accountRefused)) return
+    if (!slot) return
+    const staleNone = slot.account?.kind === 'none'
+    if (slot.signIn === 'signed-in' && !slot.accountRefused && !staleNone) return
     slot.signIn = 'signed-in'
     slot.accountRefused = false
+    if (staleNone) slot.account = null
     this.emit(slot)
+    if (slot.def.id === 'claude-code' && slot.account === null) {
+      void this.syncClaudeConfiguredAccount(slot)
+    }
   }
 
   /**
@@ -6193,30 +6498,72 @@ export class AgentManager {
     slot.signInAbort?.abort()
     const abort = new AbortController()
     slot.signInAbort = abort
+    slot.authenticatingCount += 1
     try {
-      await runtime.connection.authenticate(methodId, {
-        openLink: client.openLink,
-        signal: abort.signal,
-      })
-    } catch (error) {
-      if (abort.signal.aborted) {
-        throw new HostError('agent_error', t('agent.signInCancelled', { agent: slot.name }))
+      try {
+        await runtime.connection.authenticate(methodId, {
+          openLink: client.openLink,
+          signal: abort.signal,
+        })
+      } catch (error) {
+        if (abort.signal.aborted) {
+          throw new HostError('agent_error', t('agent.signInCancelled', { agent: slot.name }))
+        }
+        throw agentError(error)
+      } finally {
+        if (slot.signInAbort === abort) {
+          slot.signInAbort = null
+        }
       }
-      throw agentError(error)
+      slot.limitsReadAt = 0
+      this.resetLimitsBackoff(slot)
+      if (slot.account?.kind === 'none') slot.account = null
+      slot.signIn = 'signed-in'
+      slot.accountRefused = false
+      if (runtime.init.capabilities.authStatus && runtime.connection.readAuthStatus) {
+        await runtime.connection.readAuthStatus().catch((error: unknown) => {
+          this.deps.diagnostics.log(
+            'warn',
+            `${slot.name}: auth/status failed: ${(error as Error).message}`,
+          )
+        })
+      }
+      if (slot.def.id === 'grok') {
+        await this.readGrokSignIn(slot, runtime.connection, false).catch((error: unknown) => {
+          this.deps.diagnostics.log(
+            'warn',
+            `${slot.name}: its sign-in read failed: ${(error as Error).message}`,
+          )
+        })
+      }
     } finally {
-      if (slot.signInAbort === abort) {
-        slot.signInAbort = null
+      slot.authenticatingCount -= 1
+      if (slot.authenticatingCount === 0 && !slot.signInAbort) {
         this.sessionsChanged(agentId)
       }
     }
-    slot.signIn = 'signed-in'
-    slot.accountRefused = false
     this.emit(slot)
     await this.notifyAccountChanged(slot)
-    this.hooks.signedIn(agentId)
+    if (slot.signIn === 'signed-in') {
+      this.hooks.signedIn(agentId)
+    }
     void this.readSignInMethod(slot)
     if (slot.def.id === 'cursor') {
       void this.readCursorSignIn(slot).catch(() => {})
+    }
+    const shouldRefreshLimits =
+      slot.signIn === 'signed-in' &&
+      this.hasLimits(agentId) &&
+      (slot.def.id !== 'antigravity' ||
+        antigravityLimitsRead(slot.signInMethod ?? methodId) === 'read') &&
+      !(slot.def.id === 'cline' && slot.account?.kind === 'api_key')
+    if (shouldRefreshLimits) {
+      this.refreshLimits(agentId, { force: true }).catch((error: unknown) => {
+        this.deps.diagnostics.log(
+          'warn',
+          `${slot.name}: the plan limits read failed: ${agentError(error).message}`,
+        )
+      })
     }
   }
 
@@ -7086,12 +7433,16 @@ export class AgentManager {
       h.rememberedUpdate = update
       this.rememberUpdates()
     }
-    const commands = this.statuses().flatMap((s) => [
-      ...s.authMethods.flatMap((method) => (method.command ? [method.command] : [])),
-      ...(s.providers ?? []).flatMap((provider) =>
-        provider.loginCommand ? [provider.loginCommand] : [],
+    const commands = [
+      ...new Set(
+        this.statuses().flatMap((s) => [
+          ...s.authMethods.flatMap((method) => (method.command ? [method.command] : [])),
+          ...(s.providers ?? []).flatMap((provider) =>
+            provider.loginCommand ? [provider.loginCommand] : [],
+          ),
+        ]),
       ),
-    ])
+    ]
     const commandsJson = JSON.stringify(commands)
     if (commandsJson !== this.lastAuthCommands) {
       this.lastAuthCommands = commandsJson

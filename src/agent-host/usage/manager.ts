@@ -216,6 +216,10 @@ export class UsageManager {
     this.interval = null
     this.quotaTimer = null
     this.planTimer = null
+    if (this.scanning) {
+      this.scanCancelled = true
+      void this.deps.store?.cancel().catch(() => {})
+    }
   }
 
   /**
@@ -355,7 +359,20 @@ export class UsageManager {
 
   /** Reads what is new in these agents' logs, after any scan that runs; a failure is logged. */
   async syncAgents(agentIds: AgentId[]): Promise<void> {
-    const agents = agentIds.filter((id) => this.deps.readers.some((r) => r.agentId === id))
+    // Added accounts (such as `antigravity~*`) share their base harness reader.
+    const seen = new Set<AgentId>()
+    const agents: AgentId[] = []
+    for (const id of agentIds) {
+      const target = this.deps.readers.some((r) => r.agentId === id)
+        ? id
+        : this.deps.readers.some((r) => r.agentId === harnessOf(id))
+          ? harnessOf(id)
+          : null
+      if (target && !seen.has(target)) {
+        seen.add(target)
+        agents.push(target)
+      }
+    }
     if (agents.length > 0) await this.scan(agents)
   }
 
@@ -597,12 +614,21 @@ export class UsageManager {
   private countsLogs(agentId: AgentId): boolean {
     if (!this.fromComputer) return false
     const state = this.logs.get(agentId)
-    if (!state) return false
-    // Before this run's first scan, logs imported earlier still count.
-    if (state.found === null) {
-      return this.stats.some((s) => s.agentId === agentId && s.source === 'log')
+    if (state) {
+      // Before this run's first scan, logs imported earlier still count.
+      if (state.found === null) {
+        return this.stats.some((s) => s.agentId === agentId && s.source === 'log')
+      }
+      return state.found
     }
-    return state.found
+    // Added accounts (such as `antigravity~*`) share the primary reader's log scan; once log rows
+    // exist and the primary reader has not failed to find logs, count `log` to avoid overlapping
+    // with Sarto's live record.
+    const base = harnessOf(agentId)
+    if (base === agentId) return false
+    const baseState = this.logs.get(base)
+    if (!baseState || baseState.found === false) return false
+    return this.stats.some((s) => s.agentId === agentId && s.source === 'log')
   }
 
   async summary(

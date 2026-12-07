@@ -480,3 +480,44 @@ describe('MemoryService import', () => {
     expect(long!.body).toContain('the whole text is in')
   })
 })
+
+describe('MemoryService overview cache', () => {
+  it('returns fresh post-mutation data when overview() is called after a write while an earlier overview() is in flight', async () => {
+    const memory = service()
+    const origImportScan = memory.importScan.bind(memory)
+    let resolveFirstScan!: () => void
+    const firstScanStarted = new Promise<void>((resolve) => {
+      let scanCall = 0
+      vi.spyOn(memory, 'importScan').mockImplementation(async () => {
+        scanCall += 1
+        if (scanCall === 1) {
+          resolve()
+          await new Promise<void>((release) => {
+            resolveFirstScan = release
+          })
+          return { sources: [] }
+        }
+        return origImportScan()
+      })
+    })
+
+    // Start first overview() before any entry exists; pause it inside importScan() after ids() read 0.
+    const firstOverview = memory.overview()
+    await firstScanStarted
+
+    // Mutate memory while firstOverview is still in flight; changed() must drop overviewInFlight.
+    await memory.save(scopeOf(), null, draft('Fresh entry'), BY)
+
+    // Calling overview() now must NOT join the stale in-flight scan and must see count === 1 immediately.
+    const secondOverview = await memory.overview()
+    expect(secondOverview.projects[0]?.count).toBe(1)
+
+    // Letting the stale firstOverview settle must not poison the cached fresh overview.
+    resolveFirstScan()
+    const staleResult = await firstOverview
+    expect(staleResult.projects[0]?.count).toBe(0)
+
+    const cachedOverview = await memory.overview()
+    expect(cachedOverview.projects[0]?.count).toBe(1)
+  })
+})

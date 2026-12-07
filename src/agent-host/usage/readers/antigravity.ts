@@ -9,11 +9,12 @@
 // A conversation that changed is read again in full; its calls keep their keys.
 
 import type { BigIntStats, Dirent } from 'node:fs'
-import { readdir, readFile, stat } from 'node:fs/promises'
+import { readdir, readFile, realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { DatabaseSync, type SQLOutputValue } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
 import type { Platform } from '@shared/platform'
+import type { AgentId } from '@shared/thread'
 import {
   antigravityAccount,
   antigravityAuthStateFile,
@@ -30,7 +31,12 @@ import {
   type UsageRow,
 } from '../model'
 
-const AGENT_ID = 'antigravity'
+const AGENT_ID: AgentId = 'antigravity'
+/**
+ * JSON-encoded array of isolated Antigravity agent home folders passed by the agent host so
+ * usage scanning covers both `~/.gemini` and every added `antigravity~*` folder.
+ */
+export const AGY_EXTRA_HOMES_ENV = 'SARTO_ANTIGRAVITY_EXTRA_HOMES'
 const EXTENSIONS = new Set(['.db', '.vscdb'])
 /** Outlasts agy's own write transactions, which are short. */
 const BUSY_TIMEOUT_MS = 500
@@ -38,12 +44,111 @@ const BUSY_TIMEOUT_MS = 500
 const SQLITE_BUSY = 5
 const SQLITE_LOCKED = 6
 
+interface GeminiBaseEntry {
+  agentId: AgentId
+  base: string
+}
+
+interface ConversationFolderEntry {
+  agentId: AgentId
+  folder: string
+}
+
+function pathModule(platform: Platform): path.PlatformPath {
+  return platform === 'win32' ? path.win32 : path.posix
+}
+
+function dedupeKey(dir: string, platform: Platform): string {
+  return platform === 'win32' ? dir.toLowerCase() : dir
+}
+
+function extraGeminiBaseDirs(env: ScanContext['env'], platform: Platform): GeminiBaseEntry[] {
+  const raw = env[AGY_EXTRA_HOMES_ENV]
+  if (!raw) return []
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (!Array.isArray(parsed)) return []
+    const p = pathModule(platform)
+    const entries: GeminiBaseEntry[] = []
+    for (const item of parsed) {
+      // Support both plain home paths and `{ agentId, home }` mappings.
+      if (typeof item === 'string') {
+        const trimmed = item.trim()
+        if (!trimmed) continue
+        entries.push({ agentId: AGENT_ID, base: p.join(trimmed, '.gemini') })
+        continue
+      }
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+      const record = item as { agentId?: unknown; home?: unknown }
+      const homeDir = typeof record.home === 'string' ? record.home.trim() : ''
+      if (!homeDir) continue
+      const agentId =
+        typeof record.agentId === 'string' && record.agentId.trim().length > 0
+          ? (record.agentId.trim() as AgentId)
+          : AGENT_ID
+      entries.push({ agentId, base: p.join(homeDir, '.gemini') })
+    }
+    return entries
+  } catch {
+    return []
+  }
+}
+
 export function conversationFolders(home: string, platform: Platform): string[] {
-  const p = platform === 'win32' ? path.win32 : path.posix
+  const p = pathModule(platform)
   return [
     p.join(home, '.gemini', 'antigravity', 'conversations'),
     p.join(home, '.gemini', 'antigravity-cli', 'conversations'),
   ]
+}
+
+function conversationFolderEntriesSync(
+  env: ScanContext['env'],
+  home: string,
+  platform: Platform,
+): ConversationFolderEntry[] {
+  const p = pathModule(platform)
+  const bases: GeminiBaseEntry[] = [
+    { agentId: AGENT_ID, base: p.join(home, '.gemini') },
+    ...extraGeminiBaseDirs(env, platform),
+  ]
+  const seen = new Set<string>()
+  const folders: ConversationFolderEntry[] = []
+  for (const entry of bases) {
+    const key = dedupeKey(p.resolve(entry.base), platform)
+    if (seen.has(key)) continue
+    seen.add(key)
+    folders.push(
+      { agentId: entry.agentId, folder: p.join(entry.base, 'antigravity', 'conversations') },
+      { agentId: entry.agentId, folder: p.join(entry.base, 'antigravity-cli', 'conversations') },
+    )
+  }
+  return folders
+}
+
+async function conversationFolderEntries(
+  env: ScanContext['env'],
+  home: string,
+  platform: Platform,
+): Promise<ConversationFolderEntry[]> {
+  const p = pathModule(platform)
+  const bases: GeminiBaseEntry[] = [
+    { agentId: AGENT_ID, base: p.join(home, '.gemini') },
+    ...extraGeminiBaseDirs(env, platform),
+  ]
+  const seen = new Set<string>()
+  const folders: ConversationFolderEntry[] = []
+  for (const entry of bases) {
+    const canonical = await realpath(entry.base).catch(() => p.resolve(entry.base))
+    const key = dedupeKey(canonical, platform)
+    if (seen.has(key)) continue
+    seen.add(key)
+    folders.push(
+      { agentId: entry.agentId, folder: p.join(entry.base, 'antigravity', 'conversations') },
+      { agentId: entry.agentId, folder: p.join(entry.base, 'antigravity-cli', 'conversations') },
+    )
+  }
+  return folders
 }
 
 // Protobuf
@@ -186,11 +291,16 @@ export function conversationCalls(
  * A call as a row. Thinking (field 9) is left out, as the Mac app leaves it out of its totals
  * and cost; whether `output` already holds it is not known.
  */
-function rowOf(conversation: string, call: Call, fallbackAt: number): UsageRow {
+function rowOf(
+  conversation: string,
+  call: Call,
+  fallbackAt: number,
+  agentId: AgentId = AGENT_ID,
+): UsageRow {
   return {
     key: `antigravity:${conversation}:${call.id}`,
     source: 'log',
-    agentId: AGENT_ID,
+    agentId,
     sessionId: conversation,
     project: null,
     model: call.model,
@@ -268,6 +378,7 @@ async function statOf(file: string): Promise<BigIntStats | null> {
 }
 
 interface Conversation {
+  agentId: AgentId
   file: string
   id: string
   size: number
@@ -277,12 +388,13 @@ interface Conversation {
 }
 
 /** The stat of whichever of the database and its WAL was written last. */
-async function conversationOf(file: string): Promise<Conversation | null> {
+async function conversationOf(file: string, agentId: AgentId): Promise<Conversation | null> {
   const db = await statOf(file)
   if (!db?.isFile()) return null
   const wal = await statOf(`${file}-wal`)
   const newer = wal && wal.mtimeNs > db.mtimeNs ? wal : db
   return {
+    agentId,
     file,
     id: path.basename(file, path.extname(file)),
     size: Number(db.size + (wal?.size ?? 0n)),
@@ -365,7 +477,7 @@ async function storeAccount(context: QuotaContext): Promise<void> {
 
 const cursorOf = (conversation: Conversation): FileCursor => ({
   id: conversation.file,
-  agentId: AGENT_ID,
+  agentId: conversation.agentId,
   size: conversation.size,
   mtimeNs: conversation.mtimeNs,
   offset: 0,
@@ -375,13 +487,24 @@ const cursorOf = (conversation: Conversation): FileCursor => ({
 
 async function scan(context: ScanContext): Promise<boolean> {
   await storeAccount(context)
-  const files = await listConversations(conversationFolders(context.home, context.platform))
-  if (!files) return false
+  const folderEntries = await conversationFolderEntries(context.env, context.home, context.platform)
+  let foundAny = false
+  const discovered: { agentId: AgentId; file: string }[] = []
+  for (const entry of folderEntries) {
+    const files = await listConversations([entry.folder])
+    if (!files) continue
+    foundAny = true
+    for (const file of files) discovered.push({ agentId: entry.agentId, file })
+  }
+  if (!foundAny) return false
   const pending: Conversation[] = []
-  for (const file of files) {
-    const conversation = await conversationOf(file)
+  for (const { agentId, file } of discovered) {
+    const conversation = await conversationOf(file, agentId)
     if (!conversation) continue
-    if (unchanged(context.cursor(file), conversation.size, conversation.mtimeNs)) continue
+    const cursor = context.cursor(file)
+    // Ignore stale cursors when a folder's attributed agentId changes so rows are re-attributed.
+    const effectiveCursor = cursor && cursor.agentId === agentId ? cursor : null
+    if (unchanged(effectiveCursor, conversation.size, conversation.mtimeNs)) continue
     pending.push(conversation)
   }
   context.plan(
@@ -394,7 +517,7 @@ async function scan(context: ScanContext): Promise<boolean> {
       const calls = readConversation(conversation.file, conversation.wal)
       const fallbackAt = Number(conversation.mtimeNs / 1_000_000n)
       context.commit(
-        calls.map((call) => rowOf(conversation.id, call, fallbackAt)),
+        calls.map((call) => rowOf(conversation.id, call, fallbackAt, conversation.agentId)),
         cursorOf(conversation),
       )
     } catch (error) {
@@ -411,7 +534,8 @@ async function scan(context: ScanContext): Promise<boolean> {
 
 export const antigravityReader: LogReader = {
   agentId: AGENT_ID,
-  locations: (_env, home) => conversationFolders(home, process.platform),
+  locations: (env, home) =>
+    conversationFolderEntriesSync(env, home, process.platform).map((entry) => entry.folder),
   scan,
   quota: storeAccount,
 }

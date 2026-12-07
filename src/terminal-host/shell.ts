@@ -2,6 +2,7 @@ import { access, constants, stat } from 'node:fs/promises'
 import { posix } from 'node:path'
 import { withLongPaths } from '@shared/git'
 import type { Platform } from '@shared/platform'
+import type { ProxySettings } from '@shared/settings'
 
 export interface ShellSpec {
   file: string
@@ -79,4 +80,66 @@ export function shellEnvironment(
   env.TERM_PROGRAM_VERSION = appVersion
   if (platform === 'darwin' && !env.LANG) env.LANG = 'en_US.UTF-8'
   return withLongPaths(env, platform)
+}
+
+const PROXY_ENV_NAMES = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY'] as const
+const LOOPBACK_NO_PROXY = ['localhost', '127.0.0.1', '::1'] as const
+
+function deleteEnvKey(env: Record<string, string>, name: string, platform: Platform): void {
+  if (platform !== 'win32') {
+    delete env[name]
+    return
+  }
+  const target = name.toUpperCase()
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase() === target) delete env[key]
+  }
+}
+
+/** Merges user NO_PROXY with loopback addresses so local OAuth callbacks (e.g. localhost:1455) stay direct. */
+function mergeLoopbackNoProxy(noProxy: string): string {
+  const entries: string[] = []
+  const seen = new Set<string>()
+  const add = (value: string): void => {
+    const trimmed = value.trim()
+    if (!trimmed) return
+    const normalized = trimmed.toLowerCase()
+    if (seen.has(normalized)) return
+    seen.add(normalized)
+    entries.push(trimmed)
+  }
+  for (const entry of noProxy.split(/[,;\r\n]+/)) add(entry)
+  for (const loopback of LOOPBACK_NO_PROXY) add(loopback)
+  return entries.join(',')
+}
+
+/**
+ * Injects Sarto's custom proxy variables into an agent login terminal via child process
+ * environment only (never exposed in command text or history), keeping loopback addresses in
+ * NO_PROXY so local OAuth callbacks are never forwarded through the proxy.
+ */
+export function applyTerminalProxy(
+  env: Record<string, string>,
+  proxy: ProxySettings,
+  platform: Platform,
+): Record<string, string> {
+  if (proxy.mode !== 'custom') return env
+  const url = proxy.url.trim()
+  if (!url) return env
+  const out = { ...env }
+  for (const name of PROXY_ENV_NAMES) {
+    deleteEnvKey(out, name, platform)
+    deleteEnvKey(out, name.toLowerCase(), platform)
+  }
+  const values: [string, string][] = [
+    ['HTTP_PROXY', url],
+    ['HTTPS_PROXY', url],
+    ['NO_PROXY', mergeLoopbackNoProxy(proxy.noProxy)],
+  ]
+  if (/^socks/i.test(url)) values.push(['ALL_PROXY', url])
+  for (const [name, value] of values) {
+    out[name] = value
+    if (platform !== 'win32') out[name.toLowerCase()] = value
+  }
+  return out
 }

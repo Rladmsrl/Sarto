@@ -27,14 +27,25 @@ export interface RepoInfo {
   commonDir: string
 }
 
+/** Reusable base-branch and commit-list cache while repository refs have not changed. */
+export interface CachedRefsState {
+  baseKey: string
+  /** Key ref file signatures checked when no watcher is active; null when watcher is live. */
+  filesSig: string | null
+  baseRef: string | null
+  base: GitStatus['base']
+  commits: CommitSummary[]
+}
+
 /** What survives between refreshes of one project. */
 export interface RepoCache {
   repo: RepoInfo | null
   config: { signature: string; entries: [string, string][] } | null
+  refs: CachedRefsState | null
 }
 
 export function createRepoCache(): RepoCache {
-  return { repo: null, config: null }
+  return { repo: null, config: null, refs: null }
 }
 
 export interface StatusContext {
@@ -42,6 +53,10 @@ export interface StatusContext {
   exec: Exec
   cache: RepoCache
   now(): number
+  /** Current repository refs epoch; bumping invalidates cached baseRef/base/commits. */
+  refsEpoch?: number
+  /** Whether the git-dir watcher is live; when false, verify ref file signatures too. */
+  watcherAlive?: boolean
 }
 
 const COMMIT_LIMIT = 20
@@ -109,19 +124,72 @@ export async function readStatus(ctx: StatusContext): Promise<StatusRead> {
   }
 
   const hasTrackedChanges = parsed.staged + parsed.unstaged + parsed.conflicted > 0
-  const [diffStat, baseRef, fingerprint] = await Promise.all([
-    hasTrackedChanges && !unborn ? readShortstat(ctx) : { insertions: 0, deletions: 0 },
-    unborn ? null : resolveBaseRef(ctx, remote?.name ?? null),
-    readFingerprint(ctx, info, porcelain),
-  ])
+  let diffStat: { insertions: number; deletions: number }
+  let fingerprint: string
+  let baseRef: string | null
+  let base: GitStatus['base']
+  let commits: CommitSummary[]
 
-  const onBase =
-    baseRef !== null && branch !== null && branch === branchOfRef(baseRef, remote?.name)
-  const comparedBase = onBase ? null : baseRef
-  const [base, commits] = await Promise.all([
-    comparedBase === null ? null : readBase(ctx, comparedBase),
-    unborn ? [] : readCommits(ctx, comparedBase, upstream),
-  ])
+  if (unborn) {
+    ctx.cache.refs = null
+    diffStat = { insertions: 0, deletions: 0 }
+    baseRef = null
+    base = null
+    commits = []
+    fingerprint = await readFingerprint(ctx, info, porcelain)
+  } else {
+    const baseKey = refsCacheBaseKey(
+      info,
+      ctx.refsEpoch,
+      parsed.oid,
+      branch,
+      upstream,
+      remote?.name ?? null,
+      lastFetchedAt,
+    )
+    const prior = ctx.cache.refs
+    const priorBaseRef = prior?.baseRef ?? null
+    let cachedRefs: CachedRefsState | null = null
+    let filesSig: string | null = null
+    if (ctx.watcherAlive) {
+      if (prior && prior.baseKey === baseKey) cachedRefs = prior
+    } else {
+      filesSig = await readBaseRefsSignature(info, remote?.name ?? null, priorBaseRef)
+      if (prior && prior.baseKey === baseKey && prior.filesSig === filesSig) {
+        cachedRefs = prior
+      }
+    }
+
+    if (cachedRefs) {
+      // Refs epoch, HEAD, branch, and upstream counts are unchanged; skip base/commit subprocesses.
+      ;[diffStat, fingerprint] = await Promise.all([
+        hasTrackedChanges ? readShortstat(ctx) : { insertions: 0, deletions: 0 },
+        readFingerprint(ctx, info, porcelain),
+      ])
+      baseRef = cachedRefs.baseRef
+      base = cachedRefs.base
+      commits = cachedRefs.commits
+    } else {
+      ;[diffStat, baseRef, fingerprint] = await Promise.all([
+        hasTrackedChanges ? readShortstat(ctx) : { insertions: 0, deletions: 0 },
+        resolveBaseRef(ctx, remote?.name ?? null),
+        readFingerprint(ctx, info, porcelain),
+      ])
+      const onBase =
+        baseRef !== null && branch !== null && branch === branchOfRef(baseRef, remote?.name)
+      const comparedBase = onBase ? null : baseRef
+      ;[base, commits] = await Promise.all([
+        comparedBase === null ? null : readBase(ctx, comparedBase),
+        readCommits(ctx, comparedBase, upstream),
+      ])
+      const finalFilesSig = ctx.watcherAlive
+        ? null
+        : baseRef === priorBaseRef
+          ? filesSig
+          : await readBaseRefsSignature(info, remote?.name ?? null, baseRef)
+      ctx.cache.refs = { baseKey, filesSig: finalFilesSig, baseRef, base, commits }
+    }
+  }
 
   return {
     status: {
@@ -244,6 +312,54 @@ async function resolveRepo(ctx: StatusContext): Promise<RepoInfo | null> {
   return ctx.cache.repo
 }
 
+function refsCacheBaseKey(
+  info: RepoInfo,
+  refsEpoch: number | undefined,
+  headOid: string | null,
+  branch: string | null,
+  upstream: GitStatus['upstream'],
+  remoteName: string | null,
+  lastFetchedAt: number | null,
+): string {
+  const upstreamKey = upstream ? `${upstream.name}:${upstream.ahead}:${upstream.behind}` : ''
+  return [
+    info.gitDir,
+    info.commonDir,
+    refsEpoch ?? '',
+    headOid ?? '',
+    branch ?? '',
+    upstreamKey,
+    remoteName ?? '',
+    lastFetchedAt ?? '',
+  ].join('\0')
+}
+
+/** Lightweight signature check on key base ref files & packed-refs when no watcher is active. */
+async function readBaseRefsSignature(
+  info: RepoInfo,
+  remoteName: string | null,
+  baseRef: string | null,
+): Promise<string> {
+  const paths = new Set<string>([
+    join(info.commonDir, 'packed-refs'),
+    join(info.commonDir, 'refs', 'heads', 'main'),
+    join(info.commonDir, 'refs', 'heads', 'master'),
+  ])
+  if (remoteName !== null) {
+    paths.add(join(info.commonDir, 'refs', 'remotes', remoteName, 'HEAD'))
+    paths.add(join(info.commonDir, 'refs', 'remotes', remoteName, 'main'))
+    paths.add(join(info.commonDir, 'refs', 'remotes', remoteName, 'master'))
+  }
+  if (baseRef !== null) {
+    if (remoteName !== null && baseRef.startsWith(`${remoteName}/`)) {
+      paths.add(join(info.commonDir, 'refs', 'remotes', ...baseRef.split('/')))
+    } else {
+      paths.add(join(info.commonDir, 'refs', 'heads', ...baseRef.split('/')))
+    }
+  }
+  return (await Promise.all([...paths].map(fileSignature))).join('|')
+}
+
 // Where the user's own settings live, such as push.default; system-wide ones are not watched.
 function globalConfigFiles(): string[] {
   const explicit = process.env.GIT_CONFIG_GLOBAL
@@ -252,26 +368,38 @@ function globalConfigFiles(): string[] {
   return [join(homedir(), '.gitconfig'), join(xdg, 'git', 'config')]
 }
 
-// The entries only change with the repository's config file or the user's.
-async function readConfig(ctx: StatusContext, info: RepoInfo): Promise<[string, string][]> {
+/** Reads and caches key git config entries by file signature, shared by status and branches. */
+export async function readCachedConfig(
+  ctx: Pick<StatusContext, 'projectPath' | 'exec' | 'cache'>,
+  info: RepoInfo,
+): Promise<{ signature: string; entries: [string, string][] }> {
   const signature = (
     await Promise.all([join(info.commonDir, 'config'), ...globalConfigFiles()].map(fileSignature))
   ).join('|')
-  if (ctx.cache.config?.signature === signature) return ctx.cache.config.entries
-  const result = await git(ctx, [
-    'config',
-    '-z',
-    '--get-regexp',
-    '^(remote\\..+\\.url|branch\\..+\\.(remote|merge|pushremote)|remote\\.pushdefault|push\\.default)$',
-  ])
+  if (ctx.cache.config?.signature === signature) return ctx.cache.config
+  const result = await ctx.exec(
+    'git',
+    [
+      'config',
+      '-z',
+      '--get-regexp',
+      '^(remote\\..+\\.url|branch\\..+\\.(remote|merge|pushremote)|remote\\.pushdefault|push\\.default)$',
+    ],
+    { cwd: ctx.projectPath, timeoutMs: GIT_TIMEOUT_MS },
+  )
   // Exit code 1 means no entry matched.
   if (result.failure === null && result.code === 1) {
     ctx.cache.config = { signature, entries: [] }
-    return []
+    return ctx.cache.config
   }
   const entries = parseConfigEntries(expectOk('git config', result).stdout)
   ctx.cache.config = { signature, entries }
-  return entries
+  return ctx.cache.config
+}
+
+// The entries only change with the repository's config file or the user's.
+async function readConfig(ctx: StatusContext, info: RepoInfo): Promise<[string, string][]> {
+  return (await readCachedConfig(ctx, info)).entries
 }
 
 async function fileSignature(path: string): Promise<string> {

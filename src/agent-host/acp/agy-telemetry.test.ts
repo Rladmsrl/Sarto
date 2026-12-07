@@ -201,6 +201,25 @@ describe('agy-telemetry', () => {
     })
   })
 
+  it('filters wait-dominated buffered bursts through buildSpeedSample', () => {
+    const burst = parseAgyGeneration(
+      1,
+      encodeGenMetadata({
+        input: 1_000,
+        output: 960,
+        cacheRead: 9_000,
+        ttft: [18, 824_000_000],
+        gen: [0, 549_000_000],
+      }),
+    )
+    expect(agySpeedSample(burst!)).toEqual({
+      tokens: 960,
+      ms: 19_373,
+      approx: true,
+      firstTokenMs: 18_824,
+    })
+  })
+
   it('rejects malformed or empty payloads and unsafe session ids', () => {
     expect(parseAgyGeneration(0, new Uint8Array([0xff, 0xff, 0xff]))).toBeNull()
     expect(parseAgyGeneration(0, encodeGenMetadata({ input: 0, output: 0 }))).toBeNull()

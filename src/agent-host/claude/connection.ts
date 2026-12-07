@@ -88,10 +88,20 @@ import {
   QUESTIONS_SKIPPED,
 } from './permissions'
 import { findClaudeTranscript } from '../prompt-cache'
+import { readSettings } from '../settings-file'
 import { removeFlagSettings, writeFlagSettings, writeMcpConfig } from './flag-settings'
 import { folderHooks, heldEnv, heldHelpers } from './project-hooks'
 import { declaredServers } from './project-mcp'
-import { mapAccount, mapAuthStatus, mapContextUsage, mapUsageLimits } from './reports'
+import {
+  configuredClaudeAccount,
+  hasClaudeAuthToken,
+  hasCustomClaudeBaseUrl,
+  mapAccount,
+  mapAuthStatus,
+  mapContextUsage,
+  mapUsageLimits,
+  mergeClaudeSettings,
+} from './reports'
 import { forkedUuids, rewindCut, RewindPointMissing, transcriptRecords } from './rewind'
 import { TerminalCommands } from './terminal-commands'
 import { askedQuestions } from './tools'
@@ -154,10 +164,22 @@ const INVALID_PARAMS = -32602
 const USER_SOURCES: SettingSource[] = ['user', 'project', 'local']
 /** The settings by which Claude Code signs in: an endpoint and key, or a helper that gives one. */
 const SIGN_IN_SETTINGS = ['env', 'apiKeyHelper', 'awsAuthRefresh', 'awsCredentialExport'] as const
+/** The user settings that define which models Claude Code offers and how it calls them. */
+const MODEL_CATALOG_SETTINGS = [
+  'modelPicker',
+  'modelSettings',
+  'availableModels',
+  'modelOverrides',
+  'model',
+] as const
+/** User settings forwarded to isolated hidden sessions (`titles`, `limits`) and hosted runs. */
+const HIDDEN_USER_SETTINGS = [...SIGN_IN_SETTINGS, ...MODEL_CATALOG_SETTINGS] as const
 
-function signInSettings(settings: Record<string, unknown>): Record<string, unknown> {
+function hiddenUserSettings(settings: Record<string, unknown>): Record<string, unknown> {
   const picked: Record<string, unknown> = {}
-  for (const key of SIGN_IN_SETTINGS) if (settings[key] !== undefined) picked[key] = settings[key]
+  for (const key of HIDDEN_USER_SETTINGS) {
+    if (settings[key] !== undefined) picked[key] = settings[key]
+  }
   return picked
 }
 
@@ -1155,9 +1177,22 @@ export class ClaudeConnection implements AgentConnection {
       }
     }
     // A limits read, hidden small-model session, or hosted remote run takes none of the user's
-    // hooks/plugins, but still needs how they sign in (env/apiKeyHelper) so gateway/proxy works.
+    // hooks/plugins, but still needs how they sign in and which models they offer: without sign-in
+    // a gateway's token goes unseen and limits or titles fail to sign in; without model catalog
+    // settings (`modelPicker`, `modelSettings`, `availableModels`, `modelOverrides`, `model`)
+    // custom gateway models are missing from `init.models` and pinned or fallback lightweight
+    // model picks fail.
+    let forwardedUserSettings: Record<string, unknown> | null = null
     if (hidden === 'limits' || hidden === 'titles' || hosted?.inheritSignIn) {
-      Object.assign(flags, signInSettings((await this.settings(cwd, ['user'])).values))
+      const forwarded = hiddenUserSettings((await this.settings(cwd, ['user'])).values)
+      forwardedUserSettings = forwarded
+      Object.assign(flags, forwarded)
+      if (forwarded.modelSettings !== undefined) {
+        session.inheritedEffort = {
+          ...session.inheritedEffort,
+          modelSettings: forwarded.modelSettings,
+        }
+      }
     }
     const servers = options.mcpServers ?? []
     // Through the SDK, Claude Code starts the servers of a folder's .mcp.json without asking.
@@ -1370,12 +1405,24 @@ export class ClaudeConnection implements AgentConnection {
       void this.stop(session)
       throw staleError()
     }
-    this.reportAccount(init.account)
+    // Prefer effective settings to detect third-party APIs / gateways so missing tokenSource or
+    // stale subscription fields in init.account do not mask them. When project hooks/settings are
+    // held, read user settings directly so untrusted project settings are ignored without dropping
+    // the user's own gateway or credential configuration.
+    const accountSettings =
+      forwardedUserSettings ?? (held ? await this.readUserSettings() : settings.values)
+    if (held && !forwardedUserSettings && isStale()) {
+      void this.stop(session)
+      throw staleError()
+    }
+    this.reportAccount(init.account, accountSettings)
     session.models = init.models ?? []
     const model =
       typeof settings.values.model === 'string'
         ? settings.values.model
-        : (this.env.ANTHROPIC_MODEL ?? null)
+        : typeof flags.model === 'string'
+          ? flags.model
+          : (this.env.ANTHROPIC_MODEL ?? null)
     session.choices.model = settingsModel(session.models, model)
     if (typeof settings.values.effortLevel === 'string') {
       session.choices.effort = settings.values.effortLevel
@@ -1401,8 +1448,12 @@ export class ClaudeConnection implements AgentConnection {
     return session
   }
 
-  private reportAccount(info: AccountInfo | undefined): void {
-    const account = mapAccount(info)
+  private reportAccount(
+    info: AccountInfo | undefined,
+    settings: Record<string, unknown> = {},
+  ): void {
+    const account =
+      configuredClaudeAccount(this.env, settings, process.platform) ?? mapAccount(info)
     if (account) this.report(account)
   }
 
@@ -1810,9 +1861,10 @@ export class ClaudeConnection implements AgentConnection {
     for (const delivery of early.items) target.apply(delivery.map(target.context()))
   }
 
-  unregister(sessionId: string, target?: SessionTarget): void {
+  unregister(sessionId: string, target?: SessionTarget, options?: { unload?: boolean }): void {
     if (target && this.targets.get(sessionId) !== target) return
     this.targets.delete(sessionId)
+    if (options?.unload) return
     this.pending.delete(sessionId)
     this.unregistered.add(sessionId)
     if (this.unregistered.size > CLOSED_SESSIONS) {
@@ -2649,7 +2701,8 @@ export class ClaudeConnection implements AgentConnection {
     }
     const query = open?.query ?? temporary?.query
     try {
-      if (query) await this.readAccount(query)
+      const account = query ? await this.readAccount(query) : null
+      if (account && account.kind !== 'account') return []
       if (!query?.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET) return []
       const answer = await query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({
         skipBehaviors: true,
@@ -2666,24 +2719,47 @@ export class ClaudeConnection implements AgentConnection {
     }
   }
 
+  /** Reads and merges user settings.json and settings.local.json with Claude Code precedence. */
+  private async readUserSettings(): Promise<Record<string, unknown>> {
+    const folder = this.configFolder()
+    const [base, local] = await Promise.all([
+      readSettings(path.join(folder, 'settings.json')).catch(() => ({})),
+      readSettings(path.join(folder, 'settings.local.json')).catch(() => ({})),
+    ])
+    return mergeClaudeSettings(base, local)
+  }
+
   /** The account a query runs under; Claude Code's own status tells when it is signed out. */
-  private async readAccount(query: Query): Promise<void> {
+  private async readAccount(query: Query): Promise<AgentAccount | null> {
+    const settings = await this.readUserSettings()
+    const configured = configuredClaudeAccount(this.env, settings, process.platform)
+    if (configured) {
+      this.report(configured)
+      return configured
+    }
     let info: AccountInfo | undefined
     try {
       info = await query.accountInfo()
     } catch (error) {
       this.context.hooks.log('warn', `Claude Code's account could not be read: ${errorText(error)}`)
     }
-    const account = mapAccount(info) ?? (await this.authStatus())
+    const account = mapAccount(info) ?? (await this.authStatus(settings))
     if (account) this.report(account)
+    return account
   }
 
-  private async authStatus(): Promise<AgentAccount | null> {
+  private async authStatus(
+    preloadedSettings?: Record<string, unknown>,
+  ): Promise<AgentAccount | null> {
+    const env = this.env
+    const settings = preloadedSettings ?? (await this.readUserSettings())
+    const configured = configuredClaudeAccount(env, settings, process.platform)
+    if (configured) return configured
     if (!this.cli) return null
     const child = this.context.spawn({
       command: this.cli,
       args: ['auth', 'status', '--json'],
-      env: this.env,
+      env,
       signal: AbortSignal.timeout(AUTH_STATUS_MS),
     })
     let stdout = ''
@@ -2699,7 +2775,10 @@ export class ClaudeConnection implements AgentConnection {
       this.context.hooks.log('warn', `claude auth status failed: ${errorText(error)}`)
       return null
     }
-    return mapAuthStatus(stdout)
+    return mapAuthStatus(stdout, {
+      authToken: hasClaudeAuthToken(env, settings, process.platform),
+      customBaseUrl: hasCustomClaudeBaseUrl(env, settings, process.platform),
+    })
   }
 
   async readContext(

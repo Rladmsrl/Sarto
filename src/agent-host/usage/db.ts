@@ -48,7 +48,7 @@ import {
 } from './quota'
 import { keepsNewer } from './rows'
 
-export const SCHEMA_VERSION = 7
+export const SCHEMA_VERSION = 8
 
 /** Every time zone's offset is a multiple of 15 minutes, so a local day is a range of these. */
 export const QUARTER_MS = 900_000
@@ -311,7 +311,7 @@ function prepareAll(db: DatabaseSync) {
         reasoning, cache_read, cache_write, cache_write_1h, turn)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
     updateRow: sql(`
-      UPDATE usage SET session_id = ?, project = ?, model = ?, at = ?, input = ?, output = ?,
+      UPDATE usage SET agent_id = ?, session_id = ?, project = ?, model = ?, at = ?, input = ?, output = ?,
         reasoning = ?, cache_read = ?, cache_write = ?, cache_write_1h = ?, turn = ?
       WHERE key = ?`),
     addBucket: sql(`
@@ -419,8 +419,11 @@ function prepareAll(db: DatabaseSync) {
       SELECT b.agent_id, SUM(b.rows) AS rows, MIN(b.quarter) AS first, MAX(b.quarter) AS last
       FROM remote_buckets b WHERE ${NOT_COPY} GROUP BY b.agent_id`),
     deleteRows: sql('DELETE FROM usage WHERE source = ? AND agent_id = ?'),
+    deleteRowsLike: sql('DELETE FROM usage WHERE source = ? AND agent_id LIKE ?'),
     deleteBuckets: sql('DELETE FROM buckets WHERE source = ? AND agent_id = ?'),
+    deleteBucketsLike: sql('DELETE FROM buckets WHERE source = ? AND agent_id LIKE ?'),
     deleteCursors: sql('DELETE FROM cursors WHERE agent_id = ?'),
+    deleteCursorsLike: sql('DELETE FROM cursors WHERE agent_id LIKE ?'),
     deleteSourceRows: sql('DELETE FROM usage WHERE source = ?'),
     deleteSourceBuckets: sql('DELETE FROM buckets WHERE source = ?'),
     storedQuota: sql('SELECT reading, state FROM quotas WHERE agent_id = ? AND origin = ?'),
@@ -531,6 +534,11 @@ export class UsageDb {
         db.exec('PRAGMA journal_mode = WAL')
         db.exec(`BEGIN; ${SCHEMA} PRAGMA user_version = ${SCHEMA_VERSION}; COMMIT;`)
         if (this.status === 'ok') this.status = 'created'
+      } else if (version === 7) {
+        this.transaction(db, () => {
+          upgradeToV8(db)
+          db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
+        })
       } else if (version < SCHEMA_VERSION) {
         throw new Error(
           `${path.basename(this.file)} is at unsupported schema version ${version} (expected ${SCHEMA_VERSION})`,
@@ -700,23 +708,29 @@ export class UsageDb {
             continue
           }
           const previous = fromRow(stored)
-          if (!keepsNewer(previous, row)) continue
+          const nextAgentId =
+            previous.source === 'log' && row.source === 'log' ? row.agentId : previous.agentId
+          const agentChanged = nextAgentId !== previous.agentId
+          const newer = keepsNewer(previous, row)
+          if (!agentChanged && !newer) continue
+          const target = newer ? row : previous
           sql.updateRow.run(
-            row.sessionId,
-            row.project,
-            row.model,
-            row.at,
-            row.input,
-            row.output,
-            row.reasoning,
-            row.cacheRead,
-            row.cacheWrite,
-            row.cacheWrite1h,
-            row.turn,
+            nextAgentId,
+            target.sessionId,
+            target.project,
+            target.model,
+            target.at,
+            target.input,
+            target.output,
+            target.reasoning,
+            target.cacheRead,
+            target.cacheWrite,
+            target.cacheWrite1h,
+            target.turn,
             row.key,
           )
           this.bucket(sql, previous, -1)
-          this.bucket(sql, { ...row, source: previous.source, agentId: previous.agentId }, 1)
+          this.bucket(sql, { ...target, source: previous.source, agentId: nextAgentId }, 1)
           changed++
         }
         if (cursor) {
@@ -1108,6 +1122,13 @@ export class UsageDb {
         sql.deleteRows.run('log', agentId)
         sql.deleteBuckets.run('log', agentId)
         sql.deleteCursors.run(agentId)
+        // Primary readers (such as antigravity) also clear imported logs and cursors of added accounts.
+        if (!agentId.includes('~')) {
+          const prefix = `${agentId}~%`
+          sql.deleteRowsLike.run('log', prefix)
+          sql.deleteBucketsLike.run('log', prefix)
+          sql.deleteCursorsLike.run(prefix)
+        }
       })
     }, undefined)
   }
@@ -1392,6 +1413,87 @@ export class UsageDb {
       db.close()
     }
   }
+}
+
+/**
+ * Version 7 attributed all Antigravity log rows to the primary `antigravity` agent even when an
+ * added account (`antigravity~*`) owned the session, causing double-counting between primary `log`
+ * and added-account `sarto` rows under `scope='computer'`. Re-attribute matching `log` rows in
+ * place, rebuild affected `log` buckets, and reset Antigravity cursors so on-disk logs re-scan
+ * under their true agent id.
+ */
+function upgradeToV8(db: DatabaseSync): void {
+  const misattributed = db
+    .prepare(
+      `SELECT LOWER(s.session_id) AS session_id, MIN(s.agent_id) AS target_agent
+       FROM usage s
+       WHERE s.source = 'sarto'
+         AND s.agent_id LIKE 'antigravity~%'
+         AND s.session_id IS NOT NULL
+         AND s.session_id != ''
+         AND EXISTS (
+           SELECT 1 FROM usage l
+           WHERE l.source = 'log' AND l.agent_id = 'antigravity' AND LOWER(l.session_id) = LOWER(s.session_id)
+         )
+       GROUP BY LOWER(s.session_id)
+       HAVING COUNT(DISTINCT s.agent_id) = 1`,
+    )
+    .all() as { session_id?: unknown; target_agent?: unknown }[]
+
+  const affectedAgents = new Set<string>()
+  if (misattributed.length > 0) {
+    const moveRows = db.prepare(
+      "UPDATE usage SET agent_id = ? WHERE source = 'log' AND agent_id = 'antigravity' AND LOWER(session_id) = ?",
+    )
+    for (const row of misattributed) {
+      const sessionId = typeof row.session_id === 'string' ? row.session_id : ''
+      const targetAgent = typeof row.target_agent === 'string' ? row.target_agent : ''
+      if (!sessionId || !targetAgent) continue
+      moveRows.run(targetAgent, sessionId)
+      affectedAgents.add('antigravity')
+      affectedAgents.add(targetAgent)
+    }
+  }
+
+  if (affectedAgents.size > 0) {
+    const deleteAgentBuckets = db.prepare(
+      "DELETE FROM buckets WHERE source = 'log' AND agent_id = ?",
+    )
+    const rebuildAgentBuckets = db.prepare(`
+      INSERT INTO buckets (quarter, source, agent_id, model, project, rows, input, output,
+        reasoning, cache_read, cache_write, cache_write_1h, turns)
+      SELECT
+        CASE WHEN at >= 0 THEN CAST(at / ${QUARTER_MS} AS INTEGER)
+             ELSE CAST((at - ${QUARTER_MS - 1}) / ${QUARTER_MS} AS INTEGER) END,
+        source,
+        agent_id,
+        model,
+        COALESCE(project, ''),
+        COUNT(*),
+        SUM(input),
+        SUM(output),
+        COALESCE(SUM(reasoning), 0),
+        SUM(cache_read),
+        SUM(cache_write),
+        SUM(cache_write_1h),
+        SUM(turn)
+      FROM usage
+      WHERE source = 'log' AND agent_id = ?
+      GROUP BY
+        CASE WHEN at >= 0 THEN CAST(at / ${QUARTER_MS} AS INTEGER)
+             ELSE CAST((at - ${QUARTER_MS - 1}) / ${QUARTER_MS} AS INTEGER) END,
+        source,
+        agent_id,
+        model,
+        COALESCE(project, '')
+    `)
+    for (const agentId of affectedAgents) {
+      deleteAgentBuckets.run(agentId)
+      rebuildAgentBuckets.run(agentId)
+    }
+  }
+
+  db.exec("DELETE FROM cursors WHERE agent_id = 'antigravity' OR agent_id LIKE 'antigravity~%'")
 }
 
 function addParts(sum: TokenParts, add: TokenParts): void {

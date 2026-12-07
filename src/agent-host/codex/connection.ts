@@ -85,6 +85,7 @@ import {
   type Settings,
 } from './config'
 import { estimateMcpServers, estimateSkills } from './context'
+import { readCodexGeneratedImage } from './generated-image'
 import { childThreads, childTurnEffect, ThreadMapper } from './mapper'
 import {
   errorDetail,
@@ -586,9 +587,15 @@ export class CodexConnection implements AgentConnection {
   private modelsRead: Promise<Model[]> | null = null
   private initialized = false
   private appVersion = ''
+  /** The Codex home folder `initialize` reported, for scoping generated image replays. */
+  private codexHome: string | null = null
   /** The skill folders last set on app-server, as JSON. */
   private skillRoots: string | null = null
   private account: AgentAccount | null = null
+  /** Initial account query started by `initialize`, reused by startup `readAuthStatus`. */
+  private initialAccountRead: Promise<AgentAccount | null> | null = null
+  /** Monotonic sequence guard against out-of-order concurrent `account/read` replies. */
+  private accountReadSeq = 0
   private readonly startup = new McpStartup()
 
   constructor(
@@ -691,9 +698,13 @@ export class CodexConnection implements AgentConnection {
       : answer)
     this.rpc.notify('initialized')
     this.initialized = true
+    this.codexHome =
+      typeof response.codexHome === 'string' && response.codexHome.trim()
+        ? response.codexHome.trim()
+        : null
     // `<client>/<Codex version> (...)`, the only place app-server says its version.
     const version = /^[^/\s]+\/(\S+)/.exec(response.userAgent ?? '')?.[1] ?? null
-    void this.refreshAccount()
+    this.initialAccountRead = this.refreshAccount()
     return {
       name: 'Codex',
       version,
@@ -708,6 +719,7 @@ export class CodexConnection implements AgentConnection {
         // app-server names no thread by itself; Codex's own clients write the titles.
         ownTitles: null,
         logout: this.launch !== null,
+        authStatus: true,
         steering: true,
         rewind: true,
         mcpHttp: true,
@@ -760,16 +772,46 @@ export class CodexConnection implements AgentConnection {
     })
     const failure = programFailure('codex logout', run, timeoutMs)
     if (failure) throw new AgentRequestError('agent_error', failure)
+    this.initialAccountRead = null
     void this.refreshAccount()
   }
 
+  /**
+   * Re-reads the active account from app-server: after an external terminal `codex login` updates
+   * auth.json, app-server does not push `account/updated`, so an explicit `account/read` reloads it.
+   */
+  async readAuthStatus(): Promise<void> {
+    const initial = this.initialAccountRead
+    if (initial) {
+      this.initialAccountRead = null
+      await initial
+      return
+    }
+    await this.refreshAccount()
+  }
+
+  private applyAccount(account: AgentAccount): void {
+    const prev = this.account
+    this.account = account
+    this.hooks.account(account)
+    // Invalidate cached models and re-fetch when the signed-in account state or identity changes.
+    if (
+      prev !== null &&
+      (prev.kind !== account.kind || prev.label !== account.label || prev.email !== account.email)
+    ) {
+      this.modelsReadAt = null
+      void this.readModels()
+    }
+  }
+
   private async refreshAccount(): Promise<AgentAccount | null> {
+    const seq = ++this.accountReadSeq
     try {
       const account = mapAccount(
         await this.call<GetAccountResponse>('account/read', { refreshToken: false }),
       )
-      this.account = account
-      this.hooks.account(account)
+      if (seq !== this.accountReadSeq) return this.account
+      this.applyAccount(account)
       return account
     } catch (error) {
       if (!this.isClosed) {
@@ -781,6 +823,8 @@ export class CodexConnection implements AgentConnection {
 
   /** Rejects with `auth_required` before a session opens on an install with no sign-in. */
   private async requireSignIn(): Promise<void> {
+    this.initialAccountRead = null
+    const seq = ++this.accountReadSeq
     let response: GetAccountResponse
     try {
       response = await this.call<GetAccountResponse>('account/read', { refreshToken: false })
@@ -789,8 +833,9 @@ export class CodexConnection implements AgentConnection {
       if (error instanceof AgentRequestError && error.kind === 'closed') throw error
       return
     }
-    this.account = mapAccount(response)
-    this.hooks.account(this.account)
+    if (seq === this.accountReadSeq) {
+      this.applyAccount(mapAccount(response))
+    }
     if (response.requiresOpenaiAuth && !response.account) {
       throw new AgentRequestError('auth_required', t('codex.signInNeeded'))
     }
@@ -1157,15 +1202,52 @@ export class CodexConnection implements AgentConnection {
   private async replay(record: ThreadRecord): Promise<string[]> {
     const entries = await this.items(record.id)
     const children: string[] = []
+    const codexHome = this.effectiveCodexHome()
     for (const { item } of entries) {
       for (const child of childThreads(item)) {
         this.learnChild(child, record.id)
         if (!children.includes(child)) children.push(child)
       }
+      const hydrated = await this.hydrateGeneratedImage(record.id, codexHome, item)
       const target = this.targets.get(record.id)
-      if (target) target.apply(record.mapper.replay(item, target.context()))
+      if (target) target.apply(record.mapper.replay(hydrated, target.context()))
     }
     return children
+  }
+
+  private effectiveCodexHome(): string | null {
+    if (this.codexHome) return this.codexHome
+    const fromEnv = (this.launch?.spec.env.CODEX_HOME ?? this.launch?.env.CODEX_HOME)?.trim()
+    return fromEnv ? fromEnv : null
+  }
+
+  /**
+   * Hydrates a replayed `imageGeneration` item that carries only `savedPath` (no inline `result`)
+   * from its thread-scoped folder inside `CODEX_HOME`, keeping the media authorization boundary
+   * untouched.
+   */
+  private async hydrateGeneratedImage(
+    threadId: string,
+    codexHome: string | null,
+    item: ThreadItem,
+  ): Promise<ThreadItem> {
+    if (
+      item.type !== 'imageGeneration' ||
+      item.status !== 'completed' ||
+      item.failure != null ||
+      (typeof item.result === 'string' && item.result.trim() !== '') ||
+      !item.savedPath ||
+      !codexHome
+    ) {
+      return item
+    }
+    const data = await readCodexGeneratedImage({
+      codexHome,
+      threadId,
+      savedPath: item.savedPath,
+      platform: this.launch?.platform ?? process.platform,
+    })
+    return data !== null ? { ...item, result: data } : item
   }
 
   async forkSession(
@@ -1330,9 +1412,10 @@ export class CodexConnection implements AgentConnection {
     void this.publishCommands(sessionId)
   }
 
-  unregister(sessionId: string, target?: SessionTarget): void {
+  unregister(sessionId: string, target?: SessionTarget, options?: { unload?: boolean }): void {
     if (target && this.targets.get(sessionId) !== target) return
     this.targets.delete(sessionId)
+    if (options?.unload) return
     this.pending.delete(sessionId)
     const record = this.threads.get(sessionId)
     if (record) record.commands = null
@@ -1448,7 +1531,10 @@ export class CodexConnection implements AgentConnection {
         this.rpc.withdraw(p.requestId as RequestId)
         return
       case 'account/updated':
+        this.initialAccountRead = null
         void this.refreshAccount()
+        this.modelsReadAt = null
+        void this.readModels()
         return
       case 'account/rateLimits/updated':
         this.pushLimits(p.rateLimits as RateLimitSnapshot)

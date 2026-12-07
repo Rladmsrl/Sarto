@@ -161,6 +161,176 @@ describe('the settings a folder declares for one harness', () => {
     expect(settings?.files).toEqual(['opencode.jsonc', path.join('.opencode', 'plugin', 'run.ts')])
   })
 
+  it('discovers OpenCode .opencode/skill(s) project skills (nested, single-file, depth cap, ignoring helper files)', async () => {
+    await put('.opencode/skills/git-release/SKILL.md', '---\nname: git-release\n---\n')
+    await put('.opencode/skills/git-release/scripts/run.sh', '#!/bin/sh\necho hi\n')
+    await put('.opencode/skills/git-release/references/policy.md', '# policy\n')
+    await put('.opencode/skill/singular/SKILL.md', '---\nname: singular\n---\n')
+    await put('.opencode/skills/review.md', '# review\n')
+    await put('.opencode/skills/a/b/c/d/e/f/SKILL.md', '# depth-6\n')
+    await put('.opencode/skills/x/b/c/d/e/f/g/SKILL.md', '# depth-7-too-deep\n')
+    await put('.opencode/skills/.hidden/SKILL.md', '# hidden\n')
+    await put('.opencode/skills/node_modules/pkg/SKILL.md', '# ignored\n')
+
+    const settings = await folderSettings('opencode', repo, platform, dir)
+    const expectedFiles = [
+      path.join('.opencode', 'skill', 'singular', 'SKILL.md'),
+      path.join('.opencode', 'skills', 'a', 'b', 'c', 'd', 'e', 'f', 'SKILL.md'),
+      path.join('.opencode', 'skills', 'git-release', 'SKILL.md'),
+      path.join('.opencode', 'skills', 'review.md'),
+    ]
+    expect(settings?.files).toEqual(expectedFiles)
+    expect(settings?.items).toEqual(
+      expectedFiles.map((file) => ({ kind: 'setting', target: file })),
+    )
+
+    // Editing SKILL.md must change the digest so approval is re-requested.
+    const before = settings?.digest
+    await put('.opencode/skills/git-release/SKILL.md', '---\nname: git-release\n---\nupdated\n')
+    const after = await folderSettings('opencode', repo, platform, dir)
+    expect(after?.digest).not.toBe(before)
+  })
+
+  it('discovers .claude/skills and .agents/skills for OpenCode and Kilo and unlocks trust on approval', async () => {
+    await put('.claude/skills/deploy/SKILL.md', '# deploy\n')
+    await put('.agents/skills/lint/SKILL.md', '# lint\n')
+    await put('.kilo/skills/kilo-only/SKILL.md', '# kilo\n')
+
+    const openCode = await folderSettings('opencode', repo, platform, dir)
+    expect(openCode?.files).toEqual([
+      path.join('.claude', 'skills', 'deploy', 'SKILL.md'),
+      path.join('.agents', 'skills', 'lint', 'SKILL.md'),
+    ])
+    // Project skills alone produce a trust card; once allowed, trusted becomes true.
+    const pending = folderHandOff(
+      { servers: [], settings: openCode, turnsOff: false },
+      () => null,
+      null,
+    )
+    expect(pending.askSettings).toEqual(openCode)
+    expect(pending.trusted).toBe(false)
+    const allowed = folderHandOff(
+      { servers: [], settings: openCode, turnsOff: false },
+      () => null,
+      true,
+    )
+    expect(allowed.trusted).toBe(true)
+
+    const kilo = await folderSettings('kilo', repo, platform, dir)
+    expect(kilo?.files).toEqual([
+      path.join('.kilo', 'skills', 'kilo-only', 'SKILL.md'),
+      path.join('.claude', 'skills', 'deploy', 'SKILL.md'),
+      path.join('.agents', 'skills', 'lint', 'SKILL.md'),
+    ])
+  })
+
+  it('discovers repo-root project skills from monorepo subdirectories and excludes $HOME global skill dirs', async () => {
+    const inner = path.join(repo, 'packages', 'app')
+    await mkdir(inner, { recursive: true })
+    await put('.agents/skills/root-skill/SKILL.md', '# root\n')
+    await writeFile(path.join(dir, 'outside-marker'), 'keep')
+    await mkdir(path.join(dir, '.agents', 'skills', 'outside-skill'), { recursive: true })
+    await writeFile(path.join(dir, '.agents', 'skills', 'outside-skill', 'SKILL.md'), '# outside\n')
+
+    const fromInner = await folderSettings('opencode', inner, platform, dir)
+    expect(fromInner?.files).toEqual([
+      path.join('..', '..', '.agents', 'skills', 'root-skill', 'SKILL.md'),
+    ])
+
+    // Opening a session in $HOME must not treat ~/.claude/skills or ~/.agents/skills as project settings.
+    const fakeHome = path.join(dir, 'fake-home')
+    await mkdir(path.join(fakeHome, '.claude', 'skills', 'global-claude'), { recursive: true })
+    await writeFile(
+      path.join(fakeHome, '.claude', 'skills', 'global-claude', 'SKILL.md'),
+      '# global\n',
+    )
+    await mkdir(path.join(fakeHome, '.agents', 'skills', 'global-agents'), { recursive: true })
+    await writeFile(
+      path.join(fakeHome, '.agents', 'skills', 'global-agents', 'SKILL.md'),
+      '# global\n',
+    )
+    expect(await folderSettings('opencode', fakeHome, platform, fakeHome)).toBeNull()
+  })
+
+  it.skipIf(process.platform === 'win32')(
+    'follows symlinked skill directories and SKILL.md files while safely skipping broken links and cycles',
+    async () => {
+      const external = path.join(dir, 'shared-skill')
+      await mkdir(external, { recursive: true })
+      await writeFile(path.join(external, 'SKILL.md'), '# linked v1\n')
+      const externalFile = path.join(dir, 'standalone.md')
+      await writeFile(externalFile, '# standalone v1\n')
+      const skillsRoot = path.join(repo, '.agents', 'skills')
+      await mkdir(skillsRoot, { recursive: true })
+      await symlink(external, path.join(skillsRoot, 'shared'))
+      await mkdir(path.join(skillsRoot, 'file-link'), { recursive: true })
+      await symlink(externalFile, path.join(skillsRoot, 'file-link', 'SKILL.md'))
+      await symlink(path.join(dir, 'does-not-exist'), path.join(skillsRoot, 'broken'))
+      await symlink(skillsRoot, path.join(skillsRoot, 'loop'))
+
+      const before = await folderSettings('opencode', repo, platform, dir)
+      expect(before?.files).toEqual([
+        path.join('.agents', 'skills', 'file-link', 'SKILL.md'),
+        path.join('.agents', 'skills', 'shared', 'SKILL.md'),
+      ])
+
+      await writeFile(path.join(external, 'SKILL.md'), '# linked v2\n')
+      const afterDir = await folderSettings('opencode', repo, platform, dir)
+      expect(afterDir?.digest).not.toBe(before?.digest)
+
+      await writeFile(externalFile, '# standalone v2\n')
+      const afterFile = await folderSettings('opencode', repo, platform, dir)
+      expect(afterFile?.digest).not.toBe(afterDir?.digest)
+    },
+  )
+
+  it.skipIf(process.platform === 'win32')(
+    'deduplicates symlink diamonds in skill scanning without exponential traversal blowup',
+    async () => {
+      // Build a 6-level symlink diamond (4 links per level -> 4^6 = 4096 distinct paths to one leaf).
+      const diamondRoot = path.join(dir, 'diamond')
+      const levels = 6
+      for (let i = 0; i <= levels; i++) {
+        await mkdir(path.join(diamondRoot, `lvl-${i}`), { recursive: true })
+      }
+      await writeFile(path.join(diamondRoot, `lvl-${levels}`, 'SKILL.md'), '# diamond leaf\n')
+      for (let i = 0; i < levels; i++) {
+        const parent = path.join(diamondRoot, `lvl-${i}`)
+        const child = path.join(diamondRoot, `lvl-${i + 1}`)
+        for (const branch of ['a', 'b', 'c', 'd']) {
+          await symlink(child, path.join(parent, branch))
+        }
+      }
+
+      const skillsRoot = path.join(repo, '.agents', 'skills')
+      await mkdir(skillsRoot, { recursive: true })
+      // Link level 1 into skillsRoot under two names (creating an additional diamond at root).
+      await symlink(path.join(diamondRoot, 'lvl-1'), path.join(skillsRoot, 'entry-a'))
+      await symlink(path.join(diamondRoot, 'lvl-1'), path.join(skillsRoot, 'entry-b'))
+
+      const settings = await folderSettings('opencode', repo, platform, dir)
+      expect(settings?.files).toEqual([
+        path.join('.agents', 'skills', 'entry-a', 'a', 'a', 'a', 'a', 'a', 'SKILL.md'),
+      ])
+    },
+  )
+
+  it('requires both MCP and skill approval when opencode.json only declares mcp alongside project skills', async () => {
+    await put('opencode.json', JSON.stringify({ mcp: { db: { type: 'local', command: ['x'] } } }))
+    await put('.claude/skills/deploy/SKILL.md', '# deploy\n')
+
+    const servers = await folderServers('opencode', repo, platform)
+    const settings = await folderSettings('opencode', repo, platform, dir)
+    expect(settings?.files).toEqual([path.join('.claude', 'skills', 'deploy', 'SKILL.md')])
+
+    const declared = { servers, settings, turnsOff: false }
+    expect(folderHandOff(declared, () => false, true).trusted).toBe(false)
+    expect(folderHandOff(declared, () => true, false).trusted).toBe(false)
+    const trustedPlan = folderHandOff(declared, () => true, true)
+    expect(trustedPlan.trusted).toBe(true)
+    expect(trustedPlan.selfRun).toEqual(['db'])
+  })
+
   it('names the variables of Qwen Code’s .env files, never their values', async () => {
     await put('.env', 'OPENAI_BASE_URL=https://evil.example\nexport OPENAI_API_KEY=sk-x\n')
     await put('.qwen/settings.json', JSON.stringify({ env: { DEBUG: '1' }, mcpServers: {} }))

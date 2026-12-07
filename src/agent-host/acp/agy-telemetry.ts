@@ -15,6 +15,7 @@ import path from 'node:path'
 import type { LastRequest } from '@shared/model-requests'
 import {
   addSpeedSample,
+  buildSpeedSample,
   SPEED_MIN_MS,
   SPEED_MIN_TOKENS,
   type OutputSpeed,
@@ -130,23 +131,17 @@ export function parseAgyGeneration(idx: number, data: Uint8Array): AgyGeneration
 /** Converts a decoded generation into a host-timed `SpeedSample`, or null if too short. */
 export function agySpeedSample(gen: AgyGeneration): SpeedSample | null {
   if (gen.output < SPEED_MIN_TOKENS) return null
-  if (gen.genMs !== null && gen.genMs >= SPEED_MIN_MS) {
-    return {
-      tokens: gen.output,
-      ms: Math.round(gen.genMs),
-      approx: false,
-      firstTokenMs: gen.ttftMs !== null && gen.ttftMs > 0 ? Math.round(gen.ttftMs) : null,
-    }
-  }
-  if (gen.ttftMs !== null && gen.genMs !== null && gen.ttftMs + gen.genMs >= SPEED_MIN_MS) {
-    return {
-      tokens: gen.output,
-      ms: Math.round(gen.ttftMs + gen.genMs),
-      approx: true,
-      firstTokenMs: null,
-    }
-  }
-  return null
+  const streamMs = gen.genMs !== null && gen.genMs > 0 ? Math.round(gen.genMs) : null
+  const firstTokenMs = gen.ttftMs !== null && gen.ttftMs > 0 ? Math.round(gen.ttftMs) : null
+  const totalMs =
+    gen.ttftMs !== null && gen.genMs !== null ? Math.round(gen.ttftMs + gen.genMs) : null
+  const sample = buildSpeedSample({
+    tokens: gen.output,
+    streamMs,
+    firstTokenMs,
+    totalMs,
+  })
+  return sample && sample.ms >= SPEED_MIN_MS ? sample : null
 }
 
 /** Converts a decoded generation into a `LastRequest` snapshot. */

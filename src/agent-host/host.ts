@@ -217,6 +217,7 @@ import { accountFingerprint } from './usage/quota'
 import type { LogReader } from './usage/model'
 import { LimitNotices, limitNoticeText, type LimitNotice } from './limit-notices'
 import { LOG_READERS } from './usage/readers'
+import { AGY_EXTRA_HOMES_ENV } from './usage/readers/antigravity'
 import { UsageStore, type UsageWorkerFactory } from './usage/store'
 import { createValidators } from './validate'
 
@@ -845,7 +846,13 @@ export class AgentHost {
       home: options.homeDir ?? os.homedir(),
       env: async (agentId) => {
         await this.env.ready()
-        return this.env.agentEnv(agentId)
+        const resolved = this.env.agentEnv(agentId)
+        if (agentId !== 'antigravity') return resolved
+        const extraHomes = this.settings.addedAgents
+          .filter((agent) => harnessOf(agent.id) === 'antigravity')
+          .map((agent) => ({ agentId: agent.id, home: agent.configDir }))
+        if (extraHomes.length === 0) return resolved
+        return { ...resolved, [AGY_EXTRA_HOMES_ENV]: JSON.stringify(extraHomes) }
       },
       isScratch: (folder) => this.scratch.contains(folder),
       worktreeProject: (folder) => this.sessions.worktreeProject(folder),
@@ -1112,6 +1119,10 @@ export class AgentHost {
           env: async () => {
             await this.env.ready()
             return this.env.agentEnv('claude-code')
+          },
+          piEnv: async (agentId) => {
+            await this.env.ready()
+            return this.env.agentEnv(agentId)
           },
           log,
         }),
@@ -1906,7 +1917,7 @@ export class AgentHost {
         const config = path.join(variable('CODEX_HOME') ?? path.join(home, '.codex'), 'config.toml')
         const [servers, settings, untrusted] = await Promise.all([
           folderServers(harness, cwd, platform),
-          folderSettings(harness, cwd, platform),
+          folderSettings(harness, cwd, platform, home),
           harness === 'codex' ? codexUntrusted(config, cwd, platform) : false,
         ])
         // Codex turns a folder's servers off one by one; the others load all of the folder or none.
@@ -2957,7 +2968,8 @@ export class AgentHost {
         agents.setAutoCompact(agentId, change, () => this.appServer(agentId)),
       'agents.codebuddySettings': ({ agentId }) => agents.codebuddySettings(agentId),
       'agents.setCodebuddySite': ({ agentId, change }) => agents.setCodebuddySite(agentId, change),
-      'agents.refreshAccount': ({ agentId, force }) => agents.refreshAccount(agentId, { force }),
+      'agents.refreshAccount': ({ agentId, force, afterSignIn }) =>
+        agents.refreshAccount(agentId, { force, afterSignIn }),
       'agents.options': () => this.agentOptions.list().map((o) => this.withStartMode(o)),
       'agents.pinModel': ({ agentId, model, pinned }) =>
         this.agentOptions.pin(agentId, model, pinned),
@@ -3162,6 +3174,8 @@ export class AgentHost {
         sessions.setConfigOption(sessionId, optionId, value),
       'sessions.refreshModels': ({ sessionId }) => sessions.refreshModels(sessionId),
       'sessions.rename': ({ sessionId, title }) => sessions.rename(sessionId, title),
+      'sessions.regenerateTitle': ({ sessionId, language }) =>
+        sessions.regenerateTitle(sessionId, language),
       'sessions.close': async ({ sessionId }) => {
         await sessions.close(sessionId)
         this.forgetSharedSurfaces(sessionId)

@@ -96,10 +96,25 @@ export function fitSingleEntry<T extends ThreadEntry | DigestedThreadEntry>(
   return entry
 }
 
+/** Marks a page/snapshot whose entries were already digested in the worker, so the host skips a second pass in O(1). */
+const alreadyDigestedPages = new WeakSet<object>()
+
+export function markPageDigested<T extends object>(page: T): T {
+  alreadyDigestedPages.add(page)
+  return page
+}
+
+export function isPageDigested(page: object): boolean {
+  return alreadyDigestedPages.has(page)
+}
+
 /** The entries with each long tool output and input as a digest; the same entries otherwise. */
 export function digestEntries<T extends { entries: ThreadEntry[] }>(
   page: T,
 ): Omit<T, 'entries'> & { entries: DigestedThreadEntry[] } {
+  if (alreadyDigestedPages.has(page)) {
+    return page as unknown as Omit<T, 'entries'> & { entries: DigestedThreadEntry[] }
+  }
   return { ...page, entries: page.entries.map(digestEntry) }
 }
 
@@ -121,7 +136,8 @@ export function digestEntry(entry: ThreadEntry): DigestedThreadEntry {
   return digested
 }
 
-function digestContent(item: ToolContent): ToolContentDigest | null {
+function digestContent(item: ToolContent | ToolContentDigest): ToolContentDigest | null {
+  if (item.type === 'digest') return null
   if (item.type === 'markdown') {
     const size = Buffer.byteLength(item.markdown)
     if (size <= DIGEST_OUTPUT_BYTES) return null

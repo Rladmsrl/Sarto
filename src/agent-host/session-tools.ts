@@ -1261,20 +1261,24 @@ export function reportText(
   stopReason: StopReason | null,
   round?: number,
 ): string {
-  const how =
-    stopReason === 'end_turn'
-      ? 'has ended'
-      : stopReason === 'cancelled'
-        ? 'was stopped'
-        : stopReason === 'refusal'
-          ? 'ended in a refusal'
-          : stopReason === null
-            ? 'failed'
-            : 'ended at a limit'
   const turnLabel =
     typeof round === 'number' && Number.isSafeInteger(round) && round >= 1
       ? `the turn (round ${round})`
       : 'the turn'
+  if (stopReason === 'cancelled') {
+    return (
+      `Sarto: ${turnLabel} you asked the ${agent} session ${sessionId} for was stopped (cancelled; partial/incomplete). ` +
+      'Do not treat it as completed or start duplicate follow-up work unless needed; inspect with get_session if relevant.'
+    )
+  }
+  const how =
+    stopReason === 'end_turn'
+      ? 'has ended'
+      : stopReason === 'refusal'
+        ? 'ended in a refusal'
+        : stopReason === null
+          ? 'failed'
+          : 'ended at a limit'
   return (
     `Sarto: ${turnLabel} you asked the ${agent} session ${sessionId} for ${how}. ` +
     'Read its reply with get_session.'

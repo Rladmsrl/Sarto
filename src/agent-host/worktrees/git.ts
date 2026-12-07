@@ -3,7 +3,19 @@
 // changes the user was not shown, or changes the repository's config.
 
 import { createHash, randomBytes } from 'node:crypto'
-import { access, constants, lstat, mkdir, realpath, stat } from 'node:fs/promises'
+import {
+  access,
+  constants,
+  lstat,
+  mkdir,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  rmdir,
+  stat,
+  unlink,
+} from 'node:fs/promises'
 import path from 'node:path'
 import type { Platform } from '@shared/platform'
 import { HostError, invalidParams, notFound } from '../errors'
@@ -15,7 +27,7 @@ import {
   type ExecResult,
 } from '../git/exec'
 import { t } from '../i18n'
-import { canonicalizePath, folderName, pathKey, samePath } from '../paths'
+import { canonicalizePath, folderName, isInside, pathKey, samePath } from '../paths'
 import { processControl, type ProcessControl } from '../process-tree'
 import type { WorktreeRecord } from '../storage'
 import type { BranchRename, WorktreeGit, WorktreeInspection, WorktreeRequest } from './api'
@@ -34,6 +46,101 @@ import { runSetup } from './setup'
 export const WORKTREE_ADD_TIMEOUT_MS = 300_000
 export const WORKTREE_REMOVE_TIMEOUT_MS = 120_000
 const MAX_SUFFIX = 100
+const DEFAULT_REMOVE_RETRY_DELAYS_MS = [100, 200, 400, 800] as const
+const RETRYABLE_RM_CODES = new Set(['EBUSY', 'EPERM', 'ENOTEMPTY', 'EACCES'])
+const RETRYABLE_WORKTREE_REMOVE_RE =
+  /permission denied|resource busy|ebusy|directory not empty|failed to delete|unable to unlink|being used by another process/i
+
+export interface RemoveWorktreeDirOptions {
+  /** Backoff delays (ms) when a transient EBUSY/EPERM/ENOTEMPTY/EACCES error occurs. */
+  retryDelaysMs?: readonly number[]
+  /** Optional removal implementation override for unit tests. */
+  removeDir?: (target: string) => Promise<void>
+}
+
+function sleep(ms: number): Promise<void> {
+  return ms <= 0 ? Promise.resolve() : new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function isRetryableFsError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null)?.code
+  return typeof code === 'string' && RETRYABLE_RM_CODES.has(code)
+}
+
+async function unlinkLink(target: string, platform: Platform): Promise<void> {
+  try {
+    await unlink(target)
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code
+    if (platform === 'win32' && (code === 'EPERM' || code === 'EISDIR')) {
+      await rmdir(target)
+      return
+    }
+    throw error
+  }
+}
+
+/**
+ * Unlinks any symlinks/junctions inside `targetDir` before removing it, ensuring external targets
+ * are never touched, with bounded backoff retries on transient handle locks.
+ */
+export async function removeWorktreeDirSafely(
+  targetDir: string,
+  platform: Platform,
+  options: RemoveWorktreeDirOptions = {},
+): Promise<void> {
+  let rootInfo
+  try {
+    rootInfo = await lstat(targetDir)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') return
+    throw error
+  }
+  if (rootInfo.isSymbolicLink()) {
+    await unlinkLink(targetDir, platform)
+    return
+  }
+  if (!rootInfo.isDirectory()) return
+
+  const p = platform === 'win32' ? path.win32 : path.posix
+  const retryDelays = options.retryDelaysMs ?? DEFAULT_REMOVE_RETRY_DELAYS_MS
+  const removeDir =
+    options.removeDir ?? ((target: string) => rm(target, { recursive: true, force: true }))
+
+  async function stripLinks(dir: string): Promise<void> {
+    let entries
+    try {
+      entries = await readdir(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      const full = p.join(dir, entry.name)
+      let info
+      try {
+        info = await lstat(full)
+      } catch {
+        continue
+      }
+      if (info.isSymbolicLink()) {
+        await unlinkLink(full, platform).catch(() => {})
+      } else if (info.isDirectory()) {
+        await stripLinks(full)
+      }
+    }
+  }
+
+  for (let attempt = 0; ; attempt++) {
+    await stripLinks(targetDir)
+    try {
+      await removeDir(targetDir)
+      return
+    } catch (error) {
+      if (!isRetryableFsError(error) || attempt >= retryDelays.length) throw error
+      await sleep(retryDelays[attempt]!)
+    }
+  }
+}
 
 interface TakenNames {
   local: Set<string>
@@ -48,6 +155,8 @@ export interface WorktreeGitDeps {
   now?: () => number
   /** Hex for a branch without a usable slug. */
   random?: () => string
+  /** Backoff delays (ms) when `git worktree remove` hits transient EBUSY/permission errors. */
+  removeRetryDelaysMs?: readonly number[]
 }
 
 function gitError(label: string, result: ExecResult): HostError {
@@ -64,8 +173,144 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
   const control = deps.control ?? processControl(platform)
   const now = deps.now ?? Date.now
   const random = deps.random ?? (() => randomBytes(3).toString('hex'))
+  const removeRetryDelaysMs = deps.removeRetryDelaysMs ?? DEFAULT_REMOVE_RETRY_DELAYS_MS
   // Paths in a worktree of a deep project easily pass MAX_PATH on Windows.
   const longPaths = platform === 'win32' ? ['-c', 'core.longpaths=true'] : []
+
+  function isRetryableWorktreeRemoveError(result: ExecResult): boolean {
+    const text = `${result.stderr}\n${result.stdout}`
+    // Never retry or bypass a worktree explicitly locked with `git worktree lock`.
+    if (/cannot remove a locked working tree|is locked/i.test(text)) return false
+    return RETRYABLE_WORKTREE_REMOVE_RE.test(text)
+  }
+
+  /**
+   * Canonicalizes `target`, falling back to canonicalizing its deepest existing ancestor when
+   * `target` itself has already been pruned (e.g. a deleted `.git/worktrees/<name>` admin dir).
+   */
+  async function canonicalMaybeMissing(target: string): Promise<string> {
+    try {
+      return await canonical(target)
+    } catch {
+      const parts: string[] = []
+      let current = p.resolve(target)
+      while (true) {
+        const parent = p.dirname(current)
+        if (parent === current) return p.resolve(target)
+        parts.unshift(p.basename(current))
+        current = parent
+        try {
+          return p.join(await canonical(current), ...parts)
+        } catch {
+          // keep walking up
+        }
+      }
+    }
+  }
+
+  /**
+   * Checks whether an unregistered leftover directory on disk is safe to clean up:
+   * never deletes symlinks, the main repository or its ancestors; only allows directories under
+   * Sarto's managed worktree roots or directories containing a `.git` worktree pointer targeting
+   * this repository's `<git-common-dir>/worktrees` directory.
+   */
+  async function isSafeLeftoverDir(repoPath: string, targetPath: string): Promise<boolean> {
+    let info
+    try {
+      info = await lstat(targetPath)
+    } catch {
+      return false
+    }
+    if (!info.isDirectory() || info.isSymbolicLink()) return false
+    const canonicalRepo = await canonical(repoPath).catch(() => repoPath)
+    const canonicalTarget = await canonical(targetPath).catch(() => targetPath)
+    if (
+      samePath(canonicalTarget, canonicalRepo, platform) ||
+      isInside(canonicalRepo, canonicalTarget, platform)
+    ) {
+      return false
+    }
+    // 1. Inside Sarto's default managed worktree roots (`<project>-worktrees` or `~/.sarto/worktrees`).
+    const repoName = folderName(canonicalRepo, platform)
+    const rawBesideRoot = p.join(p.dirname(canonicalRepo), `${repoName}-worktrees`)
+    const rawHomeRoot = p.join(homeDir, '.sarto', 'worktrees')
+    const besideRoot = await canonical(rawBesideRoot).catch(() => rawBesideRoot)
+    const homeRoot = await canonical(rawHomeRoot).catch(() => rawHomeRoot)
+    if (
+      isInside(canonicalTarget, besideRoot, platform) ||
+      isInside(canonicalTarget, homeRoot, platform)
+    ) {
+      return true
+    }
+    // 2. Custom worktree root: verify the folder holds a worktree `.git` gitdir pointer file
+    //    strictly inside this repository's `<git-common-dir>/worktrees`.
+    try {
+      const dotGit = p.join(canonicalTarget, '.git')
+      const dotGitInfo = await lstat(dotGit)
+      if (dotGitInfo.isFile()) {
+        const content = await readFile(dotGit, 'utf8')
+        const firstLine = content.trimStart().split(/\r?\n/, 1)[0] ?? ''
+        if (firstLine.startsWith('gitdir:')) {
+          const rawGitDir = firstLine.slice('gitdir:'.length).trim()
+          if (!rawGitDir || rawGitDir.includes('\0')) return false
+          const resolvedGitDir = p.resolve(canonicalTarget, rawGitDir)
+          const canonicalGitDir = await canonicalMaybeMissing(resolvedGitDir)
+          const common = await git(canonicalRepo, ['rev-parse', '--git-common-dir'])
+          if (!ok(common)) return false
+          const rawCommonDir = common.stdout.trim()
+          if (!rawCommonDir) return false
+          const resolvedCommonDir = p.resolve(canonicalRepo, rawCommonDir)
+          const canonicalCommonDir = await canonical(resolvedCommonDir).catch(
+            () => resolvedCommonDir,
+          )
+          const worktreesDir = p.join(canonicalCommonDir, 'worktrees')
+          const canonicalWorktreesDir = await canonical(worktreesDir).catch(() => worktreesDir)
+          if (isInside(canonicalGitDir, canonicalWorktreesDir, platform)) return true
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return false
+  }
+
+  async function removeRegisteredWorktreeWithRetry(
+    repoPath: string,
+    worktreePath: string,
+    force: readonly string[],
+  ): Promise<void> {
+    for (let attempt = 0; ; attempt++) {
+      const result = await git(
+        repoPath,
+        [...longPaths, 'worktree', 'remove', ...force, '--', worktreePath],
+        WORKTREE_REMOVE_TIMEOUT_MS,
+      )
+      if (ok(result)) return
+      if (!isRetryableWorktreeRemoveError(result)) {
+        throw gitError('git worktree remove', result)
+      }
+      // `git worktree remove` may have unregistered the worktree before failing to rmdir due to
+      // a held file handle; if it is no longer listed, finish cleanup safely with retries.
+      const stillListed = (await listWorktrees(repoPath))
+        .slice(1)
+        .some((entry) => samePath(entry.path, worktreePath, platform))
+      if (!stillListed) {
+        await prune(repoPath)
+        if (await isSafeLeftoverDir(repoPath, worktreePath)) {
+          await removeWorktreeDirSafely(worktreePath, platform, {
+            retryDelaysMs: removeRetryDelaysMs,
+          })
+          return
+        }
+        if (!(await isDirectory(worktreePath))) return
+        throw gitError('git worktree remove', result)
+      }
+      if (attempt >= removeRetryDelaysMs.length) {
+        throw gitError('git worktree remove', result)
+      }
+      await sleep(removeRetryDelaysMs[attempt]!)
+    }
+  }
 
   const git = (cwd: string, args: string[], timeoutMs = GIT_TIMEOUT_MS): Promise<ExecResult> =>
     exec('git', args, { cwd, timeoutMs })
@@ -328,10 +573,22 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
     const folderThere = await isDirectory(record.path)
     const listed = folderThere ? await listWorktrees(projectPath) : []
     const there = listed.some((entry) => samePath(entry.path, record.path, platform))
+    // If git unregistered the worktree during an interrupted teardown but Sarto's managed folder
+    // remains on disk, keep reporting `exists: true` so the user can retry cleanup safely.
+    const leftoverThere =
+      folderThere && !there && (await isSafeLeftoverDir(projectPath, record.path))
+    const existsOnDisk = there || leftoverThere
     const head = await branchHead(projectPath, record.branch)
     const uncommitted = there ? await countEntries(record.path) : 0
     if (head === null) {
-      return { exists: there, branchExists: false, head, uncommitted, unpushed: 0, merged: false }
+      return {
+        exists: existsOnDisk,
+        branchExists: false,
+        head,
+        uncommitted,
+        unpushed: 0,
+        merged: false,
+      }
     }
     const targets = await mergeTargets(projectPath, record)
     // Commits the base already has locally are not lost with the branch either.
@@ -354,7 +611,7 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
         (await isAncestor(projectPath, head, target)) ||
         (await mergesToNothing(projectPath, target, head))
     }
-    return { exists: there, branchExists: true, head, uncommitted, unpushed, merged }
+    return { exists: existsOnDisk, branchExists: true, head, uncommitted, unpushed, merged }
   }
 
   async function remove(
@@ -376,18 +633,21 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
     if (state.exists) {
       const listed = await listWorktrees(projectPath)
       const own = listed.slice(1).some((entry) => samePath(entry.path, record.path, platform))
-      if (!own || samePath(record.path, projectPath, platform)) {
+      if (own && !samePath(record.path, projectPath, platform)) {
+        // Changed files go only when the user was shown them and they are still what was shown; a
+        // single --force still leaves a locked worktree alone.
+        const force = state.uncommitted > 0 ? ['--force'] : []
+        await removeRegisteredWorktreeWithRetry(projectPath, record.path, force)
+      } else if (await isSafeLeftoverDir(projectPath, record.path)) {
+        // Recover from a half-finished teardown where git unregistered the worktree but the
+        // managed directory remained on disk.
+        await prune(projectPath)
+        await removeWorktreeDirSafely(record.path, platform, {
+          retryDelaysMs: removeRetryDelaysMs,
+        })
+      } else {
         throw new HostError('conflict', t('worktree.notOfProject'))
       }
-      // Changed files go only when the user was shown them and they are still what was shown; a
-      // single --force still leaves a locked worktree alone.
-      const force = state.uncommitted > 0 ? ['--force'] : []
-      const result = await git(
-        projectPath,
-        [...longPaths, 'worktree', 'remove', ...force, '--', record.path],
-        WORKTREE_REMOVE_TIMEOUT_MS,
-      )
-      if (!ok(result)) throw gitError('git worktree remove', result)
     } else {
       await prune(projectPath)
     }

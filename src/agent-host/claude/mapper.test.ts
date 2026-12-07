@@ -1,7 +1,7 @@
 // What the Claude Code mapper makes of the SDK's messages, against the same thread model ACP fills.
 
 import os from 'node:os'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { applyPatches, threadEntries, threadFromSnapshot, type ThreadState } from '@shared/thread'
 import { newTurnScope, type MapperContext } from '../session-updates'
 import { ClaudeMapper } from './mapper'
@@ -169,5 +169,182 @@ describe('holdsIdleBack', () => {
       description: 'Remote worker',
     } as unknown as SdkMessage)
     expect(mapper.holdsIdleBack()).toBe(true)
+  })
+})
+
+describe('prompt cache anchoring', () => {
+  it('advances usage.cache.lastRequestAt to message_stop after long generation', () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      let thread: ThreadState = threadFromSnapshot({
+        session: {
+          id: 's',
+          agentId: 'claude-code',
+          projectPath: os.tmpdir(),
+          acpSessionId: 'claude-1',
+          status: 'running',
+          title: null,
+          config: [],
+          commands: [],
+          usage: null,
+          error: null,
+          turnStartedAt: 1_000,
+          turnStartUsed: null,
+          createdAt: 0,
+          updatedAt: 0,
+          parentId: null,
+          origin: 'user',
+          subagent: null,
+          queue: [],
+          queuePaused: false,
+        },
+        entries: [],
+        seq: 0,
+      })
+      const mapper = new ClaudeMapper('claude-1', os.tmpdir())
+      const scope = newTurnScope()
+      let n = 0
+      const emitAt = (now: number, message: Record<string, unknown>) => {
+        vi.setSystemTime(now)
+        for (const delivery of mapper.live(message as unknown as SdkMessage) ?? []) {
+          const out = delivery.map({
+            thread,
+            replaying: false,
+            cancelling: false,
+            scope,
+            now,
+            nextId: () => `e:${++n}`,
+            sessionIdFor: () => null,
+          })
+          thread = applyPatches(thread, out.patches)
+        }
+      }
+
+      emitAt(2_000, {
+        type: 'stream_event',
+        parent_tool_use_id: null,
+        event: {
+          type: 'message_start',
+          message: {
+            id: 'msg_1',
+            usage: {
+              input_tokens: 1_000,
+              cache_read_input_tokens: 9_000,
+              cache_creation_input_tokens: 0,
+              output_tokens: 1,
+            },
+          },
+        },
+      })
+      expect(thread.session.usage?.cache?.lastRequestAt).toBe(2_000)
+
+      emitAt(32_000, {
+        type: 'stream_event',
+        parent_tool_use_id: null,
+        event: { type: 'message_delta', usage: { output_tokens: 250 } },
+      })
+      emitAt(32_000, {
+        type: 'stream_event',
+        parent_tool_use_id: null,
+        event: { type: 'message_stop' },
+      })
+      expect(thread.session.usage?.cache?.lastRequestAt).toBe(32_000)
+      expect(thread.session.lastRequest).toMatchObject({
+        at: 1_000,
+        input: 1_000,
+        cacheRead: 9_000,
+        output: 250,
+        ms: 31_000,
+      })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('ignores message_stop timing and cache anchoring while cancelling', () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      let thread: ThreadState = threadFromSnapshot({
+        session: {
+          id: 's',
+          agentId: 'claude-code',
+          projectPath: os.tmpdir(),
+          acpSessionId: 'claude-1',
+          status: 'running',
+          title: null,
+          config: [],
+          commands: [],
+          usage: null,
+          error: null,
+          turnStartedAt: 1_000,
+          turnStartUsed: null,
+          createdAt: 0,
+          updatedAt: 0,
+          parentId: null,
+          origin: 'user',
+          subagent: null,
+          queue: [],
+          queuePaused: false,
+        },
+        entries: [],
+        seq: 0,
+      })
+      const mapper = new ClaudeMapper('claude-1', os.tmpdir())
+      const scope = newTurnScope()
+      let n = 0
+      const emitAt = (now: number, message: Record<string, unknown>, cancelling = false) => {
+        vi.setSystemTime(now)
+        for (const delivery of mapper.live(message as unknown as SdkMessage) ?? []) {
+          const out = delivery.map({
+            thread,
+            replaying: false,
+            cancelling,
+            scope,
+            now,
+            nextId: () => `e:${++n}`,
+            sessionIdFor: () => null,
+          })
+          thread = applyPatches(thread, out.patches)
+        }
+      }
+
+      emitAt(2_000, {
+        type: 'stream_event',
+        parent_tool_use_id: null,
+        event: {
+          type: 'message_start',
+          message: {
+            id: 'msg_1',
+            usage: {
+              input_tokens: 1_000,
+              cache_read_input_tokens: 9_000,
+              cache_creation_input_tokens: 0,
+              output_tokens: 1,
+            },
+          },
+        },
+      })
+      expect(thread.session.usage?.cache?.lastRequestAt).toBe(2_000)
+
+      emitAt(25_000, {
+        type: 'stream_event',
+        parent_tool_use_id: null,
+        event: { type: 'message_delta', usage: { output_tokens: 200 } },
+      })
+      emitAt(
+        25_000,
+        {
+          type: 'stream_event',
+          parent_tool_use_id: null,
+          event: { type: 'message_stop' },
+        },
+        true,
+      )
+      expect(thread.session.usage?.cache?.lastRequestAt).toBe(2_000)
+      expect(thread.session.speed).toBeUndefined()
+      expect(thread.session.lastRequest?.output).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

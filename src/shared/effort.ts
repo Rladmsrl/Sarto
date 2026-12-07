@@ -41,3 +41,11 @@ export function carriedLevel(level: ConfigOption | undefined, wanted: string): s
   const offered = level?.type === 'select' ? (level.choices ?? []).map((c) => c.value) : []
   return carriedEffort(offered, wanted)
 }
+
+/** Whether `model` has been observed not to offer a `thought_level` option. */
+export function modelHasNoLevels(
+  noLevels: readonly string[] | undefined,
+  model: string | null | undefined,
+): boolean {
+  return typeof model === 'string' && !!noLevels?.includes(model)
+}

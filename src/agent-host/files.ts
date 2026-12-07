@@ -1211,7 +1211,13 @@ export class FilesService {
     } catch (error) {
       throw this.fsError(error, relative)
     }
-    if (!info.isFile()) throw invalidParams(t('files.notFile', { path: relative }))
+    if (!info.isFile()) {
+      throw invalidParams(
+        t('files.notFile', { path: relative }),
+        // Carry a structured reason so clients can fall back to folder preview or reveal.
+        info.isDirectory() ? { reason: 'is_directory' } : undefined,
+      )
+    }
     return info
   }
 

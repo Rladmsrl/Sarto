@@ -3,7 +3,7 @@
 // release deferred by a busy turn or a permission card, queued follow-up reconnection,
 // auth_required retry reconnection, and prepared session invalidation.
 
-import { mkdtemp, rm } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import {
@@ -14,15 +14,22 @@ import {
   type SessionUpdate,
 } from '@agentclientprotocol/sdk/unstable'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { PlanLimit } from '@shared/agent-host'
+import type { Platform } from '@shared/platform'
 import { DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
 import { inProcessTransport } from './acp/connection'
 import type { ExitInfo } from './agent-process'
-import type { AgentLauncher, AgentManager, AgentSessionHooks } from './agents'
-import type { AgentConnection } from './connection'
+import { AgentManager, type AgentLauncher, type AgentSessionHooks } from './agents'
+import { CLAUDE_CODE } from './agents/claude-code'
+import { CODEX } from './agents/codex'
+import { PI } from './agents/pi'
+import type { AgentConnection, AgentInit, ConnectionHooks } from './connection'
 import { Diagnostics } from './diagnostics'
+import type { HostedDriver, ProcessDriver } from './driver'
 import type { Projects } from './projects'
 import type { ScratchFolders } from './scratch'
 import { SessionManager, type SessionEvents } from './sessions'
+import { EnvironmentService } from './shell-env'
 import { returnedFile, sessionsFile } from './storage'
 import { startTestHost, type TestHost } from './testing/harness'
 
@@ -920,6 +927,680 @@ describe('releasing live sessions on account switch', () => {
       sessions.shutdown()
       await sessions.flush()
       await rm(dataDir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('AgentManager auth lifecycle and refresh regressions', () => {
+  function mockSettings(enabled: HostSettings['agents']): HostSettings {
+    return {
+      ...DEFAULT_SETTINGS,
+      locale: 'en',
+      initialSetupDone: true,
+      agents: enabled,
+      addedAgents: [],
+      disabledAgents: [],
+      usage: { fromComputer: false },
+      sessionTitles: true,
+      promptSuggestions: true,
+      continueAfterLimit: true,
+      agentPasswords: false,
+      lightModel: { mode: 'small' },
+      defaultAgent: null,
+      downloadService: false,
+    }
+  }
+
+  function mockProcessRun(onStop?: () => void) {
+    let resolveExit!: (info: ExitInfo) => void
+    const exited = new Promise<ExitInfo>((resolve) => (resolveExit = resolve))
+    let done = false
+    const finish = (info: ExitInfo) => {
+      if (done) return
+      done = true
+      resolveExit(info)
+    }
+    return {
+      pid: null,
+      startedAt: Date.now(),
+      transport: {
+        kind: 'messages' as const,
+        stream: {
+          readable: new ReadableStream(),
+          writable: new WritableStream(),
+        },
+        close: () => {},
+      },
+      exited,
+      get hasExited() {
+        return done
+      },
+      stop: async () => {
+        onStop?.()
+        finish({ code: 0, signal: null })
+        return exited
+      },
+      kill: async () => finish({ code: null, signal: 'SIGKILL' }),
+    }
+  }
+
+  async function makeEnvService(root: string, binDir: string) {
+    const platform: Platform =
+      process.platform === 'win32' ? 'win32' : process.platform === 'linux' ? 'linux' : 'darwin'
+    const nodeRuntime = { command: process.execPath, env: {} }
+    return {
+      platform,
+      nodeRuntime,
+      env: new EnvironmentService({
+        platform,
+        nodeRuntime,
+        baseEnv: { PATH: binDir, HOME: root },
+        resolve: async ({ baseEnv }) => ({
+          env: baseEnv,
+          source: 'inherited',
+          shell: null,
+          durationMs: 0,
+          warning: null,
+        }),
+        probe: async () => ({ nodeVersion: '24.0.0', npmPath: null, nodePath: null }),
+      }),
+    }
+  }
+
+  function mockInit(
+    name: string,
+    version: string,
+    overrides?: {
+      authStatus?: boolean
+      logout?: boolean
+      closeSession?: boolean
+      authMethods?: AgentInit['authMethods']
+    },
+  ): AgentInit {
+    return {
+      name,
+      version,
+      capabilities: {
+        loadSession: false,
+        listSessions: false,
+        resumeSession: false,
+        closeSession: overrides?.closeSession ?? false,
+        deleteSession: false,
+        forkSession: false,
+        forkAtMessage: false,
+        ownTitles: null,
+        logout: overrides?.logout ?? false,
+        authStatus: overrides?.authStatus ?? false,
+        steering: false,
+        mcpHttp: false,
+        mcpSse: false,
+        mcpStdio: false,
+        prompt: { image: false, audio: false, embeddedContext: false },
+      },
+      authMethods: overrides?.authMethods ?? [],
+      raw: {},
+    }
+  }
+
+  it('keeps idle process alive across authenticate + readAuthStatus and guards overlapping sign-ins', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'sarto-auth-lifecycle-'))
+    const binDir = path.join(root, 'bin')
+    await mkdir(binDir, { recursive: true })
+    const codexBin = path.join(binDir, process.platform === 'win32' ? 'codex.cmd' : 'codex')
+    await writeFile(codexBin, '#!/bin/sh\n')
+    await chmod(codexBin, 0o755)
+    const { platform, nodeRuntime, env } = await makeEnvService(root, binDir)
+
+    let capturedHooks: ConnectionHooks | null = null
+    const events: string[] = []
+    let currentAccount = { kind: 'account' as const, label: 'Plus', email: 'a@example.com' }
+    let live = 1
+    let authCalls = 0
+    let releaseSecondAuth!: () => void
+    const secondAuthStarted = new Promise<void>((resolve) => {
+      releaseSecondAuth = resolve
+    })
+    let finishSecondAuth!: () => void
+
+    const connection = {
+      closed: new Promise<void>(() => {}),
+      isClosed: false,
+      initialize: async (): Promise<AgentInit> =>
+        mockInit('Codex', '0.171.0', {
+          logout: true,
+          authStatus: true,
+          authMethods: [{ id: 'oauth', name: 'Sign in', type: 'agent', args: [], env: {} }],
+        }),
+      authenticate: async (_methodId: string, options?: { signal?: AbortSignal }) => {
+        const call = ++authCalls
+        events.push(`auth${call}:start`)
+        if (call === 1) {
+          await new Promise<void>((_resolve, reject) => {
+            options?.signal?.addEventListener('abort', () => reject(new Error('aborted')), {
+              once: true,
+            })
+          })
+          return
+        }
+        releaseSecondAuth()
+        // Emit mid-auth notifications that must NOT fire accountChanged or stop the idle process early.
+        currentAccount = { kind: 'account', label: 'Pro', email: 'b@example.com' }
+        capturedHooks!.authState!('authenticated')
+        capturedHooks!.account(currentAccount)
+        await new Promise<void>((resolve) => {
+          finishSecondAuth = resolve
+        })
+        events.push(`auth${call}:end`)
+      },
+      readAuthStatus: async () => {
+        events.push('readAuthStatus:start')
+        expect(agents.status('codex').state).toBe('ready')
+        capturedHooks!.authState!('authenticated')
+        capturedHooks!.account(currentAccount)
+        events.push('readAuthStatus:end')
+      },
+      readLimits: async (): Promise<PlanLimit[]> => {
+        events.push('readLimits')
+        return []
+      },
+      logout: async () => {},
+      register: () => {},
+      unregister: () => {},
+      close: () => {},
+    } as unknown as AgentConnection
+
+    const driver: ProcessDriver = {
+      kind: 'process',
+      reads: { limits: true },
+      connect: (_transport, ctx) => {
+        capturedHooks = ctx.hooks
+        return connection
+      },
+    }
+
+    const agents = new AgentManager({
+      catalog: [CODEX],
+      platform,
+      nodeRuntime,
+      appVersion: '0.1.9',
+      env,
+      diagnostics: new Diagnostics(),
+      launcher: {
+        launch: () => mockProcessRun(() => events.push('process:stop')),
+      },
+      drivers: { 'codex-app-server': driver },
+      probeCli: async () => ({ version: '0.171.0' }),
+      settings: () => mockSettings({ codex: { enabled: true } }),
+      reportsDir: path.join(root, 'reports'),
+      adaptersDir: root,
+      status: () => {},
+      processes: () => {},
+      authCommands: () => {},
+    })
+
+    agents.hooks = {
+      liveSessions: () => live,
+      agentExited: () => {},
+      signedIn: () => events.push('signedIn'),
+      accountChanged: async () => {
+        events.push('accountChanged')
+      },
+      optionsKnown: () => true,
+      optionsSeen: () => {},
+      configChanged: () => {},
+    }
+
+    try {
+      await agents.ensureReady('codex')
+      // Set restartWhenIdle via an account change while a session is still live, then drop to idle
+      // during authenticate: the idle process must NOT be killed before post-auth readAuthStatus runs.
+      currentAccount = { kind: 'account', label: 'Plus', email: 'a2@example.com' }
+      capturedHooks!.account(currentAccount)
+      await vi.waitFor(() => expect(events).toContain('accountChanged'))
+      events.length = 0
+
+      const first = agents.authenticate('codex', 'oauth', { device: false, openLink: () => {} })
+      await vi.waitFor(() => expect(events).toEqual(['auth1:start']))
+
+      const second = agents.authenticate('codex', 'oauth', { device: false, openLink: () => {} })
+      await expect(first).rejects.toThrow()
+      await secondAuthStarted
+
+      // Session drops to idle while authenticate is still running; process must stay alive for readAuthStatus.
+      live = 0
+      agents.sessionsChanged('codex')
+
+      // Even after auth1 aborted, auth2 emitted account/authState updates, and live dropped to 0,
+      // neither accountChanged nor process:stop may have fired yet.
+      expect(events).not.toContain('accountChanged')
+      expect(events).not.toContain('process:stop')
+
+      finishSecondAuth()
+      await second
+
+      // readAuthStatus ran while the process was still alive, and accountChanged + process:stop ran after.
+      expect(events.indexOf('readAuthStatus:end')).toBeGreaterThan(events.indexOf('auth2:end'))
+      expect(events.indexOf('accountChanged')).toBeGreaterThan(events.indexOf('readAuthStatus:end'))
+      expect(events.indexOf('process:stop')).toBeGreaterThan(events.indexOf('readAuthStatus:end'))
+      expect(events.indexOf('signedIn')).toBeGreaterThan(events.indexOf('accountChanged'))
+    } finally {
+      await agents.stopAll()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('skips signedIn and refreshLimits when post-auth readAuthStatus reports unauthenticated', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'sarto-auth-still-out-'))
+    const binDir = path.join(root, 'bin')
+    await mkdir(binDir, { recursive: true })
+    const codexBin = path.join(binDir, process.platform === 'win32' ? 'codex.cmd' : 'codex')
+    await writeFile(codexBin, '#!/bin/sh\n')
+    await chmod(codexBin, 0o755)
+    const { platform, nodeRuntime, env } = await makeEnvService(root, binDir)
+
+    let capturedHooks: ConnectionHooks | null = null
+    let signedInCalls = 0
+    let limitsCalls = 0
+
+    const connection = {
+      closed: new Promise<void>(() => {}),
+      isClosed: false,
+      initialize: async (): Promise<AgentInit> =>
+        mockInit('Codex', '0.171.0', {
+          logout: true,
+          authStatus: true,
+          authMethods: [{ id: 'oauth', name: 'Sign in', type: 'agent', args: [], env: {} }],
+        }),
+      authenticate: async () => {},
+      readAuthStatus: async () => {
+        capturedHooks!.authState!('unauthenticated')
+      },
+      readLimits: async (): Promise<PlanLimit[]> => {
+        limitsCalls++
+        return []
+      },
+      logout: async () => {},
+      register: () => {},
+      unregister: () => {},
+      close: () => {},
+    } as unknown as AgentConnection
+
+    const driver: ProcessDriver = {
+      kind: 'process',
+      reads: { limits: true },
+      connect: (_transport, ctx) => {
+        capturedHooks = ctx.hooks
+        return connection
+      },
+    }
+
+    const agents = new AgentManager({
+      catalog: [CODEX],
+      platform,
+      nodeRuntime,
+      appVersion: '0.1.9',
+      env,
+      diagnostics: new Diagnostics(),
+      launcher: { launch: () => mockProcessRun() },
+      drivers: { 'codex-app-server': driver },
+      probeCli: async () => ({ version: '0.171.0' }),
+      settings: () => mockSettings({ codex: { enabled: true } }),
+      reportsDir: path.join(root, 'reports'),
+      adaptersDir: root,
+      status: () => {},
+      processes: () => {},
+      authCommands: () => {},
+    })
+
+    agents.hooks = {
+      liveSessions: () => 0,
+      agentExited: () => {},
+      signedIn: () => {
+        signedInCalls++
+      },
+      accountChanged: async () => {},
+      optionsKnown: () => true,
+      optionsSeen: () => {},
+      configChanged: () => {},
+    }
+
+    try {
+      await agents.ensureReady('codex')
+      await agents.authenticate('codex', 'oauth', { device: false, openLink: () => {} })
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(agents.status('codex').signIn).toBe('required')
+      expect(signedInCalls).toBe(0)
+      expect(limitsCalls).toBe(0)
+    } finally {
+      await agents.stopAll()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('chains signedIn after accountChanged when authState("authenticated") fires before hooks.account', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'sarto-auth-state-signedin-'))
+    const binDir = path.join(root, 'bin')
+    await mkdir(binDir, { recursive: true })
+    const codexBin = path.join(binDir, process.platform === 'win32' ? 'codex.cmd' : 'codex')
+    await writeFile(codexBin, '#!/bin/sh\n')
+    await chmod(codexBin, 0o755)
+    const { platform, nodeRuntime, env } = await makeEnvService(root, binDir)
+
+    let capturedHooks: ConnectionHooks | null = null
+    const order: string[] = []
+    let releaseAccountChanged!: () => void
+    let holdAccountChanged = false
+
+    const connection = {
+      closed: new Promise<void>(() => {}),
+      isClosed: false,
+      initialize: async (): Promise<AgentInit> =>
+        mockInit('Codex', '0.171.0', { logout: true, authStatus: true }),
+      authenticate: async () => {},
+      logout: async () => {},
+      register: () => {},
+      unregister: () => {},
+      close: () => {},
+    } as unknown as AgentConnection
+
+    const driver: ProcessDriver = {
+      kind: 'process',
+      connect: (_transport, ctx) => {
+        capturedHooks = ctx.hooks
+        return connection
+      },
+    }
+
+    const agents = new AgentManager({
+      catalog: [CODEX],
+      platform,
+      nodeRuntime,
+      appVersion: '0.1.9',
+      env,
+      diagnostics: new Diagnostics(),
+      launcher: { launch: () => mockProcessRun() },
+      drivers: { 'codex-app-server': driver },
+      probeCli: async () => ({ version: '0.171.0' }),
+      settings: () => mockSettings({ codex: { enabled: true } }),
+      reportsDir: path.join(root, 'reports'),
+      adaptersDir: root,
+      status: () => {},
+      processes: () => {},
+      authCommands: () => {},
+    })
+
+    agents.hooks = {
+      liveSessions: () => 1,
+      agentExited: () => {},
+      signedIn: () => order.push('signedIn'),
+      accountChanged: async () => {
+        order.push('accountChanged:start')
+        if (holdAccountChanged) {
+          await new Promise<void>((resolve) => {
+            releaseAccountChanged = resolve
+          })
+        }
+        order.push('accountChanged:end')
+      },
+      optionsKnown: () => true,
+      optionsSeen: () => {},
+      configChanged: () => {},
+    }
+
+    try {
+      await agents.ensureReady('codex')
+      capturedHooks!.authState!('unauthenticated')
+      await vi.waitFor(() => expect(order).toEqual(['accountChanged:start', 'accountChanged:end']))
+      order.length = 0
+
+      holdAccountChanged = true
+      // Mirror ACP / Cline order: authState('authenticated') followed immediately by account().
+      capturedHooks!.authState!('authenticated')
+      capturedHooks!.account({ kind: 'account', label: 'Pro', email: 'after@example.com' })
+
+      await vi.waitFor(() => expect(order).toEqual(['accountChanged:start']))
+      releaseAccountChanged()
+      await vi.waitFor(() =>
+        expect(order).toEqual(['accountChanged:start', 'accountChanged:end', 'signedIn']),
+      )
+    } finally {
+      await agents.stopAll()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('recovers Claude Code from gateway/api_key back to subscription on forced or afterSignIn refreshAccount', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'sarto-claude-recover-'))
+    const binDir = path.join(root, 'bin')
+    await mkdir(binDir, { recursive: true })
+    const { platform, nodeRuntime, env } = await makeEnvService(root, binDir)
+
+    let capturedHooks: ConnectionHooks | null = null
+    let readLimitsCalls = 0
+    const subscriptionLimit: PlanLimit = {
+      window: 'five_hour',
+      label: '5-hour',
+      usedPercent: 18,
+      resetsAt: null,
+      state: 'ok',
+      observedAt: Date.now(),
+    }
+
+    const connection = {
+      closed: new Promise<void>(() => {}),
+      isClosed: false,
+      initialize: async (): Promise<AgentInit> => mockInit('Claude Code', '2.1.100'),
+      authenticate: async () => {},
+      readLimits: async (): Promise<PlanLimit[]> => {
+        readLimitsCalls++
+        capturedHooks!.account({
+          kind: 'account',
+          label: 'Claude Max',
+          email: 'me@example.com',
+        })
+        return [subscriptionLimit]
+      },
+      register: () => {},
+      unregister: () => {},
+      close: () => {},
+    } as unknown as AgentConnection
+
+    const driver: HostedDriver = {
+      kind: 'hosted',
+      reads: { limits: true },
+      connect: (ctx) => {
+        capturedHooks = ctx.hooks
+        return connection
+      },
+    }
+
+    const agents = new AgentManager({
+      catalog: [CLAUDE_CODE],
+      platform,
+      nodeRuntime,
+      appVersion: '0.1.9',
+      env,
+      diagnostics: new Diagnostics(),
+      launcher: { launch: () => mockProcessRun() },
+      drivers: { 'claude-sdk': driver },
+      detect: async () => ({
+        state: 'available',
+        adapter: null,
+        spec: {
+          command: process.execPath,
+          args: [],
+          env: {},
+          shell: false,
+          display: { command: 'claude', args: [], env: {} },
+        },
+      }),
+      settings: () => mockSettings({ 'claude-code': { enabled: true } }),
+      reportsDir: path.join(root, 'reports'),
+      adaptersDir: root,
+      status: () => {},
+      processes: () => {},
+      authCommands: () => {},
+    })
+
+    agents.hooks = {
+      liveSessions: () => 1,
+      agentExited: () => {},
+      signedIn: () => {},
+      accountChanged: async () => {},
+      optionsKnown: () => true,
+      optionsSeen: () => {},
+      configChanged: () => {},
+    }
+
+    try {
+      await agents.ensureReady('claude-code')
+      // Start on a gateway account with no gateway left in settings.json or env.
+      capturedHooks!.account({ kind: 'gateway', label: 'Custom model gateway', email: null })
+
+      // Non-forced refresh stays quiet for non-subscription Claude accounts.
+      await agents.refreshAccount('claude-code')
+      expect(readLimitsCalls).toBe(0)
+
+      // Forced refresh re-reads limits and recovers the subscription account.
+      await agents.refreshAccount('claude-code', { force: true })
+      expect(readLimitsCalls).toBe(1)
+      expect(agents.status('claude-code').account).toEqual({
+        kind: 'account',
+        label: 'Claude Max',
+        email: 'me@example.com',
+      })
+      expect(agents.status('claude-code').limits).toHaveLength(1)
+
+      // Switching off api_key via afterSignIn (without force) also recovers the subscription account.
+      capturedHooks!.account({ kind: 'api_key', label: 'Anthropic API key', email: null })
+      await agents.refreshAccount('claude-code', { afterSignIn: true })
+      expect(readLimitsCalls).toBe(2)
+      expect(agents.status('claude-code').account).toEqual({
+        kind: 'account',
+        label: 'Claude Max',
+        email: 'me@example.com',
+      })
+    } finally {
+      await agents.stopAll()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('treats refreshAccount({ afterSignIn: true }) without force as forced for Pi and reportsAccount agents', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'sarto-after-signin-forced-'))
+    const binDir = path.join(root, 'bin')
+    await mkdir(binDir, { recursive: true })
+    const piBin = path.join(binDir, process.platform === 'win32' ? 'pi.cmd' : 'pi')
+    await writeFile(piBin, '#!/bin/sh\n')
+    await chmod(piBin, 0o755)
+    const { platform, nodeRuntime, env } = await makeEnvService(root, binDir)
+
+    let piNewSessions = 0
+    const piConnection = {
+      closed: new Promise<void>(() => {}),
+      isClosed: false,
+      unpromptedSessions: true,
+      initialize: async (): Promise<AgentInit> => mockInit('Pi', '0.81.0', { closeSession: true }),
+      newSession: async () => {
+        piNewSessions++
+        return { sessionId: `pi-s-${piNewSessions}`, config: [] }
+      },
+      removeHidden: async () => {},
+      closeSession: async () => {},
+      authenticate: async () => {},
+      register: () => {},
+      unregister: () => {},
+      close: () => {},
+    } as unknown as AgentConnection
+
+    let claudeHooks: ConnectionHooks | null = null
+    let claudeReadLimits = 0
+    const claudeConnection = {
+      closed: new Promise<void>(() => {}),
+      isClosed: false,
+      initialize: async (): Promise<AgentInit> => mockInit('Claude Code', '2.1.100'),
+      authenticate: async () => {},
+      readLimits: async (): Promise<PlanLimit[]> => {
+        claudeReadLimits++
+        claudeHooks!.account({ kind: 'account', label: 'Claude Pro', email: 'u@example.com' })
+        return []
+      },
+      register: () => {},
+      unregister: () => {},
+      close: () => {},
+    } as unknown as AgentConnection
+
+    const piDriver: ProcessDriver = {
+      kind: 'process',
+      connect: () => piConnection,
+    }
+    const claudeDriver: HostedDriver = {
+      kind: 'hosted',
+      reads: { limits: true },
+      connect: (ctx) => {
+        claudeHooks = ctx.hooks
+        return claudeConnection
+      },
+    }
+
+    const agents = new AgentManager({
+      catalog: [PI, CLAUDE_CODE],
+      platform,
+      nodeRuntime,
+      appVersion: '0.1.9',
+      env,
+      diagnostics: new Diagnostics(),
+      launcher: { launch: () => mockProcessRun() },
+      drivers: { 'pi-rpc': piDriver, 'claude-sdk': claudeDriver },
+      detect: async (def) => ({
+        state: 'available',
+        adapter: null,
+        spec: {
+          command: def.id === 'pi' ? piBin : process.execPath,
+          args: [],
+          env: {},
+          shell: false,
+          display: { command: def.id, args: [], env: {} },
+        },
+      }),
+      settings: () => mockSettings({ pi: { enabled: true }, 'claude-code': { enabled: true } }),
+      reportsDir: path.join(root, 'reports'),
+      adaptersDir: root,
+      status: () => {},
+      processes: () => {},
+      authCommands: () => {},
+    })
+
+    agents.hooks = {
+      liveSessions: () => 0,
+      agentExited: () => {},
+      signedIn: () => {},
+      accountChanged: async () => {},
+      optionsKnown: () => true,
+      optionsSeen: () => {},
+      configChanged: () => {},
+    }
+
+    try {
+      // Pi: signIn is 'required'; afterSignIn without force must run checkSignIn() and mark signed-in.
+      await agents.ensureReady('pi')
+      agents.authRequired('pi')
+      expect(agents.status('pi').signIn).toBe('required')
+      await agents.refreshAccount('pi', { afterSignIn: true })
+      expect(piNewSessions).toBe(1)
+      expect(agents.status('pi').signIn).toBe('signed-in')
+
+      // reportsAccount (Claude Code): signIn is 'required' without authStatus capability;
+      // afterSignIn without force must not early-return before calling readLimits().
+      await agents.ensureReady('claude-code')
+      claudeHooks!.account({ kind: 'none', label: 'Not signed in', email: null })
+      expect(agents.status('claude-code').signIn).toBe('required')
+      await agents.refreshAccount('claude-code', { afterSignIn: true })
+      expect(claudeReadLimits).toBe(1)
+      expect(agents.status('claude-code').signIn).toBe('signed-in')
+    } finally {
+      await agents.stopAll()
+      await rm(root, { recursive: true, force: true })
     }
   })
 })

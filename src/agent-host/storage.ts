@@ -157,6 +157,8 @@ export interface JsonFileOptions<T> {
   compact?: boolean
   /** What is written for the data, when the file keeps it in another shape than `parse` gives. */
   serialize?(data: T): unknown
+  /** Returns complete JSON text directly (skipping `JSON.stringify`) for incremental serialization; a trailing newline is still appended. */
+  serializeRaw?(data: T): string
   /** The first wait before a failed write is tried again; each failure after it doubles it. */
   retryMs?: number
   now?: () => number
@@ -175,15 +177,24 @@ export function corruptName(file: string, at: number): string {
   return `${file}.corrupt-${stamp}.json`
 }
 
+export interface JsonFileSaveOptions {
+  /** Custom debounce delay in milliseconds for this save; falls back to `options.debounceMs`. */
+  delayMs?: number
+}
+
 export class JsonFile<T> {
   private pending: T | null = null
   private timer: ReturnType<typeof setTimeout> | null = null
+  /** Scheduled fire timestamp for the active debounce timer, so a shorter delay can pull it forward. */
+  private timerDueAt = 0
   private retryTimer: ReturnType<typeof setTimeout> | null = null
   /** Writes that failed in a row. */
   private failures = 0
   /** The writes in turn; each settles to whether it reached the disk. */
   private writing: Promise<boolean> = Promise.resolve(true)
   private readonly writeListeners = new Set<(outcome: StorageWriteOutcome) => void>()
+  /** Dynamically injected raw JSON serializer; takes precedence over `options.serializeRaw`. */
+  private serializeRawFn?: (data: T) => string
   /** A file from a newer version of the app is never overwritten. */
   readOnly = false
   status: LoadStatus = 'missing'
@@ -195,6 +206,11 @@ export class JsonFile<T> {
 
   get file(): string {
     return this.options.file
+  }
+
+  /** Dynamically sets or clears the raw JSON serializer callback for incremental serialization caches. */
+  setSerializeRaw(fn: ((data: T) => string) | undefined): void {
+    this.serializeRawFn = fn
   }
 
   /** Hears how each write of this file ends; returns the call that stops it. */
@@ -261,14 +277,27 @@ export class JsonFile<T> {
     return this.options.empty()
   }
 
-  /** Schedules a write; changes within the debounce window share one write. */
-  save(data: T): void {
+  /**
+   * Schedules a write; changes within the debounce window share one write.
+   * Supports tiered debounce delays via `options.delayMs`: a shorter delay pulls a longer pending
+   * timer forward, while a longer delay never postpones an earlier timer.
+   */
+  save(data: T, options?: JsonFileSaveOptions): void {
     if (this.readOnly) return
     this.pending = data
-    this.timer ??= setTimeout(() => {
+    const delay = Math.max(0, options?.delayMs ?? this.options.debounceMs ?? 500)
+    const dueAt = Date.now() + delay
+    if (this.timer !== null) {
+      if (dueAt >= this.timerDueAt) return
+      clearTimeout(this.timer)
       this.timer = null
+    }
+    this.timerDueAt = dueAt
+    this.timer = setTimeout(() => {
+      this.timer = null
+      this.timerDueAt = 0
       void this.writePending()
-    }, this.options.debounceMs ?? 500)
+    }, delay)
   }
 
   private writePending(): Promise<boolean> {
@@ -280,7 +309,10 @@ export class JsonFile<T> {
       this.retryTimer = null
     }
     const { serialize, compact } = this.options
-    const json = JSON.stringify(serialize ? serialize(data) : data, null, compact ? undefined : 2)
+    const serializeRaw = this.serializeRawFn ?? this.options.serializeRaw
+    const json = serializeRaw
+      ? serializeRaw(data)
+      : JSON.stringify(serialize ? serialize(data) : data, null, compact ? undefined : 2)
     const contents = `${json}\n`
     const writer = this.options.writeFile ?? writeFileAtomic
     // `writeFileAtomic` tells the folder's observers itself; another writer does not.
@@ -331,6 +363,7 @@ export class JsonFile<T> {
     if (this.timer) {
       clearTimeout(this.timer)
       this.timer = null
+      this.timerDueAt = 0
     }
     return this.writePending()
   }
@@ -1531,7 +1564,11 @@ function leftSubSessionsOf(value: unknown): { leftSubSessions?: string[] } {
   return ids.length > 0 ? { leftSubSessions: ids } : {}
 }
 
-export function sessionsFile(userDataPath: string, log: LogFn): JsonFile<SessionsFile> {
+export function sessionsFile(
+  userDataPath: string,
+  log: LogFn,
+  options?: Pick<JsonFileOptions<SessionsFile>, 'serializeRaw'>,
+): JsonFile<SessionsFile> {
   return new JsonFile<SessionsFile>({
     file: path.join(userDataPath, 'state', 'sessions.json'),
     version: SESSIONS_VERSION,
@@ -1542,6 +1579,7 @@ export function sessionsFile(userDataPath: string, log: LogFn): JsonFile<Session
     // Every change of any session rewrites the whole index: the changes of 2 s share one write.
     debounceMs: 2_000,
     compact: true,
+    ...(options?.serializeRaw ? { serializeRaw: options.serializeRaw } : {}),
   })
 }
 

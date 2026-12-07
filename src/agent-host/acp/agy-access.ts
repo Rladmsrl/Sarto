@@ -12,6 +12,7 @@ import { compareVersions } from '../versions'
 import { MODE_OPTION } from './agy-plan'
 
 export const FULL_ACCESS = ANTIGRAVITY_FULL_ACCESS
+export const AUTO_MODE = 'auto'
 export const FULL_ACCESS_VERSION = '1.5.9'
 /** agy's own mode while its process runs with the flag: Plan mode would still only plan. */
 export const HELD_MODE = 'default'
@@ -28,7 +29,34 @@ export function offersFullAccess(version: string | null, meta: unknown): boolean
   return typeof flag === 'string' && flag !== ''
 }
 
-/** The session's options with Full access after agy's modes, chosen while `full`, with optional pending state. */
+type AgyModeKey = 'default' | 'acceptEdits' | 'auto' | 'plan' | 'fullAccess'
+
+const AGY_MODE_KEYS: Readonly<Record<string, AgyModeKey>> = {
+  default: 'default',
+  'accept-edits': 'acceptEdits',
+  acceptEdits: 'acceptEdits',
+  [AUTO_MODE]: 'auto',
+  plan: 'plan',
+  [FULL_ACCESS]: 'fullAccess',
+  'full-access': 'fullAccess',
+}
+
+function localizeModeChoice(
+  choice: NonNullable<ConfigOption['choices']>[number],
+): NonNullable<ConfigOption['choices']>[number] {
+  const key = Object.hasOwn(AGY_MODE_KEYS, choice.value) ? AGY_MODE_KEYS[choice.value] : undefined
+  if (!key) return choice
+  return {
+    ...choice,
+    name: t(`antigravity.mode.${key}.name`),
+    description: t(`antigravity.mode.${key}.description`),
+  }
+}
+
+/**
+ * The session's options with localized known mode choices and Full access after agy's modes,
+ * chosen while `full`, with optional pending state.
+ */
 export function withFullAccess(
   config: readonly ConfigOption[],
   full: boolean,
@@ -36,7 +64,9 @@ export function withFullAccess(
 ): ConfigOption[] {
   return config.map((option) => {
     if (option.id !== MODE_OPTION || option.type !== 'select') return option
-    const choices = (option.choices ?? []).filter((choice) => choice.value !== FULL_ACCESS)
+    const choices = (option.choices ?? [])
+      .filter((choice) => choice.value !== FULL_ACCESS)
+      .map(localizeModeChoice)
     choices.push({
       value: FULL_ACCESS,
       name: t('antigravity.mode.fullAccess.name'),

@@ -50,6 +50,8 @@ const UNDO_VERSION = 1
 const UNDO_KEPT = 500
 const UNDO_DAYS = 30
 const DAY_MS = 24 * 60 * 60 * 1000
+/** Short-lived cache window (ms) for full `overview()` scans; invalidated immediately on write. */
+const OVERVIEW_CACHE_MS = 15_000
 /** `<time in base 36>-<8 hex>`, so names sort by when they were made. */
 const UNDO_ID = /^[0-9a-z]{9}-[0-9a-f]{8}$/
 const PLATFORM = process.platform as Platform
@@ -122,6 +124,14 @@ export class MemoryService {
   private tail: Promise<unknown> = Promise.resolve()
   /** Files already logged as unreadable, so a read of the layer logs each once. */
   private readonly warned = new Set<string>()
+  /** Caches the most recent `overview()` scan so Settings switches do not re-scan every project. */
+  private overviewCache: { at: number; key: string; value: MemoryOverview } | null = null
+  private overviewInFlight: {
+    key: string
+    version: number
+    promise: Promise<MemoryOverview>
+  } | null = null
+  private overviewVersion = 0
 
   constructor(private readonly deps: MemoryServiceDeps) {}
 
@@ -136,6 +146,9 @@ export class MemoryService {
   }
 
   private changed(): void {
+    this.overviewVersion++
+    this.overviewCache = null
+    this.overviewInFlight = null
     for (const listener of this.listeners) {
       try {
         listener()
@@ -383,17 +396,56 @@ export class MemoryService {
 
   // Reading.
 
+  private overviewKey(): string {
+    const projects = this.deps
+      .projects()
+      .map((p) => `${p.path}\0${p.name}`)
+      .join('\n')
+    const agents = this.deps
+      .claudeAgents()
+      .map((a) => `${a.agentId}\0${a.configDir}`)
+      .join('\n')
+    return `${this.on ? '1' : '0'}\u0001${projects}\u0001${agents}`
+  }
+
   async overview(): Promise<MemoryOverview> {
-    const projects = await Promise.all(
-      this.deps.projects().map(async (project) => ({
-        path: project.path,
-        name: project.name,
-        count: (await this.ids(this.projectLayer(project))).length,
-      })),
-    )
-    const [global, scan] = await Promise.all([this.list({ layer: 'global' }), this.importScan()])
-    const importable = scan.sources.reduce((sum, source) => sum + source.entries.length, 0)
-    return { enabled: this.on, global, projects, importable }
+    const key = this.overviewKey()
+    const now = this.now()
+    if (
+      this.overviewCache &&
+      this.overviewCache.key === key &&
+      now - this.overviewCache.at < OVERVIEW_CACHE_MS
+    ) {
+      return this.overviewCache.value
+    }
+    if (
+      this.overviewInFlight &&
+      this.overviewInFlight.key === key &&
+      this.overviewInFlight.version === this.overviewVersion
+    ) {
+      return this.overviewInFlight.promise
+    }
+    const startVersion = this.overviewVersion
+    const promise = (async (): Promise<MemoryOverview> => {
+      const projects = await Promise.all(
+        this.deps.projects().map(async (project) => ({
+          path: project.path,
+          name: project.name,
+          count: (await this.ids(this.projectLayer(project))).length,
+        })),
+      )
+      const [global, scan] = await Promise.all([this.list({ layer: 'global' }), this.importScan()])
+      const importable = scan.sources.reduce((sum, source) => sum + source.entries.length, 0)
+      const value: MemoryOverview = { enabled: this.on, global, projects, importable }
+      if (this.overviewVersion === startVersion) {
+        this.overviewCache = { at: this.now(), key, value }
+      }
+      return value
+    })().finally(() => {
+      if (this.overviewInFlight?.promise === promise) this.overviewInFlight = null
+    })
+    this.overviewInFlight = { key, version: startVersion, promise }
+    return promise
   }
 
   /** The scope's entries, newest updated first. */

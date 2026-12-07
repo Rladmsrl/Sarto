@@ -79,6 +79,7 @@ export function startTerminalHost(
       },
     })
     terminals.setShellPath(message.settings.shellPath)
+    if (message.proxy) terminals.setProxy(message.proxy)
     terminals.setAuthCommands(message.authCommands)
     manager = terminals
     server = new PortServer(
@@ -122,6 +123,9 @@ export function startTerminalHost(
         manager?.setShellPath(message.settings.shellPath)
         allowDevices = message.settings.allowDevices === true
         server?.setAllowDevices(allowDevices)
+        break
+      case 'terminal-host:proxy':
+        manager?.setProxy(message.proxy)
         break
       case 'terminal-host:projects':
         projects?.set(message.paths)
