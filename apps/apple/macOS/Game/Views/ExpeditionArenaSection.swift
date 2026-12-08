@@ -31,6 +31,7 @@ struct ExpeditionArenaSection: View {
             return StageTimerSpec(startedAtMs: start, deadlineMs: enrageAt, isBoss: true)
         }
         guard !state.stuck, !state.bossReady, state.boss == nil else { return nil }
+        guard state.monster?.push != false else { return nil }
         let liveTarget = store.lane == "main" ? store.peekDisplay().target : nil
         if let t = liveTarget, t.push, let d = t.deadline, d.isFinite, d > 0,
            d >= (state.monster?.deadline ?? 0)
@@ -625,8 +626,40 @@ private struct StageTimerSpec: Equatable {
     let isBoss: Bool
 }
 
+/// Finite SwiftUI TimelineSchedule that stops automatically once the stage deadline expires,
+/// keeping expired/stalled timers at zero wakeups while honoring energy constraints.
+private struct StageCountdownSchedule: TimelineSchedule {
+    let deadline: Date
+    let step: TimeInterval
+
+    func entries(from startDate: Date, mode: Mode) -> Entries {
+        let resolvedStep = mode == .lowFrequency ? max(1.0, step) : max(0.2, step)
+        return Entries(current: startDate, deadline: deadline, step: resolvedStep)
+    }
+
+    struct Entries: Sequence, IteratorProtocol {
+        var current: Date
+        let deadline: Date
+        let step: TimeInterval
+        var finished = false
+
+        mutating func next() -> Date? {
+            guard !finished else { return nil }
+            if current >= deadline {
+                finished = true
+                return current
+            }
+            let emitted = current
+            current = Swift.min(current.addingTimeInterval(step), deadline)
+            return emitted
+        }
+    }
+}
+
 /// Leaf countdown capsule for timed mainline push monsters and Boss enrage deadlines.
-/// Mounted only when an active deadline exists, and ticks at 5 Hz only while visible and motion is allowed.
+/// Mounted only when an active deadline exists; strictly honors `PrismEnergyPolicy` (5 Hz normally,
+/// 1 Hz whole-second updates under Reduce Motion / `.off` / Low Power Mode / thermal pressure)
+/// and stops ticking automatically when backgrounded, disconnected, or once expired.
 private struct StageCountdownCapsule: View {
     @Environment(\.prismTokens) private var tokens
     @Environment(\.prismL10n) private var l10n
@@ -639,11 +672,22 @@ private struct StageCountdownCapsule: View {
     @State private var onScreen = false
 
     var body: some View {
-        let liveTicking = onScreen && !reduceMotion && motionTier != .off
+        let conditions = PrismEnergyMonitor.shared.conditions
+        let policyFPS = PrismEnergyPolicy.framesPerSecond(
+            for: .interactive,
+            surface: .widget,
+            displayMaxFPS: 60,
+            conditions: conditions
+        )
+        let connected = store.status?.connected ?? true
+        let highFreqAllowed = !reduceMotion && motionTier != .off && !conditions.isConstrained && policyFPS > 0
+        let window = resolvedWindow()
+        let deadlineDate = store.estimatedLocalDate(forServerMs: window.deadlineMs)
         Group {
-            if liveTicking {
-                TimelineView(.periodic(from: .now, by: 0.2)) { context in
-                    capsuleContent(at: context.date, showTenths: true)
+            if onScreen && connected {
+                let step: TimeInterval = highFreqAllowed ? 0.2 : 1.0
+                TimelineView(StageCountdownSchedule(deadline: deadlineDate, step: step)) { context in
+                    capsuleContent(at: context.date, showTenths: highFreqAllowed)
                 }
             } else {
                 capsuleContent(at: Date(), showTenths: false)
@@ -651,7 +695,7 @@ private struct StageCountdownCapsule: View {
         }
         .fixedSize()
         .background(
-            GameSurfaceProbe(store: nil, requiresActiveApp: false, onScreen: $onScreen)
+            GameSurfaceProbe(store: nil, requiresActiveApp: true, onScreen: $onScreen)
                 .allowsHitTesting(false)
         )
     }
@@ -659,6 +703,7 @@ private struct StageCountdownCapsule: View {
     private func resolvedWindow() -> (startedAtMs: Double?, deadlineMs: Double) {
         if !spec.isBoss,
            store.lane == "main",
+           store.state?.monster?.push != false,
            let live = store.peekDisplay().target,
            live.push,
            let liveDeadline = live.deadline,

@@ -295,6 +295,7 @@ struct MacWorkbenchView: View {
             ui.armedBlockedSend = nil
             ui.blockedSendReason = nil
             ui.deletedProjectMentions.removeAll()
+            ui.projectMentionTokensByPath.removeAll()
             ui.attemptedFilesLoadProject = nil
             ui.editorController.clearPastedLinkToast()
             ui.activityDockExpandedOverride = nil
@@ -307,6 +308,7 @@ struct MacWorkbenchView: View {
             ui.armedBlockedSend = nil
             ui.blockedSendReason = nil
             ui.deletedProjectMentions.removeAll()
+            ui.projectMentionTokensByPath.removeAll()
             ui.attemptedFilesLoadProject = nil
             ui.editorController.clearPastedLinkToast()
             ui.exitHistory()
@@ -4605,7 +4607,7 @@ struct MacWorkbenchView: View {
                     .first(where: { $0.value == shownModelId || $0.shownAs == shownModelId })?.value
                     ?? shownModelId
                 let isSame = project.defaultModel?.agentId == selectionId
-                    && project.defaultModel?.model == rawModelValue
+                    && (project.defaultModel?.model == rawModelValue || project.defaultModel?.model == shownModelId)
                 let next: ProjectDefaultModel? = isSame
                     ? nil
                     : ProjectDefaultModel(agentId: selectionId, model: rawModelValue)
@@ -5710,6 +5712,7 @@ extension MacWorkbenchView {
                         let remapped = state.importDraftQuotes(
                             raw: payload.raw,
                             incoming: payload.quotes,
+                            sourceSessionId: payload.sourceSessionId,
                             currentText: current
                         )
                         return (remapped, state.activeDraftQuotes)
@@ -6235,7 +6238,7 @@ private struct InSessionTelemetryTrayView: View {
     @Environment(\.prismL10n) private var l10n
 
     var body: some View {
-        let cache = state.activeReplica?.session.usage?.cache
+        let cache = state.activePromptCache
         MiniTelemetryStripView(
             tps: state.currentTPS,
             tpsIsApprox: state.currentTPSIsApprox,
@@ -6275,7 +6278,7 @@ private struct InSessionTelemetryTrayView: View {
     }
 
     private var speedPopover: OutputSpeedPopoverView {
-        let speed = state.activeReplica?.session.speed
+        let speed = state.activeComposerSession?.speed
         let display = speed?.displaySpeed
         return OutputSpeedPopoverView(
             rate: state.currentTPS,
@@ -6297,7 +6300,7 @@ private struct InSessionTelemetryTrayView: View {
     }
 
     private var cachePopover: PromptCachePopoverView {
-        let session = state.activeReplica?.session
+        let session = state.activeComposerSession
         let request = session?.lastRequest
         let turnCache = session?.turnCache
         let useTurnCache = (turnCache?.requests ?? 0) > 0

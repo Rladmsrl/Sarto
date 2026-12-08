@@ -230,17 +230,24 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
     ) {
       return false
     }
-    // 1. Inside Sarto's default managed worktree roots (`<project>-worktrees` or `~/.sarto/worktrees`).
+    // 1. Inside Sarto's default managed worktree roots (`<project>-worktrees` or this repo's
+    //    `~/.sarto/worktrees/<name>-<hash>` bucket).
     const repoName = folderName(canonicalRepo, platform)
     const rawBesideRoot = p.join(p.dirname(canonicalRepo), `${repoName}-worktrees`)
-    const rawHomeRoot = p.join(homeDir, '.sarto', 'worktrees')
     const besideRoot = await canonical(rawBesideRoot).catch(() => rawBesideRoot)
-    const homeRoot = await canonical(rawHomeRoot).catch(() => rawHomeRoot)
-    if (
-      isInside(canonicalTarget, besideRoot, platform) ||
-      isInside(canonicalTarget, homeRoot, platform)
-    ) {
+    if (isInside(canonicalTarget, besideRoot, platform)) {
       return true
+    }
+    const repoBucketHashes = new Set([
+      createHash('sha256').update(pathKey(canonicalRepo, platform)).digest('hex').slice(0, 8),
+      createHash('sha256').update(pathKey(repoPath, platform)).digest('hex').slice(0, 8),
+    ])
+    for (const hash of repoBucketHashes) {
+      const rawHomeBucket = p.join(homeDir, '.sarto', 'worktrees', `${repoName}-${hash}`)
+      const homeBucket = await canonical(rawHomeBucket).catch(() => rawHomeBucket)
+      if (isInside(canonicalTarget, homeBucket, platform)) {
+        return true
+      }
     }
     // 2. Custom worktree root: verify the folder holds a worktree `.git` gitdir pointer file
     //    strictly inside this repository's `<git-common-dir>/worktrees`.
@@ -579,7 +586,11 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
       folderThere && !there && (await isSafeLeftoverDir(projectPath, record.path))
     const existsOnDisk = there || leftoverThere
     const head = await branchHead(projectPath, record.branch)
-    const uncommitted = there ? await countEntries(record.path) : 0
+    const uncommitted = there
+      ? await countEntries(record.path)
+      : leftoverThere
+        ? await countEntries(record.path).catch(() => 0)
+        : 0
     if (head === null) {
       return {
         exists: existsOnDisk,
@@ -642,9 +653,14 @@ export function createWorktreeGit(deps: WorktreeGitDeps): WorktreeGit {
         // Recover from a half-finished teardown where git unregistered the worktree but the
         // managed directory remained on disk.
         await prune(projectPath)
-        await removeWorktreeDirSafely(record.path, platform, {
-          retryDelaysMs: removeRetryDelaysMs,
-        })
+        try {
+          await removeWorktreeDirSafely(record.path, platform, {
+            retryDelaysMs: removeRetryDelaysMs,
+          })
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          throw new HostError('git_error', message)
+        }
       } else {
         throw new HostError('conflict', t('worktree.notOfProject'))
       }

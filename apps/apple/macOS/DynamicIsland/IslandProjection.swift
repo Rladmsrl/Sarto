@@ -54,13 +54,11 @@ enum IslandPromptCache {
     /// Matches `/^(?:[^/]+\/)?claude-/i` in `src/shared/prompt-cache.ts`.
     private static func isClaudeModel(_ model: String) -> Bool {
         let lower = model.lowercased()
-        let base: Substring
-        if let slash = lower.firstIndex(of: "/") {
-            base = lower[lower.index(after: slash)...]
-        } else {
-            base = lower[...]
+        if lower.hasPrefix("claude-") { return true }
+        if let slash = lower.firstIndex(of: "/"), slash > lower.startIndex {
+            return lower[lower.index(after: slash)...].hasPrefix("claude-")
         }
-        return base.hasPrefix("claude-")
+        return false
     }
 
     /// Matches `/^(?:default|opus|sonnet|haiku|fable|opusplan)(?:\[[^\]]*\])?$/i` in `src/shared/prompt-cache.ts`.
@@ -111,15 +109,28 @@ enum IslandPromptCache {
         return 5 * minuteMs
     }
 
+    /// Matches `/^(?:[^/]+\/)?gpt-(\d+)(?:\.(\d+))?/i` in `src/shared/prompt-cache.ts`.
     private static func isGpt55OrLater(_ model: String) -> Bool {
         let lower = model.lowercased()
-        let base = lower.split(separator: "/").last.map(String.init) ?? lower
+        let base: Substring
+        if lower.hasPrefix("gpt-") {
+            base = lower[...]
+        } else if let slash = lower.firstIndex(of: "/"), slash > lower.startIndex {
+            base = lower[lower.index(after: slash)...]
+        } else {
+            return false
+        }
         guard base.hasPrefix("gpt-") else { return false }
-        let rest = base.dropFirst(4)
-        let parts = rest.split(separator: ".")
-        guard let major = parts.first.flatMap({ Int($0.prefix(while: \.isNumber)) }) else { return false }
-        let minor = parts.count > 1 ? (Int(parts[1].prefix(while: \.isNumber)) ?? 0) : 0
-        return major > 5 || (major == 5 && minor >= 5)
+        let afterPrefix = base.dropFirst(4)
+        let majorDigits = afterPrefix.prefix(while: { $0.isASCII && $0.isNumber })
+        guard !majorDigits.isEmpty, let major = Int(majorDigits) else { return false }
+        if major > 5 { return true }
+        guard major == 5 else { return false }
+        let afterMajor = afterPrefix.dropFirst(majorDigits.count)
+        guard afterMajor.first == "." else { return false }
+        let minorDigits = afterMajor.dropFirst().prefix(while: { $0.isASCII && $0.isNumber })
+        guard !minorDigits.isEmpty, let minor = Int(minorDigits) else { return false }
+        return minor >= 5
     }
 }
 

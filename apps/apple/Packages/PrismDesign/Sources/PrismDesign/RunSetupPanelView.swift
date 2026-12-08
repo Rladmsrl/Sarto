@@ -273,7 +273,6 @@ public struct RunSetupPanelView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(ProjectDefaultPressButtonStyle(motionTier: motionTier, reduceMotion: reduceMotion))
-                .layoutPriority(1)
                 .onHover { defaultBtnHovered = $0 }
                 .onDisappear { defaultBtnHovered = false }
                 .help(
@@ -291,7 +290,11 @@ public struct RunSetupPanelView: View {
             }
             Spacer(minLength: 8)
             keyHint("↩", l10n.tr("runSetup.hintDone"))
+                .fixedSize()
+                .layoutPriority(1)
             keyHint("esc", l10n.tr("runSetup.hintClose"))
+                .fixedSize()
+                .layoutPriority(1)
             Button(action: onDone) {
                 EmptyView()
             }
@@ -310,6 +313,8 @@ public struct RunSetupPanelView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .fixedSize()
+            .layoutPriority(1)
             .keyboardShortcut(.defaultAction)
         }
         .padding(.leading, 12)

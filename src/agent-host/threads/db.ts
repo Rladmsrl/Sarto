@@ -43,7 +43,7 @@ import type { HostMessage } from '../i18n'
 import type { EncodedThreadLoad, ThreadDbStatus, ThreadErrorCode } from './protocol'
 import { TRANSFER_THRESHOLD_BYTES } from './transfer'
 
-export const SCHEMA_VERSION = 14
+export const SCHEMA_VERSION = 15
 
 /** Tool entries above this length without media blob refs are stored as gzip+base64 (`KTGZ:`), staying valid STRICT TEXT alongside plain JSON rows. */
 const COMPRESS_TOOL_MIN_CHARS = 16 * 1024
@@ -56,6 +56,7 @@ function encodeStoredEntryJson(entry: ThreadEntry, json: string): string {
     return json
   }
   const raw = Buffer.from(json, 'utf8')
+  if (raw.byteLength > MAX_DECOMPRESSED_ENTRY_BYTES) return json
   const compressed = gzipSync(raw, { level: 3 })
   const encoded = `${ENTRY_GZIP_PREFIX}${compressed.toString('base64')}`
   return encoded.length < json.length * 0.85 ? encoded : json
@@ -405,6 +406,11 @@ export class ThreadDb {
         db.exec('PRAGMA journal_mode = WAL')
         db.exec(`BEGIN; ${SCHEMA} PRAGMA user_version = ${SCHEMA_VERSION}; COMMIT;`)
         if (this.status === 'ok') this.status = 'created'
+      } else if (version === 14) {
+        // v14 -> v15: entries.json may now store gzip+base64 (`KTGZ:`) tool payloads alongside
+        // plain JSON rows. Table layout is unchanged; bumping user_version ensures older builds
+        // open the database in read-only newer-schema protection instead of treating KTGZ rows as corrupt.
+        db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
       } else if (version < SCHEMA_VERSION) {
         throw new Error(
           `${path.basename(this.file)} is at unsupported schema version ${version} (expected ${SCHEMA_VERSION})`,

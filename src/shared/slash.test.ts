@@ -12,6 +12,14 @@ describe('startsSlashWord and skill token matching', () => {
       { from: 2, to: 9, name: 'commit' },
       { from: 16, to: 23, name: 'review' },
     ])
+    expect(findSkillTokens('用/commit和/review', ['commit', 'review'])).toEqual([
+      { from: 1, to: 8, name: 'commit' },
+      { from: 9, to: 16, name: 'review' },
+    ])
+    expect(findSkillTokens('先/plan再/build', ['plan', 'build'])).toEqual([
+      { from: 1, to: 6, name: 'plan' },
+      { from: 7, to: 13, name: 'build' },
+    ])
   })
 
   it('rejects slashes inside ASCII or non-ASCII file paths and URLs', () => {

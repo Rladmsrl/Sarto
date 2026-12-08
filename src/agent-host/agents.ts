@@ -5407,6 +5407,7 @@ export class AgentManager {
     }
     if (probePlan && !signInProbed) {
       await this.probeAntigravityPlan(slot, { restartIdle: true })
+      if (slot.signIn === 'required') return
     }
     // Apply freshly read limits after the plan probe so a tier change on the same email does not
     // wipe out the new buckets.

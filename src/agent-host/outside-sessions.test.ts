@@ -278,6 +278,9 @@ describe('readPiTail', () => {
         line({ type: 'session', version: 3, id: 'pi-1', cwd: '/work/app' }),
         line({ type: 'message', id: 'm1', parentId: null, message: { role: 'user' } }),
         line({ type: 'message', id: 'm2', parentId: 'm1', message: { role: 'assistant' } }),
+        line({ type: 'model_change', id: 'mc1', parentId: 'm2', modelId: 'gpt-5' }),
+        line({ type: 'thinking_level_change', id: 'tl1', parentId: 'mc1', thinkingLevel: 'high' }),
+        line({ type: 'session_info', id: 'si1', parentId: 'tl1', name: 'Renamed' }),
         '{broken',
       ].join('\n'),
     )

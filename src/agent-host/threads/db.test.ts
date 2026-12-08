@@ -1064,6 +1064,23 @@ describe('the thread database', () => {
     expect(logs.some((l) => l.level === 'error' && l.message.includes('damaged'))).toBe(true)
   })
 
+  it('upgrades a schema v14 database cleanly to v15 without losing existing threads', () => {
+    const file = tempFile()
+    const seed = open(file)
+    seed.write('s1', { head, entries: turns(1, 0) })
+    seed.close()
+    const raw = new DatabaseSync(file)
+    raw.exec('PRAGMA user_version = 14')
+    raw.close()
+    const upgraded = open(file)
+    expect(upgraded.status).toBe('ok')
+    expect(upgraded.page('s1', null)?.entries).toHaveLength(3)
+    upgraded.close()
+    const check = new DatabaseSync(file)
+    expect(check.prepare('PRAGMA user_version').get()?.user_version).toBe(SCHEMA_VERSION)
+    check.close()
+  })
+
   it('leaves a database from a newer app alone', () => {
     const file = tempFile()
     open(file).close()

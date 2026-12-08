@@ -344,22 +344,26 @@ private struct CacheTrayTTLView: View {
         let expiresDate = Date(timeIntervalSince1970: expiresAtMs / 1000.0)
         TimelineView(CacheCountdownSchedule(expiresAt: expiresDate)) { context in
             let remainingMs = expiresAtMs - context.date.timeIntervalSince1970 * 1000.0
-            let expired = remainingMs <= 0
+            let expired = !isTurnActive && remainingMs <= 0
             let warn = !expired && !isTurnActive && remainingMs <= endingWindowMs
-            HStack(spacing: 2.5) {
-                if !expired && !compact {
-                    Image(systemName: "timer")
-                        .font(.system(size: 9.5, weight: .medium))
-                        .foregroundStyle(warn ? tokens.warning : tokens.mutedForeground.opacity(0.75))
+            if isTurnActive && remainingMs <= 0 {
+                EmptyView()
+            } else {
+                HStack(spacing: 2.5) {
+                    if !expired && !compact {
+                        Image(systemName: "timer")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(warn ? tokens.warning : tokens.mutedForeground.opacity(0.75))
+                    }
+                    Text(expired ? l10n.tr("popover.cache.expiredShort") : PrismTelemetryFormat.cacheCountdown(ms: remainingMs))
+                        .font(.system(size: 10.5, weight: (warn || expired) ? .medium : .regular, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(
+                            expired
+                                ? tokens.mutedForeground.opacity(0.78)
+                                : (warn ? tokens.warning : tokens.mutedForeground)
+                        )
                 }
-                Text(expired ? l10n.tr("popover.cache.expiredShort") : PrismTelemetryFormat.cacheCountdown(ms: remainingMs))
-                    .font(.system(size: 10.5, weight: (warn || expired) ? .medium : .regular, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(
-                        expired
-                            ? tokens.mutedForeground.opacity(0.78)
-                            : (warn ? tokens.warning : tokens.mutedForeground)
-                    )
             }
         }
     }
@@ -852,18 +856,19 @@ public struct PromptCachePopoverView: View {
                 TelemetryValueRow(
                     label: l10n.tr("popover.cache.expiry"),
                     value: remaining > 0
-                        ? l10n.tr(remainingKey, PrismTelemetryFormat.duration(ms: remaining))
+                        ? l10n.tr(remainingKey, PrismTelemetryFormat.cacheCountdown(ms: remaining))
                         : l10n.tr("popover.cache.expired")
                 )
             }
         } else if let lastRequestAtMs {
-            TimelineView(.periodic(from: .now, by: 10)) { context in
+            let anchor = Date(timeIntervalSince1970: lastRequestAtMs / 1000.0)
+            TimelineView(.periodic(from: anchor, by: 15)) { context in
                 let elapsedMs = max(0, context.date.timeIntervalSince1970 * 1000.0 - lastRequestAtMs)
                 TelemetryValueRow(
                     label: l10n.tr("popover.cache.lastRequest"),
                     value: elapsedMs < 60_000
                         ? l10n.tr("popover.cache.justNow")
-                        : l10n.tr("popover.cache.ago", PrismTelemetryFormat.duration(ms: elapsedMs))
+                        : l10n.tr("popover.cache.ago", PrismTelemetryFormat.cacheCountdown(ms: elapsedMs))
                 )
             }
         }

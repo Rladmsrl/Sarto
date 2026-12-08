@@ -233,12 +233,57 @@ public enum PrismStreamSmoother {
 /// - historical messages and mid-stream session switches (initial text displays immediately),
 /// - non-append edits / resets,
 /// - inactive/hidden windows, Reduce Motion, `motionTier == .off`, Low Power Mode, or thermal pressure.
-public struct PrismSmoothStreamView<Content: View>: View {
+/// Isolated energy- & scene-aware ticker mounted only while a stream is actively running or draining,
+/// so settled historical rows never subscribe to `scenePhase` or `PrismEnergyMonitor`.
+private struct PrismStreamTickerBridge: View {
     @Environment(\.prismMotionTier) private var motionTier
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
 
     private let energy = PrismEnergyMonitor.shared
+
+    let shouldTick: Bool
+    let scheduleAnchor: Date
+    let onTick: (Date) -> Void
+    let onZeroFPS: () -> Void
+
+    private var permittedFPS: Int {
+        PrismStreamSmoother.effectiveFPS(
+            motionTier: motionTier,
+            reduceMotion: reduceMotion,
+            conditions: energy.conditions,
+            windowActive: scenePhase == .active
+        )
+    }
+
+    var body: some View {
+        let fps = permittedFPS
+        Group {
+            if shouldTick && fps > 0 {
+                let interval = 1.0 / Double(max(1, fps))
+                let effectiveAnchor = scheduleAnchor > Date() ? Date() : scheduleAnchor
+                TimelineView(.periodic(from: effectiveAnchor, by: interval)) { context in
+                    Color.clear
+                        .onChange(of: context.date) { _, newDate in
+                            onTick(newDate)
+                        }
+                }
+            } else {
+                Color.clear
+            }
+        }
+        .onAppear {
+            if fps <= 0 { onZeroFPS() }
+        }
+        .onChange(of: fps) { _, newFPS in
+            if newFPS <= 0 { onZeroFPS() }
+        }
+    }
+}
+
+public struct PrismSmoothStreamView<Content: View>: View {
+    @Environment(\.prismMotionTier) private var motionTier
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public let markdown: String
     public let streaming: Bool
@@ -271,57 +316,51 @@ public struct PrismSmoothStreamView<Content: View>: View {
         self._wasStreaming = State(initialValue: streaming)
     }
 
-    private var permittedFPS: Int {
-        PrismStreamSmoother.effectiveFPS(
-            motionTier: motionTier,
-            reduceMotion: reduceMotion,
-            conditions: energy.conditions,
-            windowActive: scenePhase == .active
-        )
-    }
-
-    private var isAppendOnly: Bool {
-        PrismStreamSmoother.utf8HasPrefix(markdown, prefix: lastTarget)
-    }
-
-    private var bypassNow: Bool {
-        permittedFPS <= 0 || !isAppendOnly || (!wasStreaming && !streaming && displayedUTF8 >= lastTarget.utf8.count)
-    }
-
-    private var effectiveUTF8: Int {
-        if bypassNow { return markdown.utf8.count }
-        return min(displayedUTF8, markdown.utf8.count)
-    }
-
-    private var renderedMarkdown: String {
-        let count = effectiveUTF8
-        if count >= markdown.utf8.count { return markdown }
-        let idx = markdown.utf8.index(markdown.startIndex, offsetBy: count)
-        return String(markdown[..<idx])
-    }
-
-    private var shouldTick: Bool {
-        !bypassNow && effectiveUTF8 < markdown.utf8.count
+    private var motionDisabled: Bool {
+        reduceMotion || motionTier == .off
     }
 
     public var body: some View {
-        let draining = effectiveUTF8 < markdown.utf8.count
+        let totalUTF8 = markdown.utf8.count
+        let appendOnly = (lastTarget == markdown) || PrismStreamSmoother.utf8HasPrefix(markdown, prefix: lastTarget)
+        let bypassNow = motionDisabled
+            || !appendOnly
+            || (!wasStreaming && !streaming && displayedUTF8 >= lastTarget.utf8.count)
+        let effectiveUTF8 = bypassNow ? totalUTF8 : min(displayedUTF8, totalUTF8)
+        let draining = effectiveUTF8 < totalUTF8
         let activeStreaming = streaming || draining
+        let renderedMarkdown: String = {
+            if effectiveUTF8 >= totalUTF8 { return markdown }
+            let idx = markdown.utf8.index(markdown.startIndex, offsetBy: effectiveUTF8)
+            return String(markdown[..<idx])
+        }()
+        let mountTicker = !motionDisabled && (streaming || draining || wasStreaming)
         // Keep `content` at a constant structural identity so `ThreadProseNSTextView` is never torn
-        // down when the background `TimelineView` mounts or unmounts.
+        // down when the background ticker mounts or unmounts.
         content(renderedMarkdown, activeStreaming, pace)
             .background {
-                if shouldTick {
-                    let interval = 1.0 / Double(max(1, permittedFPS))
-                    // Anchor schedule to a constant `@State` Date so `body` re-evaluations never
-                    // reset `PeriodicTimelineSchedule` into an unthrottled feedback loop.
-                    TimelineView(.periodic(from: scheduleAnchor, by: interval)) { context in
-                        Color.clear
-                            .onChange(of: context.date) { _, newDate in
-                                advanceTick(at: newDate)
-                            }
-                    }
+                if mountTicker {
+                    PrismStreamTickerBridge(
+                        shouldTick: !bypassNow && draining,
+                        scheduleAnchor: scheduleAnchor,
+                        onTick: { newDate in
+                            advanceTick(at: newDate)
+                        },
+                        onZeroFPS: {
+                            snapToTarget()
+                        }
+                    )
                 }
+            }
+            .onAppear {
+                if displayedUTF8 < markdown.utf8.count || lastTarget != markdown {
+                    snapToTarget()
+                }
+                wasStreaming = streaming
+            }
+            .onDisappear {
+                snapToTarget()
+                wasStreaming = false
             }
             .onChange(of: markdown) { oldValue, newValue in
                 handleMarkdownChange(from: oldValue, to: newValue)
@@ -329,13 +368,16 @@ public struct PrismSmoothStreamView<Content: View>: View {
             .onChange(of: streaming) { _, nowStreaming in
                 if nowStreaming {
                     wasStreaming = true
+                    if scheduleAnchor > Date() {
+                        scheduleAnchor = Date()
+                    }
                 } else if displayedUTF8 >= markdown.utf8.count {
                     wasStreaming = false
                     resetPace()
                 }
             }
-            .onChange(of: permittedFPS) { _, fps in
-                if fps <= 0 {
+            .onChange(of: motionDisabled) { _, disabled in
+                if disabled {
                     snapToTarget()
                 }
             }
@@ -364,7 +406,14 @@ public struct PrismSmoothStreamView<Content: View>: View {
             lastArriveAt = now
         }
 
-        let shouldSnap = permittedFPS <= 0
+        let currentEnergyFPS = PrismStreamSmoother.effectiveFPS(
+            motionTier: motionTier,
+            reduceMotion: reduceMotion,
+            conditions: PrismEnergyMonitor.shared.conditions,
+            windowActive: true
+        )
+        let shouldSnap = motionDisabled
+            || currentEnergyFPS <= 0
             || !appendOnly
             || (!wasStreaming && !streaming && displayedUTF8 >= oldValue.utf8.count)
         lastTarget = newValue
@@ -380,11 +429,14 @@ public struct PrismSmoothStreamView<Content: View>: View {
             }
         } else if lastStepAt == nil {
             lastStepAt = now
+            if scheduleAnchor > Date() {
+                scheduleAnchor = Date()
+            }
         }
     }
 
     private func advanceTick(at _: Date) {
-        guard permittedFPS > 0 else {
+        guard !motionDisabled else {
             snapToTarget()
             return
         }

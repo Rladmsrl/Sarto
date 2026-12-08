@@ -865,10 +865,12 @@ public struct ComposerDraftQuote: Codable, Sendable, Equatable, Identifiable {
 public struct ComposerClipboardQuotesPayload: Codable, Sendable, Equatable {
     public let raw: String
     public let quotes: [ComposerDraftQuote]
+    public let sourceSessionId: String?
 
-    public init(raw: String, quotes: [ComposerDraftQuote]) {
+    public init(raw: String, quotes: [ComposerDraftQuote], sourceSessionId: String? = nil) {
         self.raw = raw
         self.quotes = quotes
+        self.sourceSessionId = sourceSessionId
     }
 }
 
@@ -983,7 +985,12 @@ public enum ComposerQuoteLogic {
         let needsTrailingSpace = after.isEmpty || !(after.first?.isWhitespace ?? false)
         let inserted = (needsLeadingSpace ? " " : "") + token + (needsTrailingSpace ? " " : "")
         let next = before + inserted + after
-        return ComposerTextEdit(text: next, caretUTF16: safeFrom + (inserted as NSString).length)
+        // Step past an existing single space after the token so immediate typing does not glue onto `]]`.
+        let stepPastExistingSpace = (!needsTrailingSpace && after.hasPrefix(" ")) ? 1 : 0
+        return ComposerTextEdit(
+            text: next,
+            caretUTF16: safeFrom + (inserted as NSString).length + stepPastExistingSpace
+        )
     }
 
     /// Finds every resolved inline quote token in `text`, in order.
@@ -1025,7 +1032,7 @@ public enum ComposerQuoteLogic {
     /// Deduplicated list of quotes from `quotes` actually referenced in `text`, in order of appearance.
     public static func referencedQuotes(in text: String, from quotes: [ComposerDraftQuote]) -> [ComposerDraftQuote] {
         guard !quotes.isEmpty, text.contains("[[quote:") else { return [] }
-        let byId = Dictionary(uniqueKeysWithValues: quotes.map { ($0.id, $0) })
+        let byId = Dictionary(quotes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let ns = text as NSString
         let full = NSRange(location: 0, length: ns.length)
         var seen = Set<String>()
@@ -1043,7 +1050,7 @@ public enum ComposerQuoteLogic {
     /// Text without resolved quote tokens is returned verbatim.
     public static func serialize(text: String, quotes: [ComposerDraftQuote]) -> String {
         guard !quotes.isEmpty, text.contains("[[quote:") else { return text }
-        let byId = Dictionary(uniqueKeysWithValues: quotes.map { ($0.id, $0) })
+        let byId = Dictionary(quotes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let tokens = findQuoteTokens(in: text) { byId[$0] }
         guard !tokens.isEmpty else { return text }
 
@@ -1052,15 +1059,17 @@ public enum ComposerQuoteLogic {
         var cursor = 0
 
         func pushText(_ raw: String, afterQuote: Bool, beforeQuote: Bool) {
-            var chunk = raw
+            var slice = raw[...]
             if afterQuote {
-                while let first = chunk.first, first.isWhitespace { chunk.removeFirst() }
+                slice = slice.drop(while: \.isWhitespace)
             }
             if beforeQuote {
-                while let last = chunk.last, last.isWhitespace { chunk.removeLast() }
+                while let last = slice.last, last.isWhitespace {
+                    slice = slice.dropLast()
+                }
             }
-            if !chunk.isEmpty {
-                parts.append(chunk)
+            if !slice.isEmpty {
+                parts.append(String(slice))
             }
         }
 
@@ -1104,10 +1113,16 @@ public enum ComposerQuoteLogic {
     }
 
     /// Encodes selected composer text and its referenced quotes for internal clipboard transfer.
-    public static func encodeClipboardPayload(raw: String, quotes: [ComposerDraftQuote]) -> Data? {
+    public static func encodeClipboardPayload(
+        raw: String,
+        quotes: [ComposerDraftQuote],
+        sourceSessionId: String? = nil
+    ) -> Data? {
         let referenced = referencedQuotes(in: raw, from: quotes)
         guard !referenced.isEmpty else { return nil }
-        return try? JSONEncoder().encode(ComposerClipboardQuotesPayload(raw: raw, quotes: referenced))
+        return try? JSONEncoder().encode(
+            ComposerClipboardQuotesPayload(raw: raw, quotes: referenced, sourceSessionId: sourceSessionId)
+        )
     }
 
     /// Decodes and sanitizes an internal clipboard quote payload, returning nil on invalid or empty input.
@@ -1115,11 +1130,14 @@ public enum ComposerQuoteLogic {
         guard !data.isEmpty,
               let parsed = try? JSONDecoder().decode(ComposerClipboardQuotesPayload.self, from: data)
         else { return nil }
+        var seenIds = Set<String>()
         var validQuotes: [ComposerDraftQuote] = []
         for q in parsed.quotes {
+            guard validQuotes.count < maxStoredQuotes else { break }
             let idNS = q.id as NSString
             guard idNS.length > 0,
-                  validQuoteIdRegex.firstMatch(in: q.id, range: NSRange(location: 0, length: idNS.length)) != nil
+                  validQuoteIdRegex.firstMatch(in: q.id, range: NSRange(location: 0, length: idNS.length)) != nil,
+                  seenIds.insert(q.id).inserted
             else { continue }
             let normalized = normalizeQuoteText(q.text)
             guard !normalized.isEmpty else { continue }
@@ -1132,7 +1150,11 @@ public enum ComposerQuoteLogic {
             ))
         }
         guard !validQuotes.isEmpty else { return nil }
-        return ComposerClipboardQuotesPayload(raw: parsed.raw, quotes: validQuotes)
+        return ComposerClipboardQuotesPayload(
+            raw: parsed.raw,
+            quotes: validQuotes,
+            sourceSessionId: parsed.sourceSessionId
+        )
     }
 
     /// Remaps incoming clipboard quotes against `existing` quotes and `currentText` to avoid ID collisions.
@@ -1142,7 +1164,7 @@ public enum ComposerQuoteLogic {
         raw: String,
         incoming: [ComposerDraftQuote]
     ) -> (quotes: [ComposerDraftQuote], remappedRaw: String) {
-        let byId = Dictionary(uniqueKeysWithValues: existing.map { ($0.id, $0) })
+        let byId = Dictionary(existing.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var used = Set(byId.keys).union(tokenIDs(in: currentText))
         var idMap: [String: String] = [:]
         var added: [ComposerDraftQuote] = []
@@ -1491,7 +1513,7 @@ public enum ComposerChipsParser {
         }
 
         if !quotes.isEmpty {
-            let quotesById = Dictionary(uniqueKeysWithValues: quotes.map { ($0.id, $0) })
+            let quotesById = Dictionary(quotes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             for match in ComposerQuoteLogic.findQuoteTokens(in: text, resolve: { quotesById[$0] }) {
                 let overlaps = chips.contains { match.fromUTF16 < $0.toUTF16 && match.toUTF16 > $0.fromUTF16 }
                 if !overlaps {

@@ -959,24 +959,28 @@ async function killPosixTree(
   if (rootExited()) return
   const descendants: number[] = []
   try {
-    const out = await new Promise<string>((resolve, reject) => {
-      execFile(
-        '/bin/ps',
-        ['-A', '-o', 'pid=,ppid='],
-        { encoding: 'utf8', timeout: 1_500 },
-        (error, stdout) => {
-          if (error) reject(error)
-          else resolve(stdout)
-        },
-      )
-    })
+    const runPs = (cmd: string): Promise<string> =>
+      new Promise<string>((resolve, reject) => {
+        execFile(
+          cmd,
+          ['-A', '-o', 'pid=,ppid='],
+          { encoding: 'utf8', timeout: 1_500 },
+          (err, out) => (err ? reject(err) : resolve(out)),
+        )
+      })
+    let out: string
+    try {
+      out = await runPs('/bin/ps')
+    } catch {
+      out = await runPs('ps')
+    }
     const byParent = new Map<number, number[]>()
     for (const line of out.split('\n')) {
       const match = /^\s*(\d+)\s+(\d+)\s*$/.exec(line)
       if (!match) continue
       const pid = Number(match[1])
       const ppid = Number(match[2])
-      if (!Number.isSafeInteger(pid) || !Number.isSafeInteger(ppid)) continue
+      if (!Number.isSafeInteger(pid) || !Number.isSafeInteger(ppid) || pid <= 1) continue
       const list = byParent.get(ppid)
       if (list) list.push(pid)
       else byParent.set(ppid, [pid])
@@ -1002,6 +1006,10 @@ async function killPosixTree(
     } catch {
       // Already exited or not permitted.
     }
+  }
+  // Give the kernel a short window to reap the killed direct child before the router exits.
+  if (!rootExited()) {
+    await waitFor(rootExited, 250)
   }
 }
 

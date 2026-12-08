@@ -575,7 +575,9 @@ final class GameStore {
     @ObservationIgnored private var shownSurfaces: Set<ObjectIdentifier> = []
     /// Visible surfaces actively animating at fps > 0 (excludes still/0-FPS/Low Power Mode surfaces).
     @ObservationIgnored private var animatingSurfaces: Set<ObjectIdentifier> = []
-    /// Prevents macOS App Nap from throttling visible unfocused windows while an animating surface runs.
+    /// Subset of `animatingSurfaces` that should hold an App Nap activity assertion (e.g. Expedition window).
+    @ObservationIgnored private var assertionSurfaces: Set<ObjectIdentifier> = []
+    /// Prevents macOS App Nap from throttling visible unfocused windows while an asserting surface runs.
     @ObservationIgnored private nonisolated(unsafe) var liveSurfaceActivity: NSObjectProtocol? = nil
 
     var hasAnimatingSurface: Bool { !animatingSurfaces.isEmpty }
@@ -913,14 +915,21 @@ final class GameStore {
         onWatchChanged?(isWatching)
     }
 
-    /// Only hold an App Nap assertion while at least one visible surface is actively animating at fps > 0.
-    func setSurfaceAnimating(_ id: ObjectIdentifier, animating: Bool) {
+    /// Tracks actively animating surfaces separately from the subset that holds an App Nap assertion,
+    /// so passive animating strips (Running Rail / collapsed Island) still protect their projectiles
+    /// from still-mode drains without blocking App Nap.
+    func setSurfaceAnimating(_ id: ObjectIdentifier, animating: Bool, holdsActivityAssertion: Bool = true) {
         if animating {
             animatingSurfaces.insert(id)
         } else {
             animatingSurfaces.remove(id)
         }
-        if !animatingSurfaces.isEmpty {
+        if animating && holdsActivityAssertion {
+            assertionSurfaces.insert(id)
+        } else {
+            assertionSurfaces.remove(id)
+        }
+        if !assertionSurfaces.isEmpty {
             if liveSurfaceActivity == nil {
                 liveSurfaceActivity = ProcessInfo.processInfo.beginActivity(
                     options: .userInitiatedAllowingIdleSystemSleep,
@@ -1033,7 +1042,7 @@ final class GameStore {
                 onTodoCrateDropped?(next.todoCrate.pending)
             }
         }
-        if !pending.contains(where: { $0.lane == "main" }) || main.target == nil {
+        if !hasAnimatingSurface || !pending.contains(where: { $0.lane == "main" }) || main.target == nil {
             main.target = next.boss ?? next.monster
         } else if next.boss == nil,
                   var currentTarget = main.target,
@@ -1091,6 +1100,11 @@ final class GameStore {
     /// Approximate server game timestamp right now, in ms.
     func estimatedServerNow(at date: Date = Date()) -> Double {
         date.timeIntervalSince1970 * 1000 + clockOffset
+    }
+
+    /// Converts a server timestamp (ms) to the corresponding local wall-clock `Date`.
+    func estimatedLocalDate(forServerMs serverMs: Double) -> Date {
+        Date(timeIntervalSince1970: (serverMs - clockOffset) / 1000.0)
     }
 
     /// Non-mutating read of the current lane display for paused/offscreen surfaces so they never

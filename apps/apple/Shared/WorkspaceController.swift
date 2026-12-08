@@ -807,6 +807,7 @@ public final class WorkspaceController {
     @ObservationIgnored private var filesChangedDebounceTask: Task<Void, Never>?
     @ObservationIgnored private var filesRefreshInFlight: Bool = false
     @ObservationIgnored private var filesRefreshInFlightGeneration: UInt64 = 0
+    @ObservationIgnored private var filesRefreshWaiters: [CheckedContinuation<Void, Never>] = []
     @ObservationIgnored private var filesRefreshPending: Bool = false
     @ObservationIgnored private var filesRefreshPendingOpenFile: Bool = false
     @ObservationIgnored private var pendingTerminalAcks: [String: Int] = [:]
@@ -1580,6 +1581,9 @@ public final class WorkspaceController {
         if filesRefreshInFlight && filesRefreshInFlightGeneration == gen {
             filesRefreshPending = true
             if refreshOpenFileIfClean { filesRefreshPendingOpenFile = true }
+            await withCheckedContinuation { continuation in
+                filesRefreshWaiters.append(continuation)
+            }
             return
         }
         filesRefreshInFlight = true
@@ -1588,6 +1592,11 @@ public final class WorkspaceController {
         defer {
             if filesRefreshInFlightGeneration == gen {
                 filesRefreshInFlight = false
+            }
+            let waiters = filesRefreshWaiters
+            filesRefreshWaiters.removeAll()
+            for waiter in waiters {
+                waiter.resume()
             }
             if projectGeneration == gen {
                 isLoadingFiles = false
@@ -1610,11 +1619,12 @@ public final class WorkspaceController {
                 filePaths = list.paths
                 folderPaths = list.folders
                 ignoredPaths = Set(list.ignored)
-                ignoredFolders = Set(list.ignoredFolders)
+                ignoredFolders = Set(list.ignoredFolders.map(Self.normalizeRelativePath).filter { !$0.isEmpty })
                 loadedIgnoredFolders.removeAll()
                 loadingIgnoredFolders.removeAll()
                 fileTreeRevision &+= 1
-                if selectedFilePath == nil, let first = filePaths.first {
+                if selectedFilePath == nil && selectedFolderPath == nil && revealedFolderRequest == nil,
+                   let first = filePaths.first {
                     await openFile(path: first)
                 } else if refreshOpenFileIfClean, let openPath = selectedFilePath, !isFileDirty {
                     await silentlyRefreshOpenFile(path: openPath, generation: gen)
@@ -1646,7 +1656,7 @@ public final class WorkspaceController {
         loadedIgnoredFolders.removeAll()
         loadingIgnoredFolders.removeAll()
         fileTreeRevision &+= 1
-        if selectedFilePath == nil,
+        if selectedFilePath == nil && selectedFolderPath == nil && revealedFolderRequest == nil,
            let first = collected.first(where: { $0.hasSuffix(".swift") || $0.hasSuffix(".ts") || $0 == "README.md" }) ?? collected.first {
             await openFile(path: first)
         } else if refreshOpenFileIfClean, let openPath = selectedFilePath, !isFileDirty {
@@ -1854,7 +1864,7 @@ public final class WorkspaceController {
     private nonisolated static func projectRelativePath(
         for rawPath: String,
         projectPath: String,
-        isRemote: Bool
+        resolveSymlinks: Bool = false
     ) -> String? {
         let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
@@ -1869,7 +1879,7 @@ public final class WorkspaceController {
         if normalizedTarget.hasPrefix(rootPrefix) {
             return canonicalRelativePath(String(normalizedTarget.dropFirst(rootPrefix.count)))
         }
-        if !isRemote {
+        if resolveSymlinks {
             let resolvedRoot = URL(fileURLWithPath: normalizedRoot).resolvingSymlinksInPath().path
             let resolvedTarget = URL(fileURLWithPath: normalizedTarget).resolvingSymlinksInPath().path
             if resolvedTarget == resolvedRoot { return "" }
@@ -2010,8 +2020,10 @@ public final class WorkspaceController {
         }
 
         let cache = ensureKnownFoldersCache()
-        let insideIgnored = ignoredFolders.contains { folder in
-            normalized == folder || normalized.hasPrefix(folder + "/")
+        let insideIgnored = ignoredFolders.contains { rawFolder in
+            let folder = Self.normalizeRelativePath(rawFolder)
+            guard !folder.isEmpty else { return false }
+            return normalized == folder || normalized.hasPrefix(folder + "/")
         }
         let ignoredOnly = !insideIgnored && cache.all.contains(normalized) && !cache.nonIgnored.contains(normalized)
         if (insideIgnored || ignoredOnly) && !showIgnoredFiles {
@@ -2022,7 +2034,8 @@ public final class WorkspaceController {
         let chain = Self.ancestorFolders(of: normalized) + [normalized]
         for folder in chain {
             guard projectGeneration == gen else { return }
-            if ignoredFolders.contains(folder) && loadedIgnoredFolders[folder] == nil {
+            let matchesIgnored = ignoredFolders.contains { Self.normalizeRelativePath($0) == folder }
+            if matchesIgnored && loadedIgnoredFolders[folder] == nil {
                 await loadIgnoredFolder(folder)
             }
         }
@@ -2072,9 +2085,22 @@ public final class WorkspaceController {
 
         // Normalize project-relative paths AND absolute paths inside `projectPath` up front so
         // canonical folder checks and tree highlights always operate on normalized relative paths.
+        let trimmedRaw = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        var resolvedRel = Self.projectRelativePath(for: trimmedRaw, projectPath: projectPath, resolveSymlinks: false)
+        if resolvedRel == nil && !isRemoteWorkspace && trimmedRaw.hasPrefix("/") && !projectPath.isEmpty {
+            resolvedRel = await Task.detached(priority: .userInitiated) {
+                Self.projectRelativePath(for: trimmedRaw, projectPath: projectPath, resolveSymlinks: true)
+            }.value
+            guard projectGeneration == gen else { return }
+        }
+        // Reject escaping relative paths (e.g. `../etc/passwd`) before disturbing the current open file.
+        if resolvedRel == nil && !trimmedRaw.hasPrefix("/") {
+            return
+        }
+
         let path: String
         let isProjectRelative: Bool
-        if let rel = Self.projectRelativePath(for: rawPath, projectPath: projectPath, isRemote: isRemoteWorkspace) {
+        if let rel = resolvedRel {
             if rel.isEmpty {
                 await revealFolder(path: "")
                 return
@@ -2086,7 +2112,7 @@ public final class WorkspaceController {
             path = rel
             isProjectRelative = true
         } else {
-            path = rawPath
+            path = trimmedRaw
             isProjectRelative = false
         }
 
@@ -2321,12 +2347,16 @@ public final class WorkspaceController {
     private func attachExternalLocalFileOnUserClick(path: String, generation gen: UInt64) async {
         guard !isRemoteWorkspace, path.hasPrefix("/") else { return }
         let fileURL = URL(fileURLWithPath: path).standardizedFileURL
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: fileURL.path, isDirectory: &isDir) else { return }
+        let statResult = await Task.detached(priority: .userInitiated) { () -> (exists: Bool, isDir: Bool) in
+            var isDir: ObjCBool = false
+            let exists = FileManager.default.fileExists(atPath: fileURL.path, isDirectory: &isDir)
+            return (exists, isDir.boolValue)
+        }.value
+        guard statResult.exists else { return }
         guard projectGeneration == gen, selectedFilePath == path else { return }
         openFileLocalURL = fileURL
         openFileIsExternal = true
-        guard !isDir.boolValue, Self.isImagePath(path) else {
+        guard !statResult.isDir, Self.isImagePath(path) else {
             openFileStatusNote = nil
             return
         }

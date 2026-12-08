@@ -882,13 +882,6 @@ final class PrismDynamicIslandCoordinator: IslandActionSink {
         } else if offline {
             hasInitializedPlanProgress = false
         }
-        if let celebration = todoCelebration {
-            gameStore.triggerTodoNodeFeedback(
-                done: celebration.done,
-                total: celebration.total,
-                planCompleted: celebration.planCompleted
-            )
-        }
         endedAwaitingUnread = endedAwaitingUnread.filter { nextStatuses[$0.key] != nil }
         snapshotRetry = snapshotRetry.filter { awaitingKeys.contains($0.key) }
         planSnapshotRequestedSessionIDs.formIntersection(activePlanKeys)
@@ -959,6 +952,13 @@ final class PrismDynamicIslandCoordinator: IslandActionSink {
                 ))
             }
             systemAlerts.post(alerts)
+            if let celebration = todoCelebration {
+                gameStore.triggerTodoNodeFeedback(
+                    done: celebration.done,
+                    total: celebration.total,
+                    planCompleted: celebration.planCompleted
+                )
+            }
             return
         }
 
@@ -981,7 +981,15 @@ final class PrismDynamicIslandCoordinator: IslandActionSink {
             }
         }
 
+        // Play notification cues before idle-game feedback so agent alerts always win the overlap window.
         SartoSoundManager.shared.playHighestPriority(soundCues)
+        if let celebration = todoCelebration {
+            gameStore.triggerTodoNodeFeedback(
+                done: celebration.done,
+                total: celebration.total,
+                planCompleted: celebration.planCompleted
+            )
+        }
     }
 
     private func sessionTitle(

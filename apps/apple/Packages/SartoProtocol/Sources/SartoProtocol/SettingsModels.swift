@@ -383,6 +383,8 @@ public struct HostSettingsSnapshot: Sendable, Equatable {
         var lastWasSpace = true
         for scalar in value.unicodeScalars {
             switch scalar.value {
+            case 0xFEFF:
+                continue
             case 0x0A, 0x0D, 0x09, 0x2028, 0x2029:
                 if !lastWasSpace {
                     cleaned.append(" ")

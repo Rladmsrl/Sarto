@@ -237,7 +237,8 @@ struct TuningSection: View {
                 harness: harness,
                 level: t.level,
                 marks: GameTuning.marks(for: harness, in: state),
-                event: flow.stageEvent
+                event: flow.stageEvent,
+                isCharging: flow.charging
             )
             .aspectRatio(168.0 / 58.0, contentMode: .fit)
             .clipShape(shape)

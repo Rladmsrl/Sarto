@@ -19,14 +19,15 @@ const TOKEN_END = /[\s.,;:!?)\]}>'"。，；：！？）、]/
 const SLASH_BOUNDARY = /[\s,;!?()[\]{}<>'"，。；：！？、（）【】《》「」『』]/
 
 /** Whether a `/` at `at` starts a slash word rather than continuing a path or URL. */
-export function startsSlashWord(text: string, at: number): boolean {
+export function startsSlashWord(text: string, at: number, minIndex = 0): boolean {
   if (at <= 0) return at === 0
   const prev = text[at - 1]!
   if (/\s/.test(prev)) return true
   if (prev.charCodeAt(0) <= 0x7f) return false
   // Preceded by non-ASCII text (such as CJK): allow inline prose like "请用/commit",
   // while rejecting paths/URLs containing non-ASCII segments like "~/项目/test" or "/Users/张三/docs".
-  for (let i = at - 2; i >= 0; i--) {
+  const floor = Math.max(0, minIndex)
+  for (let i = at - 2; i >= floor; i--) {
     const ch = text[i]!
     if (SLASH_BOUNDARY.test(ch)) break
     if (ch === '/' || ch === '\\' || ch === ':' || ch === '~') return false
@@ -52,10 +53,11 @@ export function findSkillTokens(text: string, skillNames: readonly string[]): Sk
   const ordered = [...new Set(skillNames.filter(Boolean))].sort((a, b) => b.length - a.length)
   const tokens: SkillToken[] = []
   let i = 0
+  let lastMatchedTo = 0
   while (i < text.length) {
     const at = text.indexOf('/', i)
     if (at < 0) break
-    if (!startsSlashWord(text, at)) {
+    if (!startsSlashWord(text, at, lastMatchedTo)) {
       i = at + 1
       continue
     }
@@ -70,6 +72,7 @@ export function findSkillTokens(text: string, skillNames: readonly string[]): Sk
     if (matched) {
       const to = at + 1 + matched.length
       tokens.push({ from: at, to, name: matched })
+      lastMatchedTo = to
       i = to
     } else {
       i = at + 1

@@ -210,9 +210,6 @@ public final class LocalDaemonManager {
         guard gen == syncStartGeneration, self.syncSession === session else { return }
         triggerPresenceSync()
         triggerWindowsSync()
-        Task { @MainActor [weak self] in
-            await self?.syncExplicitClientLanguage()
-        }
         syncTask = Task { [weak self] in
             for await event in session.events {
                 guard let self, !Task.isCancelled else { break }
@@ -875,14 +872,13 @@ public final class LocalDaemonManager {
         try await withControlSession { try await $0.daemonSettingsUpdate(patch) }
     }
 
-    /// Aligns the local daemon's `general.language` with an explicit client language choice (`.en` or `.zhHans`).
+    /// Aligns the local daemon's `general.language` with the client language preference (`.en`, `.zhHans`, or `.system`).
     public func syncExplicitClientLanguage(_ language: PrismLanguage = PrismLanguage.loadSaved()) async {
-        let daemonLanguage: String? = switch language {
+        let daemonLanguage: String = switch language {
         case .en: "en"
         case .zhHans: "zh-CN"
-        case .system: nil
+        case .system: "system"
         }
-        guard let daemonLanguage else { return }
         _ = try? await updateHostSettings(
             ["general": .object(["language": .string(daemonLanguage)])]
         )

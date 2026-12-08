@@ -123,12 +123,14 @@ enum SartoSoundCue: String, CaseIterable, Sendable {
     }
 
     /// Used when multiple cues fire in the same sync tick or overlap window; higher wins.
+    /// Notification cues sit in a strictly higher band (10..40) than game cues (1..3) so
+    /// idle-game SFX can never suppress agent approval, completion, error, or quota alerts.
     var priority: Int {
         switch self {
-        case .approvalNeeded: return 4
-        case .sessionError: return 3
-        case .turnCompleted: return 2
-        case .quotaLow: return 1
+        case .approvalNeeded: return 40
+        case .sessionError: return 30
+        case .turnCompleted: return 20
+        case .quotaLow: return 10
         case .gamePlanCompleted, .gameTuningBreakthrough: return 3
         case .gameCrateDropped, .gameTuningSuccess, .gameRewardClaim: return 2
         case .gameTuningMiss: return 1
@@ -242,8 +244,11 @@ final class SartoSoundManager: NSObject, NSSoundDelegate {
 
     /// Plays a cue immediately for Settings preview buttons, bypassing channel mute and cooldowns.
     func preview(_ cue: SartoSoundCue) {
-        previewSound?.stop()
-        previewSound = nil
+        if let oldPreview = previewSound {
+            oldPreview.delegate = nil
+            oldPreview.stop()
+            previewSound = nil
+        }
         guard let template = resolvedTemplate(for: cue.source) else { return }
         if template.isPlaying {
             template.stop()
@@ -252,9 +257,14 @@ final class SartoSoundManager: NSObject, NSSoundDelegate {
         instance.volume = cue.volume
         if instance !== template {
             instance.delegate = self
-            previewSound = instance
+            if instance.play() {
+                previewSound = instance
+            } else {
+                instance.delegate = nil
+            }
+        } else {
+            _ = instance.play()
         }
-        instance.play()
     }
 
     /// Resolves the `UNNotificationSound` for a system notification, or `nil` when its channel is muted.
@@ -278,12 +288,12 @@ final class SartoSoundManager: NSObject, NSSoundDelegate {
         }
         guard let template = resolvedTemplate(for: cue.source) else { return }
 
-        lastPlayedByCue[cue] = now
-        lastGlobalPlay = (now, cue.priority)
-
         if !template.isPlaying {
             template.volume = cue.volume
-            template.play()
+            if template.play() {
+                lastPlayedByCue[cue] = now
+                lastGlobalPlay = (now, cue.priority)
+            }
             return
         }
 
@@ -291,6 +301,7 @@ final class SartoSoundManager: NSObject, NSSoundDelegate {
         // the same system asset): spawn a retained copy so playback isn't cut short.
         if activeCopies.count >= Self.maxConcurrentCopies {
             for copy in activeCopies.values {
+                copy.delegate = nil
                 copy.stop()
             }
             activeCopies.removeAll()
@@ -298,12 +309,20 @@ final class SartoSoundManager: NSObject, NSSoundDelegate {
         if let copy = template.copy() as? NSSound {
             copy.volume = cue.volume
             copy.delegate = self
-            activeCopies[ObjectIdentifier(copy)] = copy
-            copy.play()
+            if copy.play() {
+                activeCopies[ObjectIdentifier(copy)] = copy
+                lastPlayedByCue[cue] = now
+                lastGlobalPlay = (now, cue.priority)
+            } else {
+                copy.delegate = nil
+            }
         } else {
             template.stop()
             template.volume = cue.volume
-            template.play()
+            if template.play() {
+                lastPlayedByCue[cue] = now
+                lastGlobalPlay = (now, cue.priority)
+            }
         }
     }
 

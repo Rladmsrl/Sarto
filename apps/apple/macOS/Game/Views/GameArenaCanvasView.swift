@@ -63,13 +63,32 @@ struct GameLiveArenaContainer<Content: View>: View {
             }
         }
         .onAppear {
-            store.setSurfaceAnimating(ObjectIdentifier(animToken), animating: holdsAssertion)
+            store.setSurfaceAnimating(
+                ObjectIdentifier(animToken),
+                animating: activelyAnimating,
+                holdsActivityAssertion: holdsAssertion
+            )
+        }
+        .onChange(of: activelyAnimating) { _, next in
+            store.setSurfaceAnimating(
+                ObjectIdentifier(animToken),
+                animating: next,
+                holdsActivityAssertion: next && holdsActivityAssertion
+            )
         }
         .onChange(of: holdsAssertion) { _, next in
-            store.setSurfaceAnimating(ObjectIdentifier(animToken), animating: next)
+            store.setSurfaceAnimating(
+                ObjectIdentifier(animToken),
+                animating: activelyAnimating,
+                holdsActivityAssertion: next
+            )
         }
         .onDisappear {
-            store.setSurfaceAnimating(ObjectIdentifier(animToken), animating: false)
+            store.setSurfaceAnimating(
+                ObjectIdentifier(animToken),
+                animating: false,
+                holdsActivityAssertion: false
+            )
         }
     }
 }

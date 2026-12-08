@@ -1391,7 +1391,7 @@ public struct GameStateInfo: Sendable, Equatable {
         bossRequired = safeGameInt(stageObj["bossRequired"]?.doubleValue, default: stageRequired, min: 1, rounded: true)
         stuck = stageObj["stuck"]?.boolValue ?? false
         if let rawTimeoutPct = stageObj["timeoutHpPct"]?.doubleValue, rawTimeoutPct.isFinite, rawTimeoutPct > 0 {
-            stageTimeoutHpPct = min(100, max(1, Int(rawTimeoutPct.rounded())))
+            stageTimeoutHpPct = safeGameInt(rawTimeoutPct, default: 1, min: 1, max: 100, rounded: true)
         } else {
             stageTimeoutHpPct = nil
         }

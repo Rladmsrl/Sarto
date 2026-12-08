@@ -100,9 +100,6 @@ public struct SessionThreadView: View {
     /// callbacks belong to the switch: the follow state and offsets they would compare against are
     /// still the previous session's.
     @State private var settledSessionID: String? = nil
-    /// Short window after a live patch where multi-frame text wrapping continues to snap flush
-    /// to the bottom when `contentHeight` grows.
-    @State private var followGrowthUntil: TimeInterval = 0
     /// Short window after the user toggles an inline disclosure so expanding a card never yanks
     /// the viewport to the bottom.
     @State private var suppressAutoFollowUntil: TimeInterval = 0
@@ -294,7 +291,7 @@ public struct SessionThreadView: View {
 
     private func suppressAutoFollowBriefly() {
         suppressAutoFollowUntil = ProcessInfo.processInfo.systemUptime + 0.45
-        followGrowthUntil = 0
+        tracker.followGrowthUntil = 0
     }
 
     private func jumpToBottom(proxy: ScrollViewProxy, animated: Bool) {
@@ -306,7 +303,7 @@ public struct SessionThreadView: View {
         hasUnseenTurnEnd = false
         lastAutoFollowSeq = replica.seq
         suppressAutoFollowUntil = 0
-        followGrowthUntil = 0
+        tracker.followGrowthUntil = 0
         SessionReadingPositionStore.shared.save(
             sessionId: replica.session.id,
             anchorItemID: nil,
@@ -329,12 +326,12 @@ public struct SessionThreadView: View {
                 // while the spring animation was in flight.
                 proxy.scrollTo("thread-bottom", anchor: .bottom)
                 lastAutoFollowSeq = replica.seq
-                followGrowthUntil = ProcessInfo.processInfo.systemUptime + 0.25
+                tracker.followGrowthUntil = ProcessInfo.processInfo.systemUptime + 0.25
             }
         } else {
             isJumpAnimating = false
             proxy.scrollTo("thread-bottom", anchor: .bottom)
-            followGrowthUntil = ProcessInfo.processInfo.systemUptime + 0.25
+            tracker.followGrowthUntil = ProcessInfo.processInfo.systemUptime + 0.25
         }
     }
 
@@ -616,7 +613,7 @@ public struct SessionThreadView: View {
                             isScrolledAwayFromBottom = false
                             selectionPausedFollow = false
                             lastAutoFollowSeq = replica.seq
-                            followGrowthUntil = 0
+                            tracker.followGrowthUntil = 0
                             suppressAutoFollowUntil = 0
                             hasUnseenTurnEnd = false
                             wasTurnRunning = isHostOnline && (replica.session.status == .running || replica.session.status == .starting)
@@ -655,7 +652,7 @@ public struct SessionThreadView: View {
                                     // Catch any streaming growth that arrived during the settle window.
                                     proxy.scrollTo("thread-bottom", anchor: .bottom)
                                     lastAutoFollowSeq = replica.seq
-                                    followGrowthUntil = ProcessInfo.processInfo.systemUptime + 0.35
+                                    tracker.followGrowthUntil = ProcessInfo.processInfo.systemUptime + 0.35
                                     SessionReadingPositionStore.shared.save(
                                         sessionId: sessionID,
                                         anchorItemID: nil,
@@ -694,7 +691,7 @@ public struct SessionThreadView: View {
                             if !selectionPausedFollow { selectionPausedFollow = true }
                         } else {
                             if selectionPausedFollow { selectionPausedFollow = false }
-                            followGrowthUntil = now + 0.35
+                            tracker.followGrowthUntil = now + 0.35
                             proxy.scrollTo("thread-bottom", anchor: .bottom)
                         }
                     }
@@ -707,7 +704,7 @@ public struct SessionThreadView: View {
                             activeJumpTask?.cancel()
                             activeJumpTask = nil
                             isJumpAnimating = false
-                            followGrowthUntil = 0
+                            tracker.followGrowthUntil = 0
                             isFollowingBottom = false
                             selectionPausedFollow = false
                             withAnimation(PrismSpringSpec.snappy.animation(tier: motionTier, reduceMotion: reduceMotion)) {
@@ -874,7 +871,7 @@ public struct SessionThreadView: View {
         let contentGrew = metrics.contentHeight > old.contentHeight
         let allowAutoFollow = !isJumpAnimating
             && now >= suppressAutoFollowUntil
-            && (replica.seq != lastAutoFollowSeq || (contentGrew && now < followGrowthUntil))
+            && (replica.seq != lastAutoFollowSeq || (contentGrew && now < tracker.followGrowthUntil))
 
         if !metrics.isScrollable {
             if !isFollowingBottom { isFollowingBottom = true }
@@ -886,7 +883,7 @@ public struct SessionThreadView: View {
             activeJumpTask = nil
             isJumpAnimating = false
             isFollowingBottom = false
-            followGrowthUntil = 0
+            tracker.followGrowthUntil = 0
             if selectionPausedFollow { selectionPausedFollow = false }
         } else if !isFollowingBottom && distBottom <= 16 && (movedDown || isUserScrolling) {
             isFollowingBottom = true
@@ -905,7 +902,7 @@ public struct SessionThreadView: View {
                 if selectionPausedFollow { selectionPausedFollow = false }
                 if replica.seq != lastAutoFollowSeq {
                     lastAutoFollowSeq = replica.seq
-                    followGrowthUntil = max(followGrowthUntil, now + 0.35)
+                    tracker.followGrowthUntil = max(tracker.followGrowthUntil, now + 0.35)
                 }
                 proxy.scrollTo("thread-bottom", anchor: .bottom)
             }
@@ -978,7 +975,7 @@ public struct SessionThreadView: View {
         activeJumpTask?.cancel()
         activeJumpTask = nil
         isJumpAnimating = false
-        followGrowthUntil = 0
+        tracker.followGrowthUntil = 0
         isFollowingBottom = false
         selectionPausedFollow = false
         let tracker = tracker
@@ -1020,7 +1017,7 @@ public struct SessionThreadView: View {
                 onDrainingStep: {
                     if isFollowingBottom && !tracker.isUserScrolling && !isJumpAnimating {
                         let now = ProcessInfo.processInfo.systemUptime
-                        followGrowthUntil = max(followGrowthUntil, now + 0.35)
+                        tracker.followGrowthUntil = max(tracker.followGrowthUntil, now + 0.35)
                     }
                 }
             ) { displayedMarkdown, activeStreaming, _ in
@@ -4525,9 +4522,14 @@ private final class ThreadScrollTracker {
     var pendingNavIndex: Int? = nil
     var isUserScrolling = false
     @ObservationIgnored var pendingNavTask: Task<Void, Never>? = nil
+    /// Short window after a live patch or smoother tick where multi-frame text wrapping continues
+    /// to snap flush to the bottom when `contentHeight` grows. Kept `@ObservationIgnored` so 30 Hz
+    /// draining ticks never invalidate `SessionThreadView.body`.
+    @ObservationIgnored var followGrowthUntil: TimeInterval = 0
 
     func reset() {
         isUserScrolling = false
+        followGrowthUntil = 0
         userTurnYByID = [:]
         mountedUserTurnIDs.removeAll()
         pendingNavIndex = nil

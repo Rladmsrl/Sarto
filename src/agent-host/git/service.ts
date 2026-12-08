@@ -280,8 +280,15 @@ export function createGitService(
   const branchListCache = new Map<string, { at: number; value: Map<string, BranchPullRequest> }>()
   const branchListLoads = new Map<
     string,
-    Promise<Awaited<ReturnType<typeof listBranchPullRequests>>>
+    { epoch: number; promise: Promise<Awaited<ReturnType<typeof listBranchPullRequests>>> }
   >()
+  const branchListEpoch = new Map<string, number>()
+
+  function invalidateBranchListCache(repoKey: string | null): void {
+    if (repoKey === null) return
+    branchListCache.delete(repoKey)
+    branchListEpoch.set(repoKey, (branchListEpoch.get(repoKey) ?? 0) + 1)
+  }
   const issueCache = new Map<string, { at: number; value: IssueLookup }>()
   const issueLoads = new Map<string, Promise<IssueLookup>>()
   // Session rows' pull requests gh could not read, so a row does not ask again on every render.
@@ -754,7 +761,9 @@ export function createGitService(
     if (force) {
       state.pollForce = true
       const repoKey = repoKeyOf(state)
-      if (repoKey !== null) branchListCache.delete(repoKey)
+      if (repoKey !== null && (branchListCache.has(repoKey) || branchListLoads.has(repoKey))) {
+        invalidateBranchListCache(repoKey)
+      }
     }
     return state.poller.request()
   }
@@ -765,6 +774,7 @@ export function createGitService(
     projectPath: string,
     force = false,
   ): Promise<Awaited<ReturnType<typeof listBranchPullRequests>>> {
+    const currentEpoch = branchListEpoch.get(repoKey) ?? 0
     if (!force) {
       const cached = branchListCache.get(repoKey)
       if (cached && now() - cached.at < PULL_REQUEST_MIN_INTERVAL_MS) {
@@ -772,10 +782,13 @@ export function createGitService(
       }
     }
     const existing = branchListLoads.get(repoKey)
-    if (existing) return existing
+    if (existing && (!force || existing.epoch >= currentEpoch)) {
+      return existing.promise
+    }
+    const epoch = currentEpoch
     const load = listBranchPullRequests(exec, projectPath)
       .then((outcome) => {
-        if (outcome.ok) {
+        if (outcome.ok && (branchListEpoch.get(repoKey) ?? 0) === epoch) {
           branchListCache.set(repoKey, { at: now(), value: outcome.value })
           while (branchListCache.size > 64) {
             const oldest = branchListCache.keys().next().value
@@ -786,9 +799,9 @@ export function createGitService(
         return outcome
       })
       .finally(() => {
-        if (branchListLoads.get(repoKey) === load) branchListLoads.delete(repoKey)
+        if (branchListLoads.get(repoKey)?.promise === load) branchListLoads.delete(repoKey)
       })
-    branchListLoads.set(repoKey, load)
+    branchListLoads.set(repoKey, { epoch, promise: load })
     return load
   }
 
@@ -1045,7 +1058,7 @@ export function createGitService(
         bumpWorktreeEpoch(state)
         const after = await invalidateRefresh(state)
         const repoKey = repoKeyOf(state)
-        if (repoKey !== null) branchListCache.delete(repoKey)
+        invalidateBranchListCache(repoKey)
         if (isLive(state)) background(requestPoll(state, true))
         return { status: after.status, value }
       } catch (error) {
@@ -1667,6 +1680,9 @@ export function createGitService(
       if (!disposed) {
         setTools(tools)
         branchListCache.clear()
+        for (const key of new Set([...branchListEpoch.keys(), ...branchListLoads.keys()])) {
+          branchListEpoch.set(key, (branchListEpoch.get(key) ?? 0) + 1)
+        }
         for (const state of projects.values()) {
           if (isLive(state)) background(requestPoll(state, true))
         }

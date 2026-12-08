@@ -649,6 +649,8 @@ interface Turn {
   startOrderLen: number
   /** Replaying a user prompt after an automatic `/compact` turn recovered from context overflow. */
   replayed?: boolean
+  /** True when `/compact` was steered into this active turn after an overflow steer failure. */
+  steeredAutoCompact?: boolean
   /** Sarto-initiated automatic `/compact` turn triggered to recover from context overflow. */
   autoCompact?: {
     replay?: {
@@ -656,6 +658,7 @@ interface Turn {
       written: UserContent[]
       attachments: string[]
       entryId: string | null
+      reportEntryId?: string
       portId: string | null
       userTurn: boolean
     }
@@ -1470,8 +1473,13 @@ export class SessionManager {
   /** Sessions whose outline titles are being written, and when the last failed for others. */
   private readonly titling = new Set<string>()
   private readonly summaryFailedAt = new Map<string, number>()
-  /** In-flight manual AI title regenerations, coalesced per session id. */
-  private readonly regeneratingTitles = new Map<string, Promise<{ title: string }>>()
+  /** In-flight manual AI title regenerations, coalesced per session id and requested language. */
+  private readonly regeneratingTitles = new Map<
+    string,
+    { language: string | undefined; promise: Promise<{ title: string }> }
+  >()
+  /** In-flight `noteOutsideTail` writes per session id, awaited before checking `writtenOutside`. */
+  private readonly outsideTailUpdates = new Map<string, Promise<void>>()
   /** Monotonic per-session counter bumped on explicit title mutations to prevent stale AI overwrites. */
   private readonly titleMutationSeq = new Map<string, number>()
   /** The last `seq` of sessions that are not live, so a reopened session continues it. */
@@ -1537,8 +1545,6 @@ export class SessionManager {
     string,
     { parentId: string | null; startedBy: string | null }
   >()
-  /** Monotonic per-session stop epoch used to cancel in-flight report microtasks after stop. */
-  private readonly reportStopEpoch = new Map<string, number>()
 
   constructor(private readonly deps: SessionManagerDeps) {
     this.timings = { ...SESSION_TIMINGS, ...deps.timings }
@@ -7969,13 +7975,17 @@ export class SessionManager {
   /** Whether a program outside Sarto wrote to the session since its thread last took that. */
   private async writtenOutside(record: SessionRecord): Promise<boolean> {
     if (!this.sharedOutside(record)) return false
+    const pendingTail = this.outsideTailUpdates.get(record.id)
+    if (pendingTail) await pendingTail
     const tail = await this.deps
       .outside!.tail(record.agentId, workDir(record), record.acpSessionId, record.configDir ?? null)
       .catch(() => null)
     if (!tail?.outside) return false
     if (harnessOf(record.agentId) === 'pi') {
       if (record.outsideTail === undefined) {
-        if (tail.updatedAt !== undefined && tail.updatedAt > record.updatedAt) return true
+        // Allow a small flush grace window so Pi's own JSONL flush right after a Sarto turn is
+        // not mistaken for an external CLI turn.
+        if (tail.updatedAt !== undefined && tail.updatedAt > record.updatedAt + 2_000) return true
         record.outsideTail = tail.uuid
         this.saveIndex(record.id)
         return false
@@ -7996,15 +8006,31 @@ export class SessionManager {
   }
 
   /** Keeps the last message an outside program wrote that the thread now holds, after a replay. */
-  private async noteOutsideTail(record: SessionRecord): Promise<void> {
+  private noteOutsideTail(record: SessionRecord): Promise<void> {
     const harness = harnessOf(record.agentId)
-    if (!this.deps.outside || (harness !== 'claude-code' && harness !== 'pi')) return
-    const tail = await this.deps.outside
-      .tail(record.agentId, workDir(record), record.acpSessionId, record.configDir ?? null)
-      .catch(() => null)
-    if (!tail?.outside || tail.uuid === record.outsideTail) return
-    record.outsideTail = tail.uuid
-    this.saveIndex(record.id)
+    if (!this.deps.outside || (harness !== 'claude-code' && harness !== 'pi')) {
+      return Promise.resolve()
+    }
+    const run = (async () => {
+      const tail = await this.deps
+        .outside!.tail(
+          record.agentId,
+          workDir(record),
+          record.acpSessionId,
+          record.configDir ?? null,
+        )
+        .catch(() => null)
+      if (!tail?.outside || tail.uuid === record.outsideTail) return
+      if (!this.records.has(record.id) && this.live.get(record.id)?.record !== record) return
+      record.outsideTail = tail.uuid
+      this.saveIndex(record.id)
+    })().finally(() => {
+      if (this.outsideTailUpdates.get(record.id) === run) {
+        this.outsideTailUpdates.delete(record.id)
+      }
+    })
+    this.outsideTailUpdates.set(record.id, run)
+    return run
   }
 
   /** Puts a stored thread, settled, into a session that just went live. */
@@ -9865,10 +9891,13 @@ export class SessionManager {
       throw error
     }
     if (outcome === 'promptRequired') return 'promptRequired'
+    if (this.stopped || live.closing || live.removing || this.live.get(live.id) !== live) {
+      return 'injected'
+    }
     live.contextOverflowCompactTried = true
     const now = this.now()
     if (live.turn && !live.turn.ended) {
-      live.turn.autoCompact = {}
+      live.turn.steeredAutoCompact = true
     }
     this.stopSuggesting(live.id)
     this.update(live, {
@@ -10202,14 +10231,18 @@ export class SessionManager {
    * the same session share one in-flight run.
    */
   regenerateTitle(sessionId: string, language?: string): Promise<{ title: string }> {
+    const normalizedLang = language?.trim() || undefined
     const existing = this.regeneratingTitles.get(sessionId)
-    if (existing) return existing
-    const run = this.runRegenerateTitle(sessionId, language).finally(() => {
-      if (this.regeneratingTitles.get(sessionId) === run) {
+    if (existing && existing.language === normalizedLang) return existing.promise
+    const run = (async () => {
+      if (existing) await existing.promise.catch(() => {})
+      return this.runRegenerateTitle(sessionId, normalizedLang)
+    })().finally(() => {
+      if (this.regeneratingTitles.get(sessionId)?.promise === run) {
         this.regeneratingTitles.delete(sessionId)
       }
     })
-    this.regeneratingTitles.set(sessionId, run)
+    this.regeneratingTitles.set(sessionId, { language: normalizedLang, promise: run })
     return run
   }
 
@@ -10250,7 +10283,9 @@ export class SessionManager {
     let rawTitle: string
     try {
       const writer = await this.lightRuntimeFor(target.agentId, record.modelHost)
-      if (this.stopped) throw new HostError('agent_error', t('session.title.noAgent'))
+      if (this.stopped || !writer.connection.hiddenSessions) {
+        throw new HostError('agent_error', t('session.title.noAgent'))
+      }
       await mkdir(this.deps.reportsDir, { recursive: true })
       const constraints = this.sessionTitleConstraints()
       rawTitle = await regenerateSessionTitle(writer, {
@@ -10281,7 +10316,7 @@ export class SessionManager {
     }
     const currentLive = this.live.get(sessionId)
     const currentRecord = currentLive?.record ?? this.records.get(sessionId)
-    if (!currentRecord) throw notFound(t('session.notFound'))
+    if (!currentRecord || currentLive?.removing) throw notFound(t('session.notFound'))
     // Preserve an explicit rename that happened after regeneration started instead of overwriting it.
     if ((this.titleMutationSeq.get(sessionId) ?? 0) !== startSeq) {
       return { title: this.title(sessionId) ?? '' }
@@ -10786,7 +10821,12 @@ export class SessionManager {
   }
 
   /** Settles the turn; returns its `turn_end` entry's id when one is added. */
-  private finishTurn(live: Live, turn: Turn, stopReason: StopReason | null): string | null {
+  private finishTurn(
+    live: Live,
+    turn: Turn,
+    stopReason: StopReason | null,
+    options?: { skipReport?: boolean },
+  ): string | null {
     turn.ended = true
     for (const ended of turn.ends.splice(0)) ended()
     if (turn.fallback) clearTimeout(turn.fallback)
@@ -10798,7 +10838,7 @@ export class SessionManager {
     turn.attachments = []
     this.deps.mcp?.turnEnded(live.id)
     this.deps.diagnostics.turnEnded(live.record.agentId, [live.id, live.record.acpSessionId])
-    this.reportTurn(live, turn, stopReason)
+    if (!options?.skipReport) this.reportTurn(live, turn, stopReason)
     // A turn ended by an error has no stop reason; its failure sets the ending.
     if (stopReason) {
       const endedAt = this.now()
@@ -11186,9 +11226,11 @@ export class SessionManager {
         live.pendingInterSession.length > 0 ||
         (live.thread.session.queue.length > 0 &&
           (!live.thread.session.queuePaused || autoCompact.chosen === true)))
-    this.persist(live)
-    this.touch(live.id)
-    if (!silentEmpty && !autoCompactContinues) {
+    if (!live.removing) {
+      this.persist(live)
+      this.touch(live.id)
+    }
+    if (!silentEmpty && !autoCompactContinues && !live.closing && !live.removing) {
       const text = reply ?? turnEndText(stopReason)
       this.deps.events.attention(
         live.id,
@@ -11200,6 +11242,10 @@ export class SessionManager {
         undefined,
         changed > 0 ? { changedFiles: changed } : undefined,
       )
+    }
+    if (this.stopped || live.closing || live.removing || this.live.get(live.id) !== live) {
+      this.settleAbandonedReplay(live, autoCompact?.replay)
+      return
     }
     // Other sessions' messages go ahead of the user's queue, which a pause does not hold them in.
     if (autoCompact) {
@@ -11425,12 +11471,13 @@ export class SessionManager {
               written: turn.written,
               attachments: [...turn.attachments],
               entryId: turn.entryId,
+              ...(turn.reportEntryId !== undefined ? { reportEntryId: turn.reportEntryId } : {}),
               portId: turn.portId,
               userTurn: live.userTurn,
             }
           : undefined
       if (replay) turn.attachments = []
-      this.finishTurn(live, turn, null)
+      this.finishTurn(live, turn, null, { skipReport: replay !== undefined })
       const existingNoticeId = error instanceof AgentRequestError ? error.noticeId : null
       const reuseNotice =
         existingNoticeId !== null && live.thread.byId[existingNoticeId]?.kind === 'notice'
@@ -11588,6 +11635,9 @@ export class SessionManager {
     )
     this.followAgentTurn(live)
     this.checkpoint(live)
+    if (harnessOf(live.record.agentId) === 'pi' && !live.removing) {
+      void this.noteOutsideTail(live.record)
+    }
     this.refreshContext(live, 0, true)
   }
 
@@ -11629,6 +11679,16 @@ export class SessionManager {
   ): void {
     if (!replay) return
     const attachments = replay.attachments.splice(0)
+    if (!live.closing && replay.entryId !== null) {
+      this.reportTurn(
+        live,
+        {
+          entryId: replay.entryId,
+          ...(replay.reportEntryId !== undefined ? { reportEntryId: replay.reportEntryId } : {}),
+        },
+        null,
+      )
+    }
     if (
       !live.closing &&
       replay.entryId !== null &&
@@ -13754,15 +13814,27 @@ export class SessionManager {
     let outcome: 'injected' | 'promptRequired' = 'promptRequired'
     try {
       outcome = await this.steerInterSessionBatch(live, batch)
+      if (this.stopped || live.closing || live.removing || this.live.get(live.id) !== live) {
+        return
+      }
     } catch (error) {
+      if (this.stopped || live.closing || live.removing || this.live.get(live.id) !== live) {
+        return
+      }
       if (isContextOverflowError(error)) {
         if (this.canAutoCompact(live)) {
           try {
             const compactOutcome = await this.steerAutoCompact(live)
+            if (this.stopped || live.closing || live.removing || this.live.get(live.id) !== live) {
+              return
+            }
             if (compactOutcome === 'promptRequired' && canSend(live.thread.session.status)) {
               this.startAutoCompact(live, { chosenInterSession: true })
             }
           } catch (compactError) {
+            if (this.stopped || live.closing || live.removing || this.live.get(live.id) !== live) {
+              return
+            }
             this.pauseQueue(live)
             this.emitContextOverflowNotice(live, {
               compactFailed: true,
@@ -13843,16 +13915,38 @@ export class SessionManager {
       let reason: string | undefined
       try {
         outcome = await this.steerInterSessionBatch(live, batch)
+        if (this.stopped || live.closing || live.removing || this.live.get(live.id) !== live) {
+          return { delivered: 'queued' }
+        }
       } catch (error) {
         reason = agentError(error).message
+        if (this.stopped || live.closing || live.removing || this.live.get(live.id) !== live) {
+          return { delivered: 'queued', ...(now && reason ? { reason } : {}) }
+        }
         if (isContextOverflowError(error)) {
           if (this.canAutoCompact(live)) {
             try {
               const compactOutcome = await this.steerAutoCompact(live)
+              if (
+                this.stopped ||
+                live.closing ||
+                live.removing ||
+                this.live.get(live.id) !== live
+              ) {
+                return { delivered: 'queued', ...(now && reason ? { reason } : {}) }
+              }
               if (compactOutcome === 'promptRequired' && canSend(live.thread.session.status)) {
                 this.startAutoCompact(live, { chosenInterSession: true })
               }
             } catch (compactError) {
+              if (
+                this.stopped ||
+                live.closing ||
+                live.removing ||
+                this.live.get(live.id) !== live
+              ) {
+                return { delivered: 'queued', ...(now && reason ? { reason } : {}) }
+              }
               this.pauseQueue(live)
               this.emitContextOverflowNotice(live, {
                 compactFailed: true,
@@ -13922,126 +14016,16 @@ export class SessionManager {
     }
   }
 
-  /** Returns the current summary for one local session, or null if not found. */
-  summaryOfId(sessionId: string): SessionSummary | null {
-    const record = this.records.get(sessionId) ?? this.live.get(sessionId)?.record
-    if (!record || record.origin === 'subagent') return null
-    return this.summary(sessionId)
-  }
-
-  /** Removes pending completion reports from `stoppedSessionIds` waiting in `targetSessionId`. */
-  dropPendingReports(targetSessionId: string, stoppedSessionIds: ReadonlySet<string>): number {
-    if (stoppedSessionIds.size === 0) return 0
-    const shouldDrop = (item: QueuedPrompt): boolean => {
-      const from = item.from
-      if (!from?.ended) return false
-      return stoppedSessionIds.has(from.sessionId)
-    }
-    const target = this.live.get(targetSessionId)
-    if (!target) {
-      const record = this.records.get(targetSessionId)
-      if (!record) return 0
-      let dropped = 0
-      if (record.pendingInterSession?.length) {
-        const rest = record.pendingInterSession.filter((item) => !shouldDrop(item))
-        if (rest.length !== record.pendingInterSession.length) {
-          dropped += record.pendingInterSession.length - rest.length
-          if (rest.length > 0) record.pendingInterSession = rest
-          else delete record.pendingInterSession
-        }
-      }
-      if (record.queue?.length) {
-        const rest = record.queue.filter((item) => !shouldDrop(item))
-        if (rest.length !== record.queue.length) {
-          dropped += record.queue.length - rest.length
-          if (rest.length > 0) record.queue = rest
-          else delete record.queue
-        }
-      }
-      if (dropped === 0) return 0
-      this.saveIndex(targetSessionId)
-      this.touch(targetSessionId)
-      return dropped
-    }
-    let dropped = 0
-    const nextPending = target.pendingInterSession.filter((item) => !shouldDrop(item))
-    if (nextPending.length !== target.pendingInterSession.length) {
-      dropped += target.pendingInterSession.length - nextPending.length
-      target.pendingInterSession = nextPending
-      if (nextPending.length === 0 && target.interSessionTimer) {
-        clearTimeout(target.interSessionTimer)
-        target.interSessionTimer = null
-      }
-    }
-    const { queue } = target.thread.session
-    const rest = queue.filter((item) => !shouldDrop(item))
-    if (rest.length !== queue.length) {
-      dropped += queue.length - rest.length
-      this.update(target, { queue: rest, ...(rest.length === 0 ? { queuePaused: false } : {}) })
-    }
-    if (dropped > 0) {
-      this.persist(target)
-      this.touch(target.id)
-    }
-    return dropped
-  }
-
-  /** Cancels an active turn and clears pending inter-session prompts for a tool-initiated stop call. */
-  async stopFromTool(sessionId: string): Promise<{ stopped: boolean; status: SessionStatus }> {
-    const record = this.recordOf(sessionId)
-    this.reportStopEpoch.set(sessionId, (this.reportStopEpoch.get(sessionId) ?? 0) + 1)
-    if (record.startedBy) {
-      this.dropPendingReports(record.startedBy, new Set([sessionId]))
-    }
-    const live = this.live.get(sessionId)
-    if (!live) {
-      if (record.pendingInterSession?.length) {
-        delete record.pendingInterSession
-        this.saveIndex(sessionId)
-      }
-      const summary = this.summaryOfId(sessionId)
-      return { stopped: false, status: summary?.status ?? 'ready' }
-    }
-    const wasActive =
-      live.turn !== null ||
-      live.thread.session.status === 'running' ||
-      live.thread.session.status === 'awaiting_permission'
-    const hadPendingInterSession = live.pendingInterSession.length > 0
-    if (hadPendingInterSession) {
-      live.pendingInterSession.length = 0
-    }
-    if (live.interSessionTimer) {
-      clearTimeout(live.interSessionTimer)
-      live.interSessionTimer = null
-    }
-    if (!wasActive && hadPendingInterSession) {
-      this.persist(live)
-    }
-    if (wasActive) {
-      const turn = live.turn
-      await this.cancel(sessionId)
-      if (live.closing || this.live.get(sessionId) !== live) {
-        return { stopped: wasActive, status: 'closed' }
-      }
-      if (!turn?.ended) {
-        const now = this.now()
-        const workedMs =
-          live.thread.session.turnStartedAt !== null
-            ? Math.max(0, now - live.thread.session.turnStartedAt)
-            : 0
-        live.record.lastTurn = { reason: 'cancelled', endedAt: now, workedMs }
-      }
-      this.persist(live)
-      this.touch(sessionId)
-    }
-    return { stopped: wasActive, status: live.thread.session.status }
-  }
   /**
    * Tells the session that started this one that a turn it asked for ended: one whose first
    * message, or a message steered into it, came from it without `report: false`. Not while the
    * session closes, which the user or the host chose.
    */
-  private reportTurn(live: Live, turn: Turn, stopReason: StopReason | null): void {
+  private reportTurn(
+    live: Live,
+    turn: Pick<Turn, 'entryId' | 'reportEntryId'>,
+    stopReason: StopReason | null,
+  ): void {
     const starterId = live.record.startedBy
     const entryId = turn.reportEntryId ?? turn.entryId
     if (!starterId || entryId === null || this.stopped || live.closing) return
@@ -14064,11 +14048,8 @@ export class SessionManager {
         ...(pos !== undefined ? { pos } : {}),
       },
     }
-    const stopEpoch = this.reportStopEpoch.get(live.id) ?? 0
-    const isStillValid = (): boolean => (this.reportStopEpoch.get(live.id) ?? 0) === stopEpoch
     queueMicrotask(() => {
-      if (!isStillValid()) return
-      void this.deliverReport(starterId, text, from, isStillValid).catch((error: unknown) => {
+      void this.deliverReport(starterId, text, from).catch((error: unknown) => {
         this.deps.diagnostics.log(
           'warn',
           `Could not report to session ${starterId}: ${(error as Error).message}`,
@@ -14083,26 +14064,12 @@ export class SessionManager {
    * Past the limit since the user's last message there, the thread says so once and later reports
    * go nowhere.
    */
-  private async deliverReport(
-    sessionId: string,
-    text: string,
-    from: FromSession,
-    isStillValid?: () => boolean,
-  ): Promise<void> {
-    if (isStillValid && !isStillValid()) return
+  private async deliverReport(sessionId: string, text: string, from: FromSession): Promise<void> {
     if (!this.has(sessionId) || this.isArchived(this.recordOf(sessionId))) return
     const sent = this.reportsSent.get(sessionId) ?? 0
     if (sent > REPORT_LIMIT) return
-    const nextSent = sent + 1
-    this.reportsSent.set(sessionId, nextSent)
+    this.reportsSent.set(sessionId, sent + 1)
     const live = await this.revive(sessionId)
-    if (isStillValid && !isStillValid()) {
-      if (this.reportsSent.get(sessionId) === nextSent) {
-        if (sent === 0) this.reportsSent.delete(sessionId)
-        else this.reportsSent.set(sessionId, sent)
-      }
-      return
-    }
     if (sent === REPORT_LIMIT) {
       this.emit(live, [
         {
@@ -14685,13 +14652,20 @@ export class SessionManager {
    * their threads first; the others are on their way out of the index.
    */
   private async closeAll(records: readonly SessionRecord[], kept: boolean): Promise<void> {
+    const unique: SessionRecord[] = []
+    const seen = new Set<string>()
+    for (const record of records) {
+      if (seen.has(record.id)) continue
+      seen.add(record.id)
+      unique.push(record)
+    }
     const prev = new Map<string, Promise<void>>()
     let finish!: () => void
     const done = new Promise<void>((resolve) => {
       finish = resolve
     })
     const tracked: string[] = []
-    for (const record of records) {
+    for (const record of unique) {
       const existing = this.closing.get(record.id)
       if (existing) prev.set(record.id, existing)
       const live = this.live.get(record.id)
@@ -14705,7 +14679,7 @@ export class SessionManager {
       }
     }
     try {
-      for (const record of records) {
+      for (const record of unique) {
         const prior = prev.get(record.id)
         if (prior) await prior
         await this.closeOne(record.id, kept)
@@ -14847,8 +14821,8 @@ export class SessionManager {
     this.idleReleased.delete(sessionId)
     this.cleanIdleReleased.delete(sessionId)
     this.regeneratingTitles.delete(sessionId)
+    this.outsideTailUpdates.delete(sessionId)
     this.titleMutationSeq.delete(sessionId)
-    this.reportStopEpoch.delete(sessionId)
     this.clearDiskFullSource(`threads:${sessionId}`)
     if (known) this.deps.events.removed(sessionId, portIds)
   }

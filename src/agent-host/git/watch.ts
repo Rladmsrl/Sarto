@@ -122,9 +122,20 @@ export async function watchGitDir(options: GitDirWatchOptions): Promise<GitDirWa
     timer.unref()
   }
 
-  const add = (path: string, recursive: boolean, isRefsDir: boolean): void => {
+  const add = (
+    path: string,
+    recursive: boolean,
+    isRefsDir: boolean,
+    prefix: string | null = null,
+  ): void => {
     const watcher = watch(path, { recursive, persistent: false }, (_event, filename) => {
-      const name = filename === null ? null : filename.toString()
+      const raw = filename === null ? null : filename.toString()
+      const name =
+        prefix === null
+          ? raw
+          : raw === null || raw === ''
+            ? prefix
+            : `${prefix}/${raw.replace(/^[\\/]+/, '')}`
       if (!shouldIgnore(name)) trigger(classifyGitDirChange(name, isRefsDir))
     })
     watcher.on('error', (error) => {
@@ -146,6 +157,13 @@ export async function watchGitDir(options: GitDirWatchOptions): Promise<GitDirWa
     add(options.gitDir, true, false)
     if (options.commonDir !== options.gitDir) {
       add(join(options.commonDir, 'refs'), true, true)
+      try {
+        // Watch sibling worktree add/remove and HEAD switches so `branchesCache` annotations stay fresh.
+        add(join(options.commonDir, 'worktrees'), true, false, 'worktrees')
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error
+      }
       add(options.commonDir, false, false)
     }
   } catch {

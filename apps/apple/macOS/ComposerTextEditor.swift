@@ -1289,7 +1289,11 @@ final class ComposerNSTextView: NSTextView {
             }
         }
         let plainOut = ComposerQuoteLogic.serialize(text: rawOut, quotes: config.quotes)
-        let quotePayload = ComposerQuoteLogic.encodeClipboardPayload(raw: rawOut, quotes: config.quotes)
+        let quotePayload = ComposerQuoteLogic.encodeClipboardPayload(
+            raw: rawOut,
+            quotes: config.quotes,
+            sourceSessionId: config.scope
+        )
         pboard.clearContents()
         if let quotePayload {
             pboard.declareTypes([.string, Self.quotePasteboardType], owner: nil)
@@ -1969,13 +1973,24 @@ final class ComposerNSTextView: NSTextView {
                 if window?.firstResponder !== self {
                     window?.makeFirstResponder(self)
                 }
+                if hasMarkedText() {
+                    discardActiveComposition()
+                }
                 let current = plainText()
+                let liveFrom = plainOffset(forDisplayOffset: hit.charIndex)
+                let tokenLen = (hit.attachment.rawToken as NSString).length
+                let currentNS = current as NSString
+                let matchesLive = liveFrom >= 0
+                    && liveFrom + tokenLen <= currentNS.length
+                    && currentNS.substring(with: NSRange(location: liveFrom, length: tokenLen)) == hit.attachment.rawToken
+                let fromUTF16 = matchesLive ? liveFrom : hit.chip.fromUTF16
+                let toUTF16 = matchesLive ? (liveFrom + tokenLen) : hit.chip.toUTF16
                 let rm = ComposerQuoteLogic.chipRemovalRange(
                     in: current,
-                    fromUTF16: hit.chip.fromUTF16,
-                    toUTF16: hit.chip.toUTF16
+                    fromUTF16: fromUTF16,
+                    toUTF16: toUTF16
                 )
-                let next = (current as NSString).replacingCharacters(in: rm, with: "")
+                let next = currentNS.replacingCharacters(in: rm, with: "")
                 let nextCaret = min(rm.location, (next as NSString).length)
                 applyProgrammaticText(next, caretUTF16: nextCaret, recordUndo: true)
                 callbacks.onTextChange(next, nextCaret)

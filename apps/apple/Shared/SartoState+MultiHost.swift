@@ -882,6 +882,7 @@ public extension SartoState {
             publishBackgroundSnapshot(for: hostId)
 
         case .projectsChanged(let nextProjects, let nextNoProject):
+            projectsMutationSeqByHost[hostId, default: 0] &+= 1
             var changed = false
             if slot.projects != nextProjects {
                 slot.projects = nextProjects

@@ -550,8 +550,10 @@ describe('createWorktreeGit', () => {
     await worktrees.remove(project, customRecord, { branch: 'keep', expected: customState })
     expect(await isThere(customRecord.path)).toBe(false)
 
-    // 4. Symlinked managed root (`~/.sarto/worktrees` -> real folder) must be ACCEPTED.
+    // 4. Symlinked managed root (`~/.sarto/worktrees` -> real folder) accepts this repo's bucket
+    //    and rejects another repo's bucket under the same root.
     if (PLATFORM !== 'win32') {
+      const { createHash } = await import('node:crypto')
       const linkHome = path.join(dir, 'symlinked-home')
       const realManagedRoot = path.join(dir, 'real-managed-worktrees')
       await mkdir(path.join(linkHome, '.sarto'), { recursive: true })
@@ -563,7 +565,13 @@ describe('createWorktreeGit', () => {
         homeDir: linkHome,
         removeRetryDelaysMs: [1],
       })
-      const leftoverUnderLinkedRoot = path.join(realManagedRoot, 'leftover-wt')
+      const canonicalProject = await realpath(project)
+      const repoHash = createHash('sha256').update(canonicalProject).digest('hex').slice(0, 8)
+      const repoBucket = path.join(
+        realManagedRoot,
+        `${path.basename(canonicalProject)}-${repoHash}`,
+      )
+      const leftoverUnderLinkedRoot = path.join(repoBucket, 'leftover-wt')
       await mkdir(leftoverUnderLinkedRoot, { recursive: true })
       await writeFile(path.join(leftoverUnderLinkedRoot, 'temp.txt'), 'temp', 'utf8')
       const linkedRecord: WorktreeRecord = {
@@ -576,6 +584,17 @@ describe('createWorktreeGit', () => {
       expect(linkedState.exists).toBe(true)
       await linkedWt.remove(project, linkedRecord, { branch: 'keep', expected: linkedState })
       expect(await isThere(leftoverUnderLinkedRoot)).toBe(false)
+
+      const foreignBucketDir = path.join(realManagedRoot, 'other-repo-deadbeef', 'leftover-wt')
+      await mkdir(foreignBucketDir, { recursive: true })
+      await writeFile(path.join(foreignBucketDir, 'keep.txt'), 'keep', 'utf8')
+      const foreignState = await linkedWt.inspect(project, {
+        path: foreignBucketDir,
+        branch: 'sarto/foreign-leftover',
+        base: 'main',
+        baseOid,
+      })
+      expect(foreignState.exists).toBe(false)
     }
 
     // 5. Locked worktree error phrasing `cannot remove a locked working tree` is never retried.

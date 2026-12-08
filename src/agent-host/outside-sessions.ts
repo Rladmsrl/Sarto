@@ -206,9 +206,13 @@ export async function readTail(
   return found
 }
 
+/** Pi JSONL entry types that mutate conversation state (excluding model/thinking/name metadata). */
+const PI_TAIL_ENTRY_TYPES = new Set(['message', 'compaction', 'branch_summary', 'custom_message'])
+
 /**
- * Scans a Pi session JSONL file backwards and returns the last non-header entry's id and file
- * modification time, so the host can detect turns appended by a native Pi CLI while released.
+ * Scans a Pi session JSONL file backwards and returns the last conversation-mutating entry's id
+ * and file modification time, so the host can detect turns appended by a native Pi CLI while
+ * ignoring metadata-only lines (`model_change`, `thinking_level_change`, `session_info`, etc.).
  */
 export async function readPiTail(
   file: string,
@@ -225,7 +229,9 @@ export async function readPiTail(
       } catch {
         return false
       }
-      if (!isRecord(json) || json.type === 'session') return false
+      if (!isRecord(json) || typeof json.type !== 'string' || !PI_TAIL_ENTRY_TYPES.has(json.type)) {
+        return false
+      }
       const id = stringOr(json.id)
       if (!id) return false
       uuid = id

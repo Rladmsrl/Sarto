@@ -1527,11 +1527,15 @@ public actor SartoHostSession {
         _ = try await request("agents.clearApiKey", params: .object(["agentId": .string(agentId)]))
     }
 
-    public func refreshAgentAccount(agentId: String, force: Bool = true) async throws {
-        _ = try await request("agents.refreshAccount", params: .object([
+    public func refreshAgentAccount(agentId: String, force: Bool = true, afterSignIn: Bool? = nil) async throws {
+        var params: [String: JSONValue] = [
             "agentId": .string(agentId),
             "force": .bool(force),
-        ]))
+        ]
+        if let afterSignIn {
+            params["afterSignIn"] = .bool(afterSignIn)
+        }
+        _ = try await request("agents.refreshAccount", params: .object(params))
     }
 
     public func listLightAgents() async throws -> [LightAgentInfo] {
@@ -1802,8 +1806,9 @@ public actor SartoHostSession {
         sort: PinnedSessionSortMode,
         order: [String]? = nil
     ) async throws {
+        let effectiveSort: PinnedSessionSortMode = (!pinned && sort == .pin) ? .activity : sort
         var dict: [String: JSONValue] = [
-            "sort": .string(sort.rawValue),
+            "sort": .string(effectiveSort.rawValue),
         ]
         if pinned {
             dict["pinned"] = .bool(true)

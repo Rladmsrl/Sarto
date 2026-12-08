@@ -208,6 +208,7 @@ struct GeneralSettingsSectionView: View {
                 SettingsRowDivider()
 
                 SessionTitleConstraintsSettingsRow(
+                    hostID: state.activeHostID,
                     stored: store.hostSettings.sessionTitleConstraints,
                     highlightedID: router.highlightedRowID,
                     isLive: state.connectionMode.isLive
@@ -399,6 +400,7 @@ struct GeneralSettingsSectionView: View {
 }
 
 private struct SessionTitleConstraintsSettingsRow: View {
+    let hostID: String
     let stored: String
     let highlightedID: String?
     let isLive: Bool
@@ -537,6 +539,12 @@ private struct SessionTitleConstraintsSettingsRow: View {
             } else {
                 commitDraft()
             }
+        }
+        .onChange(of: hostID) { _, _ in
+            cancelled = true
+            isEditing = false
+            isFocused = false
+            draft = stored
         }
         .onChange(of: stored) { _, updated in
             if !isFocused {

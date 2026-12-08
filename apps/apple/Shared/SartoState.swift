@@ -511,6 +511,7 @@ public final class SartoState {
     private var activeComposerToolSubagents: [SessionSummary] = []
     private var activeComposerToolTasks: [BackgroundTaskInfo] = []
     @ObservationIgnored private var sessionsMutationVersion: UInt64 = 0
+    @ObservationIgnored internal var projectsMutationSeqByHost: [String: UInt64] = [:]
     @ObservationIgnored private var cachedUnarchivedSessionIDs: (version: UInt64, ids: Set<String>)? = nil
     @ObservationIgnored private var inFlightAgentOptionsKeys: Set<String> = []
     @ObservationIgnored private var attemptedAgentOptionsKeys: Set<String> = []
@@ -1906,19 +1907,34 @@ public final class SartoState {
 
     /// Imports quotes pasted from a Sarto composer clipboard payload into the active draft scope,
     /// remapping any colliding IDs and returning the text to insert.
+    /// Strips session-scoped `entryId` / `turnNumber` when pasting across sessions or into Studio Home.
     public func importDraftQuotes(
         raw: String,
         incoming: [ComposerDraftQuote],
+        sourceSessionId: String? = nil,
         currentText: String? = nil
     ) -> String {
         let scope = activeAttachmentScope
         let textSnapshot = currentText ?? (draftTextByScope[scope] ?? "")
         let existing = draftQuotesByScope[scope] ?? []
+        let crossScope = showStudioHome || (sourceSessionId != nil && sourceSessionId != scope)
+        let activeById = activeReplica?.byId
+        let sanitizedIncoming: [ComposerDraftQuote] = incoming.map { item in
+            let validOrigin: Bool = {
+                guard !crossScope, let eid = item.entryId, !eid.isEmpty else { return false }
+                if let activeById {
+                    return activeById[eid] != nil
+                }
+                return sourceSessionId == scope
+            }()
+            if validOrigin { return item }
+            return ComposerDraftQuote(id: item.id, text: item.text, entryId: nil, turnNumber: nil)
+        }
         let merged = ComposerQuoteLogic.mergeImportedQuotes(
             existing: existing,
             currentText: textSnapshot,
             raw: raw,
-            incoming: incoming
+            incoming: sanitizedIncoming
         )
         if merged.quotes != existing {
             draftQuotesByScope[scope] = merged.quotes
@@ -2329,7 +2345,8 @@ public final class SartoState {
         forAgent agentId: String,
         overrides: [String: JSONValue],
         includeStartMode: Bool,
-        preparedOverride: [ConfigOption]? = nil
+        preparedOverride: [ConfigOption]? = nil,
+        projectPath: String? = nil
     ) -> [ConfigOption] {
         let baseConfig: [ConfigOption]
         if let preparedOverride, !preparedOverride.isEmpty {
@@ -2340,8 +2357,9 @@ public final class SartoState {
             return []
         }
 
+        let resolvedProjectPath = projectPath ?? effectiveNewSessionProjectPath
         let entry = agentOptionsById[agentId]
-        let defaults = defaultOptionValues(for: agentId, projectPath: effectiveNewSessionProjectPath, includeStartMode: includeStartMode)
+        let defaults = defaultOptionValues(for: agentId, projectPath: resolvedProjectPath, includeStartMode: includeStartMode)
 
         // Resolve current model first so model-specific thought_level choices from `entry.levels`
         // and per-(agent, model) remembered permission modes apply.
@@ -2394,7 +2412,7 @@ public final class SartoState {
                 } else if Self.isValidConfigValue(defVal, for: working) {
                     effectiveVal = defVal
                 } else if working.category == "model" && working.type == "select",
-                          let projectDefault = projectDefaultModel(for: effectiveNewSessionProjectPath),
+                          let projectDefault = projectDefaultModel(for: resolvedProjectPath),
                           projectDefault.agentId == agentId {
                     effectiveVal = .string(projectDefault.model)
                 } else {
@@ -2472,10 +2490,12 @@ public final class SartoState {
             )
         }
         if let sid = selectedSessionSummary?.id, let pending = pendingSwitchBySession[sid] {
+            let sessionProject = selectedSessionSummary?.scratch == true ? nil : selectedSessionSummary?.projectPath
             return configOptions(
                 forAgent: pending.agentId,
                 overrides: pending.values,
-                includeStartMode: false
+                includeStartMode: false,
+                projectPath: sessionProject
             )
         }
         return activeComposerSession?.config ?? []
@@ -4495,6 +4515,7 @@ public final class SartoState {
             }
 
         case .projectsChanged(let nextProjects, let nextNoProject):
+            projectsMutationSeqByHost[activeHostID, default: 0] &+= 1
             if projects != nextProjects {
                 projects = nextProjects
             }
@@ -4753,8 +4774,21 @@ public final class SartoState {
             }
         }
 
-        if let old = preparedSession, preparedTargetKey != currentPrepareKey() {
-            discardPreparedSessionNow(old.id)
+        if let old = preparedSession {
+            let modelMismatch: Bool = {
+                guard !effectiveNewSessionIsScratch,
+                      let projectDefault = projectDefaultModel(for: effectiveNewSessionProjectPath),
+                      projectDefault.agentId == old.agentId,
+                      let preparedModelOpt = old.prepared?.config.first(where: { $0.category == "model" && $0.type == "select" }),
+                      newSessionOptionPicks[old.agentId]?[preparedModelOpt.id] == nil,
+                      let currentVal = preparedModelOpt.value.stringValue
+                else { return false }
+                let desiredVal = Self.resolvedChoiceValue(projectDefault.model, for: preparedModelOpt) ?? projectDefault.model
+                return currentVal != desiredVal
+            }()
+            if preparedTargetKey != currentPrepareKey() || modelMismatch {
+                discardPreparedSessionNow(old.id)
+            }
         }
         if let path = effectiveNewSessionProjectPath, !path.isEmpty {
             Task { [weak self] in
@@ -4804,8 +4838,21 @@ public final class SartoState {
                 clearNewSessionModelPick(for: preferred)
             }
         }
-        if let old = preparedSession, preparedTargetKey != currentPrepareKey() {
-            discardPreparedSessionNow(old.id)
+        if let old = preparedSession {
+            let modelMismatch: Bool = {
+                guard !effectiveNewSessionIsScratch,
+                      let projectDefault = projectDefaultModel(for: effectiveNewSessionProjectPath),
+                      projectDefault.agentId == old.agentId,
+                      let preparedModelOpt = old.prepared?.config.first(where: { $0.category == "model" && $0.type == "select" }),
+                      newSessionOptionPicks[old.agentId]?[preparedModelOpt.id] == nil,
+                      let currentVal = preparedModelOpt.value.stringValue
+                else { return false }
+                let desiredVal = Self.resolvedChoiceValue(projectDefault.model, for: preparedModelOpt) ?? projectDefault.model
+                return currentVal != desiredVal
+            }()
+            if preparedTargetKey != currentPrepareKey() || modelMismatch {
+                discardPreparedSessionNow(old.id)
+            }
         }
         syncEffortFromActiveConfig()
         if let path, !path.isEmpty, !scratch {
@@ -4870,7 +4917,7 @@ public final class SartoState {
         isPreparingSession = true
         preparedSessionError = nil
 
-        let picks = effectiveStartOptionsForNewSession() ?? newSessionOptionPicks[selectedAgentID]
+        let picks = effectiveStartOptionsForNewSession(ignorePreparedOverride: true) ?? newSessionOptionPicks[selectedAgentID]
         do {
             let summary = try await hostSession.prepareSession(
                 agentId: selectedAgentID,
@@ -4887,7 +4934,7 @@ public final class SartoState {
             preparedSession = summary
             isPreparingSession = false
             if showStudioHome {
-                if let desired = effectiveStartOptionsForNewSession() {
+                if let desired = effectiveStartOptionsForNewSession(ignorePreparedOverride: true) {
                     _ = await reconcilePreparedSessionOptions(summary, desired: desired)
                 }
                 syncEffortFromActiveConfig()
@@ -5682,11 +5729,28 @@ public final class SartoState {
         return URL(string: "https://github.com/Rladmsrl/Sarto/blob/main/\(file)")
     }
 
-    private func effectiveStartOptionsForNewSession() -> [String: JSONValue]? {
-        let opts = activeConfigOptions
+    private func effectiveStartOptionsForNewSession(ignorePreparedOverride: Bool = false) -> [String: JSONValue]? {
+        let opts: [ConfigOption]
+        if ignorePreparedOverride, showStudioHome, selectedRemoteClaudeHost == nil {
+            opts = configOptions(
+                forAgent: selectedAgentID,
+                overrides: newSessionOptionPicks[selectedAgentID] ?? [:],
+                includeStartMode: true,
+                preparedOverride: nil
+            )
+        } else {
+            opts = activeConfigOptions
+        }
         guard !opts.isEmpty else {
-            let raw = newSessionOptionPicks[selectedAgentID]
-            return raw?.isEmpty == false ? raw : nil
+            var raw = newSessionOptionPicks[selectedAgentID] ?? [:]
+            if raw["model"] == nil,
+               selectedModelHostID == nil,
+               !effectiveNewSessionIsScratch,
+               let def = projectDefaultModel(for: effectiveNewSessionProjectPath),
+               def.agentId == selectedAgentID {
+                raw["model"] = .string(def.model)
+            }
+            return raw.isEmpty ? nil : raw
         }
         var result: [String: JSONValue] = [:]
         for opt in opts {
@@ -6306,6 +6370,8 @@ public final class SartoState {
     public func reorderProject(path: String, before: String?, onHost hostId: String? = nil) {
         let targetHostId = hostId ?? activeHostID
         guard let host = resolveHostSession(for: targetHostId) else { return }
+        let seq = (projectsMutationSeqByHost[targetHostId] ?? 0) &+ 1
+        projectsMutationSeqByHost[targetHostId] = seq
         let previousProjects: [ProjectInfo]
         if self.activeHostID == targetHostId && self.hostSession === host {
             previousProjects = projects
@@ -6326,11 +6392,13 @@ public final class SartoState {
             do {
                 try await host.moveProject(path: path, before: before)
             } catch {
-                if self.activeHostID == targetHostId && self.hostSession === host {
-                    self.projects = previousProjects
-                } else if let slot = self.hostPool[targetHostId], slot.agent === host {
-                    slot.projects = previousProjects
-                    self.publishBackgroundSnapshot(for: targetHostId)
+                if self.projectsMutationSeqByHost[targetHostId] == seq {
+                    if self.activeHostID == targetHostId && self.hostSession === host {
+                        self.projects = previousProjects
+                    } else if let slot = self.hostPool[targetHostId], slot.agent === host {
+                        slot.projects = previousProjects
+                        self.publishBackgroundSnapshot(for: targetHostId)
+                    }
                 }
                 self.reportConnectionError(error)
             }
@@ -6340,6 +6408,8 @@ public final class SartoState {
     public func moveProject(path: String, before: String?, onHost hostId: String? = nil) async {
         let targetHostId = hostId ?? activeHostID
         guard let host = resolveHostSession(for: targetHostId) else { return }
+        let seq = (projectsMutationSeqByHost[targetHostId] ?? 0) &+ 1
+        projectsMutationSeqByHost[targetHostId] = seq
         let previousProjects: [ProjectInfo]
         if self.activeHostID == targetHostId && self.hostSession === host {
             previousProjects = projects
@@ -6358,11 +6428,13 @@ public final class SartoState {
         do {
             try await host.moveProject(path: path, before: before)
         } catch {
-            if self.activeHostID == targetHostId && self.hostSession === host {
-                projects = previousProjects
-            } else if let slot = self.hostPool[targetHostId], slot.agent === host {
-                slot.projects = previousProjects
-                publishBackgroundSnapshot(for: targetHostId)
+            if self.projectsMutationSeqByHost[targetHostId] == seq {
+                if self.activeHostID == targetHostId && self.hostSession === host {
+                    projects = previousProjects
+                } else if let slot = self.hostPool[targetHostId], slot.agent === host {
+                    slot.projects = previousProjects
+                    publishBackgroundSnapshot(for: targetHostId)
+                }
             }
             reportConnectionError(error)
         }
@@ -6373,6 +6445,8 @@ public final class SartoState {
     public func reorderPinnedProjects(_ order: [String], onHost hostId: String? = nil) {
         let targetHostId = hostId ?? activeHostID
         guard let host = resolveHostSession(for: targetHostId) else { return }
+        let seq = (projectsMutationSeqByHost[targetHostId] ?? 0) &+ 1
+        projectsMutationSeqByHost[targetHostId] = seq
         let previousNoProject: NoProjectInfo
         let nextOrder: [String]? = order.isEmpty ? nil : order
         if self.activeHostID == targetHostId && self.hostSession === host {
@@ -6410,11 +6484,13 @@ public final class SartoState {
             do {
                 try await host.setPinnedProjectOrder(order)
             } catch {
-                if self.activeHostID == targetHostId && self.hostSession === host {
-                    self.noProjectInfo = previousNoProject
-                } else if let slot = self.hostPool[targetHostId], slot.agent === host {
-                    slot.noProjectInfo = previousNoProject
-                    self.publishBackgroundSnapshot(for: targetHostId)
+                if self.projectsMutationSeqByHost[targetHostId] == seq {
+                    if self.activeHostID == targetHostId && self.hostSession === host {
+                        self.noProjectInfo = previousNoProject
+                    } else if let slot = self.hostPool[targetHostId], slot.agent === host {
+                        slot.noProjectInfo = previousNoProject
+                        self.publishBackgroundSnapshot(for: targetHostId)
+                    }
                 }
                 self.reportConnectionError(error)
             }
@@ -6424,6 +6500,8 @@ public final class SartoState {
     public func setPinnedProjectOrder(_ order: [String], onHost hostId: String? = nil) async {
         let targetHostId = hostId ?? activeHostID
         guard let host = resolveHostSession(for: targetHostId) else { return }
+        let seq = (projectsMutationSeqByHost[targetHostId] ?? 0) &+ 1
+        projectsMutationSeqByHost[targetHostId] = seq
         let previousNoProject: NoProjectInfo
         let nextOrder: [String]? = order.isEmpty ? nil : order
         if self.activeHostID == targetHostId && self.hostSession === host {
@@ -6460,11 +6538,13 @@ public final class SartoState {
         do {
             try await host.setPinnedProjectOrder(order)
         } catch {
-            if self.activeHostID == targetHostId && self.hostSession === host {
-                noProjectInfo = previousNoProject
-            } else if let slot = self.hostPool[targetHostId], slot.agent === host {
-                slot.noProjectInfo = previousNoProject
-                publishBackgroundSnapshot(for: targetHostId)
+            if self.projectsMutationSeqByHost[targetHostId] == seq {
+                if self.activeHostID == targetHostId && self.hostSession === host {
+                    noProjectInfo = previousNoProject
+                } else if let slot = self.hostPool[targetHostId], slot.agent === host {
+                    slot.noProjectInfo = previousNoProject
+                    publishBackgroundSnapshot(for: targetHostId)
+                }
             }
             reportConnectionError(error)
         }
@@ -6605,6 +6685,8 @@ public final class SartoState {
     ) {
         let targetHostId = hostId ?? activeHostID
         guard let host = resolveHostSession(for: targetHostId) else { return }
+        let seq = (projectsMutationSeqByHost[targetHostId] ?? 0) &+ 1
+        projectsMutationSeqByHost[targetHostId] = seq
         let rollback = applyOptimisticSessionSort(
             path: path,
             pinned: pinned,
@@ -6618,13 +6700,15 @@ public final class SartoState {
             do {
                 try await host.setProjectSessionSort(path: path, pinned: pinned, sort: sort, order: order)
             } catch {
-                if self.activeHostID == targetHostId && self.hostSession === host {
-                    if let prev = rollback.previousProjects { self.projects = prev }
-                    if let prev = rollback.previousNoProject { self.noProjectInfo = prev }
-                } else if let slot = self.hostPool[targetHostId], slot.agent === host {
-                    if let prev = rollback.previousProjects { slot.projects = prev }
-                    if let prev = rollback.previousNoProject { slot.noProjectInfo = prev }
-                    self.publishBackgroundSnapshot(for: targetHostId)
+                if self.projectsMutationSeqByHost[targetHostId] == seq {
+                    if self.activeHostID == targetHostId && self.hostSession === host {
+                        if let prev = rollback.previousProjects { self.projects = prev }
+                        if let prev = rollback.previousNoProject { self.noProjectInfo = prev }
+                    } else if let slot = self.hostPool[targetHostId], slot.agent === host {
+                        if let prev = rollback.previousProjects { slot.projects = prev }
+                        if let prev = rollback.previousNoProject { slot.noProjectInfo = prev }
+                        self.publishBackgroundSnapshot(for: targetHostId)
+                    }
                 }
                 self.reportConnectionError(error)
             }
@@ -6640,6 +6724,8 @@ public final class SartoState {
     ) async {
         let targetHostId = hostId ?? activeHostID
         guard let host = resolveHostSession(for: targetHostId) else { return }
+        let seq = (projectsMutationSeqByHost[targetHostId] ?? 0) &+ 1
+        projectsMutationSeqByHost[targetHostId] = seq
         let rollback = applyOptimisticSessionSort(
             path: path,
             pinned: pinned,
@@ -6651,13 +6737,15 @@ public final class SartoState {
         do {
             try await host.setProjectSessionSort(path: path, pinned: pinned, sort: sort, order: order)
         } catch {
-            if self.activeHostID == targetHostId && self.hostSession === host {
-                if let prev = rollback.previousProjects { projects = prev }
-                if let prev = rollback.previousNoProject { noProjectInfo = prev }
-            } else if let slot = self.hostPool[targetHostId], slot.agent === host {
-                if let prev = rollback.previousProjects { slot.projects = prev }
-                if let prev = rollback.previousNoProject { slot.noProjectInfo = prev }
-                publishBackgroundSnapshot(for: targetHostId)
+            if self.projectsMutationSeqByHost[targetHostId] == seq {
+                if self.activeHostID == targetHostId && self.hostSession === host {
+                    if let prev = rollback.previousProjects { projects = prev }
+                    if let prev = rollback.previousNoProject { noProjectInfo = prev }
+                } else if let slot = self.hostPool[targetHostId], slot.agent === host {
+                    if let prev = rollback.previousProjects { slot.projects = prev }
+                    if let prev = rollback.previousNoProject { slot.noProjectInfo = prev }
+                    publishBackgroundSnapshot(for: targetHostId)
+                }
             }
             reportConnectionError(error)
         }
@@ -6670,6 +6758,8 @@ public final class SartoState {
     ) async {
         let targetHostId = hostId ?? activeHostID
         guard let host = resolveHostSession(for: targetHostId) else { return }
+        let seq = (projectsMutationSeqByHost[targetHostId] ?? 0) &+ 1
+        projectsMutationSeqByHost[targetHostId] = seq
         let previousProjects: [ProjectInfo]
         let previousDefault: ProjectDefaultModel?
         if self.activeHostID == targetHostId && self.hostSession === host {
@@ -6758,11 +6848,13 @@ public final class SartoState {
                 await prepareNewSessionIfNeeded(replace: true)
             }
         } catch {
-            if self.activeHostID == targetHostId && self.hostSession === host {
-                projects = previousProjects
-            } else if let slot = self.hostPool[targetHostId], slot.agent === host {
-                slot.projects = previousProjects
-                publishBackgroundSnapshot(for: targetHostId)
+            if self.projectsMutationSeqByHost[targetHostId] == seq {
+                if self.activeHostID == targetHostId && self.hostSession === host {
+                    projects = previousProjects
+                } else if let slot = self.hostPool[targetHostId], slot.agent === host {
+                    slot.projects = previousProjects
+                    publishBackgroundSnapshot(for: targetHostId)
+                }
             }
             reportConnectionError(error)
         }

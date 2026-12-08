@@ -153,6 +153,18 @@ private struct SidebarDropIndicatorOverlay: View {
     }
 }
 
+private let sidebarReorderUTType = UTType(importedAs: "dev.sarto.sidebar-reorder", conformingTo: .data)
+
+private func makeSidebarDragProvider(groupKey: String, itemID: String) -> NSItemProvider {
+    let provider = NSItemProvider()
+    let payload = Data("\(groupKey)\0\(itemID)".utf8)
+    provider.registerDataRepresentation(forTypeIdentifier: sidebarReorderUTType.identifier, visibility: .ownProcess) { completion in
+        completion(payload, nil)
+        return nil
+    }
+    return provider
+}
+
 private struct SidebarReorderDropDelegate: DropDelegate {
     let groupKey: String
     let targetID: String
@@ -165,6 +177,13 @@ private struct SidebarReorderDropDelegate: DropDelegate {
     }
 
     func validateDrop(info: DropInfo) -> Bool {
+        guard info.hasItemsConforming(to: [sidebarReorderUTType]) else {
+            if dragState.activeDrag != nil {
+                dragState.activeDrag = nil
+                dragState.dropIndicator = nil
+            }
+            return false
+        }
         guard let drag = dragState.activeDrag else { return false }
         return drag.groupKey == groupKey && drag.itemID != targetID
     }
@@ -206,7 +225,8 @@ private struct SidebarReorderDropDelegate: DropDelegate {
     }
 
     func performDrop(info: DropInfo) -> Bool {
-        guard let drag = dragState.activeDrag,
+        guard info.hasItemsConforming(to: [sidebarReorderUTType]),
+              let drag = dragState.activeDrag,
               drag.groupKey == groupKey,
               drag.itemID != targetID
         else {
@@ -266,7 +286,6 @@ struct MacSidebarView: View {
     @State private var pendingRemoveTarget: (hostId: String, project: ProjectInfo)? = nil
     @State private var addProjectHovered = false
     @State private var activeHeaderHovered = false
-    @State private var pinnedHeaderHovered = false
     @State private var dragState = SidebarDragState()
     @State private var indexCachePool = MultiHostSidebarIndexCache()
 
@@ -922,7 +941,7 @@ struct MacSidebarView: View {
         showHostBadges: Bool,
         nowMs: Double
     ) -> some View {
-        if hosts.count == 1, let singleHost = hosts.first {
+        if !state.hasMultipleHosts, hosts.count == 1, let singleHost = hosts.first {
             let idx = indexCachePool.index(for: singleHost.id, sessions: singleHost.sessions)
             let allProjects = singleHost.projects + idx.orphanProjects(knownProjects: singleHost.projects)
             let nameHints = SidebarTreeBuilder.projectNameHints(for: allProjects)
@@ -946,7 +965,7 @@ struct MacSidebarView: View {
             let pinnedSort = prefsHost?.noProjectInfo.pinnedSessionSort ?? .pin
             let savedPinnedSessionOrder = prefsHost?.noProjectInfo.pinnedSessionOrder
             let savedPinnedProjectOrder = prefsHost?.noProjectInfo.pinnedProjectOrder
-            let untitledLabel = l10n.tr("sidebar.untitled")
+            let untitledLabel = l10n.tr("sidebar.untitledSession")
 
             let collected: (projects: [SidebarPinnedProjectItem], sessions: [SidebarScopedSessionItem]) = {
                 var rawProjects: [SidebarPinnedProjectItem] = []
@@ -1080,10 +1099,10 @@ struct MacSidebarView: View {
                         .onDrag {
                             onHoverPreviewChanged(nil)
                             dragState.activeDrag = SidebarDragPayload(groupKey: "global-pinsess", itemID: sessionKey)
-                            return NSItemProvider(object: sessionKey as NSString)
+                            return makeSidebarDragProvider(groupKey: "global-pinsess", itemID: sessionKey)
                         }
                         .onDrop(
-                            of: [.plainText],
+                            of: [sidebarReorderUTType],
                             delegate: SidebarReorderDropDelegate(
                                 groupKey: "global-pinsess",
                                 targetID: sessionKey,
@@ -1133,7 +1152,7 @@ struct MacSidebarView: View {
         let isOpen = !collapsedGroups.contains(pinKey)
         let pinnedSort = host.noProjectInfo.pinnedSessionSort ?? .pin
         let savedPinnedSessionOrder = host.noProjectInfo.pinnedSessionOrder
-        let untitledLabel = l10n.tr("sidebar.untitled")
+        let untitledLabel = l10n.tr("sidebar.untitledSession")
 
         let sortedPinnedProjects: [SidebarPinnedProjectItem] = {
             var raw: [SidebarPinnedProjectItem] = []
@@ -1231,10 +1250,10 @@ struct MacSidebarView: View {
                     .onDrag {
                         onHoverPreviewChanged(nil)
                         dragState.activeDrag = SidebarDragPayload(groupKey: "pinsess::\(host.id)", itemID: node.id)
-                        return NSItemProvider(object: node.id as NSString)
+                        return makeSidebarDragProvider(groupKey: "pinsess::\(host.id)", itemID: node.id)
                     }
                     .onDrop(
-                        of: [.plainText],
+                        of: [sidebarReorderUTType],
                         delegate: SidebarReorderDropDelegate(
                             groupKey: "pinsess::\(host.id)",
                             targetID: node.id,
@@ -1275,80 +1294,14 @@ struct MacSidebarView: View {
         onToggle: @escaping () -> Void,
         onSelectSort: @escaping (PinnedSessionSortMode) -> Void
     ) -> some View {
-        let rightClickItems: [SidebarRowMenuItem] = hasSessions
-            ? [
-                SidebarRowMenuItem(
-                    title: l10n.tr("sidebar.sort.menu"),
-                    symbolName: "arrow.up.arrow.down",
-                    children: PinnedSessionSortMode.allCases.map { mode in
-                        SidebarRowMenuItem(
-                            title: pinnedSortLabel(for: mode),
-                            isChecked: mode == currentSort,
-                            action: { onSelectSort(mode) }
-                        )
-                    }
-                )
-            ]
-            : []
-
-        return HStack(spacing: 5) {
-            Button(action: onToggle) {
-                HStack(spacing: 5) {
-                    Text(l10n.tr("sidebar.pinnedSection"))
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .tracking(0.6)
-                        .foregroundStyle(tokens.placeholder)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 8, weight: .bold))
-                        .foregroundStyle(tokens.placeholder.opacity(0.8))
-                        .rotationEffect(.degrees(isOpen ? 90 : 0))
-                    Spacer(minLength: 4)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if hasSessions && (pinnedHeaderHovered || currentSort != .pin) {
-                Menu {
-                    ForEach(PinnedSessionSortMode.allCases, id: \.self) { mode in
-                        Button {
-                            onSelectSort(mode)
-                        } label: {
-                            if mode == currentSort {
-                                Label(pinnedSortLabel(for: mode), systemImage: "checkmark")
-                            } else {
-                                Text(pinnedSortLabel(for: mode))
-                            }
-                        }
-                    }
-                } label: {
-                    Image(systemName: "arrow.up.arrow.down")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(
-                            currentSort != .pin ? tokens.primary : tokens.mutedForeground
-                        )
-                        .frame(width: 18, height: 18)
-                        .background(
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(pinnedHeaderHovered ? tokens.hoverWash : Color.clear)
-                        )
-                        .contentShape(Rectangle())
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help("\(l10n.tr("sidebar.sort.menu")): \(pinnedSortLabel(for: currentSort))")
-            }
-        }
-        .padding(.horizontal, 9)
-        .padding(.top, 4)
-        .padding(.bottom, 3)
-        .onHover { pinnedHeaderHovered = $0 }
-        .overlay {
-            if !rightClickItems.isEmpty {
-                SidebarRowRightClickOverlay(items: rightClickItems)
-            }
-        }
+        PinnedSectionHeaderRow(
+            isOpen: isOpen,
+            hasSessions: hasSessions,
+            currentSort: currentSort,
+            sortLabel: { pinnedSortLabel(for: $0) },
+            onToggle: onToggle,
+            onSelectSort: onSelectSort
+        )
     }
 
     private func projectsSectionHeader(forHost hostId: String? = nil) -> some View {
@@ -1408,7 +1361,7 @@ struct MacSidebarView: View {
             nodes,
             mode: currentSort,
             customOrder: savedOrder,
-            untitledLabel: l10n.tr("sidebar.untitled")
+            untitledLabel: l10n.tr("sidebar.untitledSession")
         )
         let allSortedIDs = sortedNodes.map(\.id)
         let limited = SidebarTreeBuilder.limitRows(sortedNodes, showAll: showAll, shownSessionID: activeShownInHost)
@@ -1484,10 +1437,10 @@ struct MacSidebarView: View {
                 .onDrag {
                     onHoverPreviewChanged(nil)
                     dragState.activeDrag = SidebarDragPayload(groupKey: folderDrag.groupKey, itemID: folderDrag.itemID)
-                    return NSItemProvider(object: folderDrag.itemID as NSString)
+                    return makeSidebarDragProvider(groupKey: folderDrag.groupKey, itemID: folderDrag.itemID)
                 }
                 .onDrop(
-                    of: [.plainText],
+                    of: [sidebarReorderUTType],
                     delegate: SidebarReorderDropDelegate(
                         groupKey: folderDrag.groupKey,
                         targetID: folderDrag.itemID,
@@ -1509,10 +1462,10 @@ struct MacSidebarView: View {
                     .onDrag {
                         onHoverPreviewChanged(nil)
                         dragState.activeDrag = SidebarDragPayload(groupKey: sessionDragGroup, itemID: node.id)
-                        return NSItemProvider(object: node.id as NSString)
+                        return makeSidebarDragProvider(groupKey: sessionDragGroup, itemID: node.id)
                     }
                     .onDrop(
-                        of: [.plainText],
+                        of: [sidebarReorderUTType],
                         delegate: SidebarReorderDropDelegate(
                             groupKey: sessionDragGroup,
                             targetID: node.id,
@@ -1605,7 +1558,7 @@ struct MacSidebarView: View {
             case .pin, .custom:
                 let lp = ls.pinnedAt ?? 0
                 let rp = rs.pinnedAt ?? 0
-                if lp != rp { return lp > rp }
+                if lp != rp { return lp < rp }
                 if ls.updatedAt != rs.updatedAt { return ls.updatedAt > rs.updatedAt }
                 return lhs.id < rhs.id
             case .activity:
@@ -3108,7 +3061,18 @@ private struct MacSidebarProjectHeaderRow: View {
                     action: { onSelectDefaultModel(nil) }
                 )
             ]
-            for (groupIdx, group) in defaultModelGroups().enumerated() {
+            let groups = defaultModelGroups()
+            if groups.isEmpty {
+                modelChildren.append(
+                    SidebarRowMenuItem(
+                        title: "\(l10n.tr("usage.plan.loading"))…",
+                        isSeparatorBefore: true,
+                        isEnabled: false,
+                        action: {}
+                    )
+                )
+            }
+            for (groupIdx, group) in groups.enumerated() {
                 let isAgentSelected = configured?.agentId == group.agentId
                 modelChildren.append(
                     SidebarRowMenuItem(
@@ -3252,7 +3216,10 @@ private struct MacSidebarProjectHeaderRow: View {
                                     }
                                 }
                                 let groups = defaultModelGroups()
-                                if !groups.isEmpty {
+                                if groups.isEmpty {
+                                    Divider()
+                                    Text("\(l10n.tr("usage.plan.loading"))…")
+                                } else {
                                     Divider()
                                     ForEach(groups) { group in
                                         let isAgentSelected = configured?.agentId == group.agentId
@@ -3363,6 +3330,12 @@ private struct MacSidebarProjectHeaderRow: View {
         .onTapGesture { onToggle() }
         .onHover { hovered in
             isHovered = hovered
+            if hovered && project != nil && !isMissing {
+                onPrepareDefaultModelMenu?()
+            }
+        }
+        .onDisappear {
+            isHovered = false
         }
         .overlay {
             SidebarRowRightClickOverlay(items: menuItems)
@@ -3473,6 +3446,7 @@ private struct MacSidebarCompactSessionRow: View {
             list.append(SidebarRowMenuItem(
                 title: l10n.tr("sidebar.rename"),
                 symbolName: "pencil",
+                isEnabled: !isRegeneratingTitle,
                 action: onStartInlineRename
             ))
             list.append(SidebarRowMenuItem(
@@ -3801,6 +3775,7 @@ private struct MacSidebarCompactSessionRow: View {
             Button(action: onStartInlineRename) {
                 Label(l10n.tr("sidebar.rename"), systemImage: "pencil")
             }
+            .disabled(isRegeneratingTitle)
             Button(action: onRegenerateTitle) {
                 Label(
                     isRegeneratingTitle ? l10n.tr("sidebar.regeneratingTitle") : l10n.tr("sidebar.regenerateTitle"),
@@ -4620,5 +4595,99 @@ final class SidebarRightClickNSView: NSView {
     @objc private func handleMenuItem(_ sender: NSMenuItem) {
         guard actionHandlers.indices.contains(sender.tag) else { return }
         actionHandlers[sender.tag]()
+    }
+}
+
+/// Isolated leaf view for the Pinned section header so hover changes never re-evaluate `MacSidebarView.body`.
+private struct PinnedSectionHeaderRow: View {
+    @Environment(\.prismTokens) private var tokens
+    @Environment(\.prismL10n) private var l10n
+
+    let isOpen: Bool
+    let hasSessions: Bool
+    let currentSort: PinnedSessionSortMode
+    let sortLabel: (PinnedSessionSortMode) -> String
+    let onToggle: () -> Void
+    let onSelectSort: (PinnedSessionSortMode) -> Void
+
+    @State private var isHovered = false
+
+    private var rightClickItems: [SidebarRowMenuItem] {
+        guard hasSessions else { return [] }
+        return [
+            SidebarRowMenuItem(
+                title: l10n.tr("sidebar.sort.menu"),
+                symbolName: "arrow.up.arrow.down",
+                children: PinnedSessionSortMode.allCases.map { mode in
+                    SidebarRowMenuItem(
+                        title: sortLabel(mode),
+                        isChecked: mode == currentSort,
+                        action: { onSelectSort(mode) }
+                    )
+                }
+            )
+        ]
+    }
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Button(action: onToggle) {
+                HStack(spacing: 5) {
+                    Text(l10n.tr("sidebar.pinnedSection"))
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .tracking(0.6)
+                        .foregroundStyle(tokens.placeholder)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(tokens.placeholder.opacity(0.8))
+                        .rotationEffect(.degrees(isOpen ? 90 : 0))
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if hasSessions && (isHovered || currentSort != .pin) {
+                Menu {
+                    ForEach(PinnedSessionSortMode.allCases, id: \.self) { mode in
+                        Button {
+                            onSelectSort(mode)
+                        } label: {
+                            if mode == currentSort {
+                                Label(sortLabel(mode), systemImage: "checkmark")
+                            } else {
+                                Text(sortLabel(mode))
+                            }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "arrow.up.arrow.down")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(
+                            currentSort != .pin ? tokens.primary : tokens.mutedForeground
+                        )
+                        .frame(width: 18, height: 18)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(isHovered ? tokens.hoverWash : Color.clear)
+                        )
+                        .contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("\(l10n.tr("sidebar.sort.menu")): \(sortLabel(currentSort))")
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.top, 4)
+        .padding(.bottom, 3)
+        .onHover { isHovered = $0 }
+        .onDisappear { isHovered = false }
+        .overlay {
+            if !rightClickItems.isEmpty {
+                SidebarRowRightClickOverlay(items: rightClickItems)
+            }
+        }
     }
 }
