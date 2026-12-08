@@ -743,7 +743,10 @@ export class AgentHost {
       projects: () => this.projects.list().map(({ path, name }) => ({ path, name })),
       claudeAgents: () => this.claudeAgents(),
     })
-    this.memory.onChange(() => this.hub.broadcast({ type: 'memory.changed' }))
+    this.memory.onChange(() => {
+      this.hub.broadcast({ type: 'memory.changed' })
+      void this.bots?.refreshMemoryCount()
+    })
     this.mcpService = new McpService({
       sessionOf: (process, id) => this.sessions.sessionOf(process, id),
       subagentCall: (process, id) => this.sessions.isSubagentCall(process, id),
@@ -753,6 +756,9 @@ export class AgentHost {
       memory: {
         service: this.memory,
         projectOf: (caller) => this.projects.find(caller.project)?.path ?? null,
+        isBotSession: (sessionId) => this.bots?.isBotMainSession(sessionId) === true,
+        remoteProjectMemories: (host, project) =>
+          this.bots ? this.bots.readProjectMemoryEntries(host, project) : Promise.resolve(null),
         written: (sessionId, write) => this.sessions.memoryWritten(sessionId, write),
         proposed: (sessionId, proposal) => this.sessions.memoryProposed(sessionId, proposal),
         agentOf: (sessionId) => this.sessions.sessionAgent(sessionId),
@@ -1135,7 +1141,7 @@ export class AgentHost {
         }),
       idleRelease: this.idleRelease,
       remoteClaude: this.remoteClaudeManager,
-      botContext: (botId) => this.bots?.botSystemContext(botId) ?? null,
+      botContext: (botId, sessionId) => this.bots?.botSystemContext(botId, sessionId) ?? null,
       localHostName: () => os.hostname(),
       diagnostics: this.diagnostics,
       git: () => this.git,
@@ -1321,18 +1327,20 @@ export class AgentHost {
         this.sessions.setKeepWarm(sessionId, holderId, hold),
       localSessionSummary: (sessionId) => this.sessions.summaryOfId(sessionId),
       deleteBotSessions: (botId) => this.sessions.deleteBotSessions(botId),
+      memory: this.memory,
       onBotsChanged: (bots) => this.hub.broadcast({ type: 'bots.changed', bots }),
       onEscalation: (escalation) => {
         this.hub.broadcast({ type: 'bot.escalation', escalation })
         const bot = this.bots.get(escalation.botId)
-        if (bot?.mainSessionId) {
+        const targetSessionId = escalation.botSessionId ?? bot?.activeSessionId ?? null
+        if (bot && targetSessionId) {
           options.send({
             type: 'host:attention',
-            sessionId: bot.mainSessionId,
+            sessionId: targetSessionId,
             kind: 'permission',
             title: `${bot.name} · ${escalation.hostName}`,
             body: escalation.summary,
-            front: this.front(bot.mainSessionId),
+            front: this.front(targetSessionId),
           })
         }
       },
@@ -3750,12 +3758,25 @@ export class AgentHost {
       'bots.update': ({ id, patch }) => this.bots.update(id, patch),
       'bots.delete': ({ id }) => this.bots.delete(id),
       'bots.openMain': ({ id }) => this.bots.openMainSession(id),
+      'bots.newSession': ({ id, title }) => this.bots.newSession(id, { title }),
+      'bots.setActiveSession': ({ id, sessionId }) => this.bots.setActiveSession(id, sessionId),
       'bots.readFiles': ({ id }) => this.bots.readFiles(id),
       'bots.writeFile': ({ id, file, content }) => this.bots.writeFile(id, file, content),
-      'bots.watchSession': ({ botId, hostId, sessionId, on, proxy, keepWarm, oneShot, note }) =>
+      'bots.watchSession': ({
+        botId,
+        hostId,
+        sessionId,
+        botSessionId,
+        on,
+        proxy,
+        keepWarm,
+        oneShot,
+        note,
+      }) =>
         this.bots.watchSession(botId, {
           host: hostId,
           sessionId,
+          botSessionId,
           on,
           proxy,
           keepWarm,

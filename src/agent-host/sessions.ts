@@ -496,6 +496,7 @@ export interface SessionMcp {
 export interface SessionMemoryDeps {
   readonly enabled: boolean
   index(project: string | null, tools: boolean): Promise<string>
+  botIndex?(tools: boolean): Promise<string>
   save(
     scope: MemoryScope,
     id: string | null,
@@ -506,9 +507,9 @@ export interface SessionMemoryDeps {
   undo(undoId: string): Promise<'undone' | 'changed' | 'gone'>
 }
 
-/** A project memory write an agent made, as its thread records it. */
+/** A project or bot memory write an agent made, as its thread records it. */
 export interface MemoryWritten {
-  layer: 'project'
+  layer: 'project' | 'bot'
   action: MemoryAction
   memoryId: string
   title: string
@@ -591,8 +592,8 @@ export interface SessionManagerDeps {
   idleRelease?: IdleRelease
   /** Own-account remote Claude Code manager; without it `modelHostId` requests fail. */
   remoteClaude?: Pick<RemoteClaudeManager, 'ensureReady' | 'hostName' | 'readModels'>
-  /** Returns system context injected into a Commander Bot's own main conversation. */
-  botContext?: (botId: string) => string | null
+  /** Returns system context injected into a Commander Bot's own commander conversation. */
+  botContext?: (botId: string, sessionId: string) => string | null
   /** Display name of this computer for Fleet session snapshots. */
   localHostName?: () => string
   /** The attachments drafts and queued prompts hold; without it a prompt carries none. */
@@ -4386,7 +4387,9 @@ export class SessionManager {
     const skills = (await this.deps.skills?.(record, reached)) ?? {}
     const memory = await this.memoryFor(sessionId, record, reached)
     const botCtx =
-      record.bot?.role === 'main' ? (this.deps.botContext?.(record.bot.botId) ?? null) : null
+      record.bot?.role === 'main'
+        ? (this.deps.botContext?.(record.bot.botId, sessionId) ?? null)
+        : null
     const append = runtime?.connection.systemPromptAppend
       ? sartoAhead(
           reached
@@ -4428,6 +4431,17 @@ export class SessionManager {
   ): Promise<SessionMemory | null> {
     const memory = this.deps.memory
     if (!memory?.enabled) return null
+    if (record.bot?.role === 'main' && memory.botIndex) {
+      try {
+        return { text: await memory.botIndex(tools) }
+      } catch (error) {
+        this.deps.diagnostics.log(
+          'warn',
+          `Could not read Sarto's bot memory for ${sessionId}: ${(error as Error).message}`,
+        )
+        return null
+      }
+    }
     const project = this.deps.projects.find(record.projectPath)?.path ?? null
     try {
       return { text: await memory.index(project, tools) }
@@ -9248,7 +9262,9 @@ export class SessionManager {
       : (this.deps.mcp?.guide(record.agentId, this.suggestsByTool(record, runtime)) ?? '')
     const memory = (await this.memoryFor(live.id, record, tools))?.text ?? null
     const botCtx =
-      record.bot?.role === 'main' ? (this.deps.botContext?.(record.bot.botId) ?? null) : null
+      record.bot?.role === 'main'
+        ? (this.deps.botContext?.(record.bot.botId, live.id) ?? null)
+        : null
     return sartoAhead(tools && this.deps.mcp && text ? text : null, memory, botCtx)
   }
 

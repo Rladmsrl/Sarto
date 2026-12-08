@@ -169,17 +169,22 @@ public struct MemoryWriteEntryCardView: View {
     public var body: some View {
         let isPending = payload.awaitsAnswer
         let isGlobal = payload.layer == "global"
+        let isBot = payload.layer == "bot"
+        let layerIcon = isGlobal ? "globe" : (isBot ? "sparkles" : "brain")
+        let layerBadge = isGlobal
+            ? l10n.tr("thread.memory.global")
+            : (isBot ? l10n.tr("thread.memory.bot") : l10n.tr("thread.memory.project"))
 
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Image(systemName: isGlobal ? "globe" : "brain")
+                Image(systemName: layerIcon)
                     .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(isPending ? tokens.warning : tokens.prismIris)
+                    .foregroundStyle(isPending ? tokens.warning : (isBot ? tokens.primary : tokens.prismIris))
                 Text(headerTitle)
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(tokens.foreground)
                     .lineLimit(1)
-                Text(isGlobal ? l10n.tr("thread.memory.global") : l10n.tr("thread.memory.project"))
+                Text(layerBadge)
                     .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                     .foregroundStyle(tokens.mutedForeground)
                     .padding(.horizontal, 6)

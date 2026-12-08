@@ -881,6 +881,14 @@ struct MemorySettingsSectionView: View {
                             ) {
                                 Task { await store.loadMemoryEntries(scope: .global, state: state) }
                             }
+                            if state.bot != nil || !(store.memoryOverview?.bot.isEmpty ?? true) {
+                                scopeChip(
+                                    title: l10n.tr("bots.inspector.memory.exclusive") + " (\(store.memoryOverview?.bot.count ?? 0))",
+                                    active: store.selectedMemoryScope == .bot
+                                ) {
+                                    Task { await store.loadMemoryEntries(scope: .bot, state: state) }
+                                }
+                            }
                             ForEach(store.memoryOverview?.projects ?? []) { proj in
                                 let scope = MemoryScopeSelection.project(path: proj.project, name: proj.name)
                                 scopeChip(

@@ -22,7 +22,6 @@ import {
   BOT_NAME_MAX_CHARS,
   BOT_NOTE_MAX_CHARS,
   isBotId,
-  isBotProxyPolicy,
   isBotSessionRef,
   parseFromBot,
   type BotDraft,
@@ -845,9 +844,12 @@ const MEMORY_IMPORT_KEYS = 10_000
 
 function memoryScope(value: unknown, platform: Platform): MemoryScope {
   if (!isMemoryScope(value)) {
-    throw invalidParams('scope must be { layer: global } or { layer: project, project }')
+    throw invalidParams(
+      'scope must be { layer: global }, { layer: bot }, or { layer: project, project }',
+    )
   }
   if (value.layer === 'global') return { layer: 'global' }
+  if (value.layer === 'bot') return { layer: 'bot' }
   return { layer: 'project', project: absolutePath(value, 'project', platform) }
 }
 
@@ -2553,9 +2555,7 @@ export function createValidators(platform: Platform): Validators {
         o.model === undefined || o.model === null ? o.model : string(o, 'model', ID_CHARS)
       const effort =
         o.effort === undefined || o.effort === null ? o.effort : string(o, 'effort', ID_CHARS)
-      if (o.proxyPolicy !== undefined && !isBotProxyPolicy(o.proxyPolicy)) {
-        throw invalidParams('proxyPolicy must be questions_only, safe_auto, or full_proxy')
-      }
+      const mode = o.mode === undefined || o.mode === null ? o.mode : string(o, 'mode', ID_CHARS)
       const soulMarkdown =
         o.soulMarkdown === undefined
           ? undefined
@@ -2571,7 +2571,7 @@ export function createValidators(platform: Platform): Validators {
         ...(description !== undefined ? { description } : {}),
         ...(model !== undefined ? { model } : {}),
         ...(effort !== undefined ? { effort } : {}),
-        ...(o.proxyPolicy !== undefined ? { proxyPolicy: o.proxyPolicy } : {}),
+        ...(mode !== undefined ? { mode } : {}),
         ...(soulMarkdown !== undefined ? { soulMarkdown } : {}),
       }
     },
@@ -2594,11 +2594,8 @@ export function createValidators(platform: Platform): Validators {
       if (p.effort !== undefined) {
         patch.effort = p.effort === null ? null : string(p, 'effort', ID_CHARS)
       }
-      if (p.proxyPolicy !== undefined) {
-        if (!isBotProxyPolicy(p.proxyPolicy)) {
-          throw invalidParams('proxyPolicy must be questions_only, safe_auto, or full_proxy')
-        }
-        patch.proxyPolicy = p.proxyPolicy
+      if (p.mode !== undefined) {
+        patch.mode = p.mode === null ? null : string(p, 'mode', ID_CHARS)
       }
       if (p.paused !== undefined) {
         if (typeof p.paused !== 'boolean') throw invalidParams('paused must be a boolean')
@@ -2616,6 +2613,19 @@ export function createValidators(platform: Platform): Validators {
       if (!isBotId(id)) throw invalidParams('id is not a valid bot id')
       return { id }
     },
+    'bots.newSession': (params) => {
+      const o = fields(params)
+      const id = string(o, 'id', ID_CHARS)
+      if (!isBotId(id)) throw invalidParams('id is not a valid bot id')
+      const title = optionalString(o, 'title', ID_CHARS)
+      return { id, ...(title !== undefined ? { title } : {}) }
+    },
+    'bots.setActiveSession': (params) => {
+      const o = fields(params)
+      const id = string(o, 'id', ID_CHARS)
+      if (!isBotId(id)) throw invalidParams('id is not a valid bot id')
+      return { id, sessionId: sessionId(o) }
+    },
     'bots.readFiles': (params) => {
       const id = string(fields(params), 'id', ID_CHARS)
       if (!isBotId(id)) throw invalidParams('id is not a valid bot id')
@@ -2625,8 +2635,8 @@ export function createValidators(platform: Platform): Validators {
       const o = fields(params)
       const id = string(o, 'id', ID_CHARS)
       if (!isBotId(id)) throw invalidParams('id is not a valid bot id')
-      if (o.file !== 'soul' && o.file !== 'memory') {
-        throw invalidParams('file must be soul or memory')
+      if (o.file !== 'soul') {
+        throw invalidParams('file must be soul')
       }
       if (typeof o.content !== 'string' || o.content.length > BOT_FILE_MAX_CHARS) {
         throw invalidParams('content must be a string within size limit')
@@ -2640,6 +2650,10 @@ export function createValidators(platform: Platform): Validators {
       const sid = sessionId(o)
       const hostId =
         o.hostId === undefined || o.hostId === null ? o.hostId : string(o, 'hostId', ID_CHARS)
+      const botSessionId =
+        o.botSessionId === undefined || o.botSessionId === null
+          ? o.botSessionId
+          : string(o, 'botSessionId', ID_CHARS)
       let on: BotWatchTrigger | undefined
       if (o.on !== undefined) {
         if (o.on !== 'turn_end' && o.on !== 'settled') {
@@ -2662,6 +2676,7 @@ export function createValidators(platform: Platform): Validators {
         botId,
         sessionId: sid,
         ...(hostId !== undefined ? { hostId } : {}),
+        ...(botSessionId !== undefined ? { botSessionId } : {}),
         ...(on !== undefined ? { on } : {}),
         ...(o.proxy !== undefined ? { proxy: o.proxy } : {}),
         ...(o.keepWarm !== undefined ? { keepWarm: o.keepWarm } : {}),

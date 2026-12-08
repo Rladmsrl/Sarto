@@ -954,17 +954,20 @@ public struct MemoryProjectInfo: Codable, Sendable, Equatable, Identifiable {
 public struct MemoryOverviewInfo: Codable, Sendable, Equatable {
     public let enabled: Bool
     public let global: [MemoryEntryInfo]
+    public let bot: [MemoryEntryInfo]
     public let projects: [MemoryProjectInfo]
     public let importable: Int
 
     public init(
         enabled: Bool = true,
         global: [MemoryEntryInfo] = [],
+        bot: [MemoryEntryInfo] = [],
         projects: [MemoryProjectInfo] = [],
         importable: Int = 0
     ) {
         self.enabled = enabled
         self.global = global
+        self.bot = bot
         self.projects = projects
         self.importable = importable
     }
@@ -973,6 +976,7 @@ public struct MemoryOverviewInfo: Codable, Sendable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         self.global = try c.decodeIfPresent([MemoryEntryInfo].self, forKey: .global) ?? []
+        self.bot = try c.decodeIfPresent([MemoryEntryInfo].self, forKey: .bot) ?? []
         self.projects = try c.decodeIfPresent([MemoryProjectInfo].self, forKey: .projects) ?? []
         self.importable = try c.decodeIfPresent(Int.self, forKey: .importable) ?? 0
     }

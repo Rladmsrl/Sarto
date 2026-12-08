@@ -1,6 +1,6 @@
 import Foundation
 
-// MARK: - Commander Bots RPCs (src/shared/agent-host.ts HostContract)
+// MARK: - Commander Bot RPCs (src/shared/agent-host.ts HostContract)
 
 extension SartoHostSession {
     public func listBots() async throws -> [BotView] {
@@ -11,12 +11,12 @@ extension SartoHostSession {
         var obj: [String: JSONValue] = [
             "name": .string(draft.name),
             "agentId": .string(draft.agentId),
-            "proxyPolicy": .string(draft.proxyPolicy.rawValue),
         ]
         if let handle = draft.handle, !handle.isEmpty { obj["handle"] = .string(handle) }
         if let desc = draft.description { obj["description"] = .string(desc) }
         if let model = draft.model, !model.isEmpty { obj["model"] = .string(model) }
         if let effort = draft.effort, !effort.isEmpty { obj["effort"] = .string(effort) }
+        if let mode = draft.mode, !mode.isEmpty { obj["mode"] = .string(mode) }
         if let soul = draft.soulMarkdown, !soul.isEmpty { obj["soulMarkdown"] = .string(soul) }
         return try await request("bots.create", params: .object(obj), as: BotView.self)
     }
@@ -32,7 +32,9 @@ extension SartoHostSession {
         if let effort = patch.effort {
             patchObj["effort"] = effort.map { .string($0) } ?? .null
         }
-        if let policy = patch.proxyPolicy { patchObj["proxyPolicy"] = .string(policy.rawValue) }
+        if let mode = patch.mode {
+            patchObj["mode"] = mode.map { .string($0) } ?? .null
+        }
         if let paused = patch.paused { patchObj["paused"] = .bool(paused) }
         return try await request(
             "bots.update",
@@ -47,6 +49,20 @@ extension SartoHostSession {
 
     public func openBotMain(id: String) async throws -> SessionSummary {
         try await request("bots.openMain", params: .object(["id": .string(id)]), as: SessionSummary.self)
+    }
+
+    public func newBotSession(id: String, title: String? = nil) async throws -> SessionSummary {
+        var obj: [String: JSONValue] = ["id": .string(id)]
+        if let title, !title.isEmpty { obj["title"] = .string(title) }
+        return try await request("bots.newSession", params: .object(obj), as: SessionSummary.self)
+    }
+
+    public func setActiveBotSession(id: String, sessionId: String) async throws -> BotView {
+        try await request(
+            "bots.setActiveSession",
+            params: .object(["id": .string(id), "sessionId": .string(sessionId)]),
+            as: BotView.self
+        )
     }
 
     public func readBotFiles(id: String) async throws -> BotFilesPayload {
@@ -69,6 +85,7 @@ extension SartoHostSession {
         botId: String,
         hostId: String? = nil,
         sessionId: String,
+        botSessionId: String? = nil,
         on: BotWatchTrigger = .turnEnd,
         proxy: Bool = true,
         keepWarm: Bool = true,
@@ -84,6 +101,7 @@ extension SartoHostSession {
             "oneShot": .bool(oneShot),
         ]
         if let hostId { obj["hostId"] = .string(hostId) }
+        if let botSessionId, !botSessionId.isEmpty { obj["botSessionId"] = .string(botSessionId) }
         if let note, !note.isEmpty { obj["note"] = .string(note) }
         return try await request("bots.watchSession", params: .object(obj), as: BotWatchTarget.self)
     }

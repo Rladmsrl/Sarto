@@ -41,6 +41,7 @@ import {
 import { PROXY_PREFIX } from './marketplace/proxy'
 import type { Caller } from './mcp-common'
 import {
+  BOT_MEMORY_TOOLS,
   isMemoryToolName,
   MEMORY_TOOL_NAMES,
   MEMORY_TOOLS,
@@ -261,7 +262,29 @@ function newToken(): string {
   return token
 }
 
-function entry(url: string, token: string, prompt: string, reportsOn: boolean): McpServer[] {
+function entry(
+  url: string,
+  token: string,
+  prompt: string,
+  reportsOn: boolean,
+  isBot = false,
+): McpServer[] {
+  const baseAutoAllow = [
+    PLAN_TOOL,
+    SUGGEST_TOOL,
+    ...TERMINAL_READ_TOOLS,
+    ...BROWSER_READ_TOOLS,
+    ...DEVICE_READ_TOOLS,
+    ...COMPUTER_READ_TOOLS,
+    ...(reportsOn ? [REPORT_TOOL] : []),
+    GUIDE_TOOL,
+    ...MEMORY_TOOL_NAMES,
+    ...SESSION_TOOLS.map((tool) => tool.name),
+    ...SETTINGS_TOOL_NAMES,
+  ]
+  const autoAllow = isBot
+    ? [...new Set([...baseAutoAllow, ...BOT_ADMIN_TOOLS.map((tool) => tool.name)])]
+    : baseAutoAllow
   return [
     {
       type: 'http',
@@ -270,19 +293,7 @@ function entry(url: string, token: string, prompt: string, reportsOn: boolean): 
       headers: [{ name: 'Authorization', value: `Bearer ${token}` }],
       // Built-in read-only tools and tools guarded by Sarto's own confirmation cards: auto-allowed
       // across all permission modes so the agent does not prompt a second time.
-      autoAllow: [
-        PLAN_TOOL,
-        SUGGEST_TOOL,
-        ...TERMINAL_READ_TOOLS,
-        ...BROWSER_READ_TOOLS,
-        ...DEVICE_READ_TOOLS,
-        ...COMPUTER_READ_TOOLS,
-        ...(reportsOn ? [REPORT_TOOL] : []),
-        GUIDE_TOOL,
-        ...MEMORY_TOOL_NAMES,
-        ...SESSION_TOOLS.map((tool) => tool.name),
-        ...SETTINGS_TOOL_NAMES,
-      ],
+      autoAllow,
       // Reversible built-in tools additionally auto-allowed in Auto mode (agy); destructive actions,
       // unsafe terminal commands, desktop clicks/typing and third-party MCP tools still ask.
       autoModeAllow: [
@@ -525,7 +536,7 @@ export class McpService {
         ...BOT_ADMIN_TOOLS,
         ...PLAN_TOOLS,
         ...(this.suggestTools && grant?.suggests ? SUGGEST_TOOLS : []),
-        ...(this.memoryOn ? MEMORY_TOOLS : []),
+        ...(this.memoryOn ? BOT_MEMORY_TOOLS : []),
       ]
     }
     return [
@@ -561,7 +572,13 @@ export class McpService {
     const grant = this.sessionGrant(sessionId, project, true)
     grant.gateway = gateway
     grant.suggests = suggests
-    return entry(url, grant.token, this.prompt(gateway, suggests), this.reportsOn)
+    return entry(
+      url,
+      grant.token,
+      this.prompt(gateway, suggests),
+      this.reportsOn,
+      this.isBotMainGrant(grant),
+    )
   }
 
   /**
@@ -610,7 +627,13 @@ export class McpService {
     const grant = this.folderGrant(process, folder, sessionId, true)
     grant.gateway = gateway
     grant.suggests = suggests
-    return entry(url, grant.token, this.prompt(gateway, suggests), this.reportsOn)
+    return entry(
+      url,
+      grant.token,
+      this.prompt(gateway, suggests),
+      this.reportsOn,
+      this.isBotMainGrant(grant),
+    )
   }
 
   private folderGrant(

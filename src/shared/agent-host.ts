@@ -1952,15 +1952,17 @@ export interface HostContract {
     params: { projectPath: string }
     result: GitInspectResult
   }
-  // Commander Bots (Digital Twin / Fleet Proxy) management RPCs.
+  // Commander Bot (Singleton Digital Twin / Fleet Proxy) management RPCs.
   'bots.list': { params: void; result: BotView[] }
   'bots.create': { params: BotDraft; result: BotView }
   'bots.update': { params: { id: string; patch: BotPatch }; result: BotView }
   'bots.delete': { params: { id: string }; result: void }
   'bots.openMain': { params: { id: string }; result: SessionSummary }
-  'bots.readFiles': { params: { id: string }; result: { soul: string; memory: string } }
+  'bots.newSession': { params: { id: string; title?: string }; result: SessionSummary }
+  'bots.setActiveSession': { params: { id: string; sessionId: string }; result: BotView }
+  'bots.readFiles': { params: { id: string }; result: { soul: string } }
   'bots.writeFile': {
-    params: { id: string; file: 'soul' | 'memory'; content: string }
+    params: { id: string; file: 'soul'; content: string }
     result: BotView
   }
   'bots.watchSession': {
@@ -1968,6 +1970,7 @@ export interface HostContract {
       botId: string
       hostId?: string | null
       sessionId: string
+      botSessionId?: string | null
       on?: BotWatchTrigger
       proxy?: boolean
       keepWarm?: boolean
@@ -2270,6 +2273,8 @@ export const HOST_METHODS = [
   'bots.update',
   'bots.delete',
   'bots.openMain',
+  'bots.newSession',
+  'bots.setActiveSession',
   'bots.readFiles',
   'bots.writeFile',
   'bots.watchSession',

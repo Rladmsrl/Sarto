@@ -328,8 +328,9 @@ export const BOT_ADMIN_TOOLS: Tool[] = [
     title: 'Answer a pending question, plan, or permission as Owner Proxy',
     description:
       'Responds to a pending request in a watched local or remote session on behalf of the owner ' +
-      '(in-place, preserving KV cache). Enforced by host-side proxyPolicy: never allows permanent ' +
-      'allow_always, and rejects risky commands under safe_auto — call escalate_session_request instead.',
+      "(in-place, preserving KV cache). Decide autonomously from the owner's instructions in this " +
+      "conversation, your exclusive bot memory, and the project's memory. Host guardrails always " +
+      'forbid permanent allow_always and secret prompts — call escalate_session_request instead.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -393,25 +394,6 @@ export const BOT_ADMIN_TOOLS: Tool[] = [
         recommendation: { type: 'string', description: 'Optional suggested option or answer.' },
       },
       required: ['session_id', 'request_id', 'summary'],
-      additionalProperties: false,
-    },
-    annotations: { destructiveHint: false, openWorldHint: false },
-  },
-  {
-    name: 'update_bot_memory',
-    title: 'Record an owner preference or fleet note in MEMORY.md',
-    description:
-      'Appends a standing owner preference, standard answer rule, or machine role note into this ' +
-      'Bot persistent MEMORY.md file.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        entry: {
-          type: 'string',
-          description: 'One concise preference/rule line to append to MEMORY.md.',
-        },
-      },
-      required: ['entry'],
       additionalProperties: false,
     },
     annotations: { destructiveHint: false, openWorldHint: false },
@@ -490,6 +472,7 @@ export class BotAdminTools {
           const watch = await this.bots.watchSession(botId, {
             host: typeof input.host === 'string' ? input.host : undefined,
             sessionId: id,
+            botSessionId: caller.sessionId,
             on:
               input.on === 'settled' || input.on === 'turn_end'
                 ? (input.on as BotWatchTrigger)
@@ -530,6 +513,7 @@ export class BotAdminTools {
                 : undefined
           const started = await this.bots.startFleetSession(botId, {
             host: typeof input.host === 'string' ? input.host : undefined,
+            botSessionId: caller.sessionId,
             projectPath:
               input.project === null
                 ? null
@@ -564,6 +548,7 @@ export class BotAdminTools {
           if (!id || !text.trim()) return fail('id and text are required.')
           const sent = await this.bots.sendFleetMessage(botId, {
             host: typeof input.host === 'string' ? input.host : undefined,
+            botSessionId: caller.sessionId,
             sessionId: id,
             text,
             now: input.now === true,
@@ -634,6 +619,7 @@ export class BotAdminTools {
           }
           const esc = await this.bots.escalateSessionRequest(botId, {
             host: typeof input.host === 'string' ? input.host : undefined,
+            botSessionId: caller.sessionId,
             sessionId,
             requestId,
             summary,
@@ -641,12 +627,6 @@ export class BotAdminTools {
               typeof input.recommendation === 'string' ? input.recommendation : undefined,
           })
           return ok({ escalation_id: esc.id, status: esc.status })
-        }
-        case 'update_bot_memory': {
-          const entry = typeof input.entry === 'string' ? input.entry.trim() : ''
-          if (!entry) return fail('entry is required.')
-          await this.bots.appendMemory(botId, entry)
-          return ok({ saved: true })
         }
         default:
           return fail(`Unknown tool "${name}".`)

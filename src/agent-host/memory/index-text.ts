@@ -59,6 +59,19 @@ const WITHOUT_PROJECT =
 const READ_ONLY =
   'This session can read this index only: it cannot read entries in full or change memory.'
 
+const BOT_WITH_TOOLS =
+  `Read any entry in full with ${READ_MEMORY_TOOL}: pass layer ("bot", "global", or "project") ` +
+  'and id (the text in brackets). When reading a project memory, also pass project (folder path ' +
+  'or project name, plus optional host for a paired remote computer). ' +
+  `${LIST_MEMORIES_TOOL} accepts optional layer, project, host, query, and offset — use ` +
+  `${LIST_MEMORIES_TOOL} {"layer": "project", "project": "<name or path>"} to inspect a project's ` +
+  `conventions before orchestrating or answering requests for it. Save your own standing owner ` +
+  `preferences, decision rules, and fleet notes to bot memory with ${REMEMBER_TOOL} (defaults to ` +
+  'layer "bot", saved at once with Undo). Keep one fact per entry, and update existing entries ' +
+  `with ${UPDATE_MEMORY_TOOL} rather than duplicating them. ${MAINTAIN} Use global memory only ` +
+  'for universal user facts (proposed to the user for approval); project memories are read-only ' +
+  'from the Bot. Never save secrets.'
+
 /** Text from an entry or a project name, which must not close the block it is listed in. */
 function defanged(text: string): string {
   return text.replace(/<(\/?\s*sarto-memory)/gi, '($1')
@@ -136,4 +149,67 @@ export function indexText({ project, global, tools }: IndexInput): string {
   )
   out.push('', tools ? (project ? WITH_PROJECT : WITHOUT_PROJECT) : READ_ONLY, '</sarto-memory>')
   return out.join('\n')
+}
+
+export interface BotIndexInput {
+  /** Commander Bot's own structured memories, newest updated first. */
+  bot: MemoryEntry[]
+  /** Global user memories, newest updated first. */
+  global: MemoryEntry[]
+  /** Local projects that currently hold at least one project memory entry. */
+  projectsWithMemory: { name: string; path: string; count: number }[]
+  /** Whether the session has the memory tools. */
+  tools: boolean
+}
+
+export function botIndexText({ bot, global, projectsWithMemory, tools }: BotIndexInput): string {
+  const botLines = bot.map(line)
+  const globalLines = global.map(line)
+  const globalNeed = bytes(globalLines)
+  const globalBudget = Math.min(
+    globalNeed,
+    Math.max(INDEX_BYTES / 2, INDEX_BYTES - bytes(botLines)),
+  )
+  const out = ['<sarto-memory>', PREAMBLE, '']
+  out.push(
+    ...section(
+      'Bot exclusive memory (your standing preferences & fleet notes):',
+      botLines,
+      fit(botLines, INDEX_BYTES - globalBudget),
+      tools,
+    ),
+  )
+  out.push(
+    ...section(
+      'Global memory (about the user):',
+      globalLines,
+      fit(globalLines, globalBudget),
+      tools,
+    ),
+  )
+  if (projectsWithMemory.length > 0) {
+    out.push(
+      'Local projects with Sarto project memory (inspect on demand via list_memories / read_memory with layer "project"):',
+      ...projectsWithMemory
+        .slice(0, 40)
+        .map((p) =>
+          defanged(
+            `- ${oneLine(p.name)} (${oneLine(p.path)}): ${p.count} ${p.count === 1 ? 'entry' : 'entries'}`,
+          ),
+        ),
+    )
+    if (projectsWithMemory.length > 40) {
+      out.push(`(${projectsWithMemory.length - 40} more projects)`)
+    }
+  }
+  out.push('', tools ? BOT_WITH_TOOLS : READ_ONLY, '</sarto-memory>')
+  return out.join('\n')
+}
+
+export function formatProjectMemoryLines(
+  entries: readonly MemoryEntry[],
+  maxBytes = 2_400,
+): { lines: string[]; total: number } {
+  const all = entries.map(line)
+  return { lines: fit(all, maxBytes), total: all.length }
 }

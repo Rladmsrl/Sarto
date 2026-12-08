@@ -1,12 +1,6 @@
 import Foundation
 
-// MARK: - Commander Bot (Digital Twin / Fleet Proxy) Protocol Models
-
-public enum BotProxyPolicy: String, Codable, Sendable, Equatable, CaseIterable {
-    case questionsOnly = "questions_only"
-    case safeAuto = "safe_auto"
-    case fullProxy = "full_proxy"
-}
+// MARK: - Commander Bot (Singleton Digital Twin / Fleet Proxy) Protocol Models
 
 public enum BotStatus: String, Codable, Sendable, Equatable {
     case needsYou = "needs_you"
@@ -51,6 +45,7 @@ public enum BotWatchTrigger: String, Codable, Sendable, Equatable {
 public struct BotWatchTarget: Codable, Sendable, Equatable, Identifiable {
     public let id: String
     public let botId: String
+    public let botSessionId: String?
     public let hostId: String?
     public let hostName: String
     public let sessionId: String
@@ -69,6 +64,7 @@ public struct BotWatchTarget: Codable, Sendable, Equatable, Identifiable {
     public init(
         id: String,
         botId: String,
+        botSessionId: String? = nil,
         hostId: String? = nil,
         hostName: String,
         sessionId: String,
@@ -86,6 +82,7 @@ public struct BotWatchTarget: Codable, Sendable, Equatable, Identifiable {
     ) {
         self.id = id
         self.botId = botId
+        self.botSessionId = botSessionId
         self.hostId = hostId
         self.hostName = hostName
         self.sessionId = sessionId
@@ -100,6 +97,33 @@ public struct BotWatchTarget: Codable, Sendable, Equatable, Identifiable {
         self.note = note
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, botId, botSessionId, hostId, hostName, sessionId, sessionTitle
+        case projectPath, agentId, status, on, proxy, keepWarm, oneShot, note
+        case createdAt, updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        botId = try c.decode(String.self, forKey: .botId)
+        botSessionId = try c.decodeIfPresent(String.self, forKey: .botSessionId)
+        hostId = try c.decodeIfPresent(String.self, forKey: .hostId)
+        hostName = try c.decode(String.self, forKey: .hostName)
+        sessionId = try c.decode(String.self, forKey: .sessionId)
+        sessionTitle = try c.decodeIfPresent(String.self, forKey: .sessionTitle)
+        projectPath = try c.decode(String.self, forKey: .projectPath)
+        agentId = try c.decode(String.self, forKey: .agentId)
+        status = try c.decode(SessionStatus.self, forKey: .status)
+        on = try c.decodeIfPresent(BotWatchTrigger.self, forKey: .on) ?? .turnEnd
+        proxy = try c.decodeIfPresent(Bool.self, forKey: .proxy) ?? true
+        keepWarm = try c.decodeIfPresent(Bool.self, forKey: .keepWarm) ?? true
+        oneShot = try c.decodeIfPresent(Bool.self, forKey: .oneShot) ?? false
+        note = try c.decodeIfPresent(String.self, forKey: .note)
+        createdAt = try c.decodeIfPresent(Double.self, forKey: .createdAt) ?? 0
+        updatedAt = try c.decodeIfPresent(Double.self, forKey: .updatedAt) ?? 0
     }
 }
 
@@ -171,6 +195,7 @@ public enum BotEscalationStatus: String, Codable, Sendable, Equatable {
 public struct BotEscalation: Codable, Sendable, Equatable, Identifiable {
     public let id: String
     public let botId: String
+    public let botSessionId: String?
     public let hostId: String?
     public let hostName: String
     public let sessionId: String
@@ -186,6 +211,7 @@ public struct BotEscalation: Codable, Sendable, Equatable, Identifiable {
     public init(
         id: String,
         botId: String,
+        botSessionId: String? = nil,
         hostId: String? = nil,
         hostName: String,
         sessionId: String,
@@ -200,6 +226,7 @@ public struct BotEscalation: Codable, Sendable, Equatable, Identifiable {
     ) {
         self.id = id
         self.botId = botId
+        self.botSessionId = botSessionId
         self.hostId = hostId
         self.hostName = hostName
         self.sessionId = sessionId
@@ -212,6 +239,29 @@ public struct BotEscalation: Codable, Sendable, Equatable, Identifiable {
         self.createdAt = createdAt
         self.resolvedAt = resolvedAt
     }
+
+    enum CodingKeys: String, CodingKey {
+        case id, botId, botSessionId, hostId, hostName, sessionId, sessionTitle
+        case requestId, summary, recommendation, request, status, createdAt, resolvedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        botId = try c.decode(String.self, forKey: .botId)
+        botSessionId = try c.decodeIfPresent(String.self, forKey: .botSessionId)
+        hostId = try c.decodeIfPresent(String.self, forKey: .hostId)
+        hostName = try c.decode(String.self, forKey: .hostName)
+        sessionId = try c.decode(String.self, forKey: .sessionId)
+        sessionTitle = try c.decodeIfPresent(String.self, forKey: .sessionTitle)
+        requestId = try c.decode(String.self, forKey: .requestId)
+        summary = try c.decode(String.self, forKey: .summary)
+        recommendation = try c.decodeIfPresent(String.self, forKey: .recommendation)
+        request = try c.decode(BotPendingRequestSnapshot.self, forKey: .request)
+        status = try c.decodeIfPresent(BotEscalationStatus.self, forKey: .status) ?? .pending
+        createdAt = try c.decodeIfPresent(Double.self, forKey: .createdAt) ?? 0
+        resolvedAt = try c.decodeIfPresent(Double.self, forKey: .resolvedAt)
+    }
 }
 
 public struct BotView: Codable, Sendable, Equatable, Identifiable {
@@ -222,16 +272,16 @@ public struct BotView: Codable, Sendable, Equatable, Identifiable {
     public let agentId: String
     public let model: String?
     public let effort: String?
-    public let proxyPolicy: BotProxyPolicy
+    public let mode: String?
     public let paused: Bool
-    public let mainSessionId: String?
+    public let activeSessionId: String?
     public let soulMarkdown: String
-    public let memoryMarkdown: String
     public let workspacePath: String
     public let status: BotStatus
     public let watches: [BotWatchTarget]
     public let escalations: [BotEscalation]
     public let pendingEscalationCount: Int
+    public let memoryCount: Int
     public let createdAt: Double
     public let updatedAt: Double
 
@@ -243,16 +293,16 @@ public struct BotView: Codable, Sendable, Equatable, Identifiable {
         agentId: String,
         model: String? = nil,
         effort: String? = nil,
-        proxyPolicy: BotProxyPolicy = .safeAuto,
+        mode: String? = nil,
         paused: Bool = false,
-        mainSessionId: String? = nil,
+        activeSessionId: String? = nil,
         soulMarkdown: String = "",
-        memoryMarkdown: String = "",
         workspacePath: String = "",
         status: BotStatus = .idle,
         watches: [BotWatchTarget] = [],
         escalations: [BotEscalation] = [],
         pendingEscalationCount: Int = 0,
+        memoryCount: Int = 0,
         createdAt: Double = 0,
         updatedAt: Double = 0
     ) {
@@ -263,18 +313,72 @@ public struct BotView: Codable, Sendable, Equatable, Identifiable {
         self.agentId = agentId
         self.model = model
         self.effort = effort
-        self.proxyPolicy = proxyPolicy
+        self.mode = mode
         self.paused = paused
-        self.mainSessionId = mainSessionId
+        self.activeSessionId = activeSessionId
         self.soulMarkdown = soulMarkdown
-        self.memoryMarkdown = memoryMarkdown
         self.workspacePath = workspacePath
         self.status = status
         self.watches = watches
         self.escalations = escalations
         self.pendingEscalationCount = pendingEscalationCount
+        self.memoryCount = memoryCount
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, handle, description, agentId, model, effort, mode, paused
+        case activeSessionId, mainSessionId
+        case soulMarkdown, workspacePath, status, watches, escalations
+        case pendingEscalationCount, memoryCount, createdAt, updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        handle = try c.decode(String.self, forKey: .handle)
+        description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+        agentId = try c.decode(String.self, forKey: .agentId)
+        model = try c.decodeIfPresent(String.self, forKey: .model)
+        effort = try c.decodeIfPresent(String.self, forKey: .effort)
+        mode = try c.decodeIfPresent(String.self, forKey: .mode)
+        paused = try c.decodeIfPresent(Bool.self, forKey: .paused) ?? false
+        activeSessionId = try c.decodeIfPresent(String.self, forKey: .activeSessionId)
+            ?? (try c.decodeIfPresent(String.self, forKey: .mainSessionId))
+        soulMarkdown = try c.decodeIfPresent(String.self, forKey: .soulMarkdown) ?? ""
+        workspacePath = try c.decodeIfPresent(String.self, forKey: .workspacePath) ?? ""
+        status = try c.decodeIfPresent(BotStatus.self, forKey: .status) ?? .idle
+        watches = try c.decodeIfPresent([BotWatchTarget].self, forKey: .watches) ?? []
+        escalations = try c.decodeIfPresent([BotEscalation].self, forKey: .escalations) ?? []
+        pendingEscalationCount = try c.decodeIfPresent(Int.self, forKey: .pendingEscalationCount) ?? 0
+        memoryCount = try c.decodeIfPresent(Int.self, forKey: .memoryCount) ?? 0
+        createdAt = try c.decodeIfPresent(Double.self, forKey: .createdAt) ?? 0
+        updatedAt = try c.decodeIfPresent(Double.self, forKey: .updatedAt) ?? 0
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(handle, forKey: .handle)
+        try c.encode(description, forKey: .description)
+        try c.encode(agentId, forKey: .agentId)
+        try c.encodeIfPresent(model, forKey: .model)
+        try c.encodeIfPresent(effort, forKey: .effort)
+        try c.encodeIfPresent(mode, forKey: .mode)
+        try c.encode(paused, forKey: .paused)
+        try c.encodeIfPresent(activeSessionId, forKey: .activeSessionId)
+        try c.encode(soulMarkdown, forKey: .soulMarkdown)
+        try c.encode(workspacePath, forKey: .workspacePath)
+        try c.encode(status, forKey: .status)
+        try c.encode(watches, forKey: .watches)
+        try c.encode(escalations, forKey: .escalations)
+        try c.encode(pendingEscalationCount, forKey: .pendingEscalationCount)
+        try c.encode(memoryCount, forKey: .memoryCount)
+        try c.encode(createdAt, forKey: .createdAt)
+        try c.encode(updatedAt, forKey: .updatedAt)
     }
 }
 
@@ -285,7 +389,7 @@ public struct BotDraft: Sendable, Equatable {
     public let agentId: String
     public let model: String?
     public let effort: String?
-    public let proxyPolicy: BotProxyPolicy
+    public let mode: String?
     public let soulMarkdown: String?
 
     public init(
@@ -295,7 +399,7 @@ public struct BotDraft: Sendable, Equatable {
         agentId: String,
         model: String? = nil,
         effort: String? = nil,
-        proxyPolicy: BotProxyPolicy = .safeAuto,
+        mode: String? = nil,
         soulMarkdown: String? = nil
     ) {
         self.name = name
@@ -304,7 +408,7 @@ public struct BotDraft: Sendable, Equatable {
         self.agentId = agentId
         self.model = model
         self.effort = effort
-        self.proxyPolicy = proxyPolicy
+        self.mode = mode
         self.soulMarkdown = soulMarkdown
     }
 }
@@ -315,7 +419,7 @@ public struct BotPatch: Sendable, Equatable {
     public var agentId: String?
     public var model: String??
     public var effort: String??
-    public var proxyPolicy: BotProxyPolicy?
+    public var mode: String??
     public var paused: Bool?
 
     public init(
@@ -324,7 +428,7 @@ public struct BotPatch: Sendable, Equatable {
         agentId: String? = nil,
         model: String?? = nil,
         effort: String?? = nil,
-        proxyPolicy: BotProxyPolicy? = nil,
+        mode: String?? = nil,
         paused: Bool? = nil
     ) {
         self.name = name
@@ -332,12 +436,11 @@ public struct BotPatch: Sendable, Equatable {
         self.agentId = agentId
         self.model = model
         self.effort = effort
-        self.proxyPolicy = proxyPolicy
+        self.mode = mode
         self.paused = paused
     }
 }
 
 public struct BotFilesPayload: Codable, Sendable, Equatable {
     public let soul: String
-    public let memory: String
 }

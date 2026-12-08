@@ -18,6 +18,7 @@ import {
   type MemoryImportResult,
   type MemoryImportScan,
   type MemoryImportSource,
+  type MemoryLayer,
   type MemoryOverview,
   type MemoryScope,
   type MemorySource,
@@ -28,7 +29,7 @@ import { writeFileAtomic, type LogFn } from '../storage'
 import { claudeMemoryDir, readClaudeMemory, type ClaudeMemory } from './claude-import'
 import { formatEntry, newId, normalizeBody, oneLine, parseEntry } from './entry-file'
 import { MemoryError } from './errors'
-import { indexText } from './index-text'
+import { botIndexText, formatProjectMemoryLines, indexText } from './index-text'
 import { secretKind } from './secrets'
 
 export { MemoryError, type MemoryErrorCode } from './errors'
@@ -59,7 +60,7 @@ const PLATFORM = process.platform as Platform
 /** What a write replaced, to put it back while the entry is as the write left it. */
 interface UndoRecord {
   version: number
-  layer: 'global' | 'project'
+  layer: MemoryLayer
   project: string | null
   memoryId: string
   /** The file's text before the write; null when the write made it. */
@@ -79,9 +80,10 @@ interface ImportPlan {
 
 /** A layer's folder and what its MEMORY.md is headed with. */
 interface Layer {
+  kind: MemoryLayer
   dir: string
   heading: string
-  /** The project as Sarto lists it; null for global memory. */
+  /** The project as Sarto lists it; null for global or bot memory. */
   project: { path: string; name: string } | null
 }
 
@@ -208,8 +210,23 @@ export class MemoryService {
     return this.deps.projects().find((known) => pathKey(known.path, PLATFORM) === key) ?? null
   }
 
+  /** Resolves a local project by exact path or unambiguous case-insensitive display name. */
+  resolveProject(ref: string): { path: string; name: string } | null {
+    const trimmed = ref.trim()
+    if (!trimmed) return null
+    const byPath = this.knownProject(trimmed)
+    if (byPath) return byPath
+    const lower = trimmed.toLowerCase()
+    const byName = this.deps.projects().filter((p) => p.name.trim().toLowerCase() === lower)
+    if (byName.length === 1) return byName[0]!
+    const byBase = this.deps.projects().filter((p) => path.basename(p.path).toLowerCase() === lower)
+    if (byBase.length === 1) return byBase[0]!
+    return null
+  }
+
   private projectLayer(known: { path: string; name: string }): Layer {
     return {
+      kind: 'project',
       dir: path.join(this.deps.root, 'projects', projectDirName(known.path)),
       heading: `Project memory: ${oneLine(known.name)}`,
       project: known,
@@ -217,12 +234,27 @@ export class MemoryService {
   }
 
   private globalLayer(): Layer {
-    return { dir: path.join(this.deps.root, 'global'), heading: 'Global memory', project: null }
+    return {
+      kind: 'global',
+      dir: path.join(this.deps.root, 'global'),
+      heading: 'Global memory',
+      project: null,
+    }
+  }
+
+  private botLayer(): Layer {
+    return {
+      kind: 'bot',
+      dir: path.join(this.deps.root, 'bot'),
+      heading: 'Bot memory',
+      project: null,
+    }
   }
 
   /** The scope's layer; a project Sarto does not list has none. */
   private layer(scope: MemoryScope): Layer {
     if (scope.layer === 'global') return this.globalLayer()
+    if (scope.layer === 'bot') return this.botLayer()
     const known = this.knownProject(scope.project)
     if (!known) throw new MemoryError('not_found', `Sarto has no project at ${scope.project}.`)
     return this.projectLayer(known)
@@ -434,9 +466,13 @@ export class MemoryService {
           count: (await this.ids(this.projectLayer(project))).length,
         })),
       )
-      const [global, scan] = await Promise.all([this.list({ layer: 'global' }), this.importScan()])
+      const [global, bot, scan] = await Promise.all([
+        this.list({ layer: 'global' }),
+        this.list({ layer: 'bot' }),
+        this.importScan(),
+      ])
       const importable = scan.sources.reduce((sum, source) => sum + source.entries.length, 0)
-      const value: MemoryOverview = { enabled: this.on, global, projects, importable }
+      const value: MemoryOverview = { enabled: this.on, global, bot, projects, importable }
       if (this.overviewVersion === startVersion) {
         this.overviewCache = { at: this.now(), key, value }
       }
@@ -489,7 +525,7 @@ export class MemoryService {
       const undo = await this.recordUndo(layer, entry.id, before, text)
       this.deps.log(
         'info',
-        `Memory ${existing ? 'updated' : 'added'} ${layer.project ? 'project' : 'global'} entry ${entry.id}${by.agentId ? ` for ${by.agentId}` : ''}`,
+        `Memory ${existing ? 'updated' : 'added'} ${layer.kind} entry ${entry.id}${by.agentId ? ` for ${by.agentId}` : ''}`,
       )
       this.changed()
       return { entry, undo }
@@ -513,7 +549,7 @@ export class MemoryService {
       const undo = await this.recordUndo(layer, id, before, null)
       this.deps.log(
         'info',
-        `Memory removed ${layer.project ? 'project' : 'global'} entry ${id}${by.agentId ? ` for ${by.agentId}` : ''}`,
+        `Memory removed ${layer.kind} entry ${id}${by.agentId ? ` for ${by.agentId}` : ''}`,
       )
       this.changed()
       return { undo, title: entry.title }
@@ -562,7 +598,7 @@ export class MemoryService {
     const id = `${now.toString(36).padStart(9, '0')}-${randomBytes(4).toString('hex')}`
     const record: UndoRecord = {
       version: UNDO_VERSION,
-      layer: layer.project ? 'project' : 'global',
+      layer: layer.kind,
       project: layer.project?.path ?? null,
       memoryId,
       before,
@@ -592,8 +628,8 @@ export class MemoryService {
     try {
       const record = JSON.parse(text) as UndoRecord
       const valid =
-        (record.layer === 'global' || record.layer === 'project') &&
-        (record.layer === 'global' || typeof record.project === 'string') &&
+        (record.layer === 'global' || record.layer === 'project' || record.layer === 'bot') &&
+        (record.layer !== 'project' || typeof record.project === 'string') &&
         typeof record.memoryId === 'string' &&
         MEMORY_ID.test(record.memoryId) &&
         (record.before === null || typeof record.before === 'string') &&
@@ -612,7 +648,12 @@ export class MemoryService {
       if (!record) return 'gone'
       const known = record.project === null ? null : this.knownProject(record.project)
       if (record.layer === 'project' && !known) return 'gone'
-      const layer = known ? this.projectLayer(known) : this.globalLayer()
+      const layer =
+        record.layer === 'bot'
+          ? this.botLayer()
+          : known
+            ? this.projectLayer(known)
+            : this.globalLayer()
       const file = path.join(layer.dir, `${record.memoryId}.md`)
       const current = await readText(file)
       const asLeft =
@@ -650,6 +691,51 @@ export class MemoryService {
     }
     const entries = await this.readLayer(this.projectLayer(known))
     return indexText({ project: { name: known.name, entries }, global, tools })
+  }
+
+  /**
+   * The memory block a Commander Bot session starts with: its exclusive `bot` layer, `global`
+   * memory, and a compact roster of local projects that hold project memory.
+   */
+  async botIndex(tools: boolean): Promise<string> {
+    const [bot, global, projectsCounts] = await Promise.all([
+      this.list({ layer: 'bot' }),
+      this.list({ layer: 'global' }),
+      Promise.all(
+        this.deps.projects().map(async (project) => ({
+          name: project.name,
+          path: project.path,
+          count: (await this.ids(this.projectLayer(project))).length,
+        })),
+      ),
+    ])
+    const projectsWithMemory = projectsCounts
+      .filter((p) => p.count > 0)
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
+    return botIndexText({ bot, global, projectsWithMemory, tools })
+  }
+
+  /** Count of entries in the Commander Bot's exclusive memory layer. */
+  async botEntryCount(): Promise<number> {
+    return (await this.ids(this.botLayer())).length
+  }
+
+  /** Compact project memory index lines for attaching to fleet events / pending requests. */
+  async projectIndexLines(
+    projectRef: string,
+    maxBytes = 2_400,
+  ): Promise<{ projectName: string; projectPath: string; lines: string[]; total: number } | null> {
+    const known = this.resolveProject(projectRef)
+    if (!known) return null
+    const entries = await this.readLayer(this.projectLayer(known))
+    if (entries.length === 0) return null
+    const formatted = formatProjectMemoryLines(entries, maxBytes)
+    return {
+      projectName: known.name,
+      projectPath: known.path,
+      lines: formatted.lines,
+      total: formatted.total,
+    }
   }
 
   // Import from Claude Code's own memory.

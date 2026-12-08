@@ -4,7 +4,7 @@ import Testing
 
 @Suite("BotProtocolTests")
 struct BotProtocolTests {
-    @Test("Decodes bots.changed HostEvent envelope")
+    @Test("Decodes bots.changed HostEvent envelope for singleton multi-session Bot")
     func decodesBotsChangedEvent() throws {
         let json = """
         {
@@ -17,20 +17,20 @@ struct BotProtocolTests {
                 "name": "Commander",
                 "handle": "commander",
                 "description": "Fleet proxy",
-                "agentId": "claude-code",
-                "model": "claude-opus-4-6",
+                "agentId": "codex",
+                "model": "gpt-5.4",
                 "effort": "high",
-                "proxyPolicy": "safe_auto",
+                "mode": "default",
                 "paused": false,
-                "mainSessionId": "sess-main-1",
+                "activeSessionId": "sess-bot-2",
                 "soulMarkdown": "# Commander",
-                "memoryMarkdown": "# Memory",
                 "workspacePath": "/tmp/bots/bot-abc123/workspace",
                 "status": "watching",
                 "watches": [
                   {
                     "id": "watch-1",
                     "botId": "bot-abc123",
+                    "botSessionId": "sess-bot-2",
                     "hostId": null,
                     "hostName": "Mac-A",
                     "sessionId": "sess-a",
@@ -49,6 +49,7 @@ struct BotProtocolTests {
                 ],
                 "escalations": [],
                 "pendingEscalationCount": 0,
+                "memoryCount": 3,
                 "createdAt": 1000,
                 "updatedAt": 1001
               }
@@ -64,9 +65,15 @@ struct BotProtocolTests {
         }
         #expect(bots.count == 1)
         #expect(bots[0].id == "bot-abc123")
-        #expect(bots[0].proxyPolicy == .safeAuto)
+        #expect(bots[0].agentId == "codex")
+        #expect(bots[0].model == "gpt-5.4")
+        #expect(bots[0].effort == "high")
+        #expect(bots[0].mode == "default")
+        #expect(bots[0].activeSessionId == "sess-bot-2")
+        #expect(bots[0].memoryCount == 3)
         #expect(bots[0].status == .watching)
         #expect(bots[0].watches.count == 1)
+        #expect(bots[0].watches[0].botSessionId == "sess-bot-2")
         #expect(bots[0].watches[0].keepWarm == true)
     }
 

@@ -1646,7 +1646,7 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
       )
     case 'memory':
       return (
-        (value.layer === 'global' || value.layer === 'project') &&
+        (value.layer === 'global' || value.layer === 'project' || value.layer === 'bot') &&
         (value.action === 'remember' || value.action === 'update' || value.action === 'forget') &&
         (value.memoryId === null || typeof value.memoryId === 'string') &&
         typeof value.title === 'string' &&

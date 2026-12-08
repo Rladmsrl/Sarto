@@ -406,12 +406,29 @@ struct MacWorkbenchView: View {
                 .preferredColorScheme(state.palette.colorScheme)
         }
         .sheet(isPresented: $state.showingNewBotSheet) {
-            BotCreateOrEditSheet(state: state, editing: state.editingBot)
-                .focusEffectDisabled()
-                .environment(\.prismTokens, tokens)
-                .environment(\.prismL10n, l10n)
-                .environment(\.locale, state.language.resolvedLocale)
-                .preferredColorScheme(state.palette.colorScheme)
+            BotConfigSheet(
+                state: state,
+                editing: state.editingBot,
+                makeRunSetupSections: { selectedAgentID, selectedModelID, selectedEffortID, selectedModeID in
+                    botRunSetupSections(
+                        selectedAgentID: selectedAgentID,
+                        selectedModelID: selectedModelID,
+                        selectedEffortID: selectedEffortID,
+                        selectedModeID: selectedModeID,
+                        tokens: tokens,
+                        l10n: l10n
+                    )
+                },
+                onFixAgent: { id in
+                    state.showingNewBotSheet = false
+                    Task { @MainActor in runAgentFix(id) }
+                }
+            )
+            .focusEffectDisabled()
+            .environment(\.prismTokens, tokens)
+            .environment(\.prismL10n, l10n)
+            .environment(\.locale, state.language.resolvedLocale)
+            .preferredColorScheme(state.palette.colorScheme)
         }
         .background {
             // Dedicated sheet host so presenting the remote folder picker never collides with
@@ -975,7 +992,7 @@ struct MacWorkbenchView: View {
                         .padding(.top, 10)
                         .padding(.trailing, 18)
                         .transition(.opacity.combined(with: .move(edge: .top)))
-                } else if summary.bot?.role != .main, !state.bots.isEmpty {
+                } else if summary.bot?.role != .main, state.bot != nil {
                     SessionBotWatchPill(
                         state: state,
                         hostId: state.activeHostID,
@@ -4808,6 +4825,114 @@ struct MacWorkbenchView: View {
             }
         }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    /// Builds local agent/model/effort/mode sections for the Commander Bot fixed-model picker,
+    /// reusing the exact RunSetupPanelView catalog and favorites as New Session.
+    private func botRunSetupSections(
+        selectedAgentID: String,
+        selectedModelID: String?,
+        selectedEffortID: String?,
+        selectedModeID: String?,
+        tokens: PrismTokens,
+        l10n: PrismL10n
+    ) -> [PrismAgentMenuSection] {
+        let availability = state.agentAvailability
+        let installErrors = state.agentAvailabilityModel.installErrors
+        func canStart(_ agent: AgentStatusInfo) -> Bool {
+            availability[agent.id]?.canStart ?? (agent.state == "ready" || agent.state == "available")
+        }
+
+        let usedTokens = island.usageStore.agentTokens
+        let ordered = state.selectableAgents.sorted { lhs, rhs in
+            let lAvail = canStart(lhs)
+            let rAvail = canStart(rhs)
+            if lAvail != rAvail { return lAvail }
+            let lTokens = usedTokens[lhs.id] ?? 0
+            let rTokens = usedTokens[rhs.id] ?? 0
+            if lTokens != rTokens { return lTokens > rTokens }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
+
+        return ordered.map { agent in
+            let entry = availability[agent.id]
+            let brand = brandColor(for: agent.id, tokens: tokens)
+            let isSelected = agent.id == selectedAgentID
+            let option = PrismAgentSwitchOption(
+                id: agent.id,
+                name: agentDisplayName(for: agent.id),
+                brandColor: brand,
+                isCurrent: isSelected,
+                isAvailable: canStart(agent),
+                statusText: agent.state,
+                version: agent.version,
+                accountSummary: accountFooterNote(for: agent.id, l10n: l10n),
+                quotaLeftPercent: tightestQuotaLeftPercent(for: agent),
+                tag: entry?.tag,
+                problemText: installErrors[agent.id]
+                    ?? entry?.problem?.text
+                    ?? (entry?.fix != nil ? entry?.tag?.title : nil),
+                fixTitle: entry?.fixTitle
+            )
+
+            let baseCfg = state.configOptions(forAgent: agent.id, overrides: [:], includeStartMode: true)
+            var overrides: [String: JSONValue] = [:]
+            if isSelected {
+                if let m = selectedModelID, !m.isEmpty,
+                   let modelOpt = baseCfg.first(where: { $0.category == "model" && $0.type == "select" }) {
+                    overrides[modelOpt.id] = .string(m)
+                }
+                if let md = selectedModeID, !md.isEmpty,
+                   let modeOpt = baseCfg.first(where: { $0.category == "mode" && $0.type == "select" }) {
+                    overrides[modeOpt.id] = .string(md)
+                }
+                if let ef = selectedEffortID, !ef.isEmpty {
+                    let perModel = selectedModelID.flatMap { state.agentOptionsById[agent.id]?.levels?[$0] }
+                    let effOpt = perModel ?? baseCfg.first(where: { $0.category == "thought_level" || $0.id == "effort" })
+                    if let effOpt {
+                        overrides[effOpt.id] = .string(ef)
+                    }
+                }
+            }
+            let cfg = overrides.isEmpty
+                ? baseCfg
+                : state.configOptions(forAgent: agent.id, overrides: overrides, includeStartMode: true)
+
+            let modelOpt = cfg.first(where: { $0.category == "model" && $0.type == "select" })
+            let rawModelVal = isSelected ? (selectedModelID ?? modelOpt?.value.stringValue) : modelOpt?.value.stringValue
+            let shownModelID = rawModelVal.flatMap { v in
+                modelOpt?.choices?.first(where: { $0.value == v })?.shownAs ?? v
+            }
+            let models: [PrismModelOption] = modelOpt.map {
+                modelMenuOptions(for: $0, agentId: agent.id, brand: brand)
+            } ?? []
+
+            let modeOpt = cfg.first(where: { $0.category == "mode" && $0.type == "select" })
+            let modes: [PrismModeOption] = (modeOpt?.choices ?? []).map {
+                PrismModeOption(
+                    id: $0.value,
+                    name: $0.name,
+                    description: $0.description ?? "",
+                    look: SartoState.modeLookKind(for: $0.value)
+                )
+            }
+
+            let resolvedEffort = state.resolveEffort(for: cfg)
+
+            return PrismAgentMenuSection(
+                agent: option,
+                models: models,
+                selectedModelID: shownModelID,
+                pinnedModelIDs: state.agentOptionsById[agent.id]?.keptModels.pinned ?? [],
+                canManagePinnedModels: state.canPinModels(forAgent: agent.id),
+                modes: modes,
+                selectedModeID: isSelected ? (selectedModeID ?? modeOpt?.value.stringValue) : modeOpt?.value.stringValue,
+                effortTitle: resolvedEffort?.title,
+                effortLevels: resolvedEffort?.levels ?? [],
+                selectedEffortID: isSelected ? (selectedEffortID ?? resolvedEffort?.selectedID) : resolvedEffort?.selectedID,
+                toggles: []
+            )
+        }
     }
 
     private func availableAgentMenuSections(

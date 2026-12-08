@@ -13,6 +13,8 @@ import {
 import type { PortChannel } from '@shared/port-channel'
 import { HostError } from '../errors'
 import { HostBridge } from '../host-bridge'
+import { MemoryService } from '../memory/service'
+import { MemoryTools } from '../memory/tools'
 import { RemoteHostPeer } from '../remote-claude/client'
 import { BotManager, type BotManagerDeps } from './manager'
 import { BotAdminTools } from './tools'
@@ -101,8 +103,8 @@ describe('shared bots helpers', () => {
     expect(normalizeGitRemoteFingerprint('')).toBeNull()
   })
 
-  it('enforces host-side proxy guard rules across policies', () => {
-    const safeToolReq: Pick<
+  it('enforces non-negotiable host guardrails while letting AI judge scope/risk autonomously', () => {
+    const toolReq: Pick<
       BotPendingRequestSnapshot,
       'kind' | 'risky' | 'options' | 'toolTitle' | 'questions'
     > = {
@@ -116,41 +118,18 @@ describe('shared bots helpers', () => {
       ],
     }
 
-    // Bots can NEVER grant permanent allow_always under any policy.
-    expect(
-      evaluateBotProxyGuard('full_proxy', safeToolReq, { optionId: 'allow_always' }),
-    ).toMatchObject({ allowed: false, code: 'always_forbidden' })
-
-    // questions_only forbids tool approvals, but allows rejection steering.
-    expect(
-      evaluateBotProxyGuard('questions_only', safeToolReq, { optionId: 'allow_once' }),
-    ).toMatchObject({ allowed: false, code: 'policy_forbids' })
-    expect(
-      evaluateBotProxyGuard('questions_only', safeToolReq, { optionId: 'reject_once' }),
-    ).toEqual({
-      allowed: true,
+    // Bots can NEVER grant permanent allow_always.
+    expect(evaluateBotProxyGuard(toolReq, { optionId: 'allow_always' })).toMatchObject({
+      allowed: false,
+      code: 'always_forbidden',
     })
 
-    // safe_auto allows non-risky, refuses risky.
-    expect(evaluateBotProxyGuard('safe_auto', safeToolReq, { optionId: 'allow_once' })).toEqual({
+    // One-time approvals (normal or risky when explicitly authorized by owner) and rejections pass.
+    expect(evaluateBotProxyGuard(toolReq, { optionId: 'allow_once' })).toEqual({ allowed: true })
+    expect(evaluateBotProxyGuard(toolReq, { optionId: 'reject_once' })).toEqual({ allowed: true })
+    expect(evaluateBotProxyGuard({ ...toolReq, risky: true }, { optionId: 'allow_once' })).toEqual({
       allowed: true,
     })
-    expect(
-      evaluateBotProxyGuard(
-        'safe_auto',
-        { ...safeToolReq, risky: true },
-        { optionId: 'allow_once' },
-      ),
-    ).toMatchObject({ allowed: false, code: 'risky_command' })
-
-    // full_proxy allows single-use risky commands.
-    expect(
-      evaluateBotProxyGuard(
-        'full_proxy',
-        { ...safeToolReq, risky: true },
-        { optionId: 'allow_once' },
-      ),
-    ).toEqual({ allowed: true })
 
     // Secret questions are ALWAYS refused so passwords come from the human.
     const secretQ: Pick<
@@ -173,7 +152,7 @@ describe('shared bots helpers', () => {
       ],
     }
     expect(
-      evaluateBotProxyGuard('full_proxy', secretQ, {
+      evaluateBotProxyGuard(secretQ, {
         answers: [{ question: 0, choices: [], text: 'guessed' }],
       }),
     ).toMatchObject({ allowed: false, code: 'secret_question' })
@@ -182,9 +161,12 @@ describe('shared bots helpers', () => {
 
 describe('BotManager & BotAdminTools', () => {
   let tmpDir: string
+  let memory: MemoryService
+  let memoryTools: MemoryTools
   let manager: BotManager
   let tools: BotAdminTools
   let sessionsMap: Map<string, SessionSummary>
+  let createdLocalParams: unknown[]
   let pendingMap: Map<string, BotPendingRequestSnapshot[]>
   let sentMessages: { sessionId: string; text: string; bot?: FromBot }[]
   let respondedPermissions: { sessionId: string; requestId: string; bot?: FromBot }[]
@@ -196,6 +178,7 @@ describe('BotManager & BotAdminTools', () => {
   beforeEach(async () => {
     tmpDir = await mkdtemp(path.join(os.tmpdir(), 'sarto-bots-test-'))
     sessionsMap = new Map()
+    createdLocalParams = []
     pendingMap = new Map()
     sentMessages = []
     respondedPermissions = []
@@ -203,6 +186,14 @@ describe('BotManager & BotAdminTools', () => {
     escalations = []
     remoteCreatedParams = []
     remotePeerEmit = null
+
+    memory = new MemoryService({
+      root: path.join(tmpDir, 'memory'),
+      log: () => {},
+      projects: () => [{ path: '/Users/dev/sarto', name: 'sarto' }],
+      claudeAgents: () => [],
+    })
+    await memory.load()
 
     const hostBridge = new HostBridge({
       localHostName: () => 'Mac-A',
@@ -256,6 +247,27 @@ describe('BotManager & BotAdminTools', () => {
             }
           }
           if (method === 'sessions.keepWarm') return undefined
+          if (method === 'memory.overview') {
+            return {
+              enabled: true,
+              global: [],
+              projects: [{ path: '/srv/sarto', name: 'sarto', count: 1 }],
+              importable: 0,
+            }
+          }
+          if (method === 'memory.list') {
+            return [
+              {
+                id: 'remote-deploy-rule',
+                title: 'Remote deploy rule',
+                description: 'Never force-push main on Mac-B',
+                body: 'Always run tests before tagging.',
+                createdAt: 1,
+                updatedAt: 2,
+                source: { agentId: null, sessionId: null },
+              },
+            ]
+          }
           return null
         })
         remotePeerEmit = fake.emit
@@ -306,7 +318,24 @@ describe('BotManager & BotAdminTools', () => {
         gitRemoteFingerprint: 'github.com/rladmsrl/sarto',
         recentCommits: [],
       }),
-      listLocalSessions: () => [],
+      listLocalSessions: () =>
+        [...sessionsMap.values()].map((s) => ({
+          hostId: null,
+          hostName: 'Mac-A',
+          id: s.id,
+          title: s.title,
+          agentId: s.agentId,
+          projectPath: s.projectPath,
+          branch: s.branch,
+          worktree: false,
+          status: s.status,
+          permissionCount: s.permissionCount,
+          updatedAt: s.updatedAt,
+          createdAt: s.createdAt,
+          archived: s.archivedAt !== null,
+          lastTurnEndedAt: s.lastTurn?.endedAt ?? null,
+          bot: s.bot ?? null,
+        })),
       inspectLocalSession: async (sessionId) => {
         const summary = sessionsMap.get(sessionId)
         if (!summary) throw new HostError('not_found', 'missing')
@@ -320,12 +349,13 @@ describe('BotManager & BotAdminTools', () => {
       },
       historyLocalSession: async () => ({ turns: [], moreBefore: null }),
       createLocalSession: async (params) => {
+        createdLocalParams.push(params)
         const id = `sess-created-${seq++}`
         const summary = makeSummary({
           id,
           agentId: params.agentId,
           projectPath: params.projectPath ?? '/tmp/scratch',
-          title: params.title ?? 'Untitled',
+          title: params.title ?? null,
           status: 'ready',
           bot: params.bot ?? null,
         })
@@ -353,6 +383,7 @@ describe('BotManager & BotAdminTools', () => {
       },
       localSessionSummary: (sessionId) => sessionsMap.get(sessionId) ?? null,
       deleteBotSessions: async () => {},
+      memory,
       onBotsChanged: () => {},
       onEscalation: (esc) => escalations.push(esc),
       log: () => {},
@@ -361,6 +392,15 @@ describe('BotManager & BotAdminTools', () => {
     manager = new BotManager(deps)
     await manager.load()
     tools = new BotAdminTools(manager)
+    memoryTools = new MemoryTools({
+      service: memory,
+      projectOf: () => null,
+      isBotSession: (sessionId) => manager.isBotMainSession(sessionId),
+      remoteProjectMemories: (host, project) => manager.readProjectMemoryEntries(host, project),
+      written: () => {},
+      proposed: () => 'added',
+      agentOf: () => 'claude-code',
+    })
   })
 
   afterEach(async () => {
@@ -368,14 +408,196 @@ describe('BotManager & BotAdminTools', () => {
     await rm(tmpDir, { recursive: true, force: true })
   })
 
-  it('supports Scenario 1: watch with keepWarm, proxy Q&A, risky escalation, turn_end wakeup, and in-place send', async () => {
+  it('enforces singleton Bot and supports multiple context-isolated sessions with fixed model inheritance', async () => {
+    const bot = await manager.create({
+      name: '替身总控',
+      agentId: 'codex',
+      model: 'gpt-5.4',
+      effort: 'high',
+      mode: 'default',
+    })
+    await expect(manager.create({ name: 'Second Bot', agentId: 'claude-code' })).rejects.toThrow(
+      /Only one Commander Bot/,
+    )
+
+    const chatA = await manager.newSession(bot.id, { title: 'Release Track' })
+    const chatB = await manager.newSession(bot.id, { title: 'Bugfix Track' })
+    expect(chatA.id).not.toBe(chatB.id)
+    expect(createdLocalParams[0]).toMatchObject({
+      agentId: 'codex',
+      options: { model: 'gpt-5.4', effort: 'high', mode: 'default' },
+      bot: { botId: bot.id, role: 'main' },
+    })
+    expect(manager.isBotMainSession(chatA.id)).toBe(true)
+    expect(manager.isBotMainSession(chatB.id)).toBe(true)
+
+    // Chat A watches Session X; Chat B watches Session Y.
+    const sessX = makeSummary({
+      id: 'sess-x',
+      projectPath: '/Users/dev/sarto',
+      status: 'running',
+      title: 'Session X',
+    })
+    const sessY = makeSummary({
+      id: 'sess-y',
+      projectPath: '/Users/dev/sarto',
+      status: 'running',
+      title: 'Session Y',
+    })
+    sessionsMap.set('sess-x', sessX)
+    sessionsMap.set('sess-y', sessY)
+
+    await tools.call(
+      'watch_session',
+      { id: 'sess-x', proxy: true, note: 'Track X' },
+      { sessionId: chatA.id, project: bot.workspacePath },
+    )
+    await tools.call(
+      'watch_session',
+      { id: 'sess-y', proxy: true, note: 'Track Y' },
+      { sessionId: chatB.id, project: bot.workspacePath },
+    )
+
+    // Project memory for /Users/dev/sarto should automatically attach when Session X asks permission.
+    await memory.save(
+      { layer: 'project', project: '/Users/dev/sarto' },
+      null,
+      {
+        title: 'Release Guard',
+        description: 'Always run pnpm test before tagging',
+        body: 'Verify full test suite passes.',
+      },
+      { agentId: null, sessionId: null },
+    )
+
+    const permX: BotPendingRequestSnapshot = {
+      requestId: 'req-x1',
+      hostId: null,
+      hostName: 'Mac-A',
+      sessionId: 'sess-x',
+      sessionTitle: 'Session X',
+      toolEntryId: 'ex1',
+      toolKind: 'execute',
+      toolTitle: 'pnpm test',
+      risky: false,
+      kind: 'permission',
+      options: [{ id: 'allow_once', name: 'Allow once', kind: 'allow_once' }],
+      askedAt: Date.now(),
+    }
+    pendingMap.set('sess-x', [permX])
+    manager.handleLocalPermissionAdded(permX)
+
+    await vi.waitFor(() =>
+      expect(sentMessages.some((m) => m.sessionId === chatA.id && m.text.includes('req-x1'))).toBe(
+        true,
+      ),
+    )
+    const msgToA = sentMessages.find((m) => m.sessionId === chatA.id && m.text.includes('req-x1'))!
+    expect(msgToA.text).toContain('<project-memory-index')
+    expect(msgToA.text).toContain('Release Guard')
+    expect(sentMessages.some((m) => m.sessionId === chatB.id && m.text.includes('req-x1'))).toBe(
+      false,
+    )
+
+    // Session Y finishes turn -> routes strictly back to Chat B.
+    const finishedY = makeSummary({
+      id: 'sess-y',
+      projectPath: '/Users/dev/sarto',
+      status: 'ready',
+      title: 'Session Y',
+      lastTurn: { reason: 'end_turn', endedAt: Date.now() + 2_000, summary: 'Fixed' },
+    })
+    sessionsMap.set('sess-y', finishedY)
+    manager.handleLocalSessionSummary(finishedY)
+
+    await vi.waitFor(() =>
+      expect(sentMessages.some((m) => m.sessionId === chatB.id && m.text.includes('sess-y'))).toBe(
+        true,
+      ),
+    )
+    expect(sentMessages.some((m) => m.sessionId === chatA.id && m.text.includes('sess-y'))).toBe(
+      false,
+    )
+  })
+
+  it('gives Bot sessions exclusive structured bot memory plus read access to local and remote project memories', async () => {
+    const bot = await manager.create({ name: '替身总控', agentId: 'claude-code' })
+    const chat = await manager.newSession(bot.id)
+
+    await memory.save(
+      { layer: 'project', project: '/Users/dev/sarto' },
+      null,
+      {
+        title: 'Test Rule',
+        description: 'Run vitest before commit',
+        body: 'Always run pnpm test.',
+      },
+      { agentId: null, sessionId: null },
+    )
+
+    // Bot saves to its exclusive `bot` memory layer by default.
+    const saved = await memoryTools.call(
+      { sessionId: chat.id, project: bot.workspacePath },
+      'remember',
+      {
+        title: 'Review Model Preference',
+        description: 'Prefer Codex high for code reviews',
+        body: 'User prefers dispatching code review sessions on Codex with high effort.',
+      },
+    )
+    expect(saved.isError).toBeFalsy()
+    await manager.refreshMemoryCount()
+    expect(manager.get(bot.id)?.memoryCount).toBe(1)
+
+    // Bot can read local project memory by project name.
+    const localProj = await memoryTools.call(
+      { sessionId: chat.id, project: bot.workspacePath },
+      'list_memories',
+      { layer: 'project', project: 'sarto' },
+    )
+    expect(localProj.isError).toBeFalsy()
+    expect(JSON.stringify(localProj.content)).toContain('Test Rule')
+
+    // Bot can read remote project memory over HostBridge.
+    const remoteProj = await memoryTools.call(
+      { sessionId: chat.id, project: bot.workspacePath },
+      'read_memory',
+      { layer: 'project', project: 'sarto', host: 'Mac-B', id: 'remote-deploy-rule' },
+    )
+    expect(remoteProj.isError).toBeFalsy()
+    expect(JSON.stringify(remoteProj.content)).toContain('Always run tests before tagging.')
+
+    // Project memory is read-only from the Bot.
+    const writeProj = await memoryTools.call(
+      { sessionId: chat.id, project: bot.workspacePath },
+      'remember',
+      {
+        layer: 'project',
+        title: 'Should fail',
+        description: 'Read only',
+        body: 'Not allowed',
+      },
+    )
+    expect(writeProj.isError).toBe(true)
+
+    // Bot startup memory index contains bot memory and lists local project with memory.
+    const idx = await memory.botIndex(true)
+    expect(idx).toContain('Review Model Preference')
+    expect(idx).toContain('sarto (/Users/dev/sarto): 1 entry')
+  })
+
+  it('supports Scenario 1: watch with keepWarm, autonomous AI proxy, allow_always guardrail, escalation, turn_end wakeup, and in-place send', async () => {
     const bot = await manager.create({
       name: '总控替身',
       agentId: 'claude-code',
-      proxyPolicy: 'safe_auto',
     })
     const main = await manager.openMainSession(bot.id)
-    const sessionA = makeSummary({ id: 'sess-a', status: 'running', title: 'Session A' })
+    const sessionA = makeSummary({
+      id: 'sess-a',
+      projectPath: '/Users/dev/sarto',
+      status: 'running',
+      title: 'Session A',
+    })
     sessionsMap.set('sess-a', sessionA)
 
     // 1. Bot watches running Session A with keepWarm + proxy
@@ -441,7 +663,7 @@ describe('BotManager & BotAdminTools', () => {
       },
     ])
 
-    // 3. Session A asks for a RISKY command -> safe_auto refuses Bot allow -> Bot escalates to human
+    // 3. Session A asks for a command -> host blocks permanent allow_always, Bot escalates to human
     const riskyReq: BotPendingRequestSnapshot = {
       requestId: 'req-risky',
       hostId: null,
@@ -456,6 +678,7 @@ describe('BotManager & BotAdminTools', () => {
       kind: 'permission',
       options: [
         { id: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+        { id: 'allow_always', name: 'Allow always', kind: 'allow_always' },
         { id: 'reject_once', name: 'Reject', kind: 'reject_once' },
       ],
       askedAt: Date.now(),
@@ -463,11 +686,11 @@ describe('BotManager & BotAdminTools', () => {
     pendingMap.set('sess-a', [riskyReq])
     const blocked = await tools.call(
       'answer_session_request',
-      { session_id: 'sess-a', request_id: 'req-risky', option_id: 'allow_once' },
+      { session_id: 'sess-a', request_id: 'req-risky', option_id: 'allow_always' },
       { sessionId: main.id, project: bot.workspacePath },
     )
     expect(blocked.isError).toBe(true)
-    expect(JSON.stringify(blocked.content)).toContain('risky')
+    expect(JSON.stringify(blocked.content)).toContain('allow_always')
 
     const escRes = await tools.call(
       'escalate_session_request',
@@ -481,6 +704,7 @@ describe('BotManager & BotAdminTools', () => {
     )
     expect(escRes.isError).toBeFalsy()
     expect(escalations).toHaveLength(1)
+    expect(escalations[0]!.botSessionId).toBe(main.id)
 
     // Human approves escalation -> target session settled & Bot notified
     await manager.respondEscalation(bot.id, escalations[0]!.id, { optionId: 'allow_once' })

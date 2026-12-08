@@ -381,8 +381,12 @@ public final class SartoState {
     public var isLoadingRemoteClaudeHosts: Bool = false
     /// Active remote Claude Code runs currently hosted by this computer.
     public var remoteClaudeActiveRuns: [RemoteClaudeActiveRun] = []
-    /// Commander Bots (Digital Twin / Fleet Proxy) hosted on this computer's local daemon.
+    /// Singleton Commander Bot (Digital Twin / Fleet Proxy) hosted on this computer's local daemon.
     public var bots: [BotView] = []
+    /// Cached structured entries in Sarto's exclusive `bot` memory layer.
+    public var botMemories: [MemoryEntryInfo] = []
+    /// Local projects with Sarto project memory counts, for browsing in the Bot Inspector.
+    public var botMemoryProjects: [MemoryProjectInfo] = []
     public var showingNewBotSheet: Bool = false
     public var editingBot: BotView? = nil
     public var showBotInspector: Bool = true
@@ -4556,6 +4560,9 @@ public final class SartoState {
 
         case .memoryChanged:
             memoryChangeRevision &+= 1
+            if activeHostID == Self.localHostID, !bots.isEmpty {
+                Task { await refreshBotMemories() }
+            }
 
         case .marketKeysChanged:
             marketKeysChangeRevision &+= 1

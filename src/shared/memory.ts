@@ -3,11 +3,15 @@
 
 import type { AgentId } from './agents'
 
-/** Global memory is about the user and used in every session; project memory in its project's. */
-export type MemoryLayer = 'global' | 'project'
+/**
+ * Global memory is about the user and used in every session; project memory in its project's;
+ * bot memory holds the Commander Bot's standing orchestration & proxy preferences.
+ */
+export type MemoryLayer = 'global' | 'project' | 'bot'
 
-/** Where an entry lives: the global layer, or a project's by the project's folder path. */
-export type MemoryScope = { layer: 'global' } | { layer: 'project'; project: string }
+/** Where an entry lives: the global layer, a project's by its folder path, or the Commander Bot's. */
+export type MemoryScope =
+  { layer: 'global' } | { layer: 'project'; project: string } | { layer: 'bot' }
 
 /** Who last wrote an entry: an agent in a session, or the user when both are null. */
 export interface MemorySource {
@@ -65,6 +69,7 @@ export interface MemoryProject {
 export interface MemoryOverview {
   enabled: boolean
   global: MemoryEntry[]
+  bot?: MemoryEntry[]
   projects: MemoryProject[]
   /** Entries in the agents' own memories, for projects Sarto knows, not imported yet. */
   importable: number
@@ -105,7 +110,7 @@ export interface MemoryImportResult {
 export function isMemoryScope(value: unknown): value is MemoryScope {
   if (typeof value !== 'object' || value === null) return false
   const scope = value as Record<string, unknown>
-  if (scope.layer === 'global') return Object.keys(scope).length === 1
+  if (scope.layer === 'global' || scope.layer === 'bot') return Object.keys(scope).length === 1
   return (
     scope.layer === 'project' &&
     typeof scope.project === 'string' &&

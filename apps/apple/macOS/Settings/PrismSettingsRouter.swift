@@ -400,18 +400,20 @@ final class PrismSettingsRouter {
 
 enum MemoryScopeSelection: Equatable, Hashable {
     case global
+    case bot
     case project(path: String, name: String)
 
     var layer: String {
         switch self {
         case .global: return "global"
+        case .bot: return "bot"
         case .project: return "project"
         }
     }
 
     var projectPath: String? {
         switch self {
-        case .global: return nil
+        case .global, .bot: return nil
         case .project(let path, _): return path
         }
     }
@@ -706,6 +708,8 @@ final class PrismSettingsStore {
         } catch {
             if case .global = scope, let g = memoryOverview?.global {
                 memoryEntries = g
+            } else if case .bot = scope, let b = memoryOverview?.bot {
+                memoryEntries = b
             } else {
                 memoryEntries = []
                 showError(error.localizedDescription)

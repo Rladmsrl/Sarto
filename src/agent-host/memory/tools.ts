@@ -179,15 +179,149 @@ export const MEMORY_TOOLS: Tool[] = [
   },
 ]
 
+const BOT_READ_LAYER = {
+  type: 'string',
+  enum: ['bot', 'project', 'global'],
+  description:
+    'bot: Commander Bot exclusive memory. project: a project memory (pass project, and optional host). global: user-wide memory.',
+}
+const BOT_WRITE_LAYER = {
+  type: 'string',
+  enum: ['bot', 'global'],
+  description:
+    'bot: Commander Bot exclusive memory (saved immediately, with Undo). global: user-wide memory (proposed to the user for approval).',
+}
+const PROJECT_ARG = {
+  type: 'string',
+  maxLength: 512,
+  description:
+    'When layer is "project", the project folder path or project name whose memory to inspect.',
+}
+const HOST_ARG = {
+  type: 'string',
+  maxLength: 200,
+  description:
+    'Optional remote host id or name from list_targets when inspecting a remote project memory; omit for this computer.',
+}
+
+/** Memory tool definitions exposed to Commander Bot sessions (bot exclusive + project read + global). */
+export const BOT_MEMORY_TOOLS: Tool[] = [
+  {
+    name: LIST_MEMORIES_TOOL,
+    title: 'List memories (Bot, project, or global)',
+    description:
+      "Lists entries in Sarto's memory: the Commander Bot's own exclusive memory (layer='bot'), " +
+      "global user memory (layer='global'), or any local/remote project's memory " +
+      "(layer='project' with project path or name, plus optional host). Omit layer to list bot and global memories.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        layer: { ...BOT_READ_LAYER, description: 'One layer; bot + global when omitted.' },
+        project: PROJECT_ARG,
+        host: HOST_ARG,
+        query: {
+          type: 'string',
+          maxLength: QUERY_CHARS,
+          description:
+            'Keeps entries whose id, title, description or body holds every word of it, ignoring case and accents.',
+        },
+        offset: {
+          type: 'integer',
+          minimum: 0,
+          description: 'Where the page starts; 0 when omitted.',
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: READ_MEMORY_TOOL,
+    title: 'Read a memory entry',
+    description:
+      "Reads one entry of Sarto's memory in full. Pass layer ('bot', 'project', or 'global') and " +
+      "id (from brackets in the index or list_memories). For layer='project', also pass project " +
+      '(and host if on a remote computer).',
+    inputSchema: {
+      type: 'object',
+      properties: { layer: BOT_READ_LAYER, id: ID, project: PROJECT_ARG, host: HOST_ARG },
+      required: ['layer', 'id'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: REMEMBER_TOOL,
+    title: 'Remember (Bot exclusive or global)',
+    description:
+      'Saves a standing owner preference, decision guideline, or fleet orchestration note to ' +
+      "Commander Bot's exclusive memory (default layer='bot', saved immediately with Undo), or " +
+      "proposes a universal user fact for global memory (layer='global', requires owner approval). " +
+      'Never save secrets. Project memories are read-only from the Bot.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        layer: { ...BOT_WRITE_LAYER, default: 'bot' },
+        title: TITLE,
+        description: DESCRIPTION,
+        body: BODY,
+      },
+      required: ['title', 'description', 'body'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: UPDATE_MEMORY_TOOL,
+    title: 'Update a memory entry',
+    description:
+      'Updates an existing Bot exclusive memory (saved immediately with Undo) or proposes an ' +
+      'update to a global memory entry. Give only the fields that change.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        layer: BOT_WRITE_LAYER,
+        id: ID,
+        title: TITLE,
+        description: DESCRIPTION,
+        body: BODY,
+      },
+      required: ['layer', 'id'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: FORGET_MEMORY_TOOL,
+    title: 'Forget a memory entry',
+    description:
+      'Removes a stale or superseded Bot exclusive memory (with Undo) or proposes removing a global memory.',
+    inputSchema: {
+      type: 'object',
+      properties: { layer: BOT_WRITE_LAYER, id: ID },
+      required: ['layer', 'id'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+]
+
 export interface MemoryToolsDeps {
   service: MemoryService
   /** The project of the caller's session, null for a session without one. */
   projectOf(caller: Caller): string | null
-  /** A project write happened: the host adds the thread row. */
+  /** Whether the caller session belongs to the Commander Bot (unlocks bot layer & project memory reads). */
+  isBotSession?(sessionId: string): boolean
+  /** Reads project memories on a paired remote host (or resolves local/remote host refs) for Bot sessions. */
+  remoteProjectMemories?(
+    host: string,
+    project: string,
+  ): Promise<{ hostName: string; projectName: string; entries: MemoryEntry[] } | null>
+  /** A project or bot memory write happened: the host adds the thread row. */
   written(
     sessionId: string,
     write: {
-      layer: 'project'
+      layer: 'project' | 'bot'
       action: MemoryAction
       memoryId: string
       title: string
@@ -220,26 +354,36 @@ const ALLOWED: Record<string, readonly string[]> = {
   [FORGET_MEMORY_TOOL]: ['layer', 'id'],
 }
 
+const BOT_ALLOWED: Record<string, readonly string[]> = {
+  [LIST_MEMORIES_TOOL]: ['layer', 'project', 'host', 'query', 'offset'],
+  [READ_MEMORY_TOOL]: ['layer', 'id', 'project', 'host'],
+  [REMEMBER_TOOL]: ['layer', 'title', 'description', 'body'],
+  [UPDATE_MEMORY_TOOL]: ['layer', 'id', 'title', 'description', 'body'],
+  [FORGET_MEMORY_TOOL]: ['layer', 'id'],
+}
+
 function invalid(message: string): MemoryError {
   return new MemoryError('invalid', message)
 }
 
-function args(name: string, input: unknown): Args {
+function args(name: string, input: unknown, isBot: boolean): Args {
   if (input === undefined || input === null) return {}
   if (typeof input !== 'object' || Array.isArray(input)) {
     throw invalid('The arguments must be an object.')
   }
-  const unknown = Object.keys(input).find((key) => !ALLOWED[name]!.includes(key))
+  const allowed = isBot ? BOT_ALLOWED[name]! : ALLOWED[name]!
+  const unknown = Object.keys(input).find((key) => !allowed.includes(key))
   if (unknown !== undefined) throw invalid(`Unknown argument ${unknown}.`)
   return input as Args
 }
 
-function layerOf(o: Args, fallback: MemoryLayer | null): MemoryLayer | null {
+function layerOf(o: Args, fallback: MemoryLayer | null, isBot: boolean): MemoryLayer | null {
   if (o.layer === undefined || o.layer === null) return fallback
-  if (o.layer !== 'project' && o.layer !== 'global') {
-    throw invalid('layer must be project or global.')
-  }
-  return o.layer
+  if (o.layer === 'project' || o.layer === 'global') return o.layer
+  if (isBot && o.layer === 'bot') return 'bot'
+  throw invalid(
+    isBot ? 'layer must be bot, project or global.' : 'layer must be project or global.',
+  )
 }
 
 function idOf(o: Args): string {
@@ -340,7 +484,7 @@ const PROPOSED =
 /** Why a new entry was refused for a full layer, and how the agent makes room. */
 function full(layer: MemoryLayer): MemoryError {
   const through =
-    layer === 'project'
+    layer === 'project' || layer === 'bot'
       ? 'forget the entries that are wrong, out of date or covered by another, merge entries on ' +
         `the same fact into one with ${UPDATE_MEMORY_TOOL} and ${FORGET_MEMORY_TOOL}, and ` +
         'tighten the rest'
@@ -385,26 +529,53 @@ export class MemoryTools {
           "Sarto's memory is turned off. Do not use the memory tools in this session.",
         )
       }
-      const o = args(name, input)
+      const isBot = this.deps.isBotSession?.(caller.sessionId) === true
+      const o = args(name, input, isBot)
       switch (name) {
         case LIST_MEMORIES_TOOL:
-          return await this.list(caller, layerOf(o, null), queryOf(o), offsetOf(o))
+          return await this.list(
+            caller,
+            layerOf(o, null, isBot),
+            queryOf(o),
+            offsetOf(o),
+            isBot,
+            field(o, 'project', false),
+            field(o, 'host', false),
+          )
         case READ_MEMORY_TOOL:
-          return await this.read(caller, layerOf(o, null), idOf(o))
+          return await this.read(
+            caller,
+            layerOf(o, null, isBot),
+            idOf(o),
+            isBot,
+            field(o, 'project', false),
+            field(o, 'host', false),
+          )
         case REMEMBER_TOOL:
-          return await this.remember(caller, layerOf(o, 'project')!, {
-            title: field(o, 'title', true)!,
-            description: field(o, 'description', true)!,
-            body: field(o, 'body', true)!,
-          })
+          return await this.remember(
+            caller,
+            layerOf(o, isBot ? 'bot' : 'project', isBot)!,
+            {
+              title: field(o, 'title', true)!,
+              description: field(o, 'description', true)!,
+              body: field(o, 'body', true)!,
+            },
+            isBot,
+          )
         case UPDATE_MEMORY_TOOL:
-          return await this.update(caller, layerOf(o, null), idOf(o), {
-            title: field(o, 'title', false),
-            description: field(o, 'description', false),
-            body: field(o, 'body', false),
-          })
+          return await this.update(
+            caller,
+            layerOf(o, null, isBot),
+            idOf(o),
+            {
+              title: field(o, 'title', false),
+              description: field(o, 'description', false),
+              body: field(o, 'body', false),
+            },
+            isBot,
+          )
         default:
-          return await this.forget(caller, layerOf(o, null), idOf(o))
+          return await this.forget(caller, layerOf(o, null, isBot), idOf(o), isBot)
       }
     } catch (error) {
       if (!(error instanceof MemoryError)) throw error
@@ -416,13 +587,55 @@ export class MemoryTools {
     }
   }
 
-  /** The scope of a layer for the caller: its own project's memory, or global memory. */
-  private scope(caller: Caller, layer: MemoryLayer | null): MemoryScope {
-    if (layer === null) throw invalid('layer must be project or global.')
+  /** The scope of a layer for writes (or ordinary session reads). */
+  private scope(caller: Caller, layer: MemoryLayer | null, isBot = false): MemoryScope {
+    if (layer === null) {
+      throw invalid(isBot ? 'layer must be bot or global.' : 'layer must be project or global.')
+    }
     if (layer === 'global') return { layer: 'global' }
+    if (layer === 'bot') {
+      if (!isBot) throw invalid('layer must be project or global.')
+      return { layer: 'bot' }
+    }
+    if (isBot) {
+      throw invalid(
+        'Project memory is read-only from the Commander Bot. Save Bot rules to layer "bot", or ask a session in that project to update its project memory.',
+      )
+    }
     const project = this.deps.projectOf(caller)
     if (project === null) throw invalid(NO_PROJECT)
     return { layer: 'project', project }
+  }
+
+  private async loadBotProjectEntries(
+    projectRef: string,
+    hostRef?: string,
+  ): Promise<{ heading: string; entries: MemoryEntry[] }> {
+    const trimmedProject = projectRef.trim()
+    if (!trimmedProject) throw invalid('project must be a non-empty project path or name.')
+    const trimmedHost = hostRef?.trim()
+    if (trimmedHost && this.deps.remoteProjectMemories) {
+      const remote = await this.deps.remoteProjectMemories(trimmedHost, trimmedProject)
+      if (!remote) {
+        throw new MemoryError(
+          'not_found',
+          `No project matching "${trimmedProject}" found on host "${trimmedHost}".`,
+        )
+      }
+      return {
+        heading: `Project memory (${remote.projectName} on ${remote.hostName}):`,
+        entries: remote.entries,
+      }
+    }
+    const known = this.deps.service.resolveProject(trimmedProject)
+    if (!known) {
+      throw new MemoryError(
+        'not_found',
+        `Sarto has no local project matching "${trimmedProject}". Pass a project path or name from list_targets.`,
+      )
+    }
+    const entries = await this.deps.service.list({ layer: 'project', project: known.path })
+    return { heading: `Project memory (${known.name}):`, entries }
   }
 
   private async list(
@@ -430,7 +643,33 @@ export class MemoryTools {
     layer: MemoryLayer | null,
     words: string[] | null,
     offset: number,
+    isBot = false,
+    projectRef?: string,
+    hostRef?: string,
   ): Promise<CallToolResult> {
+    if (isBot) {
+      const effectiveLayer = layer ?? (projectRef ? 'project' : null)
+      if (effectiveLayer === 'project') {
+        if (!projectRef) {
+          throw invalid(
+            'Pass project (folder path or project name, plus optional host) when listing project memory.',
+          )
+        }
+        const { heading, entries } = await this.loadBotProjectEntries(projectRef, hostRef)
+        return done(listed(heading, 'project', entries, offset, words).join('\n'))
+      }
+      const lines: string[] = []
+      if (effectiveLayer === null || effectiveLayer === 'bot') {
+        const entries = await this.deps.service.list({ layer: 'bot' })
+        lines.push(...listed('Bot exclusive memory:', 'bot', entries, offset, words))
+      }
+      if (effectiveLayer === null || effectiveLayer === 'global') {
+        const entries = await this.deps.service.list({ layer: 'global' })
+        lines.push(...listed('Global memory (about the user):', 'global', entries, offset, words))
+      }
+      return done(lines.join('\n'))
+    }
+
     const project = this.deps.projectOf(caller)
     if (layer === 'project' && project === null) throw invalid(NO_PROJECT)
     const lines: string[] = []
@@ -458,8 +697,29 @@ export class MemoryTools {
     caller: Caller,
     layer: MemoryLayer | null,
     id: string,
+    isBot = false,
+    projectRef?: string,
+    hostRef?: string,
   ): Promise<CallToolResult> {
-    const entry = await this.existing(this.scope(caller, layer), id)
+    let entry: MemoryEntry
+    if (isBot && layer === 'project') {
+      if (!projectRef) {
+        throw invalid(
+          'Pass project (folder path or project name, plus optional host) when reading a project memory.',
+        )
+      }
+      const { entries } = await this.loadBotProjectEntries(projectRef, hostRef)
+      const found = entries.find((candidate) => candidate.id === id)
+      if (!found) {
+        throw new MemoryError(
+          'not_found',
+          `No project memory entry has the id ${id} in "${projectRef}". ${LIST_MEMORIES_TOOL} shows the ids.`,
+        )
+      }
+      entry = found
+    } else {
+      entry = await this.existing(this.scope(caller, layer, isBot), id)
+    }
     const by = entry.source.agentId ?? 'the user'
     const lines = [entry.title]
     if (entry.description !== '') lines.push(entry.description)
@@ -498,8 +758,9 @@ export class MemoryTools {
     caller: Caller,
     layer: MemoryLayer,
     draft: MemoryDraft,
+    isBot = false,
   ): Promise<CallToolResult> {
-    const scope = this.scope(caller, layer)
+    const scope = this.scope(caller, layer, isBot)
     if (scope.layer === 'global') {
       const checked = await withRoom(scope.layer, this.deps.service.check(scope, null, draft))
       return this.propose(caller, {
@@ -513,14 +774,17 @@ export class MemoryTools {
       scope.layer,
       this.deps.service.save(scope, null, draft, this.by(caller)),
     )
+    const writtenLayer: 'project' | 'bot' = scope.layer === 'bot' ? 'bot' : 'project'
     this.deps.written(caller.sessionId, {
-      layer: 'project',
+      layer: writtenLayer,
       action: 'remember',
       memoryId: entry.id,
       title: entry.title,
       undo,
     })
-    return done(`Saved to project memory as ${entry.id}. The user can undo it from the thread.`)
+    return done(
+      `Saved to ${writtenLayer} memory as ${entry.id}. The user can undo it from the thread.`,
+    )
   }
 
   private async update(
@@ -528,6 +792,7 @@ export class MemoryTools {
     layer: MemoryLayer | null,
     id: string,
     change: Partial<MemoryDraft>,
+    isBot = false,
   ): Promise<CallToolResult> {
     if (
       change.title === undefined &&
@@ -536,7 +801,7 @@ export class MemoryTools {
     ) {
       throw invalid('Give at least one of title, description and body.')
     }
-    const scope = this.scope(caller, layer)
+    const scope = this.scope(caller, layer, isBot)
     const entry = await this.existing(scope, id)
     const draft: MemoryDraft = {
       title: change.title ?? entry.title,
@@ -553,22 +818,24 @@ export class MemoryTools {
       })
     }
     const saved = await this.deps.service.save(scope, id, draft, this.by(caller))
+    const writtenLayer: 'project' | 'bot' = scope.layer === 'bot' ? 'bot' : 'project'
     this.deps.written(caller.sessionId, {
-      layer: 'project',
+      layer: writtenLayer,
       action: 'update',
       memoryId: id,
       title: saved.entry.title,
       undo: saved.undo,
     })
-    return done(`Updated ${id} in project memory. The user can undo it from the thread.`)
+    return done(`Updated ${id} in ${writtenLayer} memory. The user can undo it from the thread.`)
   }
 
   private async forget(
     caller: Caller,
     layer: MemoryLayer | null,
     id: string,
+    isBot = false,
   ): Promise<CallToolResult> {
-    const scope = this.scope(caller, layer)
+    const scope = this.scope(caller, layer, isBot)
     if (scope.layer === 'global') {
       const entry = await this.existing(scope, id)
       return this.propose(caller, {
@@ -579,13 +846,14 @@ export class MemoryTools {
       })
     }
     const { undo, title } = await this.deps.service.remove(scope, id, this.by(caller))
+    const writtenLayer: 'project' | 'bot' = scope.layer === 'bot' ? 'bot' : 'project'
     this.deps.written(caller.sessionId, {
-      layer: 'project',
+      layer: writtenLayer,
       action: 'forget',
       memoryId: id,
       title,
       undo,
     })
-    return done(`Removed ${id} from project memory. The user can undo it from the thread.`)
+    return done(`Removed ${id} from ${writtenLayer} memory. The user can undo it from the thread.`)
   }
 }
