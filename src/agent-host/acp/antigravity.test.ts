@@ -2064,3 +2064,820 @@ describe("agy's steered /compact and error notices", () => {
     connection.close()
   })
 })
+
+describe("agy's inline ⚠ error detection and auto-recovery", () => {
+  function recoveryAgent(options: {
+    version?: string
+    flag?: string | null
+    retryDelayMs?: number
+    onPrompt: (ctx: {
+      client: AgentContext
+      sessionId: string
+      promptText: string
+      call: number
+    }) => Promise<{
+      stopReason?: 'end_turn' | 'cancelled'
+      usage?: { inputTokens: number; outputTokens: number; totalTokens: number }
+    } | void>
+    onResume?: (ctx: {
+      client: AgentContext
+      sessionId: string
+      meta: unknown
+      resumeCount: number
+    }) => Promise<void> | void
+  }) {
+    const version = options.version ?? '1.5.25'
+    const flag = options.flag === undefined ? '--dangerously-skip-permissions' : options.flag
+    const baseValues = { model: 'gemini-4-neon', thought_level: 'high', mode: 'default' }
+    const values = { ...baseValues }
+    const events: string[] = []
+    let promptCount = 0
+    let resumeCount = 0
+    const configOptions = () => [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model' as const,
+        type: 'select' as const,
+        currentValue: values.model,
+        options: [
+          { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+          { value: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5' },
+        ],
+      },
+      {
+        id: 'thought_level',
+        name: 'Thinking Level',
+        category: 'thought_level' as const,
+        type: 'select' as const,
+        currentValue: values.thought_level,
+        options: [
+          { value: 'low', name: 'Low' },
+          { value: 'high', name: 'High' },
+          { value: 'xhigh', name: 'Extra' },
+        ],
+      },
+      agyModes(values.mode),
+    ]
+    const app = agent({ name: 'agy-recovery-test' })
+      .onRequest(methods.agent.initialize, () => ({
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, close: {} } },
+        agentInfo: { name: 'Antigravity ACP Server', version },
+        authMethods: [],
+        ...(flag ? { _meta: { 'dev.sarto/session-flag': flag } } : {}),
+      }))
+      .onRequest(methods.agent.session.new, () => {
+        events.push('new')
+        return { sessionId: 's-rec', configOptions: configOptions() }
+      })
+      .onRequest(methods.agent.session.resume, async (ctx) => {
+        resumeCount++
+        const flagged = Boolean(
+          (ctx.params._meta as Record<string, unknown> | undefined)?.['dev.sarto/session-flag'],
+        )
+        events.push(flagged ? 'resume:full' : 'resume')
+        Object.assign(values, baseValues)
+        await options.onResume?.({
+          client: ctx.client,
+          sessionId: ctx.params.sessionId,
+          meta: ctx.params._meta,
+          resumeCount,
+        })
+        return { configOptions: configOptions() }
+      })
+      .onRequest(methods.agent.session.setConfigOption, (ctx) => {
+        const { configId, value } = ctx.params as { configId: keyof typeof values; value: string }
+        events.push(`set:${configId}=${value}`)
+        values[configId] = value
+        return { configOptions: configOptions() }
+      })
+      .onRequest(methods.agent.session.prompt, async (ctx) => {
+        const call = ++promptCount
+        const promptText = ctx.params.prompt
+          .map((block) => (block.type === 'text' ? block.text : ''))
+          .join('\n')
+        events.push(`prompt:${call}:${promptText}`)
+        const res = await options.onPrompt({
+          client: ctx.client,
+          sessionId: ctx.params.sessionId,
+          promptText,
+          call,
+        })
+        return {
+          stopReason: res?.stopReason ?? ('end_turn' as const),
+          ...(res?.usage ? { usage: res.usage } : {}),
+        }
+      })
+      .onNotification(methods.agent.session.cancel, () => {
+        events.push('cancel')
+      })
+
+    const connection = AcpConnection.connect(inProcessTransport(app), {
+      traffic: () => {},
+      account: () => {},
+      ignored: () => {},
+      log: () => {},
+      agentId: 'antigravity',
+      name: 'Google Antigravity',
+      agyRetryDelayMs: options.retryDelayMs ?? 0,
+    })
+    return { connection, events, values }
+  }
+
+  it('restarts agy, restores full access + thought level, suppresses restart notice, and recovers on unknown model key', async () => {
+    const { connection, events } = recoveryAgent({
+      onResume: async ({ client, sessionId }) => {
+        await client.notify(
+          methods.client.session.update,
+          update(sessionId, {
+            sessionUpdate: 'notice',
+            severity: 'info',
+            title:
+              'All your subagents and background tasks have been stopped due to server restart.',
+          }),
+        )
+      },
+      onPrompt: async ({ client, sessionId, call }) => {
+        if (call === 1) {
+          await client.notify(
+            methods.client.session.update,
+            update(sessionId, {
+              sessionUpdate: 'agent_message_chunk',
+              content: {
+                type: 'text',
+                text: '\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found\n',
+              },
+            }),
+          )
+          return { usage: { inputTokens: 100, outputTokens: 0, totalTokens: 100 } }
+        }
+        await client.notify(
+          methods.client.session.update,
+          update(sessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'Recovered after restart.' },
+          }),
+        )
+        return { usage: { inputTokens: 200, outputTokens: 50, totalTokens: 250 } }
+      },
+    })
+
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo', { fullAccess: true })
+    const base = threadTarget()
+    connection.register(sessionId, base.target)
+    await connection.setConfigOption(sessionId, 'thought_level', 'xhigh')
+
+    const result = await connection.prompt(sessionId, text('implement feature'))
+    expect(result.stopReason).toBe('end_turn')
+    expect(result.tokens).toMatchObject({ input: 300, output: 50, total: 350 })
+
+    // Process restarted with full-access flag and restored xhigh before sending continuation.
+    expect(events[0]).toBe('new')
+    expect(events).toContain('resume:full')
+    expect(events.filter((e) => e === 'set:thought_level=xhigh')).toHaveLength(2)
+    expect(events.filter((e) => e.startsWith('prompt:'))).toHaveLength(2)
+    expect(events.at(-1)).toContain('Continue from where the previous turn was interrupted')
+
+    // Raw ⚠ chunk never leaked into the agent bubble; restart notice was suppressed; recovery notice updated.
+    const agents = base.entries().filter((entry) => entry.kind === 'agent')
+    expect(agents).toHaveLength(1)
+    expect(agents[0]!.markdown).toBe('Recovered after restart.')
+    const notices = base.entries().filter((entry) => entry.kind === 'notice')
+    expect(notices).toHaveLength(1)
+    expect(notices[0]).toMatchObject({
+      kind: 'notice',
+      severity: 'info',
+      description:
+        'failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found',
+    })
+    connection.close()
+  })
+
+  it('defers restart when a background command runs and restarts automatically on the next prompt once idle', async () => {
+    const { connection, events } = recoveryAgent({
+      onPrompt: async ({ client, sessionId, call }) => {
+        if (call === 1) {
+          // Leave a background daemon command running after turn 1 finishes.
+          await client.notify(
+            methods.client.session.update,
+            update(sessionId, {
+              sessionUpdate: 'tool_call',
+              toolCallId: 'bg-1',
+              title: 'npm run dev',
+              kind: 'execute',
+              status: 'in_progress',
+              rawInput: { CommandLine: 'npm run dev', IsDaemon: true },
+            }),
+          )
+          await client.notify(
+            methods.client.session.update,
+            update(sessionId, {
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: 'Server started.' },
+            }),
+          )
+          return
+        }
+        if (call === 2) {
+          await client.notify(
+            methods.client.session.update,
+            update(sessionId, {
+              sessionUpdate: 'agent_message_chunk',
+              content: {
+                type: 'text',
+                text: '\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found\n',
+              },
+            }),
+          )
+          return
+        }
+        await client.notify(
+          methods.client.session.update,
+          update(sessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'Fresh process answered.' },
+          }),
+        )
+      },
+    })
+
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo', { fullAccess: true })
+    const base = threadTarget()
+    connection.register(sessionId, base.target)
+
+    // Turn 1 leaves bg-1 running.
+    await connection.prompt(sessionId, text('start server'))
+
+    // Turn 2 hits unknown model key while bg-1 is active -> must NOT restart, must reject.
+    const err = await connection.prompt(sessionId, text('check status')).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(AgentRequestError)
+    expect((err as AgentRequestError).message).toContain('MODEL_PLACEHOLDER_M535')
+    expect(events.filter((e) => e.startsWith('resume'))).toHaveLength(0)
+
+    // Complete bg-1 out-of-band, then send next prompt (Retry): deferred restart now runs first.
+    ;(connection as unknown as { deliver: (id: string, u: SessionUpdate) => void }).deliver(
+      sessionId,
+      {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'bg-1',
+        status: 'completed',
+      },
+    )
+    const recovered = await connection.prompt(sessionId, text('check status'))
+    expect(recovered.stopReason).toBe('end_turn')
+    expect(events.filter((e) => e === 'resume:full')).toHaveLength(1)
+    connection.close()
+  })
+
+  it('auto-continues in the same process on transient 404/401/503 without repeating the original prompt', async () => {
+    const { connection, events } = recoveryAgent({
+      onPrompt: async ({ client, sessionId, call }) => {
+        if (call === 1) {
+          await client.notify(
+            methods.client.session.update,
+            update(sessionId, {
+              sessionUpdate: 'tool_call',
+              toolCallId: 'read-1',
+              title: 'read connection.ts',
+              kind: 'read',
+              status: 'completed',
+            }),
+          )
+          await client.notify(
+            methods.client.session.update,
+            update(sessionId, {
+              sessionUpdate: 'agent_message_chunk',
+              content: {
+                type: 'text',
+                text: '\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n',
+              },
+            }),
+          )
+          return { usage: { inputTokens: 500, outputTokens: 20, totalTokens: 520 } }
+        }
+        await client.notify(
+          methods.client.session.update,
+          update(sessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'Finished analysis.' },
+          }),
+        )
+        return { usage: { inputTokens: 600, outputTokens: 80, totalTokens: 680 } }
+      },
+    })
+
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo', { fullAccess: true })
+    const base = threadTarget()
+    connection.register(sessionId, base.target)
+
+    const result = await connection.prompt(sessionId, text('audit connection.ts'))
+    expect(result.stopReason).toBe('end_turn')
+    expect(result.tokens).toMatchObject({ input: 1100, output: 100, total: 1200 })
+
+    // No restart occurred; second prompt was the neutral continuation, not the original text.
+    expect(events.filter((e) => e.startsWith('resume'))).toHaveLength(0)
+    expect(events.filter((e) => e.startsWith('prompt:'))).toEqual([
+      'prompt:1:audit connection.ts',
+      expect.stringContaining('prompt:2:Continue from where the previous turn was interrupted'),
+    ])
+    // Earlier tool call preserved, final reply clean without raw ⚠ text.
+    expect(base.entries().some((entry) => entry.kind === 'tool')).toBe(true)
+    const agents = base.entries().filter((entry) => entry.kind === 'agent')
+    expect(agents.map((a) => a.markdown).join('')).toBe('Finished analysis.')
+    const notices = base.entries().filter((entry) => entry.kind === 'notice')
+    expect(notices).toHaveLength(1)
+    expect(notices[0]).toMatchObject({
+      kind: 'notice',
+      severity: 'info',
+      description: 'NOT_FOUND (code 404): Requested entity was not found.',
+    })
+    connection.close()
+  })
+
+  it('caps automatic recovery at 1 attempt and passes noticeId so Sarto upgrades the notice to error', async () => {
+    let calls = 0
+    const { connection } = recoveryAgent({
+      onPrompt: async ({ client, sessionId }) => {
+        calls++
+        await client.notify(
+          methods.client.session.update,
+          update(sessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            content: {
+              type: 'text',
+              text: '\n⚠ UNAVAILABLE (code 503): The service is currently unavailable.\n',
+            },
+          }),
+        )
+      },
+    })
+
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo')
+    const base = threadTarget()
+    connection.register(sessionId, base.target)
+
+    const failure = await connection.prompt(sessionId, text('hello')).catch((err: unknown) => err)
+    expect(calls).toBe(2)
+    expect(failure).toBeInstanceOf(AgentRequestError)
+    const notice = base.entries().find((entry) => entry.kind === 'notice')
+    expect(notice).toBeDefined()
+    expect((failure as AgentRequestError).noticeId).toBe(notice?.id)
+    expect((failure as AgentRequestError).message).toBe(
+      'UNAVAILABLE (code 503): The service is currently unavailable.',
+    )
+    expect(base.entries().filter((entry) => entry.kind === 'agent')).toHaveLength(0)
+    connection.close()
+  })
+
+  it('escalates non-retryable inline API errors immediately without auto-retrying', async () => {
+    let calls = 0
+    const { connection } = recoveryAgent({
+      onPrompt: async ({ client, sessionId }) => {
+        calls++
+        await client.notify(
+          methods.client.session.update,
+          update(sessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            content: {
+              type: 'text',
+              text: '\n⚠ RESOURCE_EXHAUSTED (code 429): Quota exceeded.\n',
+            },
+          }),
+        )
+      },
+    })
+
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo')
+    const base = threadTarget()
+    connection.register(sessionId, base.target)
+
+    const failure = await connection.prompt(sessionId, text('hello')).catch((err: unknown) => err)
+    expect(calls).toBe(1)
+    expect(failure).toBeInstanceOf(AgentRequestError)
+    expect((failure as AgentRequestError).message).toBe(
+      'RESOURCE_EXHAUSTED (code 429): Quota exceeded.',
+    )
+    expect(base.entries().filter((entry) => entry.kind === 'agent')).toHaveLength(0)
+    connection.close()
+  })
+
+  it('never intercepts quoted ⚠ text and flushes a held chunk if real output follows', async () => {
+    let calls = 0
+    const { connection } = recoveryAgent({
+      onPrompt: async ({ client, sessionId, call }) => {
+        calls++
+        if (call === 1) {
+          await client.notify(
+            methods.client.session.update,
+            update(sessionId, {
+              sessionUpdate: 'agent_message_chunk',
+              content: {
+                type: 'text',
+                text: '日志里出现了 `⚠ NOT_FOUND (code 404): Requested entity was not found.` 报错。',
+              },
+            }),
+          )
+          return
+        }
+        await client.notify(
+          methods.client.session.update,
+          update(sessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            content: {
+              type: 'text',
+              text: '\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n',
+            },
+          }),
+        )
+        await client.notify(
+          methods.client.session.update,
+          update(sessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: '以上是报错示例。' },
+          }),
+        )
+      },
+    })
+
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo')
+    const base = threadTarget()
+    connection.register(sessionId, base.target)
+
+    const r1 = await connection.prompt(sessionId, text('explain error'))
+    expect(r1.stopReason).toBe('end_turn')
+    const r2 = await connection.prompt(sessionId, text('quote raw error'))
+    expect(r2.stopReason).toBe('end_turn')
+    expect(calls).toBe(2)
+
+    const markdown = base
+      .entries()
+      .filter((entry) => entry.kind === 'agent')
+      .map((entry) => entry.markdown)
+      .join('\n')
+    expect(markdown).toContain('`⚠ NOT_FOUND (code 404): Requested entity was not found.`')
+    expect(markdown).toContain('以上是报错示例。')
+    expect(base.entries().filter((entry) => entry.kind === 'notice')).toHaveLength(0)
+    connection.close()
+  })
+
+  it('aborts recovery backoff cleanly when the user cancels during retry wait', async () => {
+    let calls = 0
+    const { connection } = recoveryAgent({
+      retryDelayMs: 10_000,
+      onPrompt: async ({ client, sessionId }) => {
+        calls++
+        await client.notify(
+          methods.client.session.update,
+          update(sessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            content: {
+              type: 'text',
+              text: '\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n',
+            },
+          }),
+        )
+      },
+    })
+
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo')
+    const base = threadTarget()
+    connection.register(sessionId, base.target)
+
+    const turn = connection.prompt(sessionId, text('work'))
+    await vi.waitFor(() =>
+      expect(base.entries().some((entry) => entry.kind === 'notice')).toBe(true),
+    )
+    await connection.cancel(sessionId)
+    const result = await turn
+    expect(result.stopReason).toBe('cancelled')
+    expect(calls).toBe(1)
+    const notice = base.entries().find((entry) => entry.kind === 'notice')
+    expect(notice).toMatchObject({ kind: 'notice', severity: 'info' })
+    connection.close()
+  })
+
+  it('replays /compact after restart when zero progress happened and still emits compaction divider', async () => {
+    const { connection, events } = recoveryAgent({
+      onPrompt: async ({ client, sessionId, call }) => {
+        if (call === 1) {
+          await client.notify(
+            methods.client.session.update,
+            update(sessionId, {
+              sessionUpdate: 'agent_message_chunk',
+              content: {
+                type: 'text',
+                text: '\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found\n',
+              },
+            }),
+          )
+          return
+        }
+        await client.notify(
+          methods.client.session.update,
+          update(sessionId, {
+            sessionUpdate: 'usage_update',
+            used: 12_000,
+            size: 1_048_576,
+          }),
+        )
+      },
+    })
+
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo', { fullAccess: true })
+    const base = threadTarget()
+    connection.register(sessionId, base.target)
+
+    const result = await connection.prompt(sessionId, text('/compact'))
+    expect(result.stopReason).toBe('end_turn')
+    expect(events).toContain('resume:full')
+    expect(events.filter((e) => e.startsWith('prompt:'))).toEqual([
+      'prompt:1:/compact',
+      'prompt:2:/compact',
+    ])
+    expect(base.entries().filter((entry) => entry.kind === 'compaction')).toHaveLength(1)
+    connection.close()
+  })
+
+  it('suppresses agent_message_chunk restart noise emitted during in-turn recovery restart', async () => {
+    const { connection } = recoveryAgent({
+      onResume: async ({ client, sessionId }) => {
+        await client.notify(
+          methods.client.session.update,
+          update(sessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            content: {
+              type: 'text',
+              text: 'All your subagents and background tasks have been stopped due to server restart.',
+            },
+          }),
+        )
+      },
+      onPrompt: async ({ client, sessionId, call }) => {
+        if (call === 1) {
+          await client.notify(
+            methods.client.session.update,
+            update(sessionId, {
+              sessionUpdate: 'agent_message_chunk',
+              content: {
+                type: 'text',
+                text: '\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found\n',
+              },
+            }),
+          )
+          return
+        }
+        await client.notify(
+          methods.client.session.update,
+          update(sessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'Clean answer.' },
+          }),
+        )
+      },
+    })
+
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo', { fullAccess: true })
+    const base = threadTarget()
+    connection.register(sessionId, base.target)
+
+    const result = await connection.prompt(sessionId, text('run'))
+    expect(result.stopReason).toBe('end_turn')
+    const agents = base.entries().filter((entry) => entry.kind === 'agent')
+    expect(agents.map((entry) => entry.markdown).join('')).toBe('Clean answer.')
+    connection.close()
+  })
+
+  it('does not auto-restart when an in-progress command was started earlier in the same turn', async () => {
+    const { connection, events } = recoveryAgent({
+      onPrompt: async ({ client, sessionId }) => {
+        await client.notify(
+          methods.client.session.update,
+          update(sessionId, {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'same-turn-daemon',
+            title: 'dev server',
+            kind: 'execute',
+            status: 'in_progress',
+            rawInput: { CommandLine: 'npm run dev', IsDaemon: true },
+          }),
+        )
+        await client.notify(
+          methods.client.session.update,
+          update(sessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            content: {
+              type: 'text',
+              text: '\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found\n',
+            },
+          }),
+        )
+      },
+    })
+
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo', { fullAccess: true })
+    const base = threadTarget()
+    connection.register(sessionId, base.target)
+
+    const failure = await connection
+      .prompt(sessionId, text('start and test'))
+      .catch((e: unknown) => e)
+    expect(failure).toBeInstanceOf(AgentRequestError)
+    expect((failure as AgentRequestError).message).toContain('MODEL_PLACEHOLDER_M535')
+    expect(events.filter((e) => e.startsWith('resume'))).toHaveLength(0)
+    connection.close()
+  })
+
+  it('honors cancel during a deferred recovery restart without sending the prompt', async () => {
+    let releaseResume!: () => void
+    const resumeBlocked = new Promise<void>((resolve) => {
+      releaseResume = resolve
+    })
+    let resumeStarted!: () => void
+    const onResumeStarted = new Promise<void>((resolve) => {
+      resumeStarted = resolve
+    })
+    const { connection, events } = recoveryAgent({
+      onResume: async () => {
+        resumeStarted()
+        await resumeBlocked
+      },
+      onPrompt: async ({ client, sessionId, call }) => {
+        if (call === 1) {
+          await client.notify(
+            methods.client.session.update,
+            update(sessionId, {
+              sessionUpdate: 'tool_call',
+              toolCallId: 'bg-cancel',
+              title: 'dev server',
+              kind: 'execute',
+              status: 'in_progress',
+              rawInput: { CommandLine: 'npm run dev', IsDaemon: true },
+            }),
+          )
+          await client.notify(
+            methods.client.session.update,
+            update(sessionId, {
+              sessionUpdate: 'agent_message_chunk',
+              content: {
+                type: 'text',
+                text: '\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found\n',
+              },
+            }),
+          )
+        }
+      },
+    })
+
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo', { fullAccess: true })
+    const base = threadTarget()
+    connection.register(sessionId, base.target)
+
+    await expect(connection.prompt(sessionId, text('first'))).rejects.toBeInstanceOf(
+      AgentRequestError,
+    )
+    ;(connection as unknown as { deliver: (id: string, u: SessionUpdate) => void }).deliver(
+      sessionId,
+      {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'bg-cancel',
+        status: 'completed',
+      },
+    )
+
+    const retryTurn = connection.prompt(sessionId, text('retry'))
+    await onResumeStarted
+    await connection.cancel(sessionId)
+    releaseResume()
+    const result = await retryTurn
+    expect(result.stopReason).toBe('cancelled')
+    expect(events.filter((e) => e.startsWith('prompt:'))).toHaveLength(1)
+    connection.close()
+  })
+
+  it('finalizes the info recovery notice when recovery ends on a separate agy error notice', async () => {
+    setLocale('en')
+    const { connection } = recoveryAgent({
+      onPrompt: async ({ client, sessionId, call }) => {
+        if (call === 1) {
+          await client.notify(
+            methods.client.session.update,
+            update(sessionId, {
+              sessionUpdate: 'agent_message_chunk',
+              content: {
+                type: 'text',
+                text: '\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n',
+              },
+            }),
+          )
+          return
+        }
+        await client.notify(
+          methods.client.session.update,
+          update(sessionId, {
+            sessionUpdate: 'notice',
+            severity: 'error',
+            title: 'Context window exceeded',
+            description: 'Too many tokens.',
+          }),
+        )
+      },
+    })
+
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo')
+    const base = threadTarget()
+    connection.register(sessionId, base.target)
+
+    const failure = await connection.prompt(sessionId, text('go')).catch((err: unknown) => err)
+    expect(failure).toBeInstanceOf(AgentRequestError)
+    const notices = base.entries().filter((entry) => entry.kind === 'notice')
+    expect(notices).toHaveLength(2)
+    expect(notices[0]).toMatchObject({
+      kind: 'notice',
+      severity: 'info',
+      title: 'Automatic recovery failed',
+    })
+    expect(notices[1]).toMatchObject({
+      kind: 'notice',
+      severity: 'error',
+      title: 'Context window exceeded',
+    })
+    expect((failure as AgentRequestError).noticeId).toBe(notices[1]?.id)
+    connection.close()
+  })
+
+  it('preserves steered /compact identity when the steered segment hits a transient error', async () => {
+    let releaseFirst!: () => void
+    const firstTurn = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    const { connection, events } = recoveryAgent({
+      onPrompt: async ({ client, sessionId, promptText, call }) => {
+        if (call === 1) {
+          await client.notify(
+            methods.client.session.update,
+            update(sessionId, {
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: 'Working...' },
+            }),
+          )
+          await firstTurn
+          return
+        }
+        if (call === 2) {
+          releaseFirst()
+          await client.notify(
+            methods.client.session.update,
+            update(sessionId, {
+              sessionUpdate: 'agent_message_chunk',
+              content: {
+                type: 'text',
+                text: '\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n',
+              },
+            }),
+          )
+          return
+        }
+        expect(promptText).toBe('/compact')
+        await client.notify(
+          methods.client.session.update,
+          update(sessionId, {
+            sessionUpdate: 'usage_update',
+            used: 15_000,
+            size: 1_048_576,
+          }),
+        )
+      },
+    })
+
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo')
+    const base = threadTarget()
+    connection.register(sessionId, base.target)
+
+    const turn = connection.prompt(sessionId, text('initial task'))
+    await vi.waitFor(() => expect(events).toContain('prompt:1:initial task'))
+    expect(await connection.steer(sessionId, text('/compact'))).toBe('injected')
+    const result = await turn
+    expect(result.stopReason).toBe('end_turn')
+    expect(events.filter((e) => e.startsWith('prompt:'))).toEqual([
+      'prompt:1:initial task',
+      'prompt:2:/compact',
+      'prompt:3:/compact',
+    ])
+    expect(base.entries().filter((entry) => entry.kind === 'compaction')).toHaveLength(1)
+    connection.close()
+  })
+})

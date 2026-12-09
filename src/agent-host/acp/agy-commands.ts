@@ -100,6 +100,14 @@ export class AgyCommands {
     return changed
   }
 
+  /** Whether any command (including one started during the current turn) is still running. */
+  get active(): boolean {
+    for (const command of this.calls.values()) {
+      if (command.call === 'in_progress') return true
+    }
+    return false
+  }
+
   /** Whether one that outlived its turn still runs. */
   get running(): boolean {
     for (const command of this.calls.values()) {

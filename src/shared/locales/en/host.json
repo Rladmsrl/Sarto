@@ -699,6 +699,15 @@
     "fullAccess": {
       "enterFailed": "Could not switch to Full access",
       "leaveFailed": "Could not leave Full access"
+    },
+    "recovery": {
+      "restartingTitle": "Restarting Antigravity to recover",
+      "restartedTitle": "Restarted Antigravity and recovered",
+      "retryingTitle": "Antigravity hit a transient error, retrying",
+      "recoveredTitle": "Recovered from transient error",
+      "failedTitle": "Automatic recovery failed",
+      "cancelledTitle": "Automatic recovery cancelled",
+      "restartDeferred": "{{error}} (Background commands or subagents are still running, so Antigravity was not restarted automatically. Click Retry once they finish.)"
     }
   },
   "claude": {

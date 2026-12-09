@@ -119,7 +119,15 @@ import {
   PARENT_SESSION_META,
   type AgyStore,
 } from './agy-subagents'
-import { PromptChain, steersAgy, type ChainAnswer } from './agy-steering'
+import { addModels, PromptChain, steersAgy, type ChainAnswer } from './agy-steering'
+import {
+  DEFAULT_AGY_RETRY_DELAY_MS,
+  MAX_AGY_AUTO_RECOVERIES,
+  parseAgyInlineError,
+  recoveryPromptFor,
+  waitForRetryDelay,
+  type AgyInlineError,
+} from './agy-recovery'
 import { AcpMetrics } from './acp-metrics'
 import {
   AgyTelemetry,
@@ -220,6 +228,8 @@ export interface AcpOptions {
   agyTelemetry?: AgyGenerationReader
   /** Overrides the user home directory when reading agy's local instructions and skills. */
   agyHome?: string
+  /** Backoff before auto-continuing a transient agy inline error; defaults to 1.5 s. */
+  agyRetryDelayMs?: number
 }
 
 export type AcpHooks = ConnectionHooks & AcpOptions
@@ -487,6 +497,19 @@ export class AcpConnection implements AgentConnection {
   private readonly agyCleanResumes = new Set<string>()
   /** Trailing error notice observed during the current agy prompt. */
   private readonly agyTurnNotice = new Map<string, { id: string | null; message: string }>()
+  /** Held trailing inline `⚠ ...` error chunk observed during the current agy prompt. */
+  private readonly agyTurnError = new Map<
+    string,
+    { update: SessionUpdate; error: AgyInlineError }
+  >()
+  /** agy sessions that emitted real progress (text/thought/tool) during the current prompt. */
+  private readonly agyTurnProgress = new Set<string>()
+  /** Most recent user prompt (initial or steered) running in the current agy turn. */
+  private readonly agyActivePrompt = new Map<string, readonly PromptBlock[]>()
+  /** agy sessions whose process needs a restart before their next prompt (e.g. deferred while busy). */
+  private readonly agyNeedsRestart = new Set<string>()
+  /** Abort controllers for active agy auto-recovery waits/restarts, cancelled on user stop or close. */
+  private readonly agyRecoveryAborts = new Map<string, AbortController>()
   /** agy sessions whose current prompt or steered segment is a `/compact` awaiting completion. */
   private readonly agyPendingCompact = new Set<string>()
   /** Suppressed restart message ids per session for the active clean-resume window. */
@@ -796,7 +819,10 @@ export class AcpConnection implements AgentConnection {
       if (ids) this.agySuppressedMessages.delete(sessionId)
       return false
     }
-    const inPrompt = !fromEarlyBuffer && this.prompting.has(sessionId)
+    const inPrompt =
+      !fromEarlyBuffer &&
+      this.prompting.has(sessionId) &&
+      !this.agyAccess.get(sessionId)?.restarting
     switch (kind) {
       case 'notice': {
         const matched =
@@ -874,6 +900,54 @@ export class AcpConnection implements AgentConnection {
     }
   }
 
+  /** Flushes a held inline `⚠` chunk when real progress arrives after it, preventing lost text. */
+  private flushHeldAgyError(sessionId: string, target: SessionTarget): boolean {
+    const held = this.agyTurnError.get(sessionId)
+    if (!held) return false
+    this.agyTurnError.delete(sessionId)
+    const ctx = target.context()
+    target.apply(this.withAccess(sessionId, this.map(held.update, ctx)))
+    this.countChunk(sessionId, held.update, ctx.replaying)
+    return true
+  }
+
+  /** Creates or updates an info notice on the thread while agy auto-recovery runs or completes. */
+  private upsertAgyRecoveryNotice(
+    sessionId: string,
+    existingId: string | null,
+    title: string,
+    description: string,
+  ): string | null {
+    const target = this.targets.get(sessionId)
+    if (!target) return existingId
+    const ctx = target.context()
+    if (existingId !== null && ctx.thread.byId[existingId]?.kind === 'notice') {
+      target.apply({
+        patches: [
+          {
+            op: 'entry.update',
+            id: existingId,
+            changes: { severity: 'info', title, description },
+          },
+        ],
+        effects: [],
+      })
+      return existingId
+    }
+    const id = ctx.nextId()
+    const out: MapperOutput = { patches: [], effects: [] }
+    addEntry(ctx, out, {
+      kind: 'notice',
+      id,
+      severity: 'info',
+      title,
+      description,
+      after: agentEntryBefore(ctx.thread),
+    })
+    target.apply(out)
+    return id
+  }
+
   private deliver(sessionId: string, update: SessionUpdate): void {
     if (this.muted.has(sessionId)) return
     if (this.shouldSuppressAgyRestartUpdate(sessionId, update)) return
@@ -881,17 +955,31 @@ export class AcpConnection implements AgentConnection {
     const target = this.targets.get(sessionId)
     if (target) {
       this.notePlanWrite(sessionId, update)
-      const ctx = target.context()
+      let ctx = target.context()
       const replaying = ctx.replaying
+      const isProgress =
+        (update.sessionUpdate === 'agent_message_chunk' &&
+          update.content.type === 'text' &&
+          update.content.text !== '') ||
+        AGY_PROGRESS_UPDATES.has(update.sessionUpdate)
+      if (!replaying && this.agy && this.prompting.has(sessionId)) {
+        const inlineError =
+          update.sessionUpdate === 'agent_message_chunk' && update.content.type === 'text'
+            ? parseAgyInlineError(update.content.text)
+            : null
+        if (inlineError) {
+          this.agyTurnError.set(sessionId, { update, error: inlineError })
+          return
+        }
+        if (isProgress) {
+          if (this.flushHeldAgyError(sessionId, target)) ctx = target.context()
+          this.agyTurnProgress.add(sessionId)
+        }
+      }
       const out = this.withAccess(sessionId, this.map(update, ctx))
       target.apply(out)
       if (!replaying && this.agy) {
-        if (
-          (update.sessionUpdate === 'agent_message_chunk' &&
-            update.content.type === 'text' &&
-            update.content.text !== '') ||
-          AGY_PROGRESS_UPDATES.has(update.sessionUpdate)
-        ) {
+        if (isProgress) {
           this.agyTurnNotice.delete(sessionId)
         } else if (this.prompting.has(sessionId)) {
           const raw = update as unknown as Record<string, unknown>
@@ -1008,6 +1096,12 @@ export class AcpConnection implements AgentConnection {
     this.agyBuildModes.delete(sessionId)
     this.agyCommands.delete(sessionId)
     this.agyTurnNotice.delete(sessionId)
+    this.agyTurnError.delete(sessionId)
+    this.agyTurnProgress.delete(sessionId)
+    this.agyActivePrompt.delete(sessionId)
+    this.agyNeedsRestart.delete(sessionId)
+    this.agyRecoveryAborts.get(sessionId)?.abort()
+    this.agyRecoveryAborts.delete(sessionId)
     this.agyPendingCompact.delete(sessionId)
     this.clearAgyCleanResume(sessionId)
     this.unregistered.add(sessionId)
@@ -1043,6 +1137,12 @@ export class AcpConnection implements AgentConnection {
     this.configQueues.clear()
     this.agyCleanResumes.clear()
     this.agyTurnNotice.clear()
+    this.agyTurnError.clear()
+    this.agyTurnProgress.clear()
+    this.agyActivePrompt.clear()
+    this.agyNeedsRestart.clear()
+    for (const controller of this.agyRecoveryAborts.values()) controller.abort()
+    this.agyRecoveryAborts.clear()
     this.agyPendingCompact.clear()
     this.agySuppressedMessages.clear()
     this.acpMetrics?.stop()
@@ -1497,6 +1597,12 @@ export class AcpConnection implements AgentConnection {
     this.agyCommands.delete(sessionId)
     this.agyOpened.delete(sessionId)
     this.agyTurnNotice.delete(sessionId)
+    this.agyTurnError.delete(sessionId)
+    this.agyTurnProgress.delete(sessionId)
+    this.agyActivePrompt.delete(sessionId)
+    this.agyNeedsRestart.delete(sessionId)
+    this.agyRecoveryAborts.get(sessionId)?.abort()
+    this.agyRecoveryAborts.delete(sessionId)
     this.agyPendingCompact.delete(sessionId)
     this.agySuppressedMessages.delete(sessionId)
     this.clearAgyCleanResume(sessionId)
@@ -1527,6 +1633,28 @@ export class AcpConnection implements AgentConnection {
     }
   }
 
+  private async runPromptSegment(
+    sessionId: string,
+    prompt: readonly PromptBlock[],
+  ): Promise<ChainAnswer> {
+    const sent = this.sendPrompt(sessionId, prompt)
+    if (this.agy && steersAgy(this.version)) {
+      const chain = new PromptChain(sent)
+      this.chains.set(sessionId, chain)
+      try {
+        return await chain.settle()
+      } finally {
+        if (this.chains.get(sessionId) === chain) this.chains.delete(sessionId)
+      }
+    }
+    const response = await sent
+    return {
+      response,
+      tokens: mapTokenTotals(response.usage),
+      models: mapModelUsage(response._meta),
+    }
+  }
+
   async prompt(sessionId: string, prompt: readonly PromptBlock[]): Promise<PromptResult> {
     // Prompted, it would stay in the agent's history after its removal.
     if (this.unprompted.has(sessionId)) {
@@ -1538,6 +1666,36 @@ export class AcpConnection implements AgentConnection {
       pending = next && next !== pending ? next : undefined
     }
     await this.agyAccess.get(sessionId)?.restarting
+    const recoveryAbort = this.agy ? new AbortController() : null
+    if (recoveryAbort) this.agyRecoveryAborts.set(sessionId, recoveryAbort)
+    // Apply any deferred agy recovery restart once previous background commands/subagents have ended.
+    if (this.agy && this.agyNeedsRestart.has(sessionId) && !this.hasActiveWork(sessionId)) {
+      const access = this.agyAccess.get(sessionId)
+      if (access) {
+        this.agyNeedsRestart.delete(sessionId)
+        try {
+          await this.restartAgyForRecovery(sessionId, access)
+        } catch (error) {
+          if (recoveryAbort?.signal.aborted && !this.isClosed) {
+            if (this.agyRecoveryAborts.get(sessionId) === recoveryAbort) {
+              this.agyRecoveryAborts.delete(sessionId)
+            }
+            return { stopReason: 'cancelled', tokens: null, models: [] }
+          }
+          this.hooks.log(
+            'warn',
+            `Deferred agy restart for session ${sessionId} failed: ${(error as Error).message}`,
+          )
+        }
+        if (recoveryAbort?.signal.aborted) {
+          if (this.agyRecoveryAborts.get(sessionId) === recoveryAbort) {
+            this.agyRecoveryAborts.delete(sessionId)
+          }
+          if (this.isClosed) throw new AgentRequestError('closed', 'Connection closed')
+          return { stopReason: 'cancelled', tokens: null, models: [] }
+        }
+      }
+    }
     const planning = this.agy && plansAgy(this.version) && this.targets.has(sessionId)
     if (planning) {
       const plans = this.agyPlans.get(sessionId)
@@ -1549,6 +1707,9 @@ export class AcpConnection implements AgentConnection {
     this.acpMetrics?.onPromptStart(sessionId)
     if (this.agy) {
       this.agyTurnNotice.delete(sessionId)
+      this.agyTurnError.delete(sessionId)
+      this.agyTurnProgress.delete(sessionId)
+      this.agyActivePrompt.set(sessionId, prompt)
       if (sentCompact(prompt)) this.agyPendingCompact.add(sessionId)
       else this.agyPendingCompact.delete(sessionId)
     }
@@ -1557,46 +1718,246 @@ export class AcpConnection implements AgentConnection {
     let ranCompact: boolean
     let chunked: TokenTotals | null
     let called: TokenTotals | null
-    try {
-      const sent = this.sendPrompt(sessionId, prompt)
-      if (this.agy && steersAgy(this.version)) {
-        const chain = new PromptChain(sent)
-        this.chains.set(sessionId, chain)
-        try {
-          answer = await chain.settle()
-        } finally {
-          if (this.chains.get(sessionId) === chain) this.chains.delete(sessionId)
-        }
-      } else {
-        const response = await sent
-        answer = {
-          response,
-          tokens: mapTokenTotals(response.usage),
-          models: mapModelUsage(response._meta),
-        }
+    let recoveryNoticeId: string | null = null
+    let recoveryAction: 'restart' | 'continue' | null = null
+    let initialRecoveryMessage = ''
+    const withRecoveryNotice = (error: unknown): unknown => {
+      if (recoveryNoticeId === null) return error
+      if (error instanceof AgentRequestError) {
+        return error.noticeId
+          ? error
+          : new AgentRequestError(
+              error.kind,
+              error.message,
+              error.code,
+              error.data,
+              recoveryNoticeId,
+            )
       }
-      if (this.agy) {
-        const resolvedStop = isStopReason(answer.response.stopReason)
-          ? answer.response.stopReason
+      const message = error instanceof Error ? error.message : String(error)
+      return new AgentRequestError('agent_error', message, null, undefined, recoveryNoticeId)
+    }
+    try {
+      let currentPrompt = prompt
+      let totalTokens: TokenTotals | null = null
+      let totalModels: ReturnType<typeof mapModelUsage> = []
+      for (let attempt = 0; ; attempt++) {
+        if (this.agy && attempt > 0) {
+          this.agyTurnNotice.delete(sessionId)
+          this.agyTurnError.delete(sessionId)
+          this.agyTurnProgress.delete(sessionId)
+          this.agyActivePrompt.set(sessionId, currentPrompt)
+          if (sentCompact(currentPrompt)) this.agyPendingCompact.add(sessionId)
+          else this.agyPendingCompact.delete(sessionId)
+        }
+        const segment = await this.runPromptSegment(sessionId, currentPrompt)
+        if (segment.tokens) totalTokens = addTokenTotals(totalTokens, segment.tokens)
+        totalModels = addModels(totalModels, segment.models)
+        answer = { response: segment.response, tokens: totalTokens, models: totalModels }
+        if (!this.agy) break
+
+        const resolvedStop = isStopReason(segment.response.stopReason)
+          ? segment.response.stopReason
           : 'end_turn'
         const trailingNotice = this.agyTurnNotice.get(sessionId) ?? null
+        const trailingError = this.agyTurnError.get(sessionId) ?? null
         this.agyTurnNotice.delete(sessionId)
-        if (resolvedStop === 'end_turn' && trailingNotice) {
+        this.agyTurnError.delete(sessionId)
+
+        if (resolvedStop !== 'end_turn') {
+          if (recoveryNoticeId !== null && resolvedStop === 'cancelled') {
+            this.upsertAgyRecoveryNotice(
+              sessionId,
+              recoveryNoticeId,
+              t('antigravity.recovery.cancelledTitle'),
+              initialRecoveryMessage,
+            )
+          }
+          break
+        }
+        if (trailingNotice) {
+          // If agy emitted its own separate error notice during recovery, finalize our info notice
+          // so it is not left stuck in a "retrying/restarting" state.
+          if (
+            recoveryNoticeId !== null &&
+            trailingNotice.id !== null &&
+            trailingNotice.id !== recoveryNoticeId
+          ) {
+            this.upsertAgyRecoveryNotice(
+              sessionId,
+              recoveryNoticeId,
+              t('antigravity.recovery.failedTitle'),
+              initialRecoveryMessage,
+            )
+          }
           throw new AgentRequestError(
             'agent_error',
             trailingNotice.message,
             null,
             undefined,
-            trailingNotice.id,
+            trailingNotice.id ?? recoveryNoticeId,
           )
         }
+        if (!trailingError) {
+          if (recoveryNoticeId !== null && recoveryAction !== null) {
+            this.upsertAgyRecoveryNotice(
+              sessionId,
+              recoveryNoticeId,
+              recoveryAction === 'restart'
+                ? t('antigravity.recovery.restartedTitle')
+                : t('antigravity.recovery.recoveredTitle'),
+              initialRecoveryMessage,
+            )
+          }
+          break
+        }
+
+        const { error } = trailingError
+        const activePrompt = this.agyActivePrompt.get(sessionId) ?? prompt
+        const hadProgress = this.agyTurnProgress.has(sessionId)
+        const nextPrompt = recoveryPromptFor(activePrompt, hadProgress, sentCompact(activePrompt))
+        const canRecover =
+          attempt < MAX_AGY_AUTO_RECOVERIES &&
+          nextPrompt !== null &&
+          recoveryAbort !== null &&
+          !recoveryAbort.signal.aborted &&
+          !this.isClosed
+
+        if (error.action === 'restart') {
+          const access = this.agyAccess.get(sessionId)
+          const busy = this.hasActiveWork(sessionId)
+          if (!canRecover || !access || busy) {
+            if (access) this.agyNeedsRestart.add(sessionId)
+            const detail =
+              access && busy
+                ? t('antigravity.recovery.restartDeferred', { error: error.message })
+                : error.message
+            throw new AgentRequestError('agent_error', detail, null, undefined, recoveryNoticeId)
+          }
+          this.hooks.log(
+            'warn',
+            `agy session ${sessionId} hit inline error (${error.message}); restarting process to recover`,
+          )
+          initialRecoveryMessage = error.message
+          recoveryAction = 'restart'
+          recoveryNoticeId = this.upsertAgyRecoveryNotice(
+            sessionId,
+            recoveryNoticeId,
+            t('antigravity.recovery.restartingTitle'),
+            error.message,
+          )
+          try {
+            await this.restartAgyForRecovery(sessionId, access)
+          } catch (restartError) {
+            if (this.isClosed) throw restartError
+            if (recoveryAbort.signal.aborted) {
+              this.upsertAgyRecoveryNotice(
+                sessionId,
+                recoveryNoticeId,
+                t('antigravity.recovery.cancelledTitle'),
+                initialRecoveryMessage,
+              )
+              answer = {
+                response: { stopReason: 'cancelled' },
+                tokens: totalTokens,
+                models: totalModels,
+              }
+              break
+            }
+            throw restartError
+          }
+          if (this.isClosed) {
+            throw new AgentRequestError(
+              'closed',
+              'Connection closed',
+              null,
+              undefined,
+              recoveryNoticeId,
+            )
+          }
+          if (recoveryAbort.signal.aborted) {
+            this.upsertAgyRecoveryNotice(
+              sessionId,
+              recoveryNoticeId,
+              t('antigravity.recovery.cancelledTitle'),
+              initialRecoveryMessage,
+            )
+            answer = {
+              response: { stopReason: 'cancelled' },
+              tokens: totalTokens,
+              models: totalModels,
+            }
+            break
+          }
+          currentPrompt = nextPrompt
+          continue
+        }
+
+        if (error.action === 'continue') {
+          if (!canRecover) {
+            throw new AgentRequestError(
+              'agent_error',
+              error.message,
+              null,
+              undefined,
+              recoveryNoticeId,
+            )
+          }
+          this.hooks.log(
+            'warn',
+            `agy session ${sessionId} hit transient inline error (${error.message}); continuing automatically`,
+          )
+          initialRecoveryMessage = error.message
+          recoveryAction = 'continue'
+          recoveryNoticeId = this.upsertAgyRecoveryNotice(
+            sessionId,
+            recoveryNoticeId,
+            t('antigravity.recovery.retryingTitle'),
+            error.message,
+          )
+          const delayMs = this.hooks.agyRetryDelayMs ?? DEFAULT_AGY_RETRY_DELAY_MS
+          const waited = await waitForRetryDelay(delayMs, recoveryAbort.signal)
+          if (!waited) {
+            if (this.isClosed) {
+              throw new AgentRequestError(
+                'closed',
+                'Connection closed',
+                null,
+                undefined,
+                recoveryNoticeId,
+              )
+            }
+            this.upsertAgyRecoveryNotice(
+              sessionId,
+              recoveryNoticeId,
+              t('antigravity.recovery.cancelledTitle'),
+              initialRecoveryMessage,
+            )
+            answer = {
+              response: { stopReason: 'cancelled' },
+              tokens: totalTokens,
+              models: totalModels,
+            }
+            break
+          }
+          currentPrompt = nextPrompt
+          continue
+        }
+
+        throw new AgentRequestError('agent_error', error.message, null, undefined, recoveryNoticeId)
       }
     } catch (error) {
       failed = true
-      throw error
+      throw withRecoveryNotice(error)
     } finally {
       ranCompact = this.agyPendingCompact.delete(sessionId)
       this.agyTurnNotice.delete(sessionId)
+      this.agyTurnError.delete(sessionId)
+      this.agyTurnProgress.delete(sessionId)
+      this.agyActivePrompt.delete(sessionId)
+      if (recoveryAbort && this.agyRecoveryAborts.get(sessionId) === recoveryAbort) {
+        this.agyRecoveryAborts.delete(sessionId)
+      }
       chunked = this.chunkUsage.get(sessionId) ?? null
       this.chunkUsage.delete(sessionId)
       called = this.gooseCalls.get(sessionId)?.tokens ?? null
@@ -1671,6 +2032,17 @@ export class AcpConnection implements AgentConnection {
         { kind: 'backgroundRunning', running: commands.running, listed: false },
       ],
     })
+  }
+
+  /**
+   * Whether any command (including one started during the current turn) or sub-agent is currently
+   * active, which an immediate recovery restart would kill.
+   */
+  private hasActiveWork(sessionId: string): boolean {
+    return (
+      this.agyCommands.get(sessionId)?.active === true ||
+      this.subagents?.running(sessionId) === true
+    )
   }
 
   /**
@@ -1839,6 +2211,9 @@ export class AcpConnection implements AgentConnection {
       const chain = this.chains.get(sessionId)
       if (!chain) return 'promptRequired'
       let prevNotice: { id: string | null; message: string } | undefined
+      let prevError: { update: SessionUpdate; error: AgyInlineError } | undefined
+      let prevPrompt: readonly PromptBlock[] | undefined
+      let hadProgress = false
       let hadPendingCompact = false
       let completedPriorCompact = false
       let attempted = false
@@ -1847,6 +2222,11 @@ export class AcpConnection implements AgentConnection {
         if (prevNotice !== undefined && !this.agyTurnNotice.has(sessionId)) {
           this.agyTurnNotice.set(sessionId, prevNotice)
         }
+        if (prevError !== undefined && !this.agyTurnError.has(sessionId)) {
+          this.agyTurnError.set(sessionId, prevError)
+        }
+        if (prevPrompt !== undefined) this.agyActivePrompt.set(sessionId, prevPrompt)
+        if (hadProgress) this.agyTurnProgress.add(sessionId)
         if (hadPendingCompact) this.agyPendingCompact.add(sessionId)
         else this.agyPendingCompact.delete(sessionId)
       }
@@ -1854,8 +2234,14 @@ export class AcpConnection implements AgentConnection {
         const outcome = await chain.steer(() => {
           attempted = true
           prevNotice = this.agyTurnNotice.get(sessionId)
+          prevError = this.agyTurnError.get(sessionId)
+          prevPrompt = this.agyActivePrompt.get(sessionId)
+          hadProgress = this.agyTurnProgress.has(sessionId)
           hadPendingCompact = this.agyPendingCompact.has(sessionId)
           this.agyTurnNotice.delete(sessionId)
+          this.agyTurnError.delete(sessionId)
+          this.agyTurnProgress.delete(sessionId)
+          this.agyActivePrompt.set(sessionId, prompt)
           if (sentCompact(prompt)) {
             this.agyPendingCompact.add(sessionId)
           } else if (this.agyPendingCompact.delete(sessionId)) {
@@ -1893,7 +2279,13 @@ export class AcpConnection implements AgentConnection {
   }
 
   async cancel(sessionId: string): Promise<void> {
-    if (this.agy) this.agyPendingCompact.delete(sessionId)
+    if (this.agy) {
+      this.agyPendingCompact.delete(sessionId)
+      const recovery = this.agyRecoveryAborts.get(sessionId)
+      if (recovery && !recovery.signal.aborted) recovery.abort()
+      // Avoid notifying a session process currently mid-restart; the aborted recovery stops cleanly.
+      if (this.agyAccess.get(sessionId)?.restarting) return
+    }
     await this.call(() => this.connection.agent.notify(methods.agent.session.cancel, { sessionId }))
   }
 
@@ -2192,6 +2584,53 @@ export class AcpConnection implements AgentConnection {
     }
   }
 
+  /**
+   * Restarts the agy session process in place to recover from a broken in-process state (such as
+   * `unknown model key`), keeping the current access flag, mode, model, and thought level.
+   */
+  private async restartAgyForRecovery(
+    sessionId: string,
+    access: AgyAccess,
+  ): Promise<ConfigOption[]> {
+    for (let pending = this.configQueues.get(sessionId); pending;) {
+      await pending
+      const next = this.configQueues.get(sessionId)
+      pending = next && next !== pending ? next : undefined
+    }
+    const before = { full: access.full, config: withFullAccess(access.config, access.full) }
+    const was = currentMode(before.config)
+    const mode = was === null || was === FULL_ACCESS ? HELD_MODE : was
+    access.switching = was ?? mode
+    const run = this.resumeAgy(sessionId, access, before.full, mode, before.config)
+      .then((config) => {
+        access.switching = null
+        if (this.agyAccess.get(sessionId) !== access) return config
+        access.config = withFullAccess(config, access.full, this.pendingState(sessionId, access))
+        this.targets.get(sessionId)?.apply({
+          patches: [{ op: 'session.update', changes: { config: access.config } }],
+          effects: [],
+        })
+        return access.config
+      })
+      .catch((error: unknown) => {
+        access.full = before.full
+        access.config = before.config
+        access.switching = null
+        if (this.agyAccess.get(sessionId) === access) this.agyNeedsRestart.add(sessionId)
+        throw this.toError(error)
+      })
+    const restarting = run.then(
+      () => {},
+      () => {},
+    )
+    access.restarting = restarting
+    try {
+      return await run
+    } finally {
+      if (access.restarting === restarting) access.restarting = null
+    }
+  }
+
   private async resumeAgy(
     sessionId: string,
     access: AgyAccess,
@@ -2219,6 +2658,7 @@ export class AcpConnection implements AgentConnection {
       this.clearAgyCleanResume(sessionId)
       throw error
     }
+    this.agyNeedsRestart.delete(sessionId)
     access.full = full
     this.subagents?.restarted(sessionId)
     this.readPlan(response._meta)

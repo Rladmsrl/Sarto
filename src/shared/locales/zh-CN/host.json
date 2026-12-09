@@ -695,6 +695,15 @@
     "fullAccess": {
       "enterFailed": "没能切换到完全访问",
       "leaveFailed": "没能退出完全访问"
+    },
+    "recovery": {
+      "restartingTitle": "Antigravity 模型状态异常，正在重启恢复",
+      "restartedTitle": "已重启 Antigravity 并自动恢复",
+      "retryingTitle": "Antigravity 遇到临时错误，正在自动继续",
+      "recoveredTitle": "已自动从临时错误中恢复",
+      "failedTitle": "自动恢复未成功",
+      "cancelledTitle": "已取消自动恢复",
+      "restartDeferred": "{{error}}（当前有后台命令或子代理在运行，未自动重启；待它们结束后点击重试即可重启恢复）"
     }
   },
   "claude": {
