@@ -38,11 +38,43 @@ describe('parseAgyInlineError', () => {
       message:
         'agent executor error: failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found',
     })
+
+    expect(
+      parseAgyInlineError(
+        '\n⚠ agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M535: model not found\n',
+      ),
+    ).toEqual({
+      kind: 'unknown_model_key',
+      action: 'restart',
+      message:
+        'agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M535: model not found',
+    })
+
+    expect(
+      parseAgyInlineError(
+        '\n⚠ generating and executing: unknown model key MODEL_PLACEHOLDER_M535: model not found\n',
+      ),
+    ).toEqual({
+      kind: 'unknown_model_key',
+      action: 'restart',
+      message:
+        'generating and executing: unknown model key MODEL_PLACEHOLDER_M535: model not found',
+    })
   })
 
   it('classifies transient Google API status errors as continue-recoverable', () => {
     for (const [chunk, status, code] of [
       ['\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n', 'NOT_FOUND', 404],
+      [
+        '\n⚠ agent executor error: generating and executing: transport error (NotFound, HTTP 404): Requested entity was not found.: NOT_FOUND (code 404): Requested entity was not found.\n',
+        'NOT_FOUND',
+        404,
+      ],
+      [
+        '\n⚠ agent executor error: generating and executing: transport error (NotFound, HTTP 404): Requested entity was not found.\n',
+        'NotFound',
+        404,
+      ],
       [
         '\n⚠ UNAUTHENTICATED (code 401): Request had invalid authentication credentials.\n',
         'UNAUTHENTICATED',
@@ -82,6 +114,7 @@ describe('parseAgyInlineError', () => {
       '`⚠ NOT_FOUND (code 404): Requested entity was not found.`',
       '| 12/09 | ⚠ NOT_FOUND (code 404): Requested entity was not found. |',
       '报错如下：\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n',
+      '⚠ 报错如下: unknown model key MODEL_PLACEHOLDER_M535: model not found',
       '\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n附加说明',
       '⚠',
       ' NOT_FOUND (code 404): Requested entity was not found.',

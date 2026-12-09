@@ -2880,4 +2880,63 @@ describe("agy's inline ⚠ error detection and auto-recovery", () => {
     expect(base.entries().filter((entry) => entry.kind === 'compaction')).toHaveLength(1)
     connection.close()
   })
+
+  it('restarts and recovers when unknown model key occurs mid-turn under generating and executing wrapper', async () => {
+    const { connection, events } = recoveryAgent({
+      onPrompt: async ({ client, sessionId, call }) => {
+        if (call === 1) {
+          await client.notify(
+            methods.client.session.update,
+            update(sessionId, {
+              sessionUpdate: 'tool_call',
+              toolCallId: 'read-script',
+              title: 'read start-local.sh',
+              kind: 'read',
+              status: 'completed',
+            }),
+          )
+          await client.notify(
+            methods.client.session.update,
+            update(sessionId, {
+              sessionUpdate: 'agent_message_chunk',
+              content: {
+                type: 'text',
+                text: '\n⚠ agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M535: model not found\n',
+              },
+            }),
+          )
+          return
+        }
+        await client.notify(
+          methods.client.session.update,
+          update(sessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'Continued after mid-turn restart.' },
+          }),
+        )
+      },
+    })
+
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo', { fullAccess: true })
+    const base = threadTarget()
+    connection.register(sessionId, base.target)
+
+    const result = await connection.prompt(sessionId, text('clean up locales'))
+    expect(result.stopReason).toBe('end_turn')
+    expect(events).toContain('resume:full')
+    expect(events.filter((e) => e.startsWith('prompt:'))).toEqual([
+      'prompt:1:clean up locales',
+      expect.stringContaining('prompt:2:Continue from where the previous turn was interrupted'),
+    ])
+    expect(base.entries().some((entry) => entry.kind === 'tool')).toBe(true)
+    expect(
+      base
+        .entries()
+        .filter((entry) => entry.kind === 'agent')
+        .map((entry) => entry.markdown)
+        .join(''),
+    ).toBe('Continued after mid-turn restart.')
+    connection.close()
+  })
 })

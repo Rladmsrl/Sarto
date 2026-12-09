@@ -38,10 +38,15 @@ export const AGY_RECOVERY_CONTINUE_PROMPT: readonly PromptBlock[] = [
 ]
 
 const INLINE_WARNING_CHUNK = /^\n?\u26a0\ufe0f?\s+([^\r\n]+)\n?$/
+// Go `fmt.Errorf("context: %w", err)` wrapper segments (e.g. `agent executor error: generating and
+// executing: `, `failed to construct executor: `). Each segment must end with `: ` and contain
+// only ASCII error-wrapper characters so CJK prose, markdown quotes, and code never match.
 const UNKNOWN_MODEL_KEY =
-  /^(?:agent executor error:\s+)?(?:failed to construct executor:\s+)?unknown model key\s+\S+:\s+model not found$/i
+  /^(?:[A-Za-z][A-Za-z0-9 _().,/-]*:\s+)*unknown model key\s+\S+:\s+model not found$/i
 const API_STATUS_ERROR =
-  /^(NOT_FOUND|UNAUTHENTICATED|UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED|ABORTED|RESOURCE_EXHAUSTED|PERMISSION_DENIED|INVALID_ARGUMENT|FAILED_PRECONDITION|UNKNOWN)\s+\(code\s+(\d{3})\):\s+(.+)$/
+  /^(?:[A-Za-z][A-Za-z0-9 _().,/-]*:\s+)*(NOT_FOUND|UNAUTHENTICATED|UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED|ABORTED|RESOURCE_EXHAUSTED|PERMISSION_DENIED|INVALID_ARGUMENT|FAILED_PRECONDITION|UNKNOWN)\s+\(code\s+(\d{3})\):\s+(.+)$/
+const TRANSPORT_HTTP_ERROR =
+  /^(?:[A-Za-z][A-Za-z0-9 _().,/-]*:\s+)*transport error \(([A-Za-z]+),\s*HTTP\s+(\d{3})\):\s+(.+)$/
 
 const TRANSIENT_API_STATUSES = new Set<string>([
   'NOT_FOUND',
@@ -51,6 +56,8 @@ const TRANSIENT_API_STATUSES = new Set<string>([
   'DEADLINE_EXCEEDED',
   'ABORTED',
 ])
+
+const TRANSIENT_HTTP_CODES = new Set<number>([401, 404, 408, 409])
 
 /**
  * Parses a single raw `agent_message_chunk` text emitted by `agy acp`.
@@ -68,12 +75,23 @@ export function parseAgyInlineError(text: string): AgyInlineError | null {
     return { kind: 'unknown_model_key', action: 'restart', message }
   }
   const api = API_STATUS_ERROR.exec(message)
-  if (!api) return null
-  const status = api[1]!
-  const code = Number(api[2])
-  const detail = api[3]?.trim()
+  if (api) {
+    const status = api[1]!
+    const code = Number(api[2])
+    const detail = api[3]?.trim()
+    if (!detail) return null
+    const transient = TRANSIENT_API_STATUSES.has(status) || code >= 500 || code === 408
+    return transient
+      ? { kind: 'transient_api', action: 'continue', message, status, code }
+      : { kind: 'api_error', action: 'fail', message, status, code }
+  }
+  const transport = TRANSPORT_HTTP_ERROR.exec(message)
+  if (!transport) return null
+  const status = transport[1]!
+  const code = Number(transport[2])
+  const detail = transport[3]?.trim()
   if (!detail) return null
-  const transient = TRANSIENT_API_STATUSES.has(status) || code >= 500 || code === 408
+  const transient = TRANSIENT_HTTP_CODES.has(code) || code >= 500
   return transient
     ? { kind: 'transient_api', action: 'continue', message, status, code }
     : { kind: 'api_error', action: 'fail', message, status, code }
