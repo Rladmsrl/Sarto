@@ -1457,9 +1457,11 @@ public struct AgentSwitcherPopoverView: View {
             Rectangle().fill(tokens.borderEtched).frame(height: 1)
 
             if currentSections.isEmpty {
-                Text(l10n.tr("newSession.noMatch"))
+                Text(l10n.tr(sections.isEmpty ? "agents.noAgent" : "newSession.noMatch"))
                     .font(.system(size: 12))
                     .foregroundStyle(tokens.placeholder)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 32)
             } else {

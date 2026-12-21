@@ -263,6 +263,17 @@ enum AgentAvailability {
         }
     }
 
+    /// Missing from the machine (no local program and no installed Sarto-managed package).
+    static func isNotInstalled(_ status: AgentStatusInfo, need: AgentNeed? = nil) -> Bool {
+        if status.uninstalled == true { return true }
+        switch need ?? Self.need(status) {
+        case .install?, .adapter?:
+            return true
+        default:
+            return false
+        }
+    }
+
     /// The harness installs by one of its routes or as Sarto's copy, rather than only updating.
     static func needsInstall(_ status: AgentStatusInfo) -> Bool {
         if cliOutdated(status) != nil { return false }

@@ -4751,16 +4751,21 @@ struct MacWorkbenchView: View {
         }
 
         // By the tokens each used in the last 30 days, so the list keeps its order while choosing.
+        // Hide agents that are not installed on this machine; users can install them from Settings.
         let usedTokens = island.usageStore.agentTokens
-        let ordered = state.selectableAgents.sorted { lhs, rhs in
-            let lAvail = canStart(lhs)
-            let rAvail = canStart(rhs)
-            if lAvail != rAvail { return lAvail }
-            let lTokens = usedTokens[lhs.id] ?? 0
-            let rTokens = usedTokens[rhs.id] ?? 0
-            if lTokens != rTokens { return lTokens > rTokens }
-            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
-        }
+        let ordered = state.selectableAgents
+            .filter { agent in
+                !AgentAvailability.isNotInstalled(agent, need: availability[agent.id]?.need)
+            }
+            .sorted { lhs, rhs in
+                let lAvail = canStart(lhs)
+                let rAvail = canStart(rhs)
+                if lAvail != rAvail { return lAvail }
+                let lTokens = usedTokens[lhs.id] ?? 0
+                let rTokens = usedTokens[rhs.id] ?? 0
+                if lTokens != rTokens { return lTokens > rTokens }
+                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+            }
 
         var localSections: [PrismAgentMenuSection] = ordered.map { agent in
             let entry = availability[agent.id]

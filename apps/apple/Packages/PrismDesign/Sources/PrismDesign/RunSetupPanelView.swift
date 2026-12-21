@@ -133,9 +133,11 @@ public struct RunSetupPanelView: View {
             Rectangle().fill(tokens.borderEtched).frame(height: 1)
 
             if list.isEmpty {
-                Text(l10n.tr("newSession.noMatch"))
+                Text(l10n.tr(sections.isEmpty ? "agents.noAgent" : "newSession.noMatch"))
                     .font(.system(size: 12))
                     .foregroundStyle(tokens.placeholder)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
                     .frame(maxWidth: .infinity)
                     .frame(height: 372)
             } else {
