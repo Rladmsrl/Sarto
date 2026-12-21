@@ -3,9 +3,73 @@
 
 import { isAbsolute, relative, sep } from 'node:path'
 import type { AgentAccount, ContextBreakdown, ContextList, PlanLimit } from '@shared/agent-host'
+import type { Platform } from '@shared/platform'
+import { getEnv, type Env } from '../find-command'
 import { t } from '../i18n'
 import { WINDOW_LABELS } from '../session-updates'
 import type { AccountInfo, ContextUsageAnswer, UsageAnswer, UsageWindow } from './sdk'
+
+type ContextBreakdownWithAutoCompact = ContextBreakdown & { autoCompactWindow?: number }
+
+function settingsEnvValue(
+  settings: Record<string, unknown>,
+  name: string,
+  platform: Platform,
+): { found: boolean; value: string | null } {
+  const raw = settings.env
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return { found: false, value: null }
+  }
+  const record = raw as Record<string, unknown>
+  let entry: unknown = undefined
+  let found = false
+  if (Object.prototype.hasOwnProperty.call(record, name) && record[name] !== undefined) {
+    found = true
+    entry = record[name]
+  } else if (platform === 'win32') {
+    const upper = name.toUpperCase()
+    for (const [key, value] of Object.entries(record)) {
+      if (key.toUpperCase() === upper && value !== undefined) {
+        found = true
+        entry = value
+        break
+      }
+    }
+  }
+  if (!found) return { found: false, value: null }
+  if (typeof entry !== 'string') return { found: true, value: null }
+  const trimmed = entry.trim()
+  return { found: true, value: trimmed !== '' ? trimmed : null }
+}
+
+function effectiveClaudeEnv(
+  env: Readonly<Env>,
+  settings: Record<string, unknown>,
+  name: string,
+  platform: Platform,
+): string | null {
+  const fromSettings = settingsEnvValue(settings, name, platform)
+  if (fromSettings.found) return fromSettings.value
+  const fromEnv = getEnv(env, name, platform)
+  if (typeof fromEnv !== 'string') return null
+  const trimmed = fromEnv.trim()
+  return trimmed !== '' ? trimmed : null
+}
+
+/**
+ * Whether Claude Code's effective environment supplies an OAuth token directly
+ * (`CLAUDE_CODE_OAUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`).
+ */
+export function hasClaudeOAuthToken(
+  env: Readonly<Env>,
+  settings: Record<string, unknown>,
+  platform: Platform,
+): boolean {
+  return (
+    effectiveClaudeEnv(env, settings, 'CLAUDE_CODE_OAUTH_TOKEN', platform) !== null ||
+    effectiveClaudeEnv(env, settings, 'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR', platform) !== null
+  )
+}
 
 const EXTERNAL_PROVIDERS: Record<string, string> = {
   bedrock: 'AWS Bedrock',
@@ -30,6 +94,8 @@ function planLabel(plan: string): string {
 export function mapAccount(info: AccountInfo | undefined): AgentAccount | null {
   if (!info) return null
   const { apiProvider, apiKeySource, subscriptionType, tokenSource } = info
+  const email =
+    typeof info.email === 'string' && info.email.trim() !== '' ? info.email.trim() : null
   if (apiProvider === 'gateway')
     return { kind: 'gateway', label: t('claude.account.gateway'), email: null }
   if (apiProvider && apiProvider !== 'firstParty') {
@@ -43,9 +109,32 @@ export function mapAccount(info: AccountInfo | undefined): AgentAccount | null {
     return { kind: 'gateway', label: t('claude.account.gateway'), email: null }
   }
   if (subscriptionType) {
-    return { kind: 'account', label: planLabel(subscriptionType), email: info.email ?? null }
+    return { kind: 'account', label: planLabel(subscriptionType), email }
+  }
+  if (tokenSource === 'CLAUDE_CODE_OAUTH_TOKEN') {
+    return { kind: 'account', label: OAUTH_ACCOUNT_LABEL, email }
   }
   return null
+}
+
+/**
+ * Whether `claude auth status --json` reports direct OAuth token authentication
+ * (`authMethod: "oauth_token"` or `tokenSource: "CLAUDE_CODE_OAUTH_TOKEN"`), whose active
+ * account is independent of any cached `.claude.json` `oauthAccount` profile.
+ */
+export function isOAuthTokenAuthStatus(stdout: string): boolean {
+  let status: unknown
+  try {
+    status = JSON.parse(stdout)
+  } catch {
+    return false
+  }
+  if (typeof status !== 'object' || status === null || Array.isArray(status)) return false
+  const fields = status as Record<string, unknown>
+  return (
+    fields.loggedIn === true &&
+    (fields.authMethod === 'oauth_token' || fields.tokenSource === 'CLAUDE_CODE_OAUTH_TOKEN')
+  )
 }
 
 /**
@@ -71,15 +160,22 @@ export function mapAuthStatus(stdout: string): AgentAccount | null {
   const text = (name: string): string | undefined =>
     typeof fields[name] === 'string' ? fields[name] : undefined
   const info: AccountInfo = {}
-  for (const name of ['apiProvider', 'apiKeySource', 'subscriptionType', 'email'] as const) {
+  for (const name of [
+    'apiProvider',
+    'apiKeySource',
+    'subscriptionType',
+    'tokenSource',
+    'email',
+  ] as const) {
     const value = text(name)
     if (value !== undefined) info[name] = value
   }
   const account = mapAccount(info)
-  if (account) return account
+  if (account && (fields.loggedIn || account.kind !== 'account')) return account
   const method = text('authMethod')
   if (fields.loggedIn && method && method !== 'none') {
-    return { kind: 'account', label: OAUTH_ACCOUNT_LABEL, email: null }
+    const email = info.email?.trim() || null
+    return { kind: 'account', label: OAUTH_ACCOUNT_LABEL, email }
   }
   // Logged in, but not in a way this knows: leave the account unknown rather than signed out.
   if (fields.loggedIn) return null
@@ -164,21 +260,45 @@ function shortPath(path: string, { cwd, home }: ContextPlaces): string {
   return inHome ? `~${sep}${inHome}` : path
 }
 
+const FREE_SPACE = /^free space$/i
+
 /** What fills a session's context, from Claude Code's summary of it. */
 export function mapContextUsage(
   answer: ContextUsageAnswer,
   now: number,
   places?: ContextPlaces,
+  override?: { size?: number | null; autoCompactWindow?: number | null },
 ): ContextBreakdown {
-  const size = answer.rawMaxTokens ?? answer.maxTokens
+  const reportedSize = answer.rawMaxTokens ?? answer.maxTokens
+  const size =
+    override?.size != null && Number.isFinite(override.size) && override.size > 0
+      ? override.size
+      : reportedSize
+  const autoCompactWindow =
+    override?.autoCompactWindow != null &&
+    Number.isFinite(override.autoCompactWindow) &&
+    override.autoCompactWindow > 0 &&
+    override.autoCompactWindow < size
+      ? override.autoCompactWindow
+      : undefined
   const share = (tokens: number): number | null => (size > 0 ? tokens / size : null)
-  const categories = answer.categories
-    .filter((category) => !category.isDeferred)
-    .map((category) => ({
+  const visible = answer.categories.filter((category) => !category.isDeferred)
+  const resized = size !== reportedSize
+  const occupied = resized
+    ? visible.reduce(
+        (sum, category) => sum + (FREE_SPACE.test(category.name) ? 0 : category.tokens),
+        0,
+      )
+    : 0
+  const categories = visible.map((category) => {
+    const tokens =
+      resized && FREE_SPACE.test(category.name) ? Math.max(0, size - occupied) : category.tokens
+    return {
       name: category.name,
-      tokens: category.tokens,
-      share: share(category.tokens),
-    }))
+      tokens,
+      share: share(tokens),
+    }
+  })
   const lists: ContextList[] = []
   const list = (name: string, items: ContextList['items']): void => {
     if (items.length > 0) lists.push({ name, items })
@@ -217,12 +337,14 @@ export function mapContextUsage(
       tokens: compactTokens(skill.tokens),
     })),
   )
-  return {
+  const breakdown: ContextBreakdownWithAutoCompact = {
     model: answer.model ?? null,
     used: answer.totalTokens,
     size,
+    ...(autoCompactWindow !== undefined ? { autoCompactWindow } : {}),
     categories,
     lists,
     observedAt: now,
   }
+  return breakdown
 }

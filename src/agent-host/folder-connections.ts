@@ -40,8 +40,11 @@ export class FolderConnections<C extends AgentConnection> implements AgentConnec
   readonly reportsBack?: boolean
   readonly rewindsOpen?: boolean
   readAuthStatus?: Optional<'readAuthStatus'>
+  archiveSession?: Optional<'archiveSession'>
+  unarchiveSession?: Optional<'unarchiveSession'>
   copySession?: Optional<'copySession'>
   canRewind?: Optional<'canRewind'>
+  canForkRewind?: Optional<'canForkRewind'>
   rewindSession?: Optional<'rewindSession'>
   stageRewind?: Optional<'stageRewind'>
   unstageRewind?: Optional<'unstageRewind'>
@@ -49,8 +52,10 @@ export class FolderConnections<C extends AgentConnection> implements AgentConnec
   taskOutput?: Optional<'taskOutput'>
   injectHistory?: Optional<'injectHistory'>
   readLimits?: Optional<'readLimits'>
+  readLiveLimits?: Optional<'readLiveLimits'>
   readContext?: Optional<'readContext'>
   readContextEstimates?: Optional<'readContextEstimates'>
+  readLatestTurnReplies?: Optional<'readLatestTurnReplies'>
   protected readonly held: C
   private open: C | null = null
   private opening: Promise<C> | null = null
@@ -73,9 +78,13 @@ export class FolderConnections<C extends AgentConnection> implements AgentConnec
     // What the process answers for itself, outside any session, comes from the held one.
     if (held.readAuthStatus) this.readAuthStatus = () => held.readAuthStatus!()
     if (held.readLimits) this.readLimits = () => held.readLimits!()
+    if (held.readLiveLimits) this.readLiveLimits = (...a) => held.readLiveLimits!(...a)
     // What a session asks goes to the connection that runs it.
+    if (held.archiveSession) this.archiveSession = (id) => this.of(id).archiveSession!(id)
+    if (held.unarchiveSession) this.unarchiveSession = (id) => this.of(id).unarchiveSession!(id)
     if (held.copySession) this.copySession = (id, ...a) => this.of(id).copySession!(id, ...a)
     if (held.canRewind) this.canRewind = (id, ...a) => this.of(id).canRewind!(id, ...a)
+    if (held.canForkRewind) this.canForkRewind = (id, ...a) => this.of(id).canForkRewind!(id, ...a)
     if (held.rewindSession) this.rewindSession = (id, ...a) => this.of(id).rewindSession!(id, ...a)
     if (held.stageRewind) this.stageRewind = (id, ...a) => this.of(id).stageRewind!(id, ...a)
     if (held.unstageRewind) this.unstageRewind = (id, ...a) => this.of(id).unstageRewind!(id, ...a)
@@ -86,6 +95,13 @@ export class FolderConnections<C extends AgentConnection> implements AgentConnec
     if (held.readContextEstimates) {
       this.readContextEstimates = (id, ...a) => this.of(id).readContextEstimates!(id, ...a)
     }
+    if (held.readLatestTurnReplies) {
+      this.readLatestTurnReplies = (id) => this.of(id).readLatestTurnReplies!(id)
+    }
+  }
+
+  get supportsCompact(): boolean | undefined {
+    return this.held.supportsCompact
   }
 
   get isClosed(): boolean {

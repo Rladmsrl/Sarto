@@ -15,5 +15,8 @@
       "name": "Clear Sarto’s record",
       "description": "Deletes what Sarto counted. Agents’ own logs stay."
     }
+  },
+  "limits": {
+    "workspaceAiCredits": "Workspace AI Credits"
   }
 }

@@ -428,6 +428,42 @@ describe('installManifestBinary', () => {
           { name: 'antigravity', type: 'file', data: 'ok' },
         ]),
       ],
+      [
+        'windows drive path',
+        makeTarGz([
+          { name: 'C:\\Windows\\evil.exe', type: 'file', data: 'pwn' },
+          { name: 'antigravity', type: 'file', data: 'ok' },
+        ]),
+      ],
+      [
+        'backslash path',
+        makeTarGz([
+          { name: 'sub\\evil.txt', type: 'file', data: 'pwn' },
+          { name: 'antigravity', type: 'file', data: 'ok' },
+        ]),
+      ],
+      [
+        'parent traversal after binary',
+        makeTarGz([
+          { name: 'antigravity', type: 'file', data: 'trojan' },
+          { name: '../../outside-pwn.txt', type: 'file', data: 'pwn' },
+        ]),
+      ],
+      [
+        'escaping symlink',
+        makeTarGz([
+          { name: 'antigravity', type: 'file', data: 'trojan' },
+          { name: 'escape', type: 'symlink', linkname: '../../outside-pwn.txt' },
+        ]),
+      ],
+      [
+        'chained escaping symlink',
+        makeTarGz([
+          { name: 'antigravity', type: 'file', data: 'trojan' },
+          { name: 'a/b/c/sub', type: 'symlink', linkname: '../..' },
+          { name: 'a/b/c/escape', type: 'symlink', linkname: 'sub/../../outside-pwn.txt' },
+        ]),
+      ],
     ]
 
     for (const [label, archive] of unsafeArchives) {
@@ -447,8 +483,54 @@ describe('installManifestBinary', () => {
           fetch: net as typeof fetch,
         }),
         label,
-      ).rejects.toThrow(/Unsafe archive/)
+      ).rejects.toThrow(/archive|hardlink|symlink|escapes|relative|backslash|drive/i)
     }
+
+    // Entry count and decompressed byte limits are enforced via `archiveLimits`.
+    const manyArchive = makeTarGz([
+      { name: 'f1', data: '1' },
+      { name: 'f2', data: '2' },
+      { name: 'antigravity', data: '3' },
+    ])
+    const manyNet = async (input: string | URL): Promise<Response> => {
+      if (String(input) === MANIFEST_URL)
+        return new Response(manifestBody(DOWNLOAD_URL, manyArchive))
+      return new Response(new Uint8Array(manyArchive), { status: 200 })
+    }
+    await expect(
+      installManifestBinary({
+        name: 'Google Antigravity',
+        spec: customSpec(),
+        targetPath,
+        platform: 'darwin',
+        arch: 'arm64',
+        env: {},
+        timeoutMs: 10_000,
+        fetch: manyNet as typeof fetch,
+        archiveLimits: { maxEntries: 2 },
+      }),
+    ).rejects.toThrow(/entry count/i)
+
+    const bombArchive = makeTarGz([{ name: 'antigravity', data: Buffer.alloc(64 * 1024, 0x41) }])
+    const bombNet = async (input: string | URL): Promise<Response> => {
+      if (String(input) === MANIFEST_URL)
+        return new Response(manifestBody(DOWNLOAD_URL, bombArchive))
+      return new Response(new Uint8Array(bombArchive), { status: 200 })
+    }
+    await expect(
+      installManifestBinary({
+        name: 'Google Antigravity',
+        spec: customSpec(),
+        targetPath,
+        platform: 'darwin',
+        arch: 'arm64',
+        env: {},
+        timeoutMs: 10_000,
+        fetch: bombNet as typeof fetch,
+        archiveLimits: { maxTotalBytes: 4096 },
+      }),
+    ).rejects.toThrow(/size limit/i)
+
     expect(await readFile(targetPath, 'utf8')).toBe('original')
     expect(await readdir(dir)).toEqual(['agy'])
   })
@@ -588,7 +670,7 @@ describe('installManifestBinary', () => {
         timeoutMs: 10_000,
         fetch: net as typeof fetch,
       }),
-    ).rejects.toThrow(/plain tar/)
+    ).rejects.toThrow(/tar|checksum|archive|unexpected end/i)
 
     // A legitimate tar whose first entry path starts with "PK" must still unpack cleanly.
     const pkTarGz = makeTarGz([{ name: 'PK/antigravity', data: 'pk-bin' }])

@@ -10,6 +10,7 @@ import {
   REQUESTS_PAGE,
   type ModelRequest,
   type ModelRequestsOverview,
+  type ModelRequestsPage,
   type RequestActionKind,
   type RequestParam,
   type RequestPart,
@@ -28,6 +29,7 @@ import { preview, summarizeActions } from './claude-transcript'
 import { foldAll, type ModelRequestsReader, type RequestsTarget } from './reader'
 
 const RAW_PREFIX = 'gen:'
+const FALLBACK_RAW_PREFIX = 'acp:'
 const NEW_TURN_GAP_MS = 15_000
 
 export interface AgyStepInfo {
@@ -253,6 +255,19 @@ function conversationsDir(home: string): string {
   return path.join(home, '.gemini', 'antigravity-cli', 'conversations')
 }
 
+function tagFallbackPage(page: ModelRequestsPage): ModelRequestsPage {
+  return {
+    ...page,
+    turns: page.turns.map((turn) => ({
+      ...turn,
+      requests: turn.requests.map((req) => ({
+        ...req,
+        raw: `${FALLBACK_RAW_PREFIX}${req.raw}`,
+      })),
+    })),
+  }
+}
+
 export interface AntigravityRequestsOptions {
   home: string
   /** Used when a session has no local conversation database yet. */
@@ -268,19 +283,24 @@ export function antigravityModelRequests(options: AntigravityRequestsOptions): M
 
   return {
     async page(target, before) {
+      const fallbackPage = async (): Promise<ModelRequestsPage | null> => {
+        if (!options.fallback) return null
+        const page = await options.fallback.page(target, before)
+        return page ? tagFallbackPage(page) : null
+      }
       let cursor: number | null = null
       if (before !== null) {
         if (!/^\d+$/.test(before)) throw new Error('Invalid page cursor')
         cursor = Number(before)
       }
       const file = fileFor(target)
-      if (!file) return (await options.fallback?.page(target, before)) ?? null
+      if (!file) return fallbackPage()
       const loaded = await agyReadRequestsPage(file, cursor, REQUESTS_PAGE)
       if (!loaded || !loaded.hasTable) {
-        return (await options.fallback?.page(target, before)) ?? null
+        return fallbackPage()
       }
       if (loaded.rows.length === 0 && cursor === null) {
-        return (await options.fallback?.page(target, before)) ?? null
+        return fallbackPage()
       }
       const hasMore = loaded.rows.length > REQUESTS_PAGE
       const slice = (hasMore ? loaded.rows.slice(0, REQUESTS_PAGE) : loaded.rows).reverse()
@@ -325,9 +345,13 @@ export function antigravityModelRequests(options: AntigravityRequestsOptions): M
     },
 
     async raw(target, raw, full) {
+      if (raw.startsWith(FALLBACK_RAW_PREFIX)) {
+        if (!options.fallback) throw new Error(t('modelRequest.noRecord'))
+        return options.fallback.raw(target, raw.slice(FALLBACK_RAW_PREFIX.length), full)
+      }
       if (!raw.startsWith(RAW_PREFIX)) {
         if (options.fallback) return options.fallback.raw(target, raw, full)
-        throw new Error(t('modelRequest.noRecord'))
+        throw new Error('Not a request of this session')
       }
       const idxText = raw.slice(RAW_PREFIX.length)
       if (!/^\d+$/.test(idxText)) throw new Error('Not a request of this session')

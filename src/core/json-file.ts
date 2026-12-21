@@ -69,7 +69,13 @@ const MAX_RETRY_MS = 60_000
  * replaces it.
  */
 export class JsonFileWriter {
-  private pending: { value: unknown } | null = null
+  private pending: { value: unknown; generation: number } | null = null
+  /** Monotonic generation incremented on every `schedule()` call to reject stale retries. */
+  private generation = 0
+  /** Generation of the snapshot currently waiting in `pending`. */
+  private pendingGeneration = 0
+  /** Highest generation confirmed written to disk. */
+  private persistedGeneration = 0
   private timer: NodeJS.Timeout | null = null
   private retryTimer: NodeJS.Timeout | null = null
   private failures = 0
@@ -80,10 +86,17 @@ export class JsonFileWriter {
     private readonly log: Logger,
     private readonly delayMs = 500,
     private readonly retryMs = 5_000,
+    private readonly writeFile: (path: string, data: string) => Promise<void> = writeFileAtomic,
   ) {}
 
   schedule(value: unknown): void {
-    this.pending = { value }
+    this.generation += 1
+    this.pending = { value, generation: this.generation }
+    this.pendingGeneration = this.generation
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer)
+      this.retryTimer = null
+    }
     if (this.timer) clearTimeout(this.timer)
     this.timer = setTimeout(() => {
       this.timer = null
@@ -97,6 +110,10 @@ export class JsonFileWriter {
       clearTimeout(this.timer)
       this.timer = null
     }
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer)
+      this.retryTimer = null
+    }
     await this.drain()
   }
 
@@ -104,21 +121,36 @@ export class JsonFileWriter {
     while (this.running) await this.running
     const pending = this.pending
     if (!pending) return
+    const writeGen = pending.generation
     this.pending = null
     if (this.retryTimer) {
       clearTimeout(this.retryTimer)
       this.retryTimer = null
     }
-    this.running = writeFileAtomic(this.path, `${JSON.stringify(pending.value, null, 2)}\n`)
+    this.running = this.writeFile(this.path, `${JSON.stringify(pending.value, null, 2)}\n`)
       .then(
         () => {
+          if (writeGen > this.persistedGeneration) {
+            this.persistedGeneration = writeGen
+          }
           this.failures = 0
+          if (this.pending !== null && this.pendingGeneration <= this.persistedGeneration) {
+            this.pending = null
+          }
+          if (this.retryTimer && this.pending === null) {
+            clearTimeout(this.retryTimer)
+            this.retryTimer = null
+          }
         },
         (error: unknown) => {
           this.log.error(`Could not write ${this.path}`, error)
-          // Kept for the next try, unless a later value has replaced it.
-          this.pending ??= pending
-          this.retryLater()
+          // Only retry if this failed write is still the latest snapshot and has not been
+          // superseded by a newer queued or persisted save.
+          if (writeGen === this.generation && writeGen > this.persistedGeneration) {
+            this.pending = pending
+            this.pendingGeneration = writeGen
+            this.retryLater()
+          }
         },
       )
       .finally(() => {

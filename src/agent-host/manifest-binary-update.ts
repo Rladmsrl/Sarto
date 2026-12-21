@@ -1,36 +1,24 @@
 // Direct release-manifest installer and in-place updater for single-binary CLIs (such as
 // Antigravity's `agy`). Fetches the vendor's platform JSON manifest (`{ version, url, sha512 }`),
-// streams the payload through the host's proxy-aware fetch while verifying SHA-512, extracts the
-// binary in memory when shipped as a `.tar.gz`, and atomically replaces the active target path.
+// streams the payload through the host's proxy-aware fetch while verifying SHA-512, streams and
+// validates `.tar.gz` extraction directly to a staged file, and atomically replaces the active
+// target path.
 
 import { createHash, randomBytes } from 'node:crypto'
 import { createWriteStream } from 'node:fs'
-import {
-  access,
-  chmod,
-  mkdir,
-  readFile,
-  realpath,
-  rename,
-  rm,
-  stat,
-  writeFile,
-} from 'node:fs/promises'
+import { access, chmod, mkdir, realpath, rename, rm, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import type { ReadableStream as WebReadableStream } from 'node:stream/web'
-import { promisify } from 'node:util'
-import { gunzip as gunzipCallback } from 'node:zlib'
 import type { Platform } from '@shared/platform'
 import { renameWithRetry } from './adapter-install'
+import { extractSingleTarGzEntry, type ArchiveExtractLimits } from './archive-install'
 import type { Env } from './find-command'
 import { t } from './i18n'
 import { proxyFetch, type Fetch } from './proxy-fetch'
 import { readLimited } from './registry'
 import { normalizeVersion } from './versions'
-
-const gunzip = promisify(gunzipCallback)
 
 const MIB = 1024 * 1024
 /** How many bytes a download grows between two progress lines. */
@@ -90,6 +78,8 @@ export interface ManifestBinaryInstallOptions {
   fetch?: Fetch
   /** Maximum bytes accepted for the download and unpacked tar stream; defaults to 512 MiB. */
   maxBytes?: number
+  /** Optional safety limits overriding default archive extraction bounds. */
+  archiveLimits?: ArchiveExtractLimits
   /** Explicit Linux musl probe result; when omitted on Linux, probed asynchronously. */
   musl?: boolean
   onOutput?(text: string): void
@@ -100,50 +90,6 @@ export interface InstalledManifestBinary {
   path: string
   url: string
   sha512: string
-}
-
-interface DecompressEntry {
-  path: string
-  type: string
-  data?: Buffer
-}
-
-type DecompressBuffer = (input: Buffer) => Promise<DecompressEntry[]>
-
-/**
- * Verifies that a gunzipped buffer is a plain USTAR tar archive and not a nested compressed
- * archive (gzip, bzip2, zip) that `decompress`'s default plugins would unpack without size limits.
- */
-function isPlainTarBuffer(buf: Buffer): boolean {
-  if (buf.length < 512) return false
-  if (buf[0] === 0x1f && buf[1] === 0x8b && buf[2] === 0x08) return false // nested gzip
-  if (buf[0] === 0x42 && buf[1] === 0x5a && buf[2] === 0x68 && buf[3]! >= 0x31 && buf[3]! <= 0x39) {
-    return false // nested bzip2
-  }
-  if (
-    buf[0] === 0x50 &&
-    buf[1] === 0x4b &&
-    (buf[2] === 0x03 || buf[2] === 0x05 || buf[2] === 0x07) &&
-    (buf[3] === 0x04 || buf[3] === 0x06 || buf[3] === 0x08)
-  ) {
-    return false // nested zip
-  }
-  return buf.subarray(257, 262).toString('ascii') === 'ustar'
-}
-
-/** Reads and gunzips a file under a strict byte ceiling, letting the compressed buffer be GC'd. */
-async function gunzipFile(filePath: string, maxBytes: number): Promise<Buffer> {
-  const gzBuffer = await readFile(filePath)
-  try {
-    return await gunzip(gzBuffer, { maxOutputLength: maxBytes })
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ERR_BUFFER_TOO_LARGE') {
-      throw new Error(`Unpacked archive exceeds limit of ${formatSize(maxBytes)}`, {
-        cause: error,
-      })
-    }
-    throw new Error(`Could not unpack archive: ${(error as Error).message}`, { cause: error })
-  }
 }
 
 class PolicyError extends Error {}
@@ -273,61 +219,6 @@ function isTarGzUrl(url: URL): boolean {
 
 function isUnsupportedArchiveUrl(url: URL): boolean {
   return UNSUPPORTED_ARCHIVE_EXT.test(url.pathname)
-}
-
-async function loadDecompress(): Promise<DecompressBuffer> {
-  const module = (await import('decompress')) as unknown as { default?: unknown }
-  return (module.default ?? module) as DecompressBuffer
-}
-
-function normalizeArchiveEntryPath(raw: string): string | null {
-  if (raw === '' || raw.includes('\0') || raw.includes('\\')) return null
-  if (raw.startsWith('/') || /^[A-Za-z]:/.test(raw)) return null
-  const trimmed = raw.replace(/\/+$/, '')
-  if (trimmed === '' || trimmed === '.') return ''
-  const parts = trimmed.split('/')
-  const normalized: string[] = []
-  for (const part of parts) {
-    if (part === '' || part === '.') continue
-    if (part === '..') return null
-    normalized.push(part)
-  }
-  return normalized.join('/')
-}
-
-function matchesArchiveEntryName(actual: string, expected: string, platform: Platform): boolean {
-  if (platform !== 'win32') return actual === expected
-  const lowerActual = actual.toLowerCase()
-  const lowerExpected = expected.toLowerCase()
-  if (lowerActual === lowerExpected) return true
-  return !lowerExpected.endsWith('.exe') && lowerActual === `${lowerExpected}.exe`
-}
-
-/** Validates every archive entry in memory and returns the matching executable bytes. */
-function extractValidatedBinary(
-  entries: readonly DecompressEntry[],
-  entryName: string,
-  platform: Platform,
-): Buffer | null {
-  let topMatch: Buffer | null = null
-  let nestedMatch: Buffer | null = null
-  for (const entry of entries) {
-    if (entry.type === 'symlink' || entry.type === 'link') {
-      throw new Error(`Unsafe archive link entry: ${entry.path}`)
-    }
-    const normalized = normalizeArchiveEntryPath(entry.path)
-    if (normalized === null || (normalized === '' && entry.type !== 'directory')) {
-      throw new Error(`Unsafe archive entry path: ${entry.path}`)
-    }
-    if (entry.type !== 'file') continue
-    const parts = normalized.split('/')
-    if (parts.length === 1 && matchesArchiveEntryName(parts[0]!, entryName, platform)) {
-      topMatch ??= entry.data ?? Buffer.alloc(0)
-    } else if (parts.length === 2 && matchesArchiveEntryName(parts[1]!, entryName, platform)) {
-      nestedMatch ??= entry.data ?? Buffer.alloc(0)
-    }
-  }
-  return topMatch ?? nestedMatch
 }
 
 async function fetchValidatedHttps(
@@ -603,17 +494,28 @@ export async function installManifestBinary(
 
     if (tarGz) {
       options.onOutput?.(`${t('agent.binaryInstall.extracting')}\n`)
-      const tarBuffer = await gunzipFile(downloadFile, maxBytes)
-      if (!isPlainTarBuffer(tarBuffer)) {
-        throw new Error('Could not unpack archive: expected a plain tar archive')
+      const archiveLimits: ArchiveExtractLimits = {
+        maxTotalBytes: maxBytes,
+        maxEntryBytes: maxBytes,
+        ...options.archiveLimits,
       }
-      const decompress = await loadDecompress()
-      const entries = await decompress(tarBuffer)
-      const binaryData = extractValidatedBinary(entries, spec.archiveEntry, platform)
-      if (!binaryData) {
+      let found = await extractSingleTarGzEntry(
+        downloadFile,
+        stagedFile,
+        spec.archiveEntry,
+        archiveLimits,
+      )
+      if (!found && platform === 'win32' && !spec.archiveEntry.toLowerCase().endsWith('.exe')) {
+        found = await extractSingleTarGzEntry(
+          downloadFile,
+          stagedFile,
+          `${spec.archiveEntry}.exe`,
+          archiveLimits,
+        )
+      }
+      if (!found) {
         throw new Error(t('agent.binaryInstall.programMissing', { command: spec.archiveEntry }))
       }
-      await writeFile(stagedFile, binaryData, { mode: platform === 'win32' ? 0o644 : 0o755 })
       if (platform !== 'win32') await chmod(stagedFile, 0o755)
     } else {
       await rename(downloadFile, stagedFile)

@@ -12,7 +12,14 @@ import { StringDecoder } from 'node:string_decoder'
 import type { AgentAccount, ContextBreakdown, PlanLimit } from '@shared/agent-host'
 import { canonicalClaudeModel } from '@shared/agents'
 import { carriedEffort } from '@shared/effort'
-import type { ConfigOption, PendingElicitation, TokenTotals, ToolEntry } from '@shared/thread'
+import type { Platform } from '@shared/platform'
+import type {
+  ConfigOption,
+  PendingElicitation,
+  SessionUsage,
+  TokenTotals,
+  ToolEntry,
+} from '@shared/thread'
 import {
   AgentRequestError,
   optionAnswer,
@@ -37,8 +44,10 @@ import {
 } from '../connection'
 import type { HostedContext } from '../driver'
 import { formFields, isWebUrl } from '../elicitation'
-import type { Env } from '../find-command'
+import { deleteEnv, type Env } from '../find-command'
 import { t } from '../i18n'
+import { isClaudeRowlessCall } from '../plan-tool'
+import { SERVICE_NAME } from '../service-name'
 import {
   addTokenTotals,
   firstUserMessage,
@@ -48,12 +57,15 @@ import {
   type MapperEffect,
   type MapperOutput,
 } from '../session-updates'
+import { GATEWAY_TOOL } from '../tool-gateway'
 import {
   compactWindows,
-  contextWindow,
-  NO_COMPACT_WINDOWS,
+  hasOneMillionContextSuffix,
+  resolveContextWindow,
   type CompactWindows,
+  type ResolvedContextWindow,
 } from './compact-window'
+import { applyEntrypoint } from './entrypoint'
 import {
   availableModes,
   buildConfig,
@@ -110,6 +122,8 @@ import type {
   PermissionMode,
   PermissionResult,
   PostModelSwitchHookInput,
+  PreToolUseHookInput,
+  PreToolUseHookOutput,
   PromptSuggestionMessage,
   Query,
   QueryOptions,
@@ -123,7 +137,10 @@ import type {
   SystemMessage,
   ToolPermissionContext,
   UserInput,
+  UserMessage,
 } from './sdk'
+
+type SessionUsageWithAutoCompact = SessionUsage & { autoCompactWindow?: number }
 
 /** Claude Code's tools that move a session into another worktree mid-session. */
 export const WORKTREE_TOOLS = ['EnterWorktree', 'ExitWorktree'] as const
@@ -145,6 +162,16 @@ const TITLE_MINIMUM = 10
 const STDERR_TAIL_LIMIT = 4 * 1024
 /** How long a stop waits for Claude Code to exit before it goes on. */
 const EXIT_WAIT_MS = 5_000
+/**
+ * Maximum wait for `session_state_changed: idle` after a final `result` arrives before settling
+ * the turn anyway, preventing a permanent stall if the CLI suppresses or omits `idle`.
+ */
+const POST_RESULT_IDLE_MS = 2_000
+/**
+ * Maximum wait after a pre-steer result followed by an intermediate `idle` (or non-state CLI)
+ * for Claude Code to start the steered segment before falling back to settlement.
+ */
+const STEER_IDLE_GRACE_MS = 5_000
 /** The most of a task's output the board reads, which is the tail Claude Code itself answers. */
 const TASK_OUTPUT_LIMIT = 8 * 1024
 const AUTH_STATUS_MS = 10_000
@@ -224,6 +251,22 @@ interface Turn {
   onText: ((text: string) => void) | null
   /** Claude Code started it between Sarto's turns, so its end goes to the host as an effect. */
   byAgent: boolean
+  /** Steered user message UUIDs injected into this turn and not yet finished by a non-aborted result. */
+  pendingSteers: Set<string>
+  /**
+   * True after a pre-steer abort or a completed result whose `user_message_uuid(s)` excluded a
+   * pending steer: prevents an intermediate `idle` or `!session.busy` from ending the turn early.
+   */
+  awaitingSteer: boolean
+  /**
+   * True once a final `result` for this turn has arrived and only `session_state_changed: idle`
+   * (or the post-result idle ceiling) remains before settlement.
+   */
+  resultSettling: boolean
+  /** Ceiling timer settling `resultSettling` when `session_state_changed: idle` never arrives. */
+  resultIdleTimer: ReturnType<typeof setTimeout> | null
+  /** Grace timer settling `awaitingSteer` after an intermediate `idle` if no steered turn starts. */
+  steerIdleTimer: ReturnType<typeof setTimeout> | null
 }
 
 interface Session {
@@ -248,8 +291,10 @@ interface Session {
   hasHistory: boolean
   /** The latest running totals by model; undefined until the query's first result. */
   totals: Record<string, ModelUsage> | undefined
-  /** The auto-compact windows its settings and environment set. */
+  /** The auto-compact windows and explicit max-context settings of this session. */
   compact: CompactWindows
+  /** Raw model context windows reported by `getContextUsage().rawMaxTokens`, keyed by model id. */
+  rawWindows: Map<string, number>
   /** Whether Claude Code sends its state changes, which end a turn. */
   states: boolean
   /** Claude Code has not gone idle since it last ran, as while background agents hold it. */
@@ -288,6 +333,10 @@ interface Session {
   process: ChildProcess | null
   /** That process's Claude Code version, when it says. */
   version: string | undefined
+  /** Auto-allowed MCP tool names (`mcp__<server>__<tool>`) for this session. */
+  autoAllowedTools: ReadonlySet<string>
+  /** Sarto built-in tools auto-allowed for this session (also honored behind `call_sarto_tool`). */
+  sartoAutoAllow: ReadonlySet<string>
 }
 
 interface Pending {
@@ -321,7 +370,30 @@ function newTurn(
     texts,
     onText: null,
     byAgent: false,
+    pendingSteers: new Set(),
+    awaitingSteer: false,
+    resultSettling: false,
+    resultIdleTimer: null,
+    steerIdleTimer: null,
   }
+}
+
+/** Extracts client user-message UUIDs that a Claude Code `result` frame reports consuming. */
+function resultMessageUuids(result: ResultMessage): string[] {
+  const uuids: string[] = []
+  if (Array.isArray(result.user_message_uuids)) {
+    for (const id of result.user_message_uuids) {
+      if (typeof id === 'string' && id.length > 0 && !uuids.includes(id)) uuids.push(id)
+    }
+  }
+  if (
+    typeof result.user_message_uuid === 'string' &&
+    result.user_message_uuid.length > 0 &&
+    !uuids.includes(result.user_message_uuid)
+  ) {
+    uuids.push(result.user_message_uuid)
+  }
+  return uuids
 }
 
 function tokenTotals(usage: {
@@ -394,6 +466,34 @@ function claudeServers(servers: readonly McpServer[]): Record<string, McpServerC
           },
     ]),
   )
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function toolInputRecord(value: unknown): Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {}
+}
+
+/** Regex matcher scoping `PreToolUse` only to MCP servers with auto-allowed tools or Sarto's gateway. */
+function mcpPreToolUseMatcher(servers: readonly McpServer[]): string | null {
+  const names = [
+    ...new Set(
+      servers.flatMap((server) =>
+        server.type !== 'stdio' &&
+        ((server.autoAllow?.length ?? 0) > 0 || server.name === SERVICE_NAME)
+          ? [server.name]
+          : [],
+      ),
+    ),
+  ]
+  if (names.length === 0) return null
+  return names.length === 1
+    ? `^mcp__${escapeRegExp(names[0]!)}__`
+    : `^mcp__(?:${names.map(escapeRegExp).join('|')})__`
 }
 
 function errorText(error: unknown): string {
@@ -472,6 +572,13 @@ export async function bundledCli(
   return null
 }
 
+export interface ClaudeConnectionOptions {
+  /** Override the post-result wait ceiling for `session_state_changed: idle` (ms), for tests. */
+  postResultIdleMs?: number
+  /** Override the intermediate-`idle` grace window while awaiting a steered segment (ms), for tests. */
+  steerIdleGraceMs?: number
+}
+
 export class ClaudeConnection implements AgentConnection {
   readonly closed: Promise<void>
   private resolveClosed!: () => void
@@ -496,15 +603,20 @@ export class ClaudeConnection implements AgentConnection {
   private readonly openPages = new Map<string, { targetId: string; entryId: string }>()
   private account: string | null = null
   private readonly terminalCommands: TerminalCommands
+  private readonly postResultIdleMs: number
+  private readonly steerIdleGraceMs: number
 
   constructor(
     private readonly context: HostedContext,
     private readonly load: LoadSdk,
+    options?: ClaudeConnectionOptions,
   ) {
     this.closed = new Promise((resolve) => (this.resolveClosed = resolve))
     this.terminalCommands = new TerminalCommands(context.sartoDir, (level, message) =>
       context.hooks.log(level, message),
     )
+    this.postResultIdleMs = options?.postResultIdleMs ?? POST_RESULT_IDLE_MS
+    this.steerIdleGraceMs = options?.steerIdleGraceMs ?? STEER_IDLE_GRACE_MS
   }
 
   get isClosed(): boolean {
@@ -538,7 +650,10 @@ export class ClaudeConnection implements AgentConnection {
     for (const session of all) {
       const turn = session.turn
       session.turn = null
-      turn?.reject(this.closedError())
+      if (turn) {
+        this.clearTurnTimers(turn)
+        turn.reject(this.closedError())
+      }
       void this.stop(session)
     }
     void this.terminalCommands.flush()
@@ -549,14 +664,20 @@ export class ClaudeConnection implements AgentConnection {
     return new AgentRequestError('closed', 'The connection to Claude Code is closed')
   }
 
+  private get platform(): Platform {
+    if (this.context.platform) return this.context.platform
+    return process.platform === 'win32'
+      ? 'win32'
+      : process.platform === 'linux'
+        ? 'linux'
+        : 'darwin'
+  }
+
   /** The agent's environment with its own variables, as Claude Code gets it. */
   private get env(): Env {
     const inherited = { ...this.context.env }
-    // A Sarto started from inside Claude Code or its desktop app inherits their markers. Claude
-    // Code would then file Sarto's own process under that app instead of the SDK's `sdk-ts`, and
-    // Sarto would take its own sessions for ones a terminal holds.
-    delete inherited.CLAUDECODE
-    delete inherited.CLAUDE_CODE_ENTRYPOINT
+    // A Sarto started from inside Claude Code inherits its nesting marker.
+    deleteEnv(inherited, 'CLAUDECODE', this.platform)
     return { ...inherited, ...this.context.spec.env }
   }
 
@@ -1075,8 +1196,9 @@ export class ClaudeConnection implements AgentConnection {
       ? (wanted as PermissionMode)
       : 'default'
     const input = new Input()
-    const windowOf = (model: string): number | null =>
-      contextWindow(session.compact, model, ownWindow(session.totals, model))
+    const platform = this.platform
+    const windowOf = (model: string, main: boolean): ResolvedContextWindow =>
+      this.resolveWindow(session, model, main)
     const session: Session = {
       id: sessionId,
       cwd,
@@ -1100,7 +1222,8 @@ export class ClaudeConnection implements AgentConnection {
       resumed: how.resume,
       hasHistory: how.resume,
       totals: undefined,
-      compact: settings.known ? compactWindows(settings.values, this.env) : NO_COMPACT_WINDOWS,
+      compact: compactWindows(settings.known ? settings.values : {}, this.env, platform),
+      rawWindows: new Map(),
       states: false,
       busy: false,
       jobs: 0,
@@ -1124,6 +1247,8 @@ export class ClaudeConnection implements AgentConnection {
       quiet: how.quiet === true,
       process: null,
       version: undefined,
+      autoAllowedTools: new Set(),
+      sartoAutoAllow: new Set(),
     }
     const env: QueryOptions['env'] = {
       ...this.env,
@@ -1134,6 +1259,11 @@ export class ClaudeConnection implements AgentConnection {
       ...(options.memory ? { CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' } : {}),
     }
     const flags: Record<string, unknown> = {}
+    // Default thinking summaries on for visible sessions so newer models still stream thinking
+    // blocks unless the resolved settings already configure showThinkingSummaries.
+    if (!hidden && settings.known && typeof settings.values.showThinkingSummaries !== 'boolean') {
+      flags.showThinkingSummaries = true
+    }
     // Through the SDK, Claude Code runs the hooks and the helper commands of a folder's own
     // settings without asking, the helpers as soon as it starts, and takes its env, which may send
     // requests and sign-ins elsewhere; a hidden session runs no hooks.
@@ -1151,6 +1281,7 @@ export class ClaudeConnection implements AgentConnection {
         session.compact = compactWindows(
           { ...settings.values, env: { ...own, ...withheld } },
           this.env,
+          platform,
         )
       }
     }
@@ -1172,11 +1303,20 @@ export class ClaudeConnection implements AgentConnection {
     // once the query starts: the inline option goes on the command line, which other users can
     // read, and servers set later let Claude Code start its own copies of them first.
     const mcpServers = claudeServers(servers)
-    const allowedTools = servers.flatMap((server) =>
-      server.type === 'stdio'
-        ? []
-        : (server.autoAllow ?? []).map((tool) => `mcp__${server.name}__${tool}`),
+    session.autoAllowedTools = new Set(
+      servers.flatMap((server) =>
+        server.type === 'stdio'
+          ? []
+          : (server.autoAllow ?? []).map((tool) => `mcp__${server.name}__${tool}`),
+      ),
     )
+    const sartoServer = servers.find(
+      (server) => server.type !== 'stdio' && server.name === SERVICE_NAME,
+    )
+    session.sartoAutoAllow = new Set(
+      sartoServer && sartoServer.type !== 'stdio' ? (sartoServer.autoAllow ?? []) : [],
+    )
+    const preToolUseMatcher = mcpPreToolUseMatcher(servers)
     const plugins = (options.localPlugins ?? []).map((folder) => ({
       type: 'local' as const,
       path: folder,
@@ -1190,6 +1330,7 @@ export class ClaudeConnection implements AgentConnection {
         ]
     const cli = await this.runnableCli()
     if (isStale()) throw staleError()
+    applyEntrypoint(env as Env, platform)
     // Written last, so nothing that could still fail leaves them behind.
     const launchFiles: string[] = []
     let settingsFile: string | null = null
@@ -1273,7 +1414,9 @@ export class ClaudeConnection implements AgentConnection {
       // computer's user's MCP servers, whose calls the other computer would approve.
       tools: hosted ? [...hosted.tools] : { type: 'preset', preset: 'claude_code' },
       ...(hosted ? { strictMcpConfig: true } : {}),
-      ...(allowedTools.length > 0 ? { allowedTools } : {}),
+      // Do not pass bare mcp__* entries in allowedTools: the SDK emits
+      // CLAUDE_SDK_CAN_USE_TOOL_SHADOWED and bypasses canUseTool.
+      // Auto-allowed MCP tools are approved via PreToolUse (with canUseTool fallback).
       // Sarto keeps a session in its folder: the panels, the diffs and the permission scope follow
       // that folder, and a worktree is Sarto's to make.
       disallowedTools: [...WORKTREE_TOOLS, ...(hosted?.disallowedTools ?? [])],
@@ -1284,6 +1427,16 @@ export class ClaudeConnection implements AgentConnection {
       onElicitation: (request, { signal, requestId }) =>
         this.elicit(session, request, requestId, signal),
       hooks: {
+        ...(preToolUseMatcher
+          ? {
+              PreToolUse: [
+                {
+                  matcher: preToolUseMatcher,
+                  hooks: [(hookInput) => this.preToolUse(session, hookInput)],
+                },
+              ],
+            }
+          : {}),
         PostModelSwitch: [
           {
             hooks: [
@@ -1434,6 +1587,7 @@ export class ClaudeConnection implements AgentConnection {
    * Code has exited, which writes the session's last state to its history as it goes.
    */
   private stop(session: Session): Promise<void> {
+    if (session.turn) this.clearTurnTimers(session.turn)
     const { query, input, process: child } = session
     session.query = null
     session.input = null
@@ -1484,6 +1638,7 @@ export class ClaudeConnection implements AgentConnection {
     if (!turn) return
     if (!current && session.query) return
     session.turn = null
+    this.clearTurnTimers(turn)
     if (this.done) turn.reject(this.closedError())
     else if (turn.cancelled) turn.resolve(this.turnResult(turn, 'cancelled'))
     else if (turn.error) turn.reject(turn.error)
@@ -1519,16 +1674,46 @@ export class ClaudeConnection implements AgentConnection {
         this.publishCommands(session)
         // A turn Claude Code starts once a background agent ends: it never went idle, so no
         // running state comes, only the init each turn of its opens with.
-        if (!turn && session.busy && !session.options.hidden) this.agentTurn(session)
+        if (turn && (turn.awaitingSteer || turn.resultSettling)) {
+          this.noteTurnResumedActivity(turn)
+        } else if (!turn && session.busy && !session.options.hidden) {
+          this.agentTurn(session)
+        }
       } else if (system.subtype === 'commands_changed' && Array.isArray(system.commands)) {
         session.commands = system.commands as SlashCommandInfo[]
         this.publishCommands(session)
       } else if (system.subtype === 'session_state_changed') {
         session.states = true
         session.busy = system.state !== 'idle'
-        if (system.state === 'running' && turn) turn.running = true
-        else if (system.state === 'running' && !session.options.hidden) this.agentTurn(session)
-        if (system.state === 'idle' && turn?.running) this.settle(session)
+        if (system.state === 'running') {
+          if (turn) {
+            turn.running = true
+            if (turn.awaitingSteer || turn.resultSettling) {
+              this.noteTurnResumedActivity(turn)
+            }
+          } else if (!session.options.hidden) {
+            this.agentTurn(session)
+          }
+        } else if (system.state === 'requires_action') {
+          if (turn) {
+            turn.running = true
+            if (turn.awaitingSteer || turn.resultSettling) {
+              this.noteTurnResumedActivity(turn)
+            }
+          }
+        } else if (system.state === 'idle' && turn?.running) {
+          if (
+            !turn.cancelled &&
+            (turn.awaitingSteer || (!turn.resultSettling && turn.pendingSteers.size > 0))
+          ) {
+            // An intermediate `idle` right after a steer or pre-steer segment must not end the
+            // turn prematurely; wait briefly for Claude Code to start the steered turn.
+            turn.awaitingSteer = true
+            this.armSteerIdleTimer(session, turn)
+          } else {
+            this.settle(session)
+          }
+        }
         return
       } else if (system.subtype === 'task_started' && typeof system.task_id === 'string') {
         if (system.task_type === 'local_agent' || typeof system.subagent_type === 'string') {
@@ -1539,10 +1724,26 @@ export class ClaudeConnection implements AgentConnection {
       } else if (system.subtype === 'elicitation_complete') {
         this.pageDone(message as ElicitationCompleteMessage)
       }
+    } else if (message.type === 'user') {
+      const user = message as UserMessage
+      if (
+        turn &&
+        !user.parent_tool_use_id &&
+        !user.agent_id &&
+        user.isReplay &&
+        typeof user.uuid === 'string' &&
+        turn.pendingSteers.has(user.uuid) &&
+        (turn.awaitingSteer || turn.resultSettling)
+      ) {
+        this.noteTurnResumedActivity(turn)
+      }
     } else if (message.type === 'assistant') {
       const assistant = message as AssistantMessage
       const top = !assistant.parent_tool_use_id && !assistant.agent_id
       const synthetic = assistant.message.model === SYNTHETIC_MODEL
+      if (turn && top && !synthetic && (turn.awaitingSteer || turn.resultSettling)) {
+        this.noteTurnResumedActivity(turn)
+      }
       if (synthetic || assistant.error) {
         const text = assistant.message.content
           .flatMap((block) => (block.type === 'text' ? [(block as { text: string }).text] : []))
@@ -1571,11 +1772,27 @@ export class ClaudeConnection implements AgentConnection {
     } else if (message.type === 'prompt_suggestion') {
       this.suggested(session, message as PromptSuggestionMessage)
       return
-    } else if (message.type === 'stream_event' && turn?.onText) {
+    } else if (message.type === 'stream_event') {
       const event = (message as StreamEvent).event
       const top = !(message as StreamEvent).parent_tool_use_id && !(message as StreamEvent).agent_id
-      if (top && event.type === 'content_block_delta' && event.delta?.type === 'text_delta') {
-        if (event.delta.text) turn.onText(event.delta.text)
+      if (turn && top) {
+        if (
+          (turn.awaitingSteer || turn.resultSettling) &&
+          event.message?.model !== SYNTHETIC_MODEL &&
+          (event.type === 'message_start' ||
+            event.type === 'content_block_start' ||
+            event.type === 'content_block_delta')
+        ) {
+          this.noteTurnResumedActivity(turn)
+        }
+        if (
+          turn.onText &&
+          event.type === 'content_block_delta' &&
+          event.delta?.type === 'text_delta' &&
+          event.delta.text
+        ) {
+          turn.onText(event.delta.text)
+        }
       }
     }
     if (turn?.texts) return
@@ -1600,10 +1817,11 @@ export class ClaudeConnection implements AgentConnection {
         ? new Map([[session.model ?? 'claude', tokenTotals(result.usage ?? {})]])
         : spentSince(totals, session.totals ?? {})
     session.totals = totals
-    const window = (session.model && totals[session.model]?.contextWindow) || undefined
+    const mainModel = mainModelWithSuffix(session, session.model)
+    const resolved = mainModel ? this.resolveWindow(session, mainModel, true) : null
     this.deliver({
       sessionId: session.id,
-      map: (ctx) => usageOutput(ctx, result.total_cost_usd, window),
+      map: (ctx) => usageOutput(ctx, result.total_cost_usd, resolved),
     })
     for (const delivery of session.mapper.resized()) this.deliver(delivery)
     if (!turn) return
@@ -1614,6 +1832,18 @@ export class ClaudeConnection implements AgentConnection {
     // A steered turn runs on after the part the steering stopped, so its latest result says.
     const aborted =
       result.terminal_reason === 'aborted_streaming' || result.terminal_reason === 'aborted_tools'
+    const resultUuids = resultMessageUuids(result)
+    if (!aborted) {
+      if (resultUuids.length > 0) {
+        for (const uuid of resultUuids) turn.pendingSteers.delete(uuid)
+      } else {
+        // Older CLIs without `user_message_uuid(s)` cannot distinguish pre-steer from post-steer
+        // completed results, so a non-aborted result completes any pending steers.
+        turn.pendingSteers.clear()
+      }
+    }
+    const waitingForSteer =
+      !turn.cancelled && turn.pendingSteers.size > 0 && (aborted || resultUuids.length > 0)
     turn.error = null
     if (turn.cancelled || aborted) turn.stopReason = 'cancelled'
     else if (result.stop_reason === 'max_tokens') turn.stopReason = 'max_tokens'
@@ -1641,6 +1871,25 @@ export class ClaudeConnection implements AgentConnection {
       turn.failure = null
       turn.notice = null
     }
+    if (waitingForSteer) {
+      // Do not settle on an aborted pre-steer segment or on a completed result whose explicit
+      // `user_message_uuid(s)` proves it finished before an injected steer was consumed.
+      turn.resultSettling = false
+      turn.awaitingSteer = true
+      if (turn.resultIdleTimer) {
+        clearTimeout(turn.resultIdleTimer)
+        turn.resultIdleTimer = null
+      }
+      if (!session.states || !session.busy) {
+        this.armSteerIdleTimer(session, turn)
+      }
+      return
+    }
+    turn.awaitingSteer = false
+    if (turn.steerIdleTimer) {
+      clearTimeout(turn.steerIdleTimer)
+      turn.steerIdleTimer = null
+    }
     // A Claude Code that does not send its states ends the turn with its result. So do a result
     // that comes while the session is already idle, when no change to idle follows, a stopped turn,
     // and one that leaves background work other than a shell running, which holds idle back.
@@ -1651,7 +1900,84 @@ export class ClaudeConnection implements AgentConnection {
       (!aborted && session.mapper.holdsIdleBack())
     ) {
       this.settle(session)
+      return
     }
+    turn.resultSettling = true
+    this.armResultIdleTimer(session, turn)
+  }
+
+  private clearTurnTimers(turn: Turn): void {
+    if (turn.resultIdleTimer) {
+      clearTimeout(turn.resultIdleTimer)
+      turn.resultIdleTimer = null
+    }
+    if (turn.steerIdleTimer) {
+      clearTimeout(turn.steerIdleTimer)
+      turn.steerIdleTimer = null
+    }
+  }
+
+  private noteTurnResumedActivity(turn: Turn): void {
+    turn.awaitingSteer = false
+    turn.resultSettling = false
+    this.clearTurnTimers(turn)
+  }
+
+  private armResultIdleTimer(session: Session, turn: Turn): void {
+    if (turn.resultIdleTimer) {
+      clearTimeout(turn.resultIdleTimer)
+      turn.resultIdleTimer = null
+    }
+    if (this.done || this.postResultIdleMs <= 0) return
+    const timer = setTimeout(() => {
+      if (turn.resultIdleTimer !== timer) return
+      turn.resultIdleTimer = null
+      if (
+        this.done ||
+        this.sessions.get(session.id) !== session ||
+        session.turn !== turn ||
+        !turn.resultSettling ||
+        turn.awaitingSteer
+      ) {
+        return
+      }
+      this.context.hooks.log(
+        'warn',
+        `Claude Code session ${session.id} did not emit session_state_changed: idle within ${this.postResultIdleMs}ms after result; settling turn`,
+      )
+      this.settle(session)
+    }, this.postResultIdleMs)
+    timer.unref?.()
+    turn.resultIdleTimer = timer
+  }
+
+  private armSteerIdleTimer(session: Session, turn: Turn): void {
+    if (turn.steerIdleTimer) {
+      clearTimeout(turn.steerIdleTimer)
+      turn.steerIdleTimer = null
+    }
+    if (this.done || this.steerIdleGraceMs <= 0) return
+    const timer = setTimeout(() => {
+      if (turn.steerIdleTimer !== timer) return
+      turn.steerIdleTimer = null
+      if (
+        this.done ||
+        this.sessions.get(session.id) !== session ||
+        session.turn !== turn ||
+        !turn.awaitingSteer
+      ) {
+        return
+      }
+      turn.awaitingSteer = false
+      turn.pendingSteers.clear()
+      this.context.hooks.log(
+        'warn',
+        `Claude Code session ${session.id} stayed idle for ${this.steerIdleGraceMs}ms while awaiting steered follow-up; settling turn`,
+      )
+      this.settle(session)
+    }, this.steerIdleGraceMs)
+    timer.unref?.()
+    turn.steerIdleTimer = timer
   }
 
   private turnResult(turn: Turn, stopReason: PromptResult['stopReason']): PromptResult {
@@ -1663,6 +1989,10 @@ export class ClaudeConnection implements AgentConnection {
     const turn = session.turn
     if (!turn) return
     session.turn = null
+    this.clearTurnTimers(turn)
+    turn.resultSettling = false
+    turn.awaitingSteer = false
+    turn.pendingSteers.clear()
     for (const delivery of session.mapper.workSettled()) this.deliver(delivery)
     if (turn.error && !turn.cancelled) {
       // A turn that failed to sign in reopens its query, which reads the sign-in again.
@@ -2041,22 +2371,30 @@ export class ClaudeConnection implements AgentConnection {
     return uuid
   }
 
-  private startTurn(session: Session, texts: string[] | null): Promise<PromptResult> {
+  private startTurn(
+    session: Session,
+    texts: string[] | null,
+  ): { promise: Promise<PromptResult>; joined: boolean; wasSettling: boolean } {
     const current = session.turn
     // A prompt that crossed a turn Claude Code started joins it, as Claude Code runs them as one.
     if (current?.byAgent && texts === null) {
+      const wasSettling = current.resultSettling
       current.byAgent = false
+      current.resultSettling = false
+      this.clearTurnTimers(current)
       this.tellTurn(session, { kind: 'agentTurn', phase: 'joined' })
-      return new Promise((resolve, reject) => {
+      const promise = new Promise<PromptResult>((resolve, reject) => {
         current.resolve = resolve
         current.reject = reject
       })
+      return { promise, joined: true, wasSettling }
     }
     // Thrown, not returned: a caller that went on would send its prompt into the running turn.
     if (current) throw new AgentRequestError('agent_error', t('agentRun.turnRunning'))
-    return new Promise((resolve, reject) => {
+    const promise = new Promise<PromptResult>((resolve, reject) => {
       session.turn = newTurn(resolve, reject, texts)
     })
+    return { promise, joined: false, wasSettling: false }
   }
 
   /**
@@ -2084,8 +2422,12 @@ export class ClaudeConnection implements AgentConnection {
     sent?: (ref: string) => void,
   ): Promise<PromptResult> {
     const session = await this.ready(sessionId)
-    const turn = this.startTurn(session, null)
+    const { promise: turn, joined, wasSettling } = this.startTurn(session, null)
     const uuid = this.send(session, prompt)
+    if (joined && session.turn) {
+      session.turn.pendingSteers.add(uuid)
+      if (wasSettling) session.turn.awaitingSteer = true
+    }
     sent?.(uuid)
     // Asked now, not after the turn: a long run would otherwise keep the raw message as its title.
     void this.title(session)
@@ -2102,7 +2444,7 @@ export class ClaudeConnection implements AgentConnection {
   async collect(sessionId: string, text: string): Promise<string[]> {
     const session = await this.ready(sessionId)
     const texts: string[] = []
-    const turn = this.startTurn(session, texts)
+    const turn = this.startTurn(session, texts).promise
     this.send(session, [{ type: 'text', text }])
     await turn
     return texts
@@ -2113,8 +2455,24 @@ export class ClaudeConnection implements AgentConnection {
     prompt: readonly PromptBlock[],
   ): Promise<'injected' | 'promptRequired'> {
     const session = this.sessions.get(sessionId)
-    if (!session?.turn || !session.input) return 'promptRequired'
-    this.send(session, prompt, 'now')
+    if (
+      this.done ||
+      !session?.turn ||
+      !session.input ||
+      !session.query ||
+      session.stale ||
+      session.turn.cancelled ||
+      session.turn.texts !== null ||
+      session.turn.resultSettling ||
+      (session.process &&
+        (session.process.exitCode !== null ||
+          session.process.signalCode !== null ||
+          session.process.stdin?.writableEnded === true))
+    ) {
+      return 'promptRequired'
+    }
+    const uuid = this.send(session, prompt, 'now')
+    session.turn.pendingSteers.add(uuid)
     return 'injected'
   }
 
@@ -2126,9 +2484,21 @@ export class ClaudeConnection implements AgentConnection {
     }
     const session = this.sessions.get(sessionId)
     if (!session?.turn || !session.query) return
-    session.turn.cancelled = true
+    const turn = session.turn
+    const wasSettling = turn.resultSettling
+    turn.cancelled = true
+    turn.awaitingSteer = false
+    turn.pendingSteers.clear()
+    this.clearTurnTimers(turn)
+    if (wasSettling) {
+      this.settle(session)
+      return
+    }
     this.context.hooks.traffic('out', { method: 'interrupt', sessionId })
     await session.query.interrupt()
+    if (session.turn === turn && !session.busy) {
+      this.settle(session)
+    }
   }
 
   async stopTask(sessionId: string, taskId: string): Promise<void> {
@@ -2350,6 +2720,45 @@ export class ClaudeConnection implements AgentConnection {
 
   // Permissions.
 
+  private isAutoAllowedMcpTool(
+    session: Session,
+    toolName: string,
+    input: Record<string, unknown>,
+  ): boolean {
+    if (toolName === `mcp__${SERVICE_NAME}__${GATEWAY_TOOL}`) {
+      // Always unwrap call_sarto_tool even if listed in autoAllow (tiered mode): only schema
+      // lookups or auto-allowed Sarto tools pass without asking; gated tools and external
+      // servers behind the gateway still prompt.
+      return (
+        input.server == null &&
+        typeof input.tool === 'string' &&
+        (input.arguments == null || session.sartoAutoAllow.has(input.tool))
+      )
+    }
+    return session.autoAllowedTools.has(toolName)
+  }
+
+  private async preToolUse(
+    session: Session,
+    hookInput: PreToolUseHookInput,
+  ): Promise<PreToolUseHookOutput> {
+    const toolName = hookInput.tool_name
+    const input = toolInputRecord(hookInput.tool_input)
+    if (!this.isAutoAllowedMcpTool(session, toolName, input)) return {}
+
+    const own = hookInput.agent_id && this.children.get(hookInput.agent_id) === session.id
+    const targetId = own ? hookInput.agent_id! : session.id
+    const target = this.targets.get(targetId)
+    if (!target) return {}
+
+    return {
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'allow',
+      },
+    }
+  }
+
   private async canUseTool(
     session: Session,
     toolName: string,
@@ -2360,21 +2769,27 @@ export class ClaudeConnection implements AgentConnection {
     const targetId = own ? permission.agentID! : session.id
     const target = this.targets.get(targetId)
     if (!target) return permissionResult(null, input, permission)
+    const mcpAutoAllow = this.isAutoAllowedMcpTool(session, toolName, input)
     // A turn or subagent started before the user chose full access still asks: the choice answers
     // its tools now. Questions and a plan to approve stay the user's.
     if (
-      session.choices.mode === 'bypassPermissions' &&
-      toolName !== 'AskUserQuestion' &&
-      toolName !== 'ExitPlanMode'
+      mcpAutoAllow ||
+      (session.choices.mode === 'bypassPermissions' &&
+        toolName !== 'AskUserQuestion' &&
+        toolName !== 'ExitPlanMode')
     ) {
-      target.apply(
-        session.mapper.permissionTool(
-          target.context(),
-          { type: 'tool_use', id: permission.toolUseID, name: toolName, input },
-          targetId,
-        ),
-      )
-      target.apply(session.mapper.toolStatus(target.context(), permission.toolUseID, 'in_progress'))
+      if (!isClaudeRowlessCall(toolName)) {
+        target.apply(
+          session.mapper.permissionTool(
+            target.context(),
+            { type: 'tool_use', id: permission.toolUseID, name: toolName, input },
+            targetId,
+          ),
+        )
+        target.apply(
+          session.mapper.toolStatus(target.context(), permission.toolUseID, 'in_progress'),
+        )
+      }
       return { behavior: 'allow', updatedInput: input, toolUseID: permission.toolUseID }
     }
     if (targetId === session.id)
@@ -2407,7 +2822,8 @@ export class ClaudeConnection implements AgentConnection {
     input: Record<string, unknown>,
     permission: ToolPermissionContext,
   ): Promise<PermissionResult> {
-    if (toolName === 'AskUserQuestion') return this.askQuestions(session, target, input, permission)
+    if (toolName === 'AskUserQuestion')
+      return this.askQuestions(session, target, targetId, input, permission)
     const plan = toolName === 'ExitPlanMode'
     const options = permissionOptions(
       toolName,
@@ -2476,6 +2892,7 @@ export class ClaudeConnection implements AgentConnection {
   private async askQuestions(
     session: Session,
     target: SessionTarget,
+    targetId: string,
     input: Record<string, unknown>,
     permission: ToolPermissionContext,
   ): Promise<PermissionResult> {
@@ -2489,7 +2906,7 @@ export class ClaudeConnection implements AgentConnection {
         {
           toolCallId: toolUseID,
           toolEntryId: `t:${toolUseID}`,
-          output: session.mapper.permissionTool(target.context(), block, session.id),
+          output: session.mapper.permissionTool(target.context(), block, targetId),
           options: questionOptions(questions[0]!),
           questions: pendingQuestions(questions),
         },
@@ -2702,6 +3119,19 @@ export class ClaudeConnection implements AgentConnection {
     return mapAuthStatus(stdout)
   }
 
+  private resolveWindow(
+    session: Session,
+    model: string,
+    main: boolean,
+    reportedOverride?: number | null,
+  ): ResolvedContextWindow {
+    const effective = main ? (mainModelWithSuffix(session, model) ?? model) : model
+    const reported =
+      reportedOverride !== undefined ? reportedOverride : ownWindow(session.totals, effective)
+    const rawWindow = session.rawWindows.get(effective.toLowerCase()) ?? null
+    return resolveContextWindow(session.compact, effective, reported, rawWindow)
+  }
+
   async readContext(
     sessionId: string,
     cwd: string,
@@ -2712,12 +3142,34 @@ export class ClaudeConnection implements AgentConnection {
     const temporary = live
       ? null
       : await this.temporary(cwd, { ...options, hidden: 'context' }, sessionId)
-    const query = (live ?? temporary)!.query!
+    const active = (live ?? temporary)!
+    const query = active.query!
     try {
-      return mapContextUsage(await query.getContextUsage({ detail: 'summary' }), Date.now(), {
-        cwd,
-        home: os.homedir(),
-      })
+      const answer = await query.getContextUsage({ detail: 'summary' })
+      const observedModel = answer.model ?? active.model
+      const effectiveModel = mainModelWithSuffix(active, observedModel)
+      const raw =
+        typeof answer.rawMaxTokens === 'number' &&
+        Number.isFinite(answer.rawMaxTokens) &&
+        answer.rawMaxTokens > 0
+          ? answer.rawMaxTokens
+          : null
+      if (live && effectiveModel && raw !== null) {
+        const key = effectiveModel.toLowerCase()
+        const prev = live.rawWindows.get(key)
+        if (prev === undefined || raw > prev) live.rawWindows.set(key, raw)
+      }
+      const reported =
+        raw ??
+        (typeof answer.maxTokens === 'number' &&
+        Number.isFinite(answer.maxTokens) &&
+        answer.maxTokens > 0
+          ? answer.maxTokens
+          : null)
+      const resolved: ResolvedContextWindow = effectiveModel
+        ? this.resolveWindow(active, effectiveModel, true, reported)
+        : { size: active.compact.maxContext ?? reported, autoCompactWindow: null }
+      return mapContextUsage(answer, Date.now(), { cwd, home: os.homedir() }, resolved)
     } finally {
       if (temporary) await this.closeSession(temporary.id)
     }
@@ -2735,37 +3187,79 @@ export class ClaudeConnection implements AgentConnection {
   }
 }
 
+/**
+ * Resolves the main thread's effective model id, preserving a `[1m]` suffix from the selected
+ * model choice when the API's response echoes only the bare canonical model id.
+ */
+function mainModelWithSuffix(session: Session, observed: string | null): string | null {
+  const choice =
+    session.choices.model !== DEFAULT_MODEL
+      ? (modelInfo(session.models, session.choices.model)?.resolvedModel ?? session.choices.model)
+      : (modelInfo(session.models, DEFAULT_MODEL)?.resolvedModel ?? null)
+  if (!observed) return choice
+  if (
+    !hasOneMillionContextSuffix(observed) &&
+    choice &&
+    hasOneMillionContextSuffix(choice) &&
+    canonicalClaudeModel(choice) === canonicalClaudeModel(observed)
+  ) {
+    return choice
+  }
+  return observed
+}
+
+function positiveContextWindow(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null
+}
+
 /** The window Claude Code reported for a model of the session's, under any spelling of it. */
 function ownWindow(totals: Record<string, ModelUsage> | undefined, model: string): number | null {
   if (!totals) return null
-  const exact = totals[model]?.contextWindow
-  if (exact) return exact
+  const exact = positiveContextWindow(totals[model]?.contextWindow)
+  if (exact !== null) return exact
+  const lower = model.toLowerCase()
   const canonical = canonicalClaudeModel(model)
+  const wanted1m = hasOneMillionContextSuffix(model)
+  let suffixMatch: number | null = null
+  let canonicalFallback: number | null = null
   for (const [key, usage] of Object.entries(totals)) {
-    if (usage.contextWindow && canonicalClaudeModel(key) === canonical) return usage.contextWindow
+    const size = positiveContextWindow(usage.contextWindow)
+    if (size === null) continue
+    if (key.toLowerCase() === lower) return size
+    if (canonicalClaudeModel(key) !== canonical) continue
+    if (hasOneMillionContextSuffix(key) === wanted1m && suffixMatch === null) suffixMatch = size
+    else if (canonicalFallback === null) canonicalFallback = size
   }
-  return null
+  return suffixMatch ?? canonicalFallback
 }
 
 /** The session's cost so far and its context window, after a result. */
-function usageOutput(ctx: MapperContext, cost: number, window: number | undefined): MapperOutput {
-  const previous = ctx.thread.session.usage
-  const size = window ?? previous?.size ?? DEFAULT_CONTEXT_WINDOW
+function usageOutput(
+  ctx: MapperContext,
+  cost: number,
+  window: ResolvedContextWindow | null,
+): MapperOutput {
+  const previous: SessionUsageWithAutoCompact | null = ctx.thread.session.usage
+  const size = window?.size ?? previous?.size ?? DEFAULT_CONTEXT_WINDOW
+  const rawCompact =
+    window !== null ? window.autoCompactWindow : (previous?.autoCompactWindow ?? null)
+  const autoCompactWindow =
+    rawCompact !== null && rawCompact > 0 && rawCompact < size ? rawCompact : undefined
+  const nextUsage: SessionUsageWithAutoCompact = {
+    used: previous?.used ?? 0,
+    size,
+    ...(autoCompactWindow !== undefined ? { autoCompactWindow } : {}),
+    cost: Number.isFinite(cost) ? { amount: cost, currency: 'USD' } : (previous?.cost ?? null),
+    tokens: previous?.tokens ?? null,
+    ...(previous?.cache ? { cache: previous.cache } : {}),
+    ...(previous?.pending ? { pending: true } : {}),
+  }
   return {
     patches: [
       {
         op: 'session.update',
         changes: {
-          usage: {
-            used: previous?.used ?? 0,
-            size,
-            cost: Number.isFinite(cost)
-              ? { amount: cost, currency: 'USD' }
-              : (previous?.cost ?? null),
-            tokens: previous?.tokens ?? null,
-            ...(previous?.cache ? { cache: previous.cache } : {}),
-            ...(previous?.pending ? { pending: true } : {}),
-          },
+          usage: nextUsage,
         },
       },
     ],

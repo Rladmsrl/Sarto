@@ -34,13 +34,24 @@ export interface GitDirWatch {
 const DEBOUNCE_MS = 300
 const MAX_WAIT_MS = 2000
 
-/** Objects and logs change on every git command without changing what is shown. */
+const IGNORED_TOP_LEVEL: ReadonlySet<string> = new Set([
+  'objects',
+  'logs',
+  'worktrees',
+  'fsmonitor--daemon',
+  'fsmonitor--daemon.ipc',
+  'gc.pid',
+  'gc.log',
+])
+
+/** Ignores internal git/fsmonitor/OS noise that must not re-trigger repository refreshes. */
 export function shouldIgnore(filename: string | null): boolean {
   if (filename === null || filename === '') return false
   const segments = filename.split(/[\\/]/).filter(Boolean)
   const first = segments[0]
-  if (first === 'objects' || first === 'logs') return true
-  return (segments[segments.length - 1] ?? '').endsWith('.lock')
+  if (first !== undefined && IGNORED_TOP_LEVEL.has(first)) return true
+  const last = segments[segments.length - 1] ?? ''
+  return last === '.DS_Store' || last.endsWith('.lock')
 }
 
 export async function watchGitDir(options: GitDirWatchOptions): Promise<GitDirWatch> {

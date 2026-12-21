@@ -16,7 +16,6 @@ export type HarnessId =
   | 'qoder'
   | 'qoder-cn'
   | 'sigit'
-  | 'agoragentic'
   | 'autohand'
   | 'gemini'
   | 'copilot'
@@ -36,7 +35,6 @@ export type HarnessId =
   | 'muse'
   | 'codewhale'
   | 'deepseek'
-  | 'harn'
   | 'kimchi'
   | 'antigravity'
   | 'devin'
@@ -49,6 +47,8 @@ export type HarnessId =
   | 'stakpak'
   | 'vtcode'
   // Retired harness ids remain valid in saved sessions.
+  | 'agoragentic'
+  | 'harn'
   | 'fast-agent'
   | 'minion'
   | 'fake-agent'
@@ -68,7 +68,6 @@ export const HARNESS_IDS: readonly HarnessId[] = [
   'qoder',
   'qoder-cn',
   'sigit',
-  'agoragentic',
   'autohand',
   'antigravity',
   'gemini',
@@ -89,7 +88,6 @@ export const HARNESS_IDS: readonly HarnessId[] = [
   'muse',
   'codewhale',
   'deepseek',
-  'harn',
   'kimchi',
   'devin',
   'cortex-code',
@@ -142,8 +140,16 @@ export function isAgentId(value: unknown): value is AgentId {
   return harness !== undefined && (MULTI_AGENT_HARNESSES as readonly string[]).includes(harness)
 }
 
-export function isRetiredHarness(value: unknown): value is 'fast-agent' | 'minion' {
-  return value === 'fast-agent' || value === 'minion'
+/**
+ * Harnesses retired from the active catalog whose ids remain recognized so historical sessions,
+ * threads and saved settings load without quarantine or crashes.
+ */
+export const RETIRED_HARNESS_IDS = ['agoragentic', 'harn', 'fast-agent', 'minion'] as const
+
+export type RetiredHarnessId = (typeof RETIRED_HARNESS_IDS)[number]
+
+export function isRetiredHarness(value: unknown): value is RetiredHarnessId {
+  return typeof value === 'string' && (RETIRED_HARNESS_IDS as readonly string[]).includes(value)
 }
 
 export function isStoredAgentId(value: unknown): value is AgentId {

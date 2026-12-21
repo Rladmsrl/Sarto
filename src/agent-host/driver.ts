@@ -48,6 +48,10 @@ export interface DriverContext {
    * without the flag read it as their home folder, and Sarto reads the harness's files there.
    */
   home?: string
+  /** Host OS platform for path/token helpers; defaults to `process.platform`. */
+  platform?: Platform
+  /** Live agent process handle (for correlating recent ACP logs on transient errors). */
+  process?: { pid?: number | null }
 }
 
 export interface StoredConfig {

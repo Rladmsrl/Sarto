@@ -14,8 +14,13 @@ import {
   type TerminalCallErrorCode,
   type TerminalWaitReason,
 } from '@shared/terminal-agent'
-import type { TerminalCommand, TerminalInfo, TerminalParams } from '@shared/terminal-host'
-import { TERMINAL_FLOW, terminalName } from '@shared/terminal-host'
+import type {
+  TerminalCommand,
+  TerminalInfo,
+  TerminalParams,
+  TerminalWaitingSource,
+} from '@shared/terminal-host'
+import { DEFAULT_TERMINAL_SIZE, TERMINAL_FLOW, terminalName } from '@shared/terminal-host'
 import { commandTitle, typedTitle } from './command-title'
 import { DeviceFlow, FlowControl } from './flow'
 import { OutputScanner } from './output-scanner'
@@ -98,6 +103,8 @@ export interface TerminalManagerOptions {
   warn?: (message: string) => void
   /** Whether a port serves a paired device, which never pauses the pty; none do when absent. */
   isDevicePort?: (port: string) => boolean
+  /** Whether a port is still connected; when absent, port lifetime is tracked via `detach`. */
+  isPortOpen?: (port: string) => boolean
   /** The user handed back a terminal an agent's turn uses, after holding it for `durationMs`. */
   handedBack?: (sessionId: string, durationMs: number) => void
   /** Reads the arguments of the program in a pty's foreground; titles keep its name when absent. */
@@ -124,8 +131,18 @@ const TAIL_CHARS = 1024
 const MAX_PROMPT_LINE_CHARS = 240
 const MAX_PROMPT_CONTEXT_LINES = 4
 // An agent's command and text are typed as they are; a control character could act as a key.
-// eslint-disable-next-line no-control-regex
+/* eslint-disable no-control-regex */
 const AGENT_CONTROL = /[\x00-\x08\x0a-\x1f\x7f]/
+const PASSWORD_END_INPUT = /[\r\n\x03\x04]/
+// Terminal protocol replies emitted by xterm.js (focus, DSR/CPR, DA, window/OSC/DCS queries),
+// which must not be treated as a user typing a new command.
+const TERMINAL_REPORT_SEQ =
+  /\x1b\[(?:[IO]|\??\d+(?:;\d+)*[Rn]|[?>=][\d;]*c|[1-9]\d*(?:;\d+)*t)|\x1b\]\d+;[^\x07\x1b]*(?:\x07|\x1b\\)|\x1bP[^\x1b]*\x1b\\/g
+/* eslint-enable no-control-regex */
+
+function hasUserKeystroke(data: string): boolean {
+  return data.replace(TERMINAL_REPORT_SEQ, '').length > 0
+}
 
 const SHELL_PROMPT_ONLY = /^[%$#>❯➜λ]+$/
 const SHELL_PROMPT_PREFIX = /^(?:[^\s]+@[^\s]+|(?:~|\/)[^\s]*)\s+.*[%$#❯➜λ](?:\s|$)/
@@ -211,6 +228,10 @@ interface Terminal {
   command: TerminalCommand | null // typed once the shell is ready
   lastCommand: string | null // last non-secret command typed, to filter its shell echo from prompt context
   agentCommand: boolean // the command is an agent's, which runs: Enter follows it
+  /** Who initiated or currently awaits the active command in this terminal. */
+  commandSource: TerminalWaitingSource
+  /** Number of active `terminal_wait` calls watching this terminal. */
+  waiters: number
   readyTimer: NodeJS.Timeout | null
   readyLimit: NodeJS.Timeout | null
   /** Resolves once the command is typed, false when it could not be. */
@@ -236,9 +257,15 @@ function foregroundName(pty: PtyProcess | null): string | null {
   return (raw.split(/[\\/]/).pop() ?? '').replace(/^-/, '')
 }
 
+interface PendingCreate {
+  detached: boolean
+  terminal: Terminal | null
+}
+
 /** Owns every pty: spawning, output batching, flow control, replay, titles and exit. */
 export class TerminalManager {
   private readonly terminals = new Map<string, Terminal>()
+  private readonly pendingCreates = new Map<string, Set<PendingCreate>>()
   private shellPath: string | null = null
   private authCommands = new Set<string>()
   private spawnPty: Promise<PtySpawn> | null = null
@@ -292,69 +319,102 @@ export class TerminalManager {
     owner: TerminalInfo['owner'],
     naming: { name?: string | null; title?: string } = {},
   ): Promise<TerminalInfo> {
-    const project = await this.options.projects.match(params.projectPath)
-    if (!project) {
-      throw new TerminalError('restricted', t('terminal.unknownProject'))
+    let pending: PendingCreate | null = null
+    if (port !== null) {
+      pending = {
+        detached: this.options.isPortOpen ? !this.options.isPortOpen(port) : false,
+        terminal: null,
+      }
+      if (!pending.detached) {
+        let set = this.pendingCreates.get(port)
+        if (!set) {
+          set = new Set()
+          this.pendingCreates.set(port, set)
+        }
+        set.add(pending)
+      }
     }
-    const cwd =
-      params.folder === undefined
-        ? project.cwd
-        : await this.options.projects.folderIn(project, params.folder)
-    if (cwd === null) {
-      throw new TerminalError('restricted', t('terminal.outsideProject'))
+    try {
+      const project = await this.options.projects.match(params.projectPath)
+      if (!project) {
+        throw new TerminalError('restricted', t('terminal.unknownProject'))
+      }
+      const cwd =
+        params.folder === undefined
+          ? project.cwd
+          : await this.options.projects.folderIn(project, params.folder)
+      if (cwd === null) {
+        throw new TerminalError('restricted', t('terminal.outsideProject'))
+      }
+      const shell = await resolveShell(this.options.platform, this.options.env, this.shellPath)
+      const subscribeInitialPort = port !== null && this.isPortAlive(port, pending)
+      const terminal: Terminal = {
+        info: {
+          id: randomUUID(),
+          projectPath: project.projectPath,
+          sessionId: params.sessionId ?? null,
+          shell: shell.name,
+          title: naming.title || shell.name,
+          name: naming.name ?? null,
+          namedBy: naming.name ? 'agent' : null,
+          busy: false,
+          exitCode: null,
+          createdAt: Date.now(),
+          owner,
+          agentAllowed: false,
+          control: { kind: 'idle' },
+          waiting: null,
+          waitingSource: null,
+          waitingPrompt: null,
+          waitingContext: null,
+        },
+        cwd,
+        shell,
+        cols: params.cols ?? DEFAULT_TERMINAL_SIZE.cols,
+        rows: params.rows ?? DEFAULT_TERMINAL_SIZE.rows,
+        pty: null,
+        ptyDisposables: [],
+        generation: 0,
+        replay: new ReplayBuffer(),
+        flow: new FlowControl(),
+        devices: new DeviceFlow(),
+        scanner: new OutputScanner(),
+        ports: new Set(subscribeInitialPort ? [port] : []),
+        pending: '',
+        batchTimer: null,
+        titleTimer: null,
+        shellProcess: null,
+        program: null,
+        command: params.command ?? null,
+        lastCommand: null,
+        agentCommand: owner !== null && params.command !== undefined,
+        commandSource: owner !== null && !owner.fromReply ? 'agent' : 'user',
+        waiters: 0,
+        readyTimer: null,
+        readyLimit: null,
+        typed: null,
+        tail: '',
+        lastOutputAt: this.now(),
+        quietTimer: null,
+        quietSeq: 0,
+      }
+      if (pending) pending.terminal = terminal
+      await this.spawn(terminal)
+      if (port !== null && !this.isPortAlive(port, pending)) {
+        this.removePortFromTerminal(terminal, port)
+      }
+      this.terminals.set(terminal.info.id, terminal)
+      this.options.sink.info(this.view(terminal))
+      return this.view(terminal)
+    } finally {
+      if (port !== null && pending !== null) {
+        const set = this.pendingCreates.get(port)
+        if (set) {
+          set.delete(pending)
+          if (set.size === 0) this.pendingCreates.delete(port)
+        }
+      }
     }
-    const shell = await resolveShell(this.options.platform, this.options.env, this.shellPath)
-    const terminal: Terminal = {
-      info: {
-        id: randomUUID(),
-        projectPath: project.projectPath,
-        sessionId: params.sessionId ?? null,
-        shell: shell.name,
-        title: naming.title || shell.name,
-        name: naming.name ?? null,
-        namedBy: naming.name ? 'agent' : null,
-        busy: false,
-        exitCode: null,
-        createdAt: Date.now(),
-        owner,
-        agentAllowed: false,
-        control: { kind: 'idle' },
-        waiting: null,
-        waitingPrompt: null,
-        waitingContext: null,
-      },
-      cwd,
-      shell,
-      cols: params.cols,
-      rows: params.rows,
-      pty: null,
-      ptyDisposables: [],
-      generation: 0,
-      replay: new ReplayBuffer(),
-      flow: new FlowControl(),
-      devices: new DeviceFlow(),
-      scanner: new OutputScanner(),
-      ports: new Set(port === null ? [] : [port]),
-      pending: '',
-      batchTimer: null,
-      titleTimer: null,
-      shellProcess: null,
-      program: null,
-      command: params.command ?? null,
-      lastCommand: null,
-      agentCommand: owner !== null && params.command !== undefined,
-      readyTimer: null,
-      readyLimit: null,
-      typed: null,
-      tail: '',
-      lastOutputAt: this.now(),
-      quietTimer: null,
-      quietSeq: 0,
-    }
-    await this.spawn(terminal)
-    this.terminals.set(terminal.info.id, terminal)
-    this.options.sink.info(this.view(terminal))
-    return this.view(terminal)
   }
 
   async list(projectPath?: string): Promise<TerminalInfo[]> {
@@ -387,13 +447,21 @@ export class TerminalManager {
     }
   }
 
-  /** The output so far, and from now on the terminal's data events, for `port`. */
-  attach(port: string, id: string): { replay: string } {
+  /** The output so far, current PTY size, and subsequent data events, for `port`. */
+  attach(port: string, id: string): { replay: string; cols: number; rows: number } {
     const terminal = this.get(id)
-    this.flush(terminal)
-    terminal.ports.add(port)
-    if (this.isDevice(port)) terminal.devices.reset(port)
-    return { replay: terminal.replay.snapshot() }
+    // Exclude `port` while flushing pending bytes into `replay` so a port already subscribed at
+    // `create()` does not receive the same chunk both as `terminal.data` and in `replay`.
+    this.flush(terminal, port)
+    if (!this.options.isPortOpen || this.options.isPortOpen(port)) {
+      terminal.ports.add(port)
+      if (this.isDevice(port)) terminal.devices.reset(port)
+    }
+    return {
+      replay: terminal.replay.snapshot(),
+      cols: terminal.cols,
+      rows: terminal.rows,
+    }
   }
 
   /**
@@ -457,12 +525,16 @@ export class TerminalManager {
     if (this.controls.holdsInput(id) && data !== CTRL_C && terminal.info.waiting !== 'password') {
       return
     }
-    const submittedPassword =
-      terminal.info.waiting === 'password' && (data.includes('\r') || data.includes('\n'))
+    const isPasswordPrompt = terminal.info.waiting === 'password'
+    if (!isPasswordPrompt && data !== CTRL_C && hasUserKeystroke(data)) {
+      terminal.commandSource = 'user'
+    }
+    const endedPassword = isPasswordPrompt && PASSWORD_END_INPUT.test(data)
     terminal.pty?.write(data)
-    if (submittedPassword) {
-      // Clear waiting state immediately on Enter so a silent program does not leave the UI stuck,
-      // then re-check TTY modes in case the program stayed at a password prompt without echoing.
+    if (endedPassword) {
+      // Clear waiting state immediately on Enter/Ctrl+C/Ctrl+D so a silent program does not leave
+      // the UI stuck, then re-check TTY modes in case the program stayed at a password prompt
+      // without echoing.
       terminal.quietSeq++
       this.clearWaiting(terminal)
       if (terminal.quietTimer) clearTimeout(terminal.quietTimer)
@@ -530,6 +602,7 @@ export class TerminalManager {
           const data = call.enter ? `${call.text}\r` : call.text
           return await this.agentAct(call, (terminal) => {
             if (!terminal.pty) throw new TerminalError('internal', t('terminal.shellExited'))
+            terminal.commandSource = 'agent'
             terminal.pty.write(data)
             return { kind: 'terminal', terminal: agentView(terminal) }
           })
@@ -578,7 +651,11 @@ export class TerminalManager {
       info.agentAllowed = call.allowed
       delete info.agentAsks
       // Taken back while the agent's turn uses it: the user has it again at once.
-      if (!call.allowed) this.controls.turnEnded(info.id)
+      if (!call.allowed) {
+        terminal.commandSource = 'user'
+        if (info.waiting === 'password') info.waitingSource = 'user'
+        this.controls.turnEnded(info.id)
+      }
       this.options.sink.info(this.view(terminal))
     }
     return agentView(terminal)
@@ -647,8 +724,8 @@ export class TerminalManager {
       {
         projectPath: call.folder,
         sessionId: call.sessionId,
-        cols: 100,
-        rows: 24,
+        cols: DEFAULT_TERMINAL_SIZE.cols,
+        rows: DEFAULT_TERMINAL_SIZE.rows,
         command: { text: call.command, run: true },
       },
       null,
@@ -679,8 +756,8 @@ export class TerminalManager {
       {
         projectPath: call.folder,
         sessionId: call.sessionId,
-        cols: 100,
-        rows: 24,
+        cols: DEFAULT_TERMINAL_SIZE.cols,
+        rows: DEFAULT_TERMINAL_SIZE.rows,
         command: { text: command, run: true },
       },
       null,
@@ -706,37 +783,50 @@ export class TerminalManager {
   private async agentWait(
     call: Extract<TerminalCall, { kind: 'wait' }>,
   ): Promise<TerminalCallAnswer> {
-    const started = this.now()
-    let sawBusy = false
-    let reason: TerminalWaitReason
-    for (;;) {
-      const terminal = this.owned(call.sessionId, call.terminalId)
-      const { info } = terminal
-      const now = this.now()
-      sawBusy ||= info.busy
-      if (info.exitCode !== null) reason = 'exited'
-      else if (info.waiting === 'password') reason = 'password'
-      else if (sawBusy && !info.busy) reason = 'ended'
-      else if (
-        !sawBusy &&
-        !terminal.command &&
-        now - started >= IDLE_AFTER_MS &&
-        now - terminal.lastOutputAt >= IDLE_AFTER_MS
-      ) {
-        reason = 'idle'
-      } else if (
-        now - started >= TERMINAL_QUIET_MS &&
-        now - terminal.lastOutputAt >= TERMINAL_QUIET_MS
-      ) {
-        reason = 'quiet'
-      } else if (now - started >= TERMINAL_WAIT_MS) reason = 'timeout'
-      else {
-        await new Promise((resolve) => setTimeout(resolve, WAIT_POLL_MS))
-        continue
+    const initial = this.owned(call.sessionId, call.terminalId)
+    initial.waiters++
+    try {
+      const started = this.now()
+      let sawBusy = false
+      let reason: TerminalWaitReason
+      for (;;) {
+        const terminal = this.owned(call.sessionId, call.terminalId)
+        const { info } = terminal
+        const now = this.now()
+        sawBusy ||= info.busy
+        if (info.exitCode !== null) reason = 'exited'
+        else if (info.waiting === 'password') reason = 'password'
+        else if (sawBusy && !info.busy) reason = 'ended'
+        else if (
+          !sawBusy &&
+          !terminal.command &&
+          now - started >= IDLE_AFTER_MS &&
+          now - terminal.lastOutputAt >= IDLE_AFTER_MS
+        ) {
+          reason = 'idle'
+        } else if (
+          now - started >= TERMINAL_QUIET_MS &&
+          now - terminal.lastOutputAt >= TERMINAL_QUIET_MS
+        ) {
+          reason = 'quiet'
+        } else if (now - started >= TERMINAL_WAIT_MS) reason = 'timeout'
+        else {
+          await new Promise((resolve) => setTimeout(resolve, WAIT_POLL_MS))
+          continue
+        }
+        if (reason === 'password') {
+          terminal.commandSource = 'agent'
+          if (info.waiting === 'password' && info.waitingSource !== 'agent') {
+            info.waitingSource = 'agent'
+            this.options.sink.info(this.view(terminal))
+          }
+        }
+        this.flush(terminal)
+        const output = plainTail(terminal.replay.snapshot(), call.lines)
+        return { result: { kind: 'output', terminal: agentView(terminal), output, reason } }
       }
-      this.flush(terminal)
-      const output = plainTail(terminal.replay.snapshot(), call.lines)
-      return { result: { kind: 'output', terminal: agentView(terminal), output, reason } }
+    } finally {
+      initial.waiters--
     }
   }
 
@@ -840,6 +930,7 @@ export class TerminalManager {
       owner: null,
       agentAllowed: false,
       waiting: null,
+      waitingSource: null,
       waitingPrompt: null,
       waitingContext: null,
     })
@@ -847,6 +938,7 @@ export class TerminalManager {
     // The new shell is the user's: no agent started it, and the user allowed none to use it yet.
     this.controls.forget(id)
     terminal.agentCommand = false
+    terminal.commandSource = 'user'
     terminal.command = null
     terminal.lastCommand = null
     terminal.shellProcess = null
@@ -862,10 +954,16 @@ export class TerminalManager {
 
   /** A port went away: it no longer receives data or holds back a paused pty. */
   detach(port: string): void {
+    const pending = this.pendingCreates.get(port)
+    if (pending) {
+      for (const entry of pending) {
+        entry.detached = true
+        if (entry.terminal) this.removePortFromTerminal(entry.terminal, port)
+      }
+      this.pendingCreates.delete(port)
+    }
     for (const terminal of this.terminals.values()) {
-      if (!terminal.ports.delete(port)) continue
-      terminal.devices.removePort(port)
-      this.applyFlow(terminal, terminal.flow.removePort(port))
+      this.removePortFromTerminal(terminal, port)
     }
   }
 
@@ -877,8 +975,23 @@ export class TerminalManager {
   }
 
   dispose(): void {
+    for (const entries of this.pendingCreates.values()) {
+      for (const entry of entries) entry.detached = true
+    }
+    this.pendingCreates.clear()
     for (const terminal of this.terminals.values()) this.stopPty(terminal)
     this.terminals.clear()
+  }
+
+  private isPortAlive(port: string, pending: PendingCreate | null): boolean {
+    if (pending?.detached) return false
+    return this.options.isPortOpen ? this.options.isPortOpen(port) : true
+  }
+
+  private removePortFromTerminal(terminal: Terminal, port: string): void {
+    if (!terminal.ports.delete(port)) return
+    terminal.devices.removePort(port)
+    this.applyFlow(terminal, terminal.flow.removePort(port))
   }
 
   private isDevice(port: string): boolean {
@@ -948,7 +1061,7 @@ export class TerminalManager {
     terminal.batchTimer ??= setTimeout(() => this.flush(terminal), TERMINAL_FLOW.batchMs)
   }
 
-  private flush(terminal: Terminal): void {
+  private flush(terminal: Terminal, excludePort?: string): void {
     if (terminal.batchTimer) clearTimeout(terminal.batchTimer)
     terminal.batchTimer = null
     const data = terminal.pending
@@ -960,7 +1073,10 @@ export class TerminalManager {
     if (terminal.ports.size > 0) {
       const windows: string[] = []
       const devices: string[] = []
-      for (const port of terminal.ports) (this.isDevice(port) ? devices : windows).push(port)
+      for (const port of terminal.ports) {
+        if (port === excludePort) continue
+        ;(this.isDevice(port) ? devices : windows).push(port)
+      }
       const receiving = [...windows, ...terminal.devices.sent(devices, data.length)]
       if (receiving.length > 0) this.options.sink.data(terminal.info.id, data, receiving)
       this.applyFlow(terminal, terminal.flow.sent(windows, data.length))
@@ -979,12 +1095,14 @@ export class TerminalManager {
   private clearWaiting(terminal: Terminal): void {
     if (
       terminal.info.waiting === null &&
+      (terminal.info.waitingSource ?? null) === null &&
       terminal.info.waitingPrompt === null &&
       terminal.info.waitingContext === null
     ) {
       return
     }
     terminal.info.waiting = null
+    terminal.info.waitingSource = null
     terminal.info.waitingPrompt = null
     terminal.info.waitingContext = null
     this.options.sink.info(this.view(terminal))
@@ -1018,15 +1136,24 @@ export class TerminalManager {
       this.clearWaiting(terminal)
       return
     }
+    const control = this.controls.state(terminal.info.id)
+    const waitingSource: TerminalWaitingSource =
+      control.kind === 'you'
+        ? 'user'
+        : terminal.commandSource === 'agent' || terminal.waiters > 0
+          ? 'agent'
+          : 'user'
     const nextContext = details.context.length > 0 ? details.context : null
     if (
       terminal.info.waiting === 'password' &&
+      terminal.info.waitingSource === waitingSource &&
       terminal.info.waitingPrompt === details.prompt &&
       sameStringList(terminal.info.waitingContext ?? null, nextContext)
     ) {
       return
     }
     terminal.info.waiting = 'password'
+    terminal.info.waitingSource = waitingSource
     terminal.info.waitingPrompt = details.prompt
     terminal.info.waitingContext = nextContext
     this.options.sink.info(this.view(terminal))
@@ -1121,8 +1248,10 @@ export class TerminalManager {
     terminal.info.exitCode = signal ? 128 + signal : exitCode
     terminal.info.busy = false
     terminal.info.waiting = null
+    terminal.info.waitingSource = null
     terminal.info.waitingPrompt = null
     terminal.info.waitingContext = null
+    terminal.commandSource = 'user'
     terminal.info.title = terminal.shell.name
     this.options.sink.info(this.view(terminal))
   }

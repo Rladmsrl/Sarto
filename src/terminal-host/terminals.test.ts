@@ -1,16 +1,21 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { TerminalCall, TerminalCallAnswer } from '@shared/terminal-agent'
-import type { TerminalInfo } from '@shared/terminal-host'
+import { DEFAULT_TERMINAL_SIZE, TERMINAL_FLOW, type TerminalInfo } from '@shared/terminal-host'
 import { ProjectRegistry } from './projects'
 import type { TtyModes } from './password'
 import { type PtyProcess, TerminalError, TerminalManager } from './terminals'
 
 class FakePty implements PtyProcess {
-  readonly pid = 4242
+  readonly pid: number
   process = 'zsh'
   readonly ptsName = '/dev/ttys042'
   readonly written: string[] = []
+  pauseCalls = 0
+  resumeCalls = 0
   private data: ((data: string) => void) | null = null
+  constructor(pid = 4242) {
+    this.pid = pid
+  }
   onData(listener: (data: string) => void) {
     this.data = listener
     return { dispose: () => undefined }
@@ -26,8 +31,12 @@ class FakePty implements PtyProcess {
   }
   resize(): void {}
   kill(): void {}
-  pause(): void {}
-  resume(): void {}
+  pause(): void {
+    this.pauseCalls++
+  }
+  resume(): void {
+    this.resumeCalls++
+  }
 }
 
 function host(
@@ -542,6 +551,7 @@ describe('a terminal waiting for a password', () => {
     expect((await manager.list())[0]).toMatchObject({
       id,
       waiting: 'password',
+      waitingSource: 'user',
       waitingPrompt: '[sudo] password for me:',
       waitingContext: ['Sandbox setup', 'Please paste your key.'],
     })
@@ -549,9 +559,164 @@ describe('a terminal waiting for a password', () => {
     await vi.advanceTimersByTimeAsync(10)
     expect((await manager.list())[0]).toMatchObject({
       waiting: null,
+      waitingSource: null,
       waitingPrompt: null,
       waitingContext: null,
     })
+  })
+
+  it('distinguishes user-triggered password prompts from agent-awaited prompts (#6709)', async () => {
+    const { manager, ptys } = host({ echo: false, icanon: true })
+
+    // 1. User-created terminal (unauthorized) running sudo is marked waitingSource: 'user'.
+    const userTerm = await manager.create('win', {
+      projectPath: '/work/app',
+      sessionId: 's1',
+      cols: 80,
+      rows: 24,
+    })
+    const userPty = ptys[0]!
+    userPty.emit('% ')
+    await vi.advanceTimersByTimeAsync(10)
+    await manager.input(userTerm.id, 'sudo -k && sudo true\r')
+    await prompts(userPty, 'sudo', '[sudo] password for me: ')
+    expect((await manager.list()).find((info) => info.id === userTerm.id)).toMatchObject({
+      waiting: 'password',
+      waitingSource: 'user',
+    })
+    await manager.input(userTerm.id, '\x03')
+    expect((await manager.list()).find((info) => info.id === userTerm.id)).toMatchObject({
+      waiting: null,
+      waitingSource: null,
+    })
+
+    // 2. Reply code block run is initially 'user' and promotes to 'agent' once terminal_wait observes it.
+    const replyId = terminalOf(await replyRun(manager, ptys, { command: 'sudo true' }))
+    await prompts(ptys[1]!, 'sudo', '[sudo] password for me: ')
+    expect((await manager.list()).find((info) => info.id === replyId)).toMatchObject({
+      waiting: 'password',
+      waitingSource: 'user',
+    })
+    expect(
+      await manager.agentCall({ kind: 'wait', sessionId: 's1', terminalId: replyId, lines: 5 }),
+    ).toMatchObject({
+      result: { kind: 'output', reason: 'password', terminal: { password: true } },
+    })
+    expect((await manager.list()).find((info) => info.id === replyId)).toMatchObject({
+      waiting: 'password',
+      waitingSource: 'agent',
+    })
+  })
+
+  it('tracks agent password source across allowed user terminals, turn end, retries, takeover, and revocation (#6709)', async () => {
+    const { manager, ptys } = host({ echo: false, icanon: true })
+
+    // User creates a terminal and allows the agent to use it.
+    const userTerm = await manager.create('win', {
+      projectPath: '/work/app',
+      sessionId: 's1',
+      cols: 80,
+      rows: 24,
+    })
+    const userPty = ptys[0]!
+    userPty.emit('% ')
+    await vi.advanceTimersByTimeAsync(10)
+    await manager.agentCall({
+      kind: 'allow',
+      sessionId: 's1',
+      terminalId: userTerm.id,
+      allowed: true,
+    })
+
+    // User running sudo themselves in an allowed terminal stays waitingSource: 'user'.
+    await manager.input(userTerm.id, 'sudo true\r')
+    await prompts(userPty, 'sudo', '[sudo] password for me: ')
+    expect((await manager.list()).find((info) => info.id === userTerm.id)).toMatchObject({
+      waiting: 'password',
+      waitingSource: 'user',
+    })
+    await manager.input(userTerm.id, '\x03')
+    userPty.process = 'zsh'
+    userPty.emit('\r\n% ')
+    await vi.advanceTimersByTimeAsync(150)
+
+    // Agent sends input into the allowed terminal -> waitingSource becomes 'agent'.
+    await manager.agentCall({
+      kind: 'input',
+      sessionId: 's1',
+      terminalId: userTerm.id,
+      text: 'sudo ls',
+      enter: true,
+    })
+    await prompts(userPty, 'sudo', '[sudo] password for me: ')
+    expect((await manager.list()).find((info) => info.id === userTerm.id)).toMatchObject({
+      waiting: 'password',
+      waitingSource: 'agent',
+    })
+
+    // Ending the agent turn while waiting keeps waitingSource: 'agent' until the user answers.
+    manager.turnEnded('s1')
+    expect((await manager.list()).find((info) => info.id === userTerm.id)).toMatchObject({
+      control: { kind: 'idle' },
+      waiting: 'password',
+      waitingSource: 'agent',
+    })
+
+    // Wrong password retry and xterm focus/DSR protocol replies keep waitingSource: 'agent'.
+    await manager.input(userTerm.id, 'wrong\r')
+    expect((await manager.list()).find((info) => info.id === userTerm.id)).toMatchObject({
+      waiting: null,
+      waitingSource: null,
+    })
+    await manager.input(userTerm.id, '\x1b[O\x1b[I\x1b[12;1R')
+    await prompts(userPty, 'sudo', 'Sorry, try again.\r\n[sudo] password for me: ')
+    expect((await manager.list()).find((info) => info.id === userTerm.id)).toMatchObject({
+      waiting: 'password',
+      waitingSource: 'agent',
+    })
+
+    // Revoking agent permission downgrades active prompt back to waitingSource: 'user'.
+    await manager.agentCall({
+      kind: 'allow',
+      sessionId: 's1',
+      terminalId: userTerm.id,
+      allowed: false,
+    })
+    expect((await manager.list()).find((info) => info.id === userTerm.id)).toMatchObject({
+      agentAllowed: false,
+      waiting: 'password',
+      waitingSource: 'user',
+    })
+
+    // Once finished and back at the prompt, user manually typing sudo resets to 'user'.
+    await manager.input(userTerm.id, 'ok\r')
+    manager.turnEnded('s1')
+    userPty.process = 'zsh'
+    userPty.emit('\r\n% ')
+    await vi.advanceTimersByTimeAsync(150)
+    await manager.input(userTerm.id, 'sudo id\r')
+    await prompts(userPty, 'sudo', '[sudo] password for me: ')
+    expect((await manager.list()).find((info) => info.id === userTerm.id)).toMatchObject({
+      waiting: 'password',
+      waitingSource: 'user',
+    })
+
+    // User taking over an agent-owned terminal produces waitingSource: 'user'.
+    const agentId = terminalOf(await manager.agentCall(RUN))
+    const agentPty = ptys[1]!
+    await promptShown(agentPty)
+    expect(manager.takeOver(agentId)).toBe(true)
+    await manager.input(agentId, 'sudo true\r')
+    await prompts(agentPty, 'sudo', 'Password: ')
+    expect((await manager.list()).find((info) => info.id === agentId)).toMatchObject({
+      control: { kind: 'you' },
+      waiting: 'password',
+      waitingSource: 'user',
+    })
+
+    // Restarting clears waitingSource cleanly.
+    const restarted = await manager.restart(agentId)
+    expect(restarted).toMatchObject({ waiting: null, waitingSource: null })
   })
 
   it('strips echoed wrapped command lines and shell prompts from waitingContext', async () => {
@@ -864,5 +1029,221 @@ describe('a terminal waiting for a password', () => {
         output: '% [sudo] password for me:',
       },
     })
+    expect((await manager.list())[0]).toMatchObject({
+      waiting: 'password',
+      waitingSource: 'agent',
+    })
+  })
+})
+
+describe('terminal attach dimensions, pending flush, and port close races', () => {
+  beforeEach(() => vi.useFakeTimers())
+  afterEach(() => vi.useRealTimers())
+
+  it('defaults omitted cols/rows to 100x24 and returns current PTY cols/rows on attach (#6359)', async () => {
+    const { manager, ptys } = host()
+    const createdDefault = await manager.create('win:1', { projectPath: '/work/app' })
+    expect(manager.attach('win:1', createdDefault.id)).toMatchObject({
+      cols: DEFAULT_TERMINAL_SIZE.cols,
+      rows: DEFAULT_TERMINAL_SIZE.rows,
+    })
+
+    const { id } = await manager.create('win:1', {
+      projectPath: '/work/app',
+      cols: 62,
+      rows: 28,
+    })
+    ptys[1]!.emit('\x1b[1m\x1b[7m%\x1b[27m\x1b[1m\x1b[0m' + ' '.repeat(61) + '\r \rprompt % ')
+
+    const initial = manager.attach('win:1', id)
+    expect(initial.cols).toBe(62)
+    expect(initial.rows).toBe(28)
+    expect(initial.replay).toContain('prompt % ')
+
+    manager.resize(id, 90, 34)
+    const resized = manager.attach('win:2', id)
+    expect(resized.cols).toBe(90)
+    expect(resized.rows).toBe(34)
+    expect(resized.replay).toBe(initial.replay)
+    manager.dispose()
+  })
+
+  it('flushes pending bytes into replay without duplicating terminal.data to the attaching port (#6359)', async () => {
+    const ptys: FakePty[] = []
+    const delivered: Array<{ id: string; data: string; ports: string[] }> = []
+    const projects = new ProjectRegistry('darwin', async (p) => p)
+    projects.set(['/work/app'])
+    const manager = new TerminalManager({
+      platform: 'darwin',
+      appVersion: '0.0.0',
+      env: { SHELL: '/bin/zsh' },
+      projects,
+      findOnPath: async () => null,
+      loadPty: async () => () => {
+        const pty = new FakePty()
+        ptys.push(pty)
+        return pty
+      },
+      sink: {
+        data: (id, data, ports) => delivered.push({ id, data, ports: [...ports] }),
+        replay: () => undefined,
+        info: () => undefined,
+        removed: () => undefined,
+      },
+    })
+
+    const { id } = await manager.create('win:1', {
+      projectPath: '/work/app',
+      cols: 80,
+      rows: 24,
+    })
+    manager.attach('win:2', id)
+
+    ptys[0]!.emit('first-')
+    await vi.advanceTimersByTimeAsync(TERMINAL_FLOW.batchMs + 1)
+    delivered.length = 0
+    ptys[0]!.emit('second-\x1b[6n')
+
+    const snapshot = manager.attach('win:1', id)
+    expect(snapshot).toEqual({ replay: 'first-second-\x1b[6n', cols: 80, rows: 24 })
+    expect(delivered).toEqual([{ id, data: 'second-\x1b[6n', ports: ['win:2'] }])
+
+    delivered.length = 0
+    ptys[0]!.emit('third')
+    await vi.advanceTimersByTimeAsync(TERMINAL_FLOW.batchMs + 1)
+    expect(delivered).toEqual([{ id, data: 'third', ports: ['win:1', 'win:2'] }])
+    manager.dispose()
+  })
+
+  it('does not attach a port closed during async create or stall flow control (#5998)', async () => {
+    let delayProjectMatch = false
+    let enteredProjectMatch!: () => void
+    let resumeProjectMatch!: () => void
+    const enteredProjectMatchPromise = new Promise<void>((resolve) => {
+      enteredProjectMatch = resolve
+    })
+    const resumeProjectMatchPromise = new Promise<void>((resolve) => {
+      resumeProjectMatch = resolve
+    })
+
+    const projectPath = '/work/app'
+    const projects = new ProjectRegistry('linux', async (target) => {
+      if (delayProjectMatch) {
+        enteredProjectMatch()
+        await resumeProjectMatchPromise
+      }
+      return target
+    })
+    projects.set([projectPath])
+    await projects.match(projectPath)
+
+    const ptys: FakePty[] = []
+    const dataEvents: Array<{ id: string; ports: string[] }> = []
+    const openPorts = new Set<string>(['closed-window', 'closed-during-pty', 'reconnected-window'])
+    let enteredLoadPty!: () => void
+    let resumeLoadPty!: () => void
+    const enteredLoadPtyPromise = new Promise<void>((resolve) => {
+      enteredLoadPty = resolve
+    })
+    const resumeLoadPtyPromise = new Promise<void>((resolve) => {
+      resumeLoadPty = resolve
+    })
+
+    const manager = new TerminalManager({
+      platform: 'linux',
+      appVersion: '0.0.0',
+      env: { SHELL: '/bin/sh' },
+      projects,
+      findOnPath: async () => null,
+      now: () => 10_000,
+      isPortOpen: (port) => openPorts.has(port),
+      loadPty: async () => {
+        return () => {
+          const pty = new FakePty(4242 + ptys.length)
+          ptys.push(pty)
+          return pty
+        }
+      },
+      sink: {
+        data: (id, _data, ports) => dataEvents.push({ id, ports: [...ports] }),
+        replay: () => undefined,
+        info: () => undefined,
+        removed: () => undefined,
+      },
+    })
+
+    // 1. Port closes while create() is awaiting project matching.
+    delayProjectMatch = true
+    const creating = manager.create('closed-window', { projectPath, cols: 80, rows: 24 })
+    await enteredProjectMatchPromise
+    openPorts.delete('closed-window')
+    manager.detach('closed-window')
+    delayProjectMatch = false
+    resumeProjectMatch()
+    const terminal = await creating
+
+    manager.attach('reconnected-window', terminal.id)
+    const chars = TERMINAL_FLOW.highWatermark + 1
+    ptys[0]!.emit('x'.repeat(chars))
+    await vi.advanceTimersByTimeAsync(20)
+    expect(ptys[0]!.pauseCalls).toBe(1)
+    expect(ptys[0]!.resumeCalls).toBe(0)
+    expect(dataEvents.every((event) => !event.ports.includes('closed-window'))).toBe(true)
+
+    manager.ack('reconnected-window', terminal.id, chars)
+    expect(ptys[0]!.resumeCalls).toBe(1)
+
+    // 2. Port closes while create() is awaiting loadPty() inside spawn().
+    const manager2 = new TerminalManager({
+      platform: 'linux',
+      appVersion: '0.0.0',
+      env: { SHELL: '/bin/sh' },
+      projects,
+      findOnPath: async () => null,
+      now: () => 10_000,
+      loadPty: async () => {
+        enteredLoadPty()
+        await resumeLoadPtyPromise
+        return () => {
+          const pty = new FakePty(5000)
+          ptys.push(pty)
+          return pty
+        }
+      },
+      sink: {
+        data: (id, _data, ports) => dataEvents.push({ id, ports: [...ports] }),
+        replay: () => undefined,
+        info: () => undefined,
+        removed: () => undefined,
+      },
+    })
+    const creatingDuringPty = manager2.create('closed-during-pty', {
+      projectPath,
+      cols: 80,
+      rows: 24,
+    })
+    await enteredLoadPtyPromise
+    manager2.detach('closed-during-pty')
+    resumeLoadPty()
+    const terminal2 = await creatingDuringPty
+
+    manager2.attach('reconnected-window', terminal2.id)
+    ptys[1]!.emit('y'.repeat(chars))
+    await vi.advanceTimersByTimeAsync(20)
+    expect(ptys[1]!.pauseCalls).toBe(1)
+    expect(ptys[1]!.resumeCalls).toBe(0)
+    manager2.ack('reconnected-window', terminal2.id, chars)
+    expect(ptys[1]!.resumeCalls).toBe(1)
+
+    // 3. Attaching an already-closed port when isPortOpen reports false never subscribes it.
+    manager.attach('closed-window', terminal.id)
+    ptys[0]!.emit('z'.repeat(chars))
+    await vi.advanceTimersByTimeAsync(20)
+    expect(ptys[0]!.pauseCalls).toBe(2)
+    manager.ack('reconnected-window', terminal.id, chars)
+    expect(ptys[0]!.resumeCalls).toBe(2)
+
+    manager.dispose()
+    manager2.dispose()
   })
 })

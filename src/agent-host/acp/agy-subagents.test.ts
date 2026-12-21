@@ -25,7 +25,15 @@ import type {
   SessionTarget,
 } from '../connection'
 import { newTurnScope, type MapperEffect } from '../session-updates'
-import type { AgyChild } from './agy-subagents'
+import {
+  AgySubagents,
+  CHILD_ACTIVITY_GRACE_MS,
+  FIRST_READ_MS,
+  IDLE_BACKOFF_MS,
+  NON_RUNNING_CONFIRM_POLLS,
+  READ_MS,
+  type AgyChild,
+} from './agy-subagents'
 import { AcpConnection, inProcessTransport } from './connection'
 
 const PARENT = 's-1'
@@ -337,7 +345,7 @@ describe("agy's sub-agents", () => {
     // Nothing of the child went into the parent's thread.
     expect(parent.entries().some((entry) => entry.id === 't:call_ask')).toBe(false)
 
-    // The store's idle ends it.
+    // The store's idle ends it (after the live-activity grace period and confirmation polls).
     await vi.waitFor(
       () =>
         expect(subagentEffects(parent).at(-1)).toEqual({
@@ -345,7 +353,7 @@ describe("agy's sub-agents", () => {
           sessionId: CHILD,
           state: { kind: 'idle', stopReason: 'end_turn', error: null, tokens: null },
         }),
-      { timeout: 3_000 },
+      { timeout: 6_000 },
     )
     connection.close()
   })
@@ -479,5 +487,345 @@ describe("agy's sub-agents", () => {
     expect(loads.map((load) => load.sessionId)).toEqual([PARENT, CHILD])
     expect(subagentEffects(parent).map((effect) => effect.sessionId)).toEqual([CHILD])
     connection.close()
+  })
+})
+
+describe('AgySubagents convergence, restart reconciliation, and confirmation guards', () => {
+  function makeTrackedTarget(
+    acpSessionId: string,
+    status: 'running' | 'ready' = 'ready',
+  ): { target: SessionTarget; effects: MapperEffect[] } {
+    let thread: ThreadState = threadFromSnapshot({
+      session: {
+        id: `k-${acpSessionId}`,
+        agentId: 'antigravity',
+        projectPath: CWD,
+        acpSessionId,
+        status,
+        title: null,
+        config: [],
+        commands: [],
+        usage: null,
+        error: null,
+        turnStartedAt: null,
+        turnStartUsed: null,
+        createdAt: 0,
+        updatedAt: 0,
+        parentId: null,
+        origin: 'user',
+        subagent: null,
+        queue: [],
+        queuePaused: false,
+      },
+      entries: [],
+      seq: 0,
+    })
+    let n = 0
+    const scope = newTurnScope()
+    const effects: MapperEffect[] = []
+    const target: SessionTarget = {
+      context: () => ({
+        thread,
+        replaying: false,
+        cancelling: false,
+        scope,
+        now: 5_000,
+        nextId: () => `e:${++n}`,
+        sessionIdFor: (id) => `k-${id}`,
+      }),
+      apply: (output) => {
+        thread = applyPatches(thread, output.patches)
+        effects.push(...output.effects)
+      },
+      requestPermission: async () => 'cancelled',
+      send: () => {},
+      startMode: () => null,
+    }
+    return { target, effects }
+  }
+
+  it('converges running subagents (including nested children) on stop({ converge: true })', async () => {
+    vi.useFakeTimers()
+    try {
+      const coord = makeTrackedTarget('coord-1', 'running')
+      const parentSub = makeTrackedTarget('sub-parent', 'running')
+      const nestedSub = makeTrackedTarget('sub-nested', 'running')
+      const targets = new Map<string, SessionTarget>([
+        ['coord-1', coord.target],
+        ['sub-parent', parentSub.target],
+        ['sub-nested', nestedSub.target],
+      ])
+      const rows: AgyChild[] = [
+        child('sub-parent', 'coord-1', RUNNING, 'research'),
+        child('sub-nested', 'sub-parent', RUNNING, 'research'),
+      ]
+      const ended: Array<{ parentId: string; childId: string }> = []
+      const settled: string[] = []
+      const subagents = new AgySubagents(
+        async (parentIds) => rows.filter((row) => parentIds.includes(row.parentId)),
+        {
+          target: (id) => targets.get(id),
+          prompting: (id) => id === 'coord-1',
+          load: async () => {},
+          settled: (id) => settled.push(id),
+          childEnded: (parentId, childId) => ended.push({ parentId, childId }),
+          log: () => {},
+        },
+      )
+
+      subagents.noted(
+        'coord-1',
+        { sessionUpdate: 'tool_call', ...START, status: 'completed' } as SessionUpdate,
+        false,
+      )
+      await vi.advanceTimersByTimeAsync(FIRST_READ_MS + READ_MS)
+      expect(subagents.running('coord-1')).toBe(true)
+      expect(subagents.memberState('sub-parent')).toEqual({ running: true, killed: false })
+      expect(subagents.memberState('sub-nested')).toEqual({ running: true, killed: false })
+      expect(subagents.hasInvoked('coord-1')).toBe(true)
+      expect(await subagents.hasStoredChildren('coord-1')).toBe(true)
+
+      coord.effects.length = 0
+      parentSub.effects.length = 0
+      ended.length = 0
+      settled.length = 0
+
+      subagents.stop({ converge: true })
+
+      expect(subagents.running('coord-1')).toBe(false)
+      expect(subagents.memberState('sub-parent')).toEqual({ running: false, killed: false })
+      expect(subagents.memberState('sub-nested')).toEqual({ running: false, killed: false })
+      expect(coord.effects).toEqual([
+        {
+          kind: 'subagent',
+          sessionId: 'sub-parent',
+          state: { kind: 'idle', stopReason: 'cancelled', error: null, tokens: null },
+        },
+      ])
+      expect(parentSub.effects).toEqual([
+        {
+          kind: 'subagent',
+          sessionId: 'sub-nested',
+          state: { kind: 'idle', stopReason: 'cancelled', error: null, tokens: null },
+        },
+      ])
+      expect(ended).toEqual([
+        { parentId: 'coord-1', childId: 'sub-parent' },
+        { parentId: 'sub-parent', childId: 'sub-nested' },
+      ])
+      expect(settled).toEqual(['coord-1'])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('reconciles orphaned RUNNING rows across a fresh AgySubagents instance and guards SQLITE_BUSY', async () => {
+    vi.useFakeTimers()
+    try {
+      const coord = makeTrackedTarget('coord-fresh')
+      const orphanChild = makeTrackedTarget('sub-crashed', 'running')
+      const targets = new Map<string, SessionTarget>([
+        ['coord-fresh', coord.target],
+        ['sub-crashed', orphanChild.target],
+      ])
+      const ended: Array<{ parentId: string; childId: string }> = []
+      const settled: string[] = []
+      const storedIds = new Set<string>(['sub-crashed'])
+      let rows: AgyChild[] = [child('sub-crashed', 'coord-fresh', RUNNING, 'research')]
+      const subagents = new AgySubagents(
+        async (parentIds) => rows.filter((row) => parentIds.includes(row.parentId)),
+        {
+          target: (id) => targets.get(id),
+          prompting: (id) => id === 'coord-fresh',
+          hasStored: (childId) => storedIds.has(childId),
+          load: async () => {},
+          settled: (id) => settled.push(id),
+          childEnded: (parentId, childId) => ended.push({ parentId, childId }),
+          log: () => {},
+        },
+      )
+      await subagents.reconcileRestarted('coord-fresh')
+      expect(subagents.running('coord-fresh')).toBe(false)
+      expect(subagents.memberState('sub-crashed')).toEqual({ running: false, killed: false })
+      expect(ended).toEqual([{ parentId: 'coord-fresh', childId: 'sub-crashed' }])
+      expect(settled).toEqual(['coord-fresh'])
+
+      // New child spawns while crashed child stays RUNNING in SQLite; crashed child is not resurrected.
+      coord.effects.length = 0
+      rows = [...rows, child('sub-new', 'coord-fresh', RUNNING, 'research')]
+      subagents.noted(
+        'coord-fresh',
+        {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tc-invoke-new',
+          name: 'invoke_subagent',
+          title: 'Run invoke_subagent',
+          kind: 'other',
+          rawInput: { TypeName: 'research', Role: 'Fresh Worker', Prompt: 'Continue work' },
+          status: 'completed',
+        } as unknown as SessionUpdate,
+        false,
+      )
+      await vi.advanceTimersByTimeAsync(FIRST_READ_MS)
+      expect(subagents.memberState('sub-crashed')).toEqual({ running: false, killed: false })
+      expect(subagents.memberState('sub-new')).toEqual({ running: true, killed: false })
+
+      // Explicit send_message revives the old subagent.
+      subagents.noted(
+        'coord-fresh',
+        {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tc-revive',
+          name: 'send_message',
+          title: 'Run send_message',
+          kind: 'other',
+          rawInput: { Recipient: 'sub-crashed', Message: 'Resume' },
+          status: 'completed',
+        } as unknown as SessionUpdate,
+        false,
+      )
+      await vi.advanceTimersByTimeAsync(FIRST_READ_MS)
+      expect(subagents.memberState('sub-crashed')).toEqual({ running: true, killed: false })
+      subagents.stop()
+
+      // SQLITE_BUSY during reconcileRestarted still guards pre-existing stored children.
+      const busyCoord = makeTrackedTarget('coord-busy')
+      const busyTargets = new Map<string, SessionTarget>([['coord-busy', busyCoord.target]])
+      const busyStored = new Set<string>(['sub-old-stored'])
+      let failRead = true
+      const busyRows: AgyChild[] = [
+        child('sub-old-stored', 'coord-busy', RUNNING, 'research'),
+        child('sub-brand-new', 'coord-busy', RUNNING, 'research'),
+      ]
+      const busySub = new AgySubagents(
+        async (parentIds) => {
+          if (failRead) throw new Error('SQLITE_BUSY')
+          return busyRows.filter((row) => parentIds.includes(row.parentId))
+        },
+        {
+          target: (id) => busyTargets.get(id),
+          prompting: (id) => id === 'coord-busy',
+          hasStored: (childId) => busyStored.has(childId),
+          load: async () => {},
+          settled: () => {},
+          log: () => {},
+        },
+      )
+      await busySub.reconcileRestarted('coord-busy')
+      failRead = false
+      busySub.noted(
+        'coord-busy',
+        {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tc-invoke-fresh',
+          name: 'invoke_subagent',
+          title: 'Run invoke_subagent',
+          kind: 'other',
+          rawInput: { TypeName: 'research', Role: 'Brand New', Prompt: 'Do new work' },
+          status: 'completed',
+        } as unknown as SessionUpdate,
+        false,
+      )
+      await vi.advanceTimersByTimeAsync(FIRST_READ_MS)
+      expect(busySub.memberState('sub-old-stored')).toEqual({ running: false, killed: false })
+      expect(busySub.memberState('sub-brand-new')).toEqual({ running: true, killed: false })
+      busySub.stop()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('ignores single-poll non-RUNNING SQLite glitches, honors live activity grace, and keeps polling while waitingBackground', async () => {
+    vi.useFakeTimers()
+    try {
+      const parent = makeTrackedTarget('parent-1')
+      const childT = makeTrackedTarget('child-1')
+      const targets = new Map<string, SessionTarget>([
+        ['parent-1', parent.target],
+        ['child-1', childT.target],
+      ])
+      let promptingParent = true
+      let waitingBg = false
+      let childStatus = RUNNING
+      const ended: string[] = []
+      const settled: string[] = []
+      const subagents = new AgySubagents(
+        async (parentIds) =>
+          parentIds.includes('parent-1')
+            ? [child('child-1', 'parent-1', childStatus, 'research')]
+            : [],
+        {
+          target: (id) => targets.get(id),
+          prompting: (id) => id === 'parent-1' && promptingParent,
+          waitingBackground: (id) => id === 'parent-1' && waitingBg,
+          load: async () => {},
+          childEnded: (_p, childId) => ended.push(childId),
+          settled: (id) => settled.push(id),
+          log: () => {},
+        },
+      )
+
+      subagents.noted(
+        'parent-1',
+        { sessionUpdate: 'tool_call', ...START, status: 'completed' } as SessionUpdate,
+        false,
+      )
+      await vi.advanceTimersByTimeAsync(FIRST_READ_MS)
+      expect(subagents.running('parent-1')).toBe(true)
+      promptingParent = false
+      parent.effects.length = 0
+
+      // 1. Single-poll SQLite clobber reports IDLE then recovers to RUNNING.
+      childStatus = IDLE
+      await vi.advanceTimersByTimeAsync(IDLE_BACKOFF_MS[0])
+      expect(subagents.running('parent-1')).toBe(true)
+      expect(ended).toEqual([])
+      childStatus = RUNNING
+      await vi.advanceTimersByTimeAsync(IDLE_BACKOFF_MS[0])
+      expect(subagents.running('parent-1')).toBe(true)
+
+      // 2. Live ACP activity resets grace timer and defers IDLE while streaming.
+      subagents.noted(
+        'child-1',
+        { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Working...' } },
+        false,
+      )
+      childStatus = IDLE
+      await vi.advanceTimersByTimeAsync(IDLE_BACKOFF_MS[0])
+      expect(subagents.running('parent-1')).toBe(true)
+
+      // 3. Consecutive confirmed IDLE polls after grace period settle cleanly.
+      await vi.advanceTimersByTimeAsync(
+        CHILD_ACTIVITY_GRACE_MS + IDLE_BACKOFF_MS[0] * (NON_RUNNING_CONFIRM_POLLS + 1),
+      )
+      expect(subagents.running('parent-1')).toBe(false)
+      expect(ended).toEqual(['child-1'])
+      expect(settled).toEqual(['parent-1'])
+
+      // 4. Subsequent live ACP activity on a loaded non-killed child revives it to running.
+      parent.effects.length = 0
+      subagents.noted(
+        'child-1',
+        { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Still running' } },
+        false,
+      )
+      expect(subagents.running('parent-1')).toBe(true)
+
+      // 5. waitingBackground keeps polling even after IDLE so later RUNNING recovery restores it.
+      waitingBg = true
+      subagents.reviveFromLiveUpdate('child-1', 'parent-1')
+      childStatus = IDLE
+      await vi.advanceTimersByTimeAsync(
+        CHILD_ACTIVITY_GRACE_MS + IDLE_BACKOFF_MS[0] * (NON_RUNNING_CONFIRM_POLLS + 1),
+      )
+      expect(subagents.running('parent-1')).toBe(false)
+
+      childStatus = RUNNING
+      await vi.advanceTimersByTimeAsync(IDLE_BACKOFF_MS[IDLE_BACKOFF_MS.length - 1] + 500)
+      expect(subagents.running('parent-1')).toBe(true)
+      subagents.stop()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

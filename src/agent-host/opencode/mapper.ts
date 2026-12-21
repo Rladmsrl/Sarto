@@ -14,6 +14,7 @@ import type {
   UserContent,
 } from '@shared/thread'
 import { addSpeedSample, latestTime, timeRequest } from '@shared/output-speed'
+import { isPlaceholderSessionCost } from '@shared/turn-usage'
 import { callsOnlyRowless, listsOnlyRowless } from '../acp/sarto-calls'
 import { replayedBlock } from '../acp/mapper'
 import { diffHunks, fenced } from '../codex/mapper'
@@ -97,6 +98,10 @@ function shown(cwd: string, file: string): string {
 /** The entry of the `ordinal`th reply an assistant message holds. */
 export function textEntryId(messageId: string, ordinal: number): string {
   return ordinal === 0 ? `m:${messageId}` : `m:${messageId}.${ordinal}`
+}
+
+export function partMessageKey(messageId: string, ordinal: number): string {
+  return ordinal === 0 ? messageId : `${messageId}.${ordinal}`
 }
 
 function thoughtEntryId(messageId: string, ordinal: number): string {
@@ -862,12 +867,21 @@ export class SessionMapper {
     }
   }
 
-  private costOf(previous: { amount: number; currency: string } | null) {
-    return this.cost === null ? previous : { amount: this.cost, currency: 'USD' }
+  private costOf(
+    previous: { amount: number; currency: string } | null,
+  ): { amount: number; currency: string } | null {
+    if (this.cost !== null) return { amount: this.cost, currency: 'USD' }
+    if (previous && isPlaceholderSessionCost(previous, 'opencode')) return null
+    return previous
   }
 
   private spent(ctx: MapperContext, out: MapperOutput, cost: number | undefined): void {
-    if (typeof cost !== 'number' || !Number.isFinite(cost) || cost === this.cost) return
+    // OpenCode always sends `cost: 0` when a provider/model is unpriced or runs on a subscription;
+    // only a positive amount is a confirmed reported cost, leaving zero null so Sarto can fall back
+    // to built-in price-list estimates or display unavailable rather than a misleading $0.00.
+    if (typeof cost !== 'number' || !Number.isFinite(cost) || cost <= 0 || cost === this.cost) {
+      return
+    }
     this.cost = cost
     const usage = ctx.thread.session.usage
     if (!usage) return

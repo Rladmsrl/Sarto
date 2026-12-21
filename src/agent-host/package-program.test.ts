@@ -7,20 +7,21 @@ import type { Platform } from '@shared/platform'
 import type { InstalledAdapter } from './adapter-install'
 import { CLAUDE_CODE } from './agents/claude-code'
 import { CLINE } from './agents/cline'
+import { CODEBUDDY } from './agents/codebuddy'
 import { DEEPAGENTS } from './agents/deepagents'
 import { DEEPSEEK } from './agents/deepseek'
 import { KIMI } from './agents/kimi'
 import { detectAgent, type AgentDefinition, type DetectContext } from './catalog'
 import type { Env } from './find-command'
 import type { HarnessRule } from './harness-manifest'
-import type { VersionChoice } from './harness-versions'
+import { acceptsVersion, BUNDLED, type VersionChoice } from './harness-versions'
 import type { CliFiles } from './installed-cli'
 import type { NodeProbe } from './shell-env'
 
 const SARTO = '/home/me/.sarto/harnesses'
 const NODE: NodeProbe = {
   nodePath: '/usr/bin/node',
-  nodeVersion: '24.11.0',
+  nodeVersion: '24.22.3',
   npmPath: '/usr/bin/npm',
 }
 const NO_NODE: NodeProbe = { nodePath: null, nodeVersion: null, npmPath: null }
@@ -126,14 +127,14 @@ describe('a user program Sarto does not run', () => {
     const copy = sartoCopy(DEEPSEEK, '0.2.2-rc.2')
     const found = await detectAgent(
       DEEPSEEK,
-      context(DEEPSEEK, { programs: { '/usr/local/bin/dsh': '0.3.0' }, installs: [copy] }),
+      context(DEEPSEEK, { programs: { '/usr/local/bin/dsh': '0.4.0' }, installs: [copy] }),
     )
     expect(found).toMatchObject({
       state: 'available',
       spec: { command: '/usr/bin/node', args: [copy.entry], version: '0.2.2-rc.2' },
       unused: {
-        installed: { path: '/usr/local/bin/dsh', version: '0.3.0' },
-        why: { kind: 'range', range: '~0.2.2-rc.2' },
+        installed: { path: '/usr/local/bin/dsh', version: '0.4.0' },
+        why: { kind: 'range', range: '~0.2.2-rc.2 || ~0.3.0-rc.2' },
       },
     })
     expect(found).not.toHaveProperty('cli')
@@ -163,7 +164,7 @@ describe('a user program Sarto does not run', () => {
     )
     expect(found).toMatchObject({
       state: 'node-missing',
-      unused: { why: { kind: 'range', range: '~0.2.2-rc.2' } },
+      unused: { why: { kind: 'range', range: '~0.2.2-rc.2 || ~0.3.0-rc.2' } },
     })
   })
 
@@ -310,7 +311,7 @@ describe('the user program on Windows', () => {
   const windows: Options = {
     platform: 'win32',
     env: { Path: npm, PATHEXT: '.COM;.EXE;.BAT;.CMD' },
-    node: { nodePath: 'C:\\node\\node.exe', nodeVersion: '24.11.0', npmPath: 'C:\\node\\npm.cmd' },
+    node: { nodePath: 'C:\\node\\node.exe', nodeVersion: '24.22.3', npmPath: 'C:\\node\\npm.cmd' },
   }
 
   it('runs the script an npm shim starts on the user Node.js', async () => {
@@ -344,5 +345,188 @@ describe('the user program on Windows', () => {
       spec: null,
       unused: { installed: { path: wrapper }, why: { kind: 'unusable' } },
     })
+  })
+
+  it('unwraps Windows Electron dsh.cmd on binaryOverride with runner and ELECTRON_RUN_AS_NODE', async () => {
+    const dshDir = 'E:\\Softw\\dsh\\resources\\runtime\\cli\\bin'
+    const dshCmd = `${dshDir}\\dsh.cmd`
+    const dshExe = 'E:\\Softw\\dsh\\DeepSeek Harness.exe'
+    const dshAsar = 'E:\\Softw\\dsh\\resources\\app.asar'
+    const dshCliJs = `${dshAsar}\\dsh\\node_modules\\@deepseek-ai\\dsh-desktop-host\\lib\\cli.js`
+    const desktopShim = [
+      '@echo off',
+      'setlocal',
+      'set "ELECTRON_RUN_AS_NODE=1"',
+      '"%~dp0\\..\\..\\..\\..\\DeepSeek Harness.exe" "%~dp0\\..\\..\\..\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-desktop-host\\lib\\cli.js" %*',
+    ].join('\r\n')
+    const present = new Set([dshCmd, dshExe, dshAsar])
+    const ctx = context(DEEPSEEK, {
+      ...windows,
+      env: { Path: '' },
+      chosen: dshCmd,
+      programs: { [dshCmd]: '0.3.0-rc.3', [dshCliJs]: '0.3.0-rc.3' },
+      files: {
+        isFile: async (file) => present.has(file),
+        readText: async (file) => (file === dshCmd ? desktopShim : ''),
+      },
+      versions: { wanted: '0.3.0-rc.2', floor: true },
+    })
+    const found = await detectAgent(DEEPSEEK, ctx)
+    expect(found).toMatchObject({
+      state: 'available',
+      spec: {
+        command: dshExe,
+        args: [dshCliJs],
+        shell: false,
+        env: { ELECTRON_RUN_AS_NODE: '1' },
+      },
+      cli: { path: dshCliJs, version: '0.3.0-rc.3' },
+    })
+  })
+})
+
+describe('managed package Node.js compatibility, CodeBuddy session flag, and runnerArgs', () => {
+  it('keeps a compatible managed dsh v0.2 install runnable on Node 24.9–24.22.2 and gates fresh installs at 24.22.3', async () => {
+    const v02 = sartoCopy(DEEPSEEK, '0.2.2-rc.5')
+    const pkgJson = `${v02.dir}/node_modules/@deepseek-ai/dsh/package.json`
+    const olderNode: NodeProbe = {
+      nodePath: '/usr/bin/node',
+      nodeVersion: '24.22.0',
+      npmPath: '/usr/bin/npm',
+    }
+    const versions: VersionChoice = {
+      wanted: '0.3.0-rc.2',
+      floor: true,
+      refused: (v) => !acceptsVersion(DEEPSEEK, BUNDLED, v),
+    }
+
+    const kept = await detectAgent(
+      DEEPSEEK,
+      context(DEEPSEEK, {
+        node: olderNode,
+        installs: [v02],
+        versions,
+        files: {
+          isFile: async (file) => file === v02.entry || file === pkgJson,
+          readText: async (file) => {
+            if (file === pkgJson) return JSON.stringify({ engines: { node: '>=24.9.0' } })
+            throw new Error(`ENOENT: ${file}`)
+          },
+        },
+      }),
+    )
+    expect(kept).toMatchObject({
+      state: 'available',
+      spec: { version: '0.2.2-rc.5' },
+      adapter: { installed: true, current: { version: '0.2.2-rc.5' }, fallback: null },
+    })
+
+    const fresh = await detectAgent(
+      DEEPSEEK,
+      context(DEEPSEEK, { node: olderNode, installs: [], versions }),
+    )
+    expect(fresh).toMatchObject({ state: 'node-outdated' })
+  })
+
+  it('routes CodeBuddy through the session router with --session-flag=--no-session-persistence', async () => {
+    const routerPath = '/sarto/session-router.js'
+    const globalBin = '/usr/local/bin/codebuddy'
+    const globalCtx: DetectContext = {
+      ...context(CODEBUDDY, {
+        programs: { [globalBin]: '2.191.1' },
+        versions: { wanted: '2.189.0', minimum: '2.189.0' },
+      }),
+      sessionRouterPath: routerPath,
+    }
+    const globalFound = await detectAgent(CODEBUDDY, globalCtx)
+    expect(globalFound).toMatchObject({
+      state: 'available',
+      spec: {
+        args: [routerPath, '--session-flag=--no-session-persistence', globalBin, '--acp'],
+      },
+    })
+
+    const copy = sartoCopy(CODEBUDDY, '2.191.1')
+    const managedCtx: DetectContext = {
+      ...context(CODEBUDDY, {
+        installs: [copy],
+        versions: { wanted: '2.189.0', minimum: '2.189.0' },
+      }),
+      sessionRouterPath: routerPath,
+    }
+    const managedFound = await detectAgent(CODEBUDDY, managedCtx)
+    expect(managedFound).toMatchObject({
+      state: 'available',
+      spec: {
+        args: [
+          routerPath,
+          '--session-flag=--no-session-persistence',
+          '/usr/bin/node',
+          copy.entry,
+          '--acp',
+        ],
+      },
+    })
+  })
+
+  it('threads runnerArgs ahead of the script path for binary auto-detection and binaryOverride', async () => {
+    const cliPath = 'C:\\opt\\custom\\custom-cli.cmd'
+    const resolvedScript = 'C:\\opt\\custom\\custom-cli.cjs'
+    const helperPath = 'C:\\opt\\custom\\custom-helper.exe'
+    const preloadArg = '--import=file:///C:/opt/custom/preload.mjs'
+    const customDef: AgentDefinition = {
+      id: 'codex',
+      name: 'Custom Binary',
+      registryId: 'codex',
+      launch: { kind: 'binary', command: 'custom-cli', args: ['acp'] },
+      install: { hint: 'detect.hint.codex', url: 'https://example.com' },
+      cli: {
+        command: 'custom-cli',
+        pinsVersion: false,
+        resolve: async () => ({
+          path: resolvedScript,
+          runner: helperPath,
+          runnerArgs: [preloadArg],
+          env: { CUSTOM_HELPER: '1' },
+        }),
+      },
+    }
+    const base = {
+      ...context(customDef, {
+        platform: 'win32',
+        env: { Path: 'C:\\opt\\custom', PATHEXT: '.COM;.EXE;.BAT;.CMD' },
+        programs: { [cliPath]: '1.2.3', [resolvedScript]: '1.2.3' },
+        files: {
+          isFile: async (file) => file === cliPath || file === resolvedScript,
+          realpath: async (file) => file,
+          readText: async () => '',
+        },
+      }),
+      isExecutable: async (file: string) => file === cliPath || file === resolvedScript,
+      isDesktopApp: async () => false,
+    }
+
+    const auto = await detectAgent(customDef, base)
+    expect(auto).toMatchObject({
+      state: 'available',
+      spec: {
+        command: helperPath,
+        args: [preloadArg, resolvedScript, 'acp'],
+        display: { args: [preloadArg, resolvedScript, 'acp'] },
+        env: { CUSTOM_HELPER: '1' },
+      },
+    })
+
+    const override = await detectAgent(customDef, { ...base, binaryOverride: cliPath })
+    expect(override).toMatchObject({
+      state: 'available',
+      spec: {
+        command: helperPath,
+        args: [preloadArg, resolvedScript, 'acp'],
+        display: { args: [preloadArg, resolvedScript, 'acp'] },
+        env: { CUSTOM_HELPER: '1' },
+      },
+    })
+    expect(base.asked.at(-1)).toEqual([helperPath, preloadArg, resolvedScript])
   })
 })

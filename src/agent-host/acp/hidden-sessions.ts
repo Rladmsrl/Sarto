@@ -1,19 +1,29 @@
 // What Sarto's session options mean on each ACP adapter: the `_meta` a session opens with, and
 // how a session Sarto opened for itself is removed so that none of the agent's history keeps it.
 
-import type { HarnessId } from '@shared/agents'
+import { harnessOf, type HarnessId } from '@shared/agents'
 import type { AgentId } from '@shared/thread'
 import type { AgentInit, SessionOptions } from '../connection'
 import { compareVersions } from '../versions'
 import { JUNIE_USAGE_VERSION } from '../vendor-usage/junie'
+import { SESSION_FLAG_META } from './agy-access'
+
+/** CodeBuddy CLI flag that keeps hidden probe sessions in memory without writing `.jsonl` files. */
+export const CODEBUDDY_NO_PERSIST_FLAG = '--no-session-persistence'
+
+/** Whether the session router advertised `flag` in `initialize._meta` after checking `--help`. */
+export function offersSessionFlag(meta: unknown, flag: string): boolean {
+  if (typeof meta !== 'object' || meta === null) return false
+  return (meta as Record<string, unknown>)[SESSION_FLAG_META] === flag
+}
 
 /**
  * How a hidden session is removed so that none of the agent's history keeps it: `session/delete`,
  * once more after a while as claude-agent-acp needs (DELETE_AGAIN_MS), or `session/close`.
- * `close-unprompted` is a close that leaves no trace only for a session never prompted, so such a
- * session may only be opened and read, as the agent menu's options are.
+ * `close-unprompted` and `delete-unprompted` leave no trace only for a session never prompted, so
+ * such a session may only be opened and read, as the agent menu's options are.
  */
-export type Removal = 'delete' | 'delete-again' | 'close' | 'close-unprompted'
+export type Removal = 'delete' | 'delete-again' | 'delete-unprompted' | 'close' | 'close-unprompted'
 
 // Each agent's removal, as checked against its own history. An agent not listed opens no hidden
 // session, so Sarto leaves nothing in a history nobody checked.
@@ -25,6 +35,15 @@ const REMOVALS: Partial<Record<AgentId, Removal>> = {
   junie: 'delete',
   // agy lists a prompted session after its close, and one only opened not at all (1.5.9).
   antigravity: 'close-unprompted',
+  // CodeBuddy writes session transcripts on `session/new` unless launched with
+  // `--no-session-persistence`; unprompted option probes pass that flag through the session router
+  // and close the session child immediately afterwards.
+  codebuddy: 'close-unprompted',
+  // Devin persists sessions on `session/new` (`persistOnCreate`); `session/close` keeps the row
+  // listed, while `session/delete` removes an unprompted probe session completely from its local
+  // session store and `session/list`. Keep it unprompted-only so Sarto never sends background
+  // prompts whose prompt history has not been verified for cleanup.
+  devin: 'delete-unprompted',
   // The fake agent removes a session as claude-agent-acp 0.94 did, which its tests keep.
   'fake-agent': 'delete-again',
 }
@@ -58,13 +77,16 @@ export function hiddenRemoval(
   agentId: AgentId | undefined,
   capabilities: Pick<AgentInit['capabilities'], 'closeSession' | 'deleteSession'>,
   version: string | null = null,
+  meta?: unknown,
 ): Removal | null {
-  const removal = agentId ? REMOVALS[agentId] : undefined
-  if (!agentId || !removal) return null
-  const checked = REMOVAL_VERSIONS[agentId]
+  const harness = agentId ? harnessOf(agentId) : undefined
+  const removal = harness ? REMOVALS[harness] : undefined
+  if (!harness || !removal) return null
+  const checked = REMOVAL_VERSIONS[harness]
   if (checked !== undefined && version !== checked) return null
-  const since = REMOVALS_SINCE[agentId]
+  const since = REMOVALS_SINCE[harness]
   if (since !== undefined && (version === null || compareVersions(version, since) < 0)) return null
+  if (harness === 'codebuddy' && !offersSessionFlag(meta, CODEBUDDY_NO_PERSIST_FLAG)) return null
   const { closeSession, deleteSession } = capabilities
   const closes = removal === 'close' || removal === 'close-unprompted'
   return (closes ? closeSession : deleteSession) ? removal : null
@@ -72,7 +94,7 @@ export function hiddenRemoval(
 
 /** Whether a hidden session removed so may be prompted, rather than only opened and read. */
 export function promptsHidden(removal: Removal | null): boolean {
-  return removal !== null && removal !== 'close-unprompted'
+  return removal !== null && removal !== 'close-unprompted' && removal !== 'delete-unprompted'
 }
 
 // claude-agent-acp 0.94 deletes the transcript without waiting for Claude Code to exit, and

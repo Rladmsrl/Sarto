@@ -929,6 +929,58 @@ describe('session-level updates', () => {
     expect(thread.session.title).toBeNull()
     expect(effects).toEqual([{ kind: 'title', title: null }])
   })
+
+  it('ignores OpenCode zero-cost placeholders while preserving positive costs and non-OpenCode explicit zero costs', () => {
+    const openCodeZero = run(
+      [
+        {
+          sessionUpdate: 'usage_update',
+          used: 1500,
+          size: 200_000,
+          cost: { amount: 0, currency: 'USD' },
+        },
+      ],
+      {
+        session: {
+          agentId: 'opencode',
+          usage: { used: 1000, size: 200_000, cost: { amount: 0, currency: 'USD' }, tokens: null },
+        },
+      },
+    )
+    expect(openCodeZero.thread.session.usage?.cost).toBeNull()
+
+    const openCodePositive = run(
+      [
+        {
+          sessionUpdate: 'usage_update',
+          used: 1500,
+          size: 200_000,
+          cost: { amount: 0.18, currency: 'USD' },
+        },
+        {
+          sessionUpdate: 'usage_update',
+          used: 1600,
+          size: 200_000,
+          cost: { amount: 0, currency: 'USD' },
+        },
+      ],
+      { session: { agentId: 'opencode' } },
+    )
+    expect(openCodePositive.thread.session.usage?.cost).toEqual({ amount: 0.18, currency: 'USD' })
+
+    const explicitZero = run(
+      [
+        {
+          sessionUpdate: 'usage_update',
+          used: 1500,
+          size: 200_000,
+          cost: { amount: 0, currency: 'USD' },
+        },
+      ],
+      { session: { agentId: 'claude-code' } },
+    )
+    expect(explicitZero.thread.session.usage?.cost).toEqual({ amount: 0, currency: 'USD' })
+  })
 })
 
 describe("Sarto's memory in an agent's title", () => {

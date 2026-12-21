@@ -10,6 +10,7 @@ export const CLINE: AgentDefinition = {
   launch: {
     kind: 'package',
     package: 'cline',
+    command: 'cline',
     args: ['--acp'],
     // Sarto keeps the installed version, so the CLI's own `npm update -g cline` on exit stays off.
     env: { CLINE_NO_AUTO_UPDATE: '1' },

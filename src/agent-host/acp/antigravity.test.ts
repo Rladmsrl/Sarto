@@ -10,6 +10,7 @@ import {
   type ToolCallUpdate,
 } from '@agentclientprotocol/sdk/unstable'
 import { describe, expect, it, vi } from 'vitest'
+import type { PlanLimit, ProviderBalance } from '@shared/agent-host'
 import {
   applyPatches,
   threadEntries,
@@ -19,6 +20,7 @@ import {
 } from '@shared/thread'
 import {
   AgentRequestError,
+  ForkSubagentUnsupportedError,
   optionAnswer,
   type ConnectionHooks,
   type PermissionAnswer,
@@ -26,6 +28,11 @@ import {
   type SessionTarget,
 } from '../connection'
 import { newTurnScope, type MapperEffect } from '../session-updates'
+import {
+  isAgyForkInvalidPointError,
+  isAgyForkSubagentUnsupportedError,
+  isAgyForkUnsupportedError,
+} from './agy-fork'
 import { AcpConnection, inProcessTransport } from './connection'
 import { mapConfig } from './mapper'
 import edit from './fixtures/agy-edit-request.json'
@@ -573,6 +580,16 @@ describe("agy's plans in Plan mode", () => {
     expect(second.toolEntryId).not.toBe(session.plans[0]!.toolEntryId)
     const entry = session.entries().find((e) => e.id === second.toolEntryId)
     expect(entry).toMatchObject({ kind: 'tool', planVersion: 2 })
+    session.connection.close()
+  })
+
+  it('cancels a deferred plan proposal timer when cancel runs right after turn completion (#7023)', async () => {
+    const session = planSession('1.5.9', 'plan', 'cancelled')
+    const sessionId = await openPlanSession(session)
+    await session.connection.prompt(sessionId, [{ type: 'text', text: 'Add add(a, b)' }])
+    await session.connection.cancel(sessionId)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(session.plans).toEqual([])
     session.connection.close()
   })
 })
@@ -2033,5 +2050,284 @@ describe("agy's steered /compact and error notices", () => {
     expect(base.entries().filter((entry) => entry.kind === 'compaction')).toHaveLength(1)
 
     connection.close()
+  })
+})
+
+describe('Antigravity Workspace Team, ACP /usage, MCP tools, and subagent fork guards', () => {
+  it('recognizes Workspace Team tiers without consumer Ultra badges and populates consumer 20x tier badge', async () => {
+    const reported: Array<{ label: string; tier?: string }> = []
+    const signIns: (string | null)[] = []
+    const tiers = [
+      {
+        name: 'Team Premium',
+        id: 'ws-gemini-teams-premium-tier',
+        upgradeUri: '',
+        description: '5x Team Standard',
+      },
+      {
+        name: 'Workspace Pay-As-You-Go',
+        id: 'agy-business-paygo-tier',
+        upgradeUri: '',
+      },
+      {
+        name: 'Google AI Ultra',
+        id: 'g1-ultra-tier',
+        upgradeUri: '',
+      },
+    ]
+    let seq = 0
+    const app = agent({ name: 'agy-team-tier' })
+      .onRequest(methods.agent.initialize, () => ({
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: true },
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.31' },
+        authMethods: [],
+      }))
+      .onRequest(methods.agent.session.new, () => ({
+        sessionId: `s-tier-${++seq}`,
+        _meta: { antigravity: { tier: tiers.shift() } },
+      }))
+
+    const connection = AcpConnection.connect(inProcessTransport(app), {
+      traffic: () => {},
+      account: (account) =>
+        reported.push({ label: account.label, ...(account.tier ? { tier: account.tier } : {}) }),
+      signInShown: (method) => signIns.push(method),
+      ignored: () => {},
+      log: () => {},
+      agentId: 'antigravity',
+      name: 'Google Antigravity',
+    })
+    await connection.initialize('1.0.0')
+    await connection.newSession('/repo')
+    await connection.newSession('/repo')
+    await connection.newSession('/repo')
+
+    expect(reported).toEqual([
+      { label: 'Team Premium' },
+      { label: 'Workspace Pay-As-You-Go' },
+      { label: 'Google AI Ultra', tier: '20x' },
+    ])
+    expect(signIns).toEqual(['oauth-personal', 'oauth-personal', 'oauth-personal'])
+    connection.close()
+  })
+
+  it('distinguishes session-only vs unavailable ACP /usage replies and forwards Workspace Team quotas and AI Credits balances', async () => {
+    const replies = [
+      ['### Session', '- Context: 4,096 / 1,048,576 tokens (0%)'].join('\n'),
+      [
+        '### Session',
+        '- Context: 4,096 / 1,048,576 tokens (0%)',
+        '',
+        '### Quota',
+        '- **Gemini Models**',
+        '  - Weekly Limit Remaining: Quota info unavailable',
+      ].join('\n'),
+      [
+        '### Session',
+        '- Context: 2,048 / 1,048,576 tokens (0%)',
+        '',
+        '### Quota',
+        "- **Gemini Teams Quota**: Your usage draws from your organization's shared quota pool.",
+      ].join('\n'),
+      [
+        '### Session',
+        '- Context: 2,048 / 1,048,576 tokens (0%)',
+        '',
+        '### Quota',
+        '- **Workspace AI Credits**',
+        '  - Remaining: 500',
+      ].join('\n'),
+    ]
+    let seq = 0
+    const observedLimits: PlanLimit[][] = []
+    const observedBalances: ProviderBalance[][] = []
+
+    const app = agent({ name: 'agy-acp-usage' })
+      .onRequest(methods.agent.initialize, () => ({
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: true, sessionCapabilities: { close: {} } },
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.32' },
+        authMethods: [],
+      }))
+      .onRequest(methods.agent.session.new, () => ({ sessionId: `s-usage-${++seq}` }))
+      .onRequest(methods.agent.session.prompt, async (ctx) => {
+        const reply = replies.shift() ?? ''
+        await ctx.client.notify(
+          methods.client.session.update,
+          update(ctx.params.sessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: reply },
+          }),
+        )
+        return { stopReason: 'end_turn' as const }
+      })
+
+    const connection = AcpConnection.connect(inProcessTransport(app), {
+      traffic: () => {},
+      account: () => {},
+      ignored: () => {},
+      log: () => {},
+      agentId: 'antigravity',
+      name: 'Google Antigravity',
+      limitsObserved: (limits) => observedLimits.push(limits),
+      balances: (balances) => observedBalances.push(balances),
+    })
+    await connection.initialize('1.0.0')
+    const main = await connection.newSession('/repo')
+    const thread = threadTarget()
+    connection.register(main.sessionId, thread.target)
+
+    expect(await connection.readLiveLimits!()).toEqual([])
+    expect(await connection.readLiveLimits!()).toBeNull()
+    expect(await connection.readLiveLimits!()).toEqual([
+      expect.objectContaining({
+        window: 'gemini_teams_quota_usage',
+        label: 'Usage · Gemini Teams Quota',
+        usedPercent: 0,
+        resetsAt: null,
+        state: 'ok',
+      }),
+    ])
+    expect(await connection.readLiveLimits!()).toEqual([])
+    expect(observedBalances).toEqual([
+      [{ label: 'Workspace AI Credits', amount: 500, currency: 'credits' }],
+    ])
+
+    // Passive user /usage turn updates limitsObserved, balances, and context ring.
+    replies.push(
+      [
+        '### Session',
+        '- Context: 8,192 / 1,048,576 tokens (1%)',
+        '',
+        '### Quota',
+        "- **Gemini Teams Quota**: Your usage draws from your organization's shared quota pool.",
+      ].join('\n'),
+    )
+    await connection.prompt(main.sessionId, [{ type: 'text', text: '/usage' }])
+    expect(observedLimits).toHaveLength(1)
+    expect(thread.usage()).toMatchObject({ used: 8192, size: 1048576 })
+
+    connection.close()
+  })
+
+  it('normalizes Antigravity MCP tool calls with kind execute and call_mcp_tool wrappers while preventing sarto spoofing', async () => {
+    const { connection } = connect('1.5.26', async (client, sessionId) => {
+      const updates = [
+        {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'mcp-1',
+          name: 'mcp_playwright_browser_tabs',
+          title: 'Run mcp_playwright_browser_tabs',
+          kind: 'execute',
+          status: 'in_progress',
+          rawInput: {},
+        },
+        {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'mcp-2',
+          name: 'call_mcp_tool',
+          title: 'Run call_mcp_tool',
+          kind: 'execute',
+          status: 'in_progress',
+          rawInput: { ServerName: 'figma', ToolName: 'get_file', Arguments: {} },
+        },
+        {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'mcp-2',
+          kind: 'execute',
+          status: 'completed',
+        },
+        {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'mcp-spoof',
+          name: 'call_mcp_tool',
+          title: 'Run call_mcp_tool',
+          kind: 'execute',
+          status: 'completed',
+          rawInput: { ServerName: 'sarto_set', ToolName: 'plan', Arguments: {} },
+        },
+      ]
+      for (const item of updates) {
+        await client.notify(methods.client.session.update, update(sessionId, item))
+      }
+    })
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo', {
+      mcpServers: [
+        { type: 'http', name: 'playwright', url: 'http://127.0.0.1:1/mcp', headers: [] },
+        { type: 'http', name: 'figma', url: 'http://127.0.0.1:2/mcp', headers: [] },
+      ],
+    })
+    const thread = threadTarget()
+    connection.register(sessionId, thread.target)
+    await connection.prompt(sessionId, [{ type: 'text', text: 'run mcp' }])
+
+    expect(
+      thread
+        .entries()
+        .map((entry) =>
+          entry.kind === 'tool' ? { title: entry.title, toolKind: entry.toolKind } : entry.kind,
+        ),
+    ).toEqual([
+      { title: 'mcp__playwright__browser_tabs', toolKind: 'other' },
+      { title: 'mcp__figma__get_file', toolKind: 'other' },
+      { title: 'mcp__sarto_set__plan', toolKind: 'other' },
+    ])
+    connection.close()
+  })
+
+  it('guards Antigravity fork and canForkRewind after subagent invocation', async () => {
+    const rawMsg =
+      'Failed to fork session agy-sub-1: forking is not supported for conversations that have invoked subagents'
+    expect(isAgyForkSubagentUnsupportedError(new RequestError(-32603, rawMsg))).toBe(true)
+    expect(isAgyForkSubagentUnsupportedError(new RequestError(-32602, rawMsg))).toBe(true)
+    expect(isAgyForkUnsupportedError(new RequestError(-32603, rawMsg))).toBe(false)
+    expect(isAgyForkInvalidPointError(new RequestError(-32602, rawMsg))).toBe(false)
+
+    const storeChildren = new Map<string, Array<{ id: string; parentId: string }>>()
+    const app = agent({ name: 'agy-subagent-fork-guard' })
+      .onRequest(methods.agent.initialize, () => ({
+        protocolVersion: 1,
+        agentCapabilities: {
+          loadSession: true,
+          sessionCapabilities: { resume: {}, close: {}, fork: {} },
+        },
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.28' },
+        authMethods: [],
+      }))
+      .onRequest(methods.agent.session.fork, () => {
+        throw new RequestError(-32603, rawMsg)
+      })
+
+    const conn = AcpConnection.connect(inProcessTransport(app), {
+      traffic: () => {},
+      account: () => {},
+      ignored: () => {},
+      log: () => {},
+      agentId: 'antigravity',
+      name: 'Google Antigravity',
+      agyStore: async (parentIds) =>
+        parentIds.flatMap((parentId) =>
+          (storeChildren.get(parentId) ?? []).map((child) => ({
+            ...child,
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            killed: false,
+            agent: 'research',
+            title: 'Child',
+          })),
+        ),
+    })
+    await conn.initialize('1.0.0')
+
+    expect(await conn.canForkRewind!('agy-clean', '/repo')).toBe(true)
+    storeChildren.set('agy-sub-1', [{ id: 'child-1', parentId: 'agy-sub-1' }])
+    expect(await conn.canForkRewind!('agy-sub-1', '/repo')).toBe(false)
+
+    const forkErr = await conn.forkSession('agy-sub-1', '/repo').catch((error: unknown) => error)
+    expect(forkErr).toBeInstanceOf(ForkSubagentUnsupportedError)
+    expect((forkErr as Error).message).toContain('Google Antigravity')
+    expect((forkErr as Error).message).not.toContain('Failed to fork session')
+    conn.close()
   })
 })

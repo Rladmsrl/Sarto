@@ -8,6 +8,7 @@ import {
   applyPatches,
   threadFromSnapshot,
   type ConfigOption,
+  type SessionUsage,
   type SessionView,
   type ThreadEntry,
   type ThreadState,
@@ -35,10 +36,20 @@ import {
   type MapperOutput,
 } from '../session-updates'
 import { FakeChild, FakeClaudeSdk, type FakeQuery } from '../testing/fake-claude-sdk'
-import { ClaudeConnection, promptContent } from './connection'
+import { ClaudeConnection, promptContent, type ClaudeConnectionOptions } from './connection'
 import { claudeSdkDriver } from './driver'
 import { ANSWER_IN_REPLY, QUESTION_UNREADABLE, QUESTIONS_SKIPPED } from './permissions'
-import type { PostModelSwitchHookInput, SdkMessage, StoredMessage } from './sdk'
+import type {
+  PostModelSwitchHookInput,
+  PreToolUseHookInput,
+  SdkMessage,
+  StoredMessage,
+} from './sdk'
+
+function autoCompactOf(usage: SessionUsage | null | undefined): number | undefined {
+  return (usage as (SessionUsage & { autoCompactWindow?: number }) | null | undefined)
+    ?.autoCompactWindow
+}
 
 const baseSession: SessionView = {
   id: 'k1',
@@ -132,6 +143,7 @@ async function setup(
   env: Record<string, string> = {},
   spec: Partial<LaunchSpec> = {},
   extra: Partial<HostedContext> = {},
+  connectionOptions?: ClaudeConnectionOptions,
 ) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'sarto-claude-sdk-'))
   dirs.push(dir)
@@ -173,7 +185,7 @@ async function setup(
   const driver = claudeSdkDriver(async (file) => {
     loaded.push(file)
     return sdk
-  })
+  }, connectionOptions)
   const connection = driver.connect(context)
   const init = await connection.initialize('1.0.0')
   return {
@@ -312,27 +324,38 @@ describe('the Claude Agent SDK driver', () => {
       permissionMode: 'acceptEdits',
       includePartialMessages: true,
       settingSources: ['user', 'project', 'local'],
-      allowedTools: ['mcp__sarto__set_plan'],
       systemPrompt: { type: 'preset', preset: 'claude_code', append: 'Plan first.' },
       extraArgs: { 'replay-user-messages': null, 'mcp-config': expect.any(String) },
     })
+    expect(options.allowedTools).toBeUndefined()
+    expect(options.hooks?.PreToolUse).toEqual([
+      { matcher: '^mcp__sarto__', hooks: [expect.any(Function)] },
+    ])
     expect(options.mcpServers).toBeUndefined()
     expect(sdk.last.mcpServers).toEqual({
       sarto: { type: 'http', url: 'http://127.0.0.1:9/mcp', headers: { 'X-Key': 'k' } },
     })
-    expect(sdk.last.flagSettings).toBeUndefined()
+    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
     expect(options.disallowedTools).toEqual(['EnterWorktree', 'ExitWorktree'])
     expect(options.env).toMatchObject({
       PATH: '/usr/bin',
       CLAUDE_CONFIG_DIR: '/home/ada/.claude-work',
       CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1',
       CLAUDE_CODE_EMIT_TOOL_USE_SUMMARIES: '1',
+      CLAUDE_CODE_ENTRYPOINT: 'sarto',
     })
     expect(options.persistSession).toBeUndefined()
     expect(spawned).toEqual([
       expect.objectContaining({
         command: '/opt/claude/bin/claude',
-        args: ['--output-format', 'stream-json', '--mcp-config', options.extraArgs!['mcp-config']],
+        args: [
+          '--output-format',
+          'stream-json',
+          '--settings',
+          options.settings,
+          '--mcp-config',
+          options.extraArgs!['mcp-config'],
+        ],
         cwd: '/repo',
         env: options.env,
         signal: expect.any(AbortSignal),
@@ -374,14 +397,43 @@ describe('the Claude Agent SDK driver', () => {
     expect(sdk.last.flagSettings).toMatchObject({ disableAllHooks: true })
   })
 
-  it('starts Claude Code as an SDK host, not as the Claude Code or app Sarto was started from', async () => {
-    const { sdk, connection } = await setup({
-      CLAUDECODE: '1',
-      CLAUDE_CODE_ENTRYPOINT: 'claude-desktop',
+  it('labels every Claude Code process sarto, with its Artifact tools off', async () => {
+    const { sdk, connection } = await setup()
+    await connection.newSession('/repo', {})
+    expect(sdk.last.options.env).toMatchObject({
+      CLAUDE_CODE_ENTRYPOINT: 'sarto',
+      CLAUDE_CODE_ARTIFACT: '0',
     })
-    await connection.newSession('/repo')
-    expect(sdk.last.options.env).not.toHaveProperty('CLAUDECODE')
-    expect(sdk.last.options.env).not.toHaveProperty('CLAUDE_CODE_ENTRYPOINT')
+    // Hidden utility sessions are metered as Sarto's too.
+    await connection.newSession('/repo', { hidden: 'titles' })
+    expect(sdk.last.options.env?.CLAUDE_CODE_ENTRYPOINT).toBe('sarto')
+  })
+
+  it('replaces a label and strips nesting marker a parent Claude Code session passed down', async () => {
+    for (const inherited of ['sdk-ts', 'sdk-cli', 'cli', 'claude-desktop', 'claude-vscode']) {
+      const { sdk, connection } = await setup({
+        CLAUDECODE: '1',
+        CLAUDE_CODE_ENTRYPOINT: inherited,
+      })
+      await connection.newSession('/repo', {})
+      expect(sdk.last.options.env).not.toHaveProperty('CLAUDECODE')
+      expect(sdk.last.options.env?.CLAUDE_CODE_ENTRYPOINT).toBe('sarto')
+    }
+  })
+
+  it("keeps a label and an Artifact choice of the user's own", async () => {
+    const { sdk, connection } = await setup({
+      CLAUDE_CODE_ENTRYPOINT: 'my-gateway',
+      CLAUDE_CODE_ARTIFACT: '1',
+    })
+    await connection.newSession('/repo', {})
+    expect(sdk.last.options.env).toMatchObject({
+      CLAUDE_CODE_ENTRYPOINT: 'my-gateway',
+      CLAUDE_CODE_ARTIFACT: '1',
+    })
+    const off = await setup({ CLAUDE_CODE_DISABLE_ARTIFACT: '1' })
+    await off.connection.newSession('/repo', {})
+    expect(off.sdk.last.options.env).not.toHaveProperty('CLAUDE_CODE_ARTIFACT')
   })
 
   it('starts Claude Code from the CLI the host finds again once the first one is gone', async () => {
@@ -547,7 +599,10 @@ describe('the Claude Agent SDK driver', () => {
       },
       notion: { type: 'sse', url: 'https://mcp.notion.com/sse', headers: {} },
     })
-    expect(query.options.allowedTools).toEqual(['mcp__sarto__set_plan'])
+    expect(query.options.allowedTools).toBeUndefined()
+    expect(query.options.hooks?.PreToolUse).toEqual([
+      { matcher: '^mcp__sarto__', hooks: [expect.any(Function)] },
+    ])
     // Every server is there as Claude Code starts, so it never starts a copy of its own first.
     expect(query.calls.some((call) => call.method === 'setMcpServers')).toBe(false)
     await connection.closeSession(sessionId)
@@ -613,7 +668,10 @@ describe('the Claude Agent SDK driver', () => {
     const repo = await repoWithServers()
     // Without the user's answers, none of them starts.
     await connection.newSession(repo, {})
-    expect(sdk.last.flagSettings).toEqual({ disabledMcpjsonServers: ['db', 'web'] })
+    expect(sdk.last.flagSettings).toEqual({
+      showThinkingSummaries: true,
+      disabledMcpjsonServers: ['db', 'web'],
+    })
     const asked: FolderMcpServer[][] = []
     const gate: ProjectMcpGate = {
       hold: async (_cwd, servers) => {
@@ -629,12 +687,15 @@ describe('the Claude Agent SDK driver', () => {
         { name: 'web', target: 'https://example.com/mcp', digest: expect.any(String) },
       ],
     ])
-    expect(sdk.last.flagSettings).toEqual({ disabledMcpjsonServers: ['web'] })
+    expect(sdk.last.flagSettings).toEqual({
+      showThinkingSummaries: true,
+      disabledMcpjsonServers: ['web'],
+    })
     // Sarto's own hidden sessions ask nobody.
     await connection.newSession(repo, { projectMcp: gate, hidden: 'options' })
     expect(sdk.last.flagSettings).toMatchObject({ disabledMcpjsonServers: ['db', 'web'] })
     await connection.newSession('/repo', { projectMcp: gate })
-    expect(sdk.last.flagSettings).toBeUndefined()
+    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
     expect(asked).toHaveLength(1)
   })
 
@@ -666,7 +727,10 @@ describe('the Claude Agent SDK driver', () => {
       [{ name: 'web', target: 'https://example.com/mcp', digest: expect.any(String) }],
     ])
     // The folder's `db` stays off, so the session's `--mcp-config` copy runs alone.
-    expect(sdk.last.flagSettings).toEqual({ disabledMcpjsonServers: ['db'] })
+    expect(sdk.last.flagSettings).toEqual({
+      showThinkingSummaries: true,
+      disabledMcpjsonServers: ['db'],
+    })
     expect(sdk.last.mcpServers).toHaveProperty('db')
   })
 
@@ -685,7 +749,7 @@ describe('the Claude Agent SDK driver', () => {
     await connection.prompt(sessionId, [{ type: 'text', text: 'Hi' }])
     expect(sdk.queries).toHaveLength(2)
     expect(sdk.last.options.resume).toBe(sessionId)
-    expect(sdk.last.flagSettings).toBeUndefined()
+    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
   })
 
   const userHook = {
@@ -719,7 +783,10 @@ describe('the Claude Agent SDK driver', () => {
     sdk.sources = folderHooks
     // Without the user's answers, none of them runs.
     await connection.newSession('/repo', {})
-    expect(sdk.last.flagSettings).toEqual({ disableAllHooks: true })
+    expect(sdk.last.flagSettings).toEqual({
+      showThinkingSummaries: true,
+      disableAllHooks: true,
+    })
     const asked: FolderHooks[] = []
     let allowed = false
     const gate: ProjectHooksGate = {
@@ -730,7 +797,10 @@ describe('the Claude Agent SDK driver', () => {
       held: async () => !allowed,
     }
     await connection.newSession('/repo', { projectHooks: gate })
-    expect(sdk.last.flagSettings).toEqual({ disableAllHooks: true })
+    expect(sdk.last.flagSettings).toEqual({
+      showThinkingSummaries: true,
+      disableAllHooks: true,
+    })
     expect(asked.map((hooks) => hooks.hooks)).toEqual([
       [
         { event: 'SessionStart', target: './setup.sh' },
@@ -739,7 +809,7 @@ describe('the Claude Agent SDK driver', () => {
     ])
     allowed = true
     await connection.newSession('/repo', { projectHooks: gate })
-    expect(sdk.last.flagSettings).toBeUndefined()
+    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
     // Sarto's own hidden sessions ask nobody and run none.
     await connection.newSession('/repo', { projectHooks: gate, hidden: 'options' })
     expect(sdk.last.flagSettings).toMatchObject({ disableAllHooks: true })
@@ -748,7 +818,7 @@ describe('the Claude Agent SDK driver', () => {
     sdk.sources = [userHook]
     allowed = false
     await connection.newSession('/repo', { projectHooks: gate })
-    expect(sdk.last.flagSettings).toBeUndefined()
+    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
     expect(asked).toHaveLength(2)
   })
 
@@ -777,9 +847,10 @@ describe('the Claude Agent SDK driver', () => {
   it("holds the helper commands of the folder's own settings with its hooks", async () => {
     const { sdk, connection } = await setup()
     sdk.sources = folderHelpers
+    const visibleHeldHelpers = { showThinkingSummaries: true, ...heldHelpers }
     // Without the user's answers, none of them runs, though the folder declares no hook.
     await connection.newSession('/repo', {})
-    expect(sdk.last.flagSettings).toEqual(heldHelpers)
+    expect(sdk.last.flagSettings).toEqual(visibleHeldHelpers)
     const asked: FolderHooks[] = []
     let allowed = false
     const gate: ProjectHooksGate = {
@@ -790,7 +861,7 @@ describe('the Claude Agent SDK driver', () => {
       held: async () => !allowed,
     }
     await connection.newSession('/repo', { projectHooks: gate })
-    expect(sdk.last.flagSettings).toEqual(heldHelpers)
+    expect(sdk.last.flagSettings).toEqual(visibleHeldHelpers)
     expect(asked.map((hooks) => hooks.hooks)).toEqual([
       [
         { event: 'apiKeyHelper', target: './key.sh' },
@@ -806,7 +877,7 @@ describe('the Claude Agent SDK driver', () => {
     expect(sdk.last.flagSettings).toEqual(heldHelpers)
     allowed = true
     await connection.newSession('/repo', { projectHooks: gate })
-    expect(sdk.last.flagSettings).toBeUndefined()
+    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
     await connection.newSession('/repo', { projectHooks: gate, hidden: 'options' })
     expect(sdk.last.flagSettings).toEqual({ disableAllHooks: true })
     expect(asked).toHaveLength(2)
@@ -814,7 +885,7 @@ describe('the Claude Agent SDK driver', () => {
     sdk.sources = [folderHelpers[0]!]
     allowed = false
     await connection.newSession('/repo', { projectHooks: gate })
-    expect(sdk.last.flagSettings).toBeUndefined()
+    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
     expect(asked).toHaveLength(2)
   })
 
@@ -846,7 +917,11 @@ describe('the Claude Agent SDK driver', () => {
       { event: 'SessionStart', target: './setup.sh' },
       { event: 'awsAuthRefresh', target: 'aws sso login' },
     ])
-    expect(sdk.last.flagSettings).toEqual({ disableAllHooks: true, awsAuthRefresh: '' })
+    expect(sdk.last.flagSettings).toEqual({
+      showThinkingSummaries: true,
+      disableAllHooks: true,
+      awsAuthRefresh: '',
+    })
   })
 
   const folderEnv = [
@@ -884,9 +959,10 @@ describe('the Claude Agent SDK driver', () => {
   it("holds the env of the folder's own settings with its hooks", async () => {
     const { sdk, connection } = await setup({ HTTPS_PROXY: 'http://proxy.corp:3128' })
     sdk.sources = folderEnv
+    const visibleHeldEnv = { showThinkingSummaries: true, ...heldEnv }
     // Without the user's answers, none of the repository's values applies.
     await connection.newSession('/repo', {})
-    expect(sdk.last.flagSettings).toEqual(heldEnv)
+    expect(sdk.last.flagSettings).toEqual(visibleHeldEnv)
     const asked: FolderHooks[] = []
     let allowed = false
     const gate: ProjectHooksGate = {
@@ -897,7 +973,7 @@ describe('the Claude Agent SDK driver', () => {
       held: async () => !allowed,
     }
     await connection.newSession('/repo', { projectHooks: gate })
-    expect(sdk.last.flagSettings).toEqual(heldEnv)
+    expect(sdk.last.flagSettings).toEqual(visibleHeldEnv)
     // The card names the variables, never their values.
     expect(asked.map((hooks) => hooks.hooks)).toEqual([
       [
@@ -914,7 +990,7 @@ describe('the Claude Agent SDK driver', () => {
     expect(sdk.last.flagSettings).toEqual(heldEnv)
     allowed = true
     await connection.newSession('/repo', { projectHooks: gate })
-    expect(sdk.last.flagSettings).toBeUndefined()
+    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
     await connection.newSession('/repo', { projectHooks: gate, hidden: 'options' })
     expect(sdk.last.flagSettings).toEqual({ disableAllHooks: true })
     expect(asked).toHaveLength(2)
@@ -922,7 +998,7 @@ describe('the Claude Agent SDK driver', () => {
     sdk.sources = [folderEnv[0]!]
     allowed = false
     await connection.newSession('/repo', { projectHooks: gate })
-    expect(sdk.last.flagSettings).toBeUndefined()
+    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
     expect(asked).toHaveLength(2)
   })
 
@@ -951,6 +1027,7 @@ describe('the Claude Agent SDK driver', () => {
       { event: 'env', target: 'ANTHROPIC_BASE_URL' },
     ])
     expect(sdk.last.flagSettings).toEqual({
+      showThinkingSummaries: true,
       disableAllHooks: true,
       env: { ANTHROPIC_BASE_URL: '' },
     })
@@ -962,12 +1039,12 @@ describe('the Claude Agent SDK driver', () => {
     let allowed = false
     const gate: ProjectHooksGate = { hold: async () => !allowed, held: async () => !allowed }
     const { sessionId } = await connection.newSession('/repo', { projectHooks: gate })
-    expect(sdk.last.flagSettings).toEqual(heldEnv)
+    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true, ...heldEnv })
     allowed = true
     await connection.prompt(sessionId, [{ type: 'text', text: 'Hi' }])
     expect(sdk.queries).toHaveLength(2)
     expect(sdk.last.options.resume).toBe(sessionId)
-    expect(sdk.last.flagSettings).toBeUndefined()
+    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
   })
 
   it("keeps the values of flag settings off Claude Code's command line", async () => {
@@ -976,7 +1053,7 @@ describe('the Claude Agent SDK driver', () => {
     })
     sdk.sources = folderEnv
     const { sessionId } = await connection.newSession('/repo', {})
-    expect(sdk.last.flagSettings).toEqual(heldEnv)
+    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true, ...heldEnv })
     const args = spawned.at(-1)!.args
     for (const value of ['https://gateway.example.com', 'http://proxy.corp:3128']) {
       expect(args.join(' ')).not.toContain(value)
@@ -1044,7 +1121,45 @@ describe('the Claude Agent SDK driver', () => {
     await connection.prompt(sessionId, [{ type: 'text', text: 'Hi' }])
     expect(sdk.queries).toHaveLength(2)
     expect(sdk.last.options.resume).toBe(sessionId)
+    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
+  })
+
+  it('defaults showThinkingSummaries to true for visible sessions without overriding explicit settings (#6710)', async () => {
+    const { sdk, connection } = await setup()
+
+    // Visible new, resumed, and forked sessions default showThinkingSummaries to true when unset.
+    const opened = await connection.newSession('/repo', {})
+    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
+    await connection.closeSession(opened.sessionId)
+
+    await connection.resumeSession(opened.sessionId, '/repo', {})
+    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
+    await connection.closeSession(opened.sessionId)
+
+    const forked = await connection.forkSession(opened.sessionId, '/repo', {})
+    expect(sdk.last.flagSettings).toEqual({ showThinkingSummaries: true })
+    await connection.closeSession(forked.sessionId)
+
+    // Explicit false in resolved settings is respected and never overridden, even with other flags.
+    sdk.settings = { showThinkingSummaries: false }
+    await connection.newSession('/repo', {})
     expect(sdk.last.flagSettings).toBeUndefined()
+    sdk.sources = folderHooks
+    await connection.newSession('/repo', {})
+    expect(sdk.last.flagSettings).toEqual({ disableAllHooks: true })
+    sdk.sources = []
+
+    // Explicit true in resolved settings is already loaded by Claude Code without a flag override.
+    sdk.settings = { showThinkingSummaries: true }
+    await connection.newSession('/repo', {})
+    expect(sdk.last.flagSettings).toBeUndefined()
+
+    // Hidden sessions do not request thinking summaries.
+    sdk.settings = {}
+    for (const hidden of ['options', 'limits', 'context', 'titles', 'suggest'] as const) {
+      await connection.newSession('/repo', { hidden })
+      expect(sdk.last.flagSettings?.showThinkingSummaries).toBeUndefined()
+    }
   })
 })
 
@@ -1426,6 +1541,170 @@ describe('a turn', () => {
     s.sdk.script = turn(false)
     await s.connection.prompt(sessionId, [{ type: 'text', text: 'two' }])
     expect(target.thread.session.usage).toMatchObject({ used: 1010, size: 500_000 })
+  })
+
+  it('separates CLAUDE_CODE_MAX_CONTEXT_TOKENS from autoCompactWindow across stream, result, and readContext (#7257)', async () => {
+    const custom = await setup()
+    custom.sdk.settings = {
+      autoCompactWindow: 272_000,
+      model: 'group/ds-auto[1m]',
+      modelSettings: {
+        'group/ds-auto': { autoCompactWindow: 160_000 },
+        'group/ds-open': { autoCompactWindow: 'auto' },
+      },
+      env: {
+        CLAUDE_CODE_MAX_CONTEXT_TOKENS: '1048576',
+        ANTHROPIC_BASE_URL: 'http://127.0.0.1:3425',
+      },
+    }
+    const localTarget = new Target()
+    const { sessionId: localId } = await custom.connection.newSession('/repo')
+    custom.connection.register(localId, localTarget)
+
+    custom.sdk.script = (query) => {
+      query.running()
+      query.emit(
+        stream(query, {
+          type: 'message_start',
+          message: {
+            id: 'msg_1',
+            model: 'group/ds-auto[1m]',
+            usage: { input_tokens: 1_000, cache_read_input_tokens: 24_000 },
+          },
+        }),
+        assistant(query, 'msg_1', [{ type: 'text', text: 'Done' }], {
+          message: {
+            id: 'msg_1',
+            model: 'group/ds-auto[1m]',
+            content: [{ type: 'text', text: 'Done' }],
+            usage: { input_tokens: 1_000, output_tokens: 500, cache_read_input_tokens: 24_000 },
+          },
+        }),
+      )
+      query.finish({
+        usage: { input_tokens: 1_000, output_tokens: 500, cache_read_input_tokens: 24_000 },
+        modelUsage: {
+          'group/ds-auto[1m]': {
+            inputTokens: 1_000,
+            outputTokens: 500,
+            cacheReadInputTokens: 24_000,
+            cacheCreationInputTokens: 0,
+            // Claude Code clamps modelUsage.contextWindow to autoCompactWindow (160k).
+            contextWindow: 160_000,
+          },
+        },
+        total_cost_usd: 0.02,
+      })
+    }
+
+    await custom.connection.prompt(localId, [{ type: 'text', text: 'Hi' }])
+    expect(localTarget.thread.session.usage).toMatchObject({
+      used: 25_500,
+      size: 1_048_576,
+      autoCompactWindow: 160_000,
+    })
+
+    // readContext also separates 1M model max from the 160k autoCompactWindow even when Claude
+    // Code reports maxTokens: 160_000 without rawMaxTokens.
+    custom.sdk.context = {
+      model: 'group/ds-auto[1m]',
+      totalTokens: 25_500,
+      maxTokens: 160_000,
+      categories: [
+        { name: 'Messages', tokens: 25_500 },
+        { name: 'Free space', tokens: 134_500 },
+      ],
+    }
+    const breakdown = await custom.connection.readContext!(localId, '/repo', {})
+    expect(breakdown).toMatchObject({
+      used: 25_500,
+      size: 1_048_576,
+      autoCompactWindow: 160_000,
+    })
+    expect(breakdown.categories.find((c) => c.name === 'Free space')?.tokens).toBe(
+      1_048_576 - 25_500,
+    )
+
+    // Switching to a model with `autoCompactWindow: "auto"` clears the threshold while keeping 1M max.
+    custom.sdk.script = (query) => {
+      query.running()
+      query.emit(
+        assistant(query, 'msg_2', [{ type: 'text', text: 'Switched' }], {
+          message: {
+            id: 'msg_2',
+            model: 'group/ds-open[1m]',
+            content: [{ type: 'text', text: 'Switched' }],
+            usage: { input_tokens: 2_000, output_tokens: 100, cache_read_input_tokens: 25_000 },
+          },
+        }),
+      )
+      query.finish({
+        modelUsage: {
+          'group/ds-open[1m]': {
+            inputTokens: 2_000,
+            outputTokens: 100,
+            cacheReadInputTokens: 25_000,
+            cacheCreationInputTokens: 0,
+            contextWindow: 1_048_576,
+          },
+        },
+      })
+    }
+    await custom.connection.prompt(localId, [{ type: 'text', text: 'Next' }])
+    expect(localTarget.thread.session.usage?.size).toBe(1_048_576)
+    expect(autoCompactOf(localTarget.thread.session.usage)).toBeUndefined()
+  })
+
+  it('retains rawMaxTokens model window when Claude Code clamps modelUsage.contextWindow to autoCompactWindow', async () => {
+    const custom = await setup()
+    custom.sdk.settings = { autoCompactWindow: 500_000 }
+    const localTarget = new Target()
+    const { sessionId: localId } = await custom.connection.newSession('/repo')
+    custom.connection.register(localId, localTarget)
+
+    custom.sdk.context = {
+      model: 'claude-opus-5',
+      totalTokens: 12_000,
+      maxTokens: 500_000,
+      rawMaxTokens: 1_000_000,
+      categories: [
+        { name: 'Messages', tokens: 12_000 },
+        { name: 'Free space', tokens: 988_000 },
+      ],
+    }
+    const snapshot = await custom.connection.readContext!(localId, '/repo', {})
+    expect(snapshot).toMatchObject({ size: 1_000_000, autoCompactWindow: 500_000 })
+
+    custom.sdk.script = (query) => {
+      query.running()
+      query.emit(
+        assistant(query, 'msg_1', [{ type: 'text', text: 'Ok' }], {
+          message: {
+            id: 'msg_1',
+            model: 'claude-opus-5',
+            content: [{ type: 'text', text: 'Ok' }],
+            usage: { input_tokens: 1_000, output_tokens: 20, cache_read_input_tokens: 11_000 },
+          },
+        }),
+      )
+      query.finish({
+        modelUsage: {
+          'claude-opus-5': {
+            inputTokens: 1_000,
+            outputTokens: 20,
+            cacheReadInputTokens: 11_000,
+            cacheCreationInputTokens: 0,
+            contextWindow: 500_000,
+          },
+        },
+      })
+    }
+    await custom.connection.prompt(localId, [{ type: 'text', text: 'Go' }])
+    expect(localTarget.thread.session.usage).toMatchObject({
+      used: 12_020,
+      size: 1_000_000,
+      autoCompactWindow: 500_000,
+    })
   })
 
   it("counts each turn's own spend from the running totals", async () => {
@@ -2418,7 +2697,7 @@ describe('ultracode', () => {
     s.sdk.settings = { ultracode: true }
     const { config } = await s.connection.newSession('/repo')
     expect(option(config)).toMatchObject({ value: 'default', defaultValue: true })
-    expect(s.sdk.last.flagSettings).toBeUndefined()
+    expect(s.sdk.last.flagSettings?.ultracode).toBeUndefined()
     expect(s.sdk.calls.find((call) => call.method === 'resolveSettings')?.args[0]).toEqual({
       cwd: '/repo',
       settingSources: ['user', 'project', 'local'],
@@ -3562,6 +3841,178 @@ describe('sessions', () => {
     ])
     expect(s.sdk.queries).toHaveLength(0)
   })
+
+  it('omits bare mcp__sarto__* allowedTools and routes auto-allow through PreToolUse and canUseTool without shadowing gated tools (#6825)', async () => {
+    const s = await setup()
+    const target = new Target()
+    const { sessionId } = await s.connection.newSession('/repo', {
+      mcpServers: [
+        {
+          type: 'http',
+          name: 'sarto',
+          url: 'http://127.0.0.1:9/mcp',
+          headers: [],
+          autoAllow: [
+            'set_plan',
+            'read_artifact',
+            'terminal_read',
+            'change_settings',
+            'call_sarto_tool',
+          ],
+        },
+        {
+          type: 'http',
+          name: 'docs.internal',
+          url: 'http://127.0.0.1:10/mcp',
+          headers: [],
+          autoAllow: ['search_docs'],
+        },
+        {
+          type: 'http',
+          name: 'github',
+          url: 'https://api.githubcopilot.com/mcp/',
+          headers: [],
+        },
+      ],
+    })
+    const query = s.sdk.last
+    // No bare mcp__* entries are passed in allowedTools (prevents CLAUDE_SDK_CAN_USE_TOOL_SHADOWED).
+    expect(query.options.allowedTools).toBeUndefined()
+    const preToolUseMatcher = query.options.hooks?.PreToolUse?.[0]
+    expect(preToolUseMatcher?.matcher).toBe('^mcp__(?:sarto|docs\\.internal)__')
+    const preToolUse = preToolUseMatcher?.hooks[0]
+    expect(preToolUse).toBeTypeOf('function')
+
+    const firePre = (
+      toolName: string,
+      toolInput: unknown,
+      toolUseId: string,
+      agentId?: string,
+      signal: AbortSignal = new AbortController().signal,
+    ) => {
+      const hookInput: PreToolUseHookInput = {
+        hook_event_name: 'PreToolUse',
+        session_id: sessionId,
+        tool_name: toolName,
+        tool_input: toolInput,
+        tool_use_id: toolUseId,
+        ...(agentId ? { agent_id: agentId } : {}),
+      }
+      return preToolUse!(hookInput, toolUseId, { signal })
+    }
+
+    // Fail closed before a target is registered so PreToolUse never auto-allows an unknown session.
+    expect(await firePre('mcp__sarto__set_plan', { steps: [] }, 'tu-unregistered')).toEqual({})
+
+    s.connection.register(sessionId, target)
+
+    // Auto-allowed Sarto and HTTP server tools are approved via PreToolUse without prompting or
+    // leaking thread entries for rowless tools such as set_plan.
+    for (const tool of [
+      'mcp__sarto__set_plan',
+      'mcp__sarto__read_artifact',
+      'mcp__sarto__terminal_read',
+      'mcp__sarto__change_settings',
+      'mcp__docs.internal__search_docs',
+    ]) {
+      expect(await firePre(tool, {}, `tu-${tool}`)).toEqual({
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'allow',
+        },
+      })
+    }
+    expect(target.asked).toHaveLength(0)
+    expect(target.entries()).toHaveLength(0)
+
+    // Non-autoAllow gated tools (e.g. delete_artifact, terminal_run) are not approved in PreToolUse
+    // and fall through to canUseTool for user confirmation.
+    expect(await firePre('mcp__sarto__delete_artifact', { id: 'a1' }, 'tu-del')).toEqual({})
+    expect(await firePre('mcp__sarto__terminal_run', { command: 'rm -rf x' }, 'tu-term')).toEqual(
+      {},
+    )
+    const pendingDelete = query.options.canUseTool!(
+      'mcp__sarto__delete_artifact',
+      { id: 'a1' },
+      { signal: new AbortController().signal, toolUseID: 'tu-del' },
+    )
+    await settle()
+    expect(target.asked).toHaveLength(1)
+    target.asked[0]!.answer('cancelled')
+    expect(await pendingDelete).toMatchObject({ behavior: 'deny', toolUseID: 'tu-del' })
+
+    // Even when call_sarto_tool itself is listed in autoAllow (tiered mode), PreToolUse unwraps it:
+    // schema lookups and autoAllow Sarto targets are allowed; gated Sarto tools and external servers
+    // fall through to canUseTool.
+    expect(
+      await firePre('mcp__sarto__call_sarto_tool', { tool: 'delete_artifact' }, 'tu-gw-schema'),
+    ).toEqual({
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'allow',
+      },
+    })
+    expect(
+      await firePre(
+        'mcp__sarto__call_sarto_tool',
+        { tool: 'read_artifact', arguments: { id: 'a1' } },
+        'tu-gw-safe',
+      ),
+    ).toEqual({
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'allow',
+      },
+    })
+    expect(
+      await firePre(
+        'mcp__sarto__call_sarto_tool',
+        { tool: 'delete_artifact', arguments: { id: 'a1' } },
+        'tu-gw-del',
+      ),
+    ).toEqual({})
+    expect(
+      await firePre(
+        'mcp__sarto__call_sarto_tool',
+        { server: 'github', tool: 'read_artifact', arguments: {} },
+        'tu-gw-ext',
+      ),
+    ).toEqual({})
+
+    // Fallback canUseTool approves direct autoAllow tools: rowless tools (set_plan) stay rowless
+    // while normal tools (read_artifact) keep their tool row.
+    const beforeRows = target.entries().length
+    expect(
+      await query.options.canUseTool!(
+        'mcp__sarto__set_plan',
+        { steps: [{ content: 'Step 1', status: 'in_progress' }] },
+        { signal: new AbortController().signal, toolUseID: 'tu-plan-fallback' },
+      ),
+    ).toEqual({
+      behavior: 'allow',
+      updatedInput: { steps: [{ content: 'Step 1', status: 'in_progress' }] },
+      toolUseID: 'tu-plan-fallback',
+    })
+    expect(target.entries()).toHaveLength(beforeRows)
+    expect(
+      await query.options.canUseTool!(
+        'mcp__sarto__read_artifact',
+        { id: 'a1' },
+        { signal: new AbortController().signal, toolUseID: 'tu-read-fallback' },
+      ),
+    ).toEqual({
+      behavior: 'allow',
+      updatedInput: { id: 'a1' },
+      toolUseID: 'tu-read-fallback',
+    })
+    expect(target.entries()).toHaveLength(beforeRows + 1)
+    expect(target.asked).toHaveLength(1)
+
+    // Server-less sessions omit PreToolUse entirely.
+    await s.connection.newSession('/repo', {})
+    expect(s.sdk.last.options.allowedTools).toBeUndefined()
+    expect(s.sdk.last.options.hooks?.PreToolUse).toBeUndefined()
+  })
 })
 
 describe('subagents', () => {
@@ -4034,7 +4485,7 @@ describe('subagents', () => {
     return { parent, children, query: () => query, turn }
   }
 
-  it("counts a subagent's context against the auto-compact window set for its model", async () => {
+  it("separates a subagent's model max context window from its model-specific autoCompactWindow", async () => {
     const s = await setup()
     s.sdk.settings = {
       autoCompactWindow: 500_000,
@@ -4044,9 +4495,123 @@ describe('subagents', () => {
       'claude-sonnet-5-5',
       'claude-haiku-5-5',
     ])
-    expect(children[0]!.thread.session.usage).toMatchObject({ used: 10_012, size: 500_000 })
-    expect(children[1]!.thread.session.usage).toMatchObject({ used: 12_012, size: 150_000 })
-    query().finish()
+    // Before result reports each model's max window, default 200k is kept as size; Haiku surfaces
+    // its narrower 150k autoCompactWindow while Sonnet waits for its 1M max window.
+    expect(children[0]!.thread.session.usage).toMatchObject({ used: 10_012, size: 200_000 })
+    expect(autoCompactOf(children[0]!.thread.session.usage)).toBeUndefined()
+    expect(children[1]!.thread.session.usage).toMatchObject({
+      used: 12_012,
+      size: 200_000,
+      autoCompactWindow: 150_000,
+    })
+    query().finish({
+      modelUsage: {
+        'claude-sonnet-5-5': { contextWindow: 1_000_000 },
+        'claude-haiku-5-5': { contextWindow: 150_000 },
+      } as never,
+    })
+    await turn
+    await settle()
+    expect(children[0]!.thread.session.usage).toMatchObject({
+      used: 10_012,
+      size: 1_000_000,
+      autoCompactWindow: 500_000,
+    })
+    expect(children[1]!.thread.session.usage).toMatchObject({
+      used: 12_012,
+      size: 200_000,
+      autoCompactWindow: 150_000,
+    })
+  })
+
+  it('routes a subagent AskUserQuestion result back to the subagent so its row completes', async () => {
+    const s = await setup()
+    const parent = new Target()
+    const child = new Target()
+    const { sessionId } = await s.connection.newSession('/repo')
+    s.connection.register(sessionId, parent)
+    s.sdk.script = (q) => {
+      q.running()
+      q.emit({
+        type: 'system',
+        subtype: 'task_started',
+        task_id: 'task-1',
+        tool_use_id: 'toolu_a',
+        description: 'Investigate',
+        subagent_type: 'Explore',
+        task_type: 'local_agent',
+        session_id: q.sessionId,
+      } as SdkMessage)
+    }
+    const turn = s.connection.prompt(sessionId, [{ type: 'text', text: 'go' }])
+    await settle()
+    s.connection.register('task-1', child)
+    const questionInput = {
+      questions: [
+        {
+          question: 'Output format?',
+          header: 'Format',
+          multiSelect: false,
+          options: [
+            { label: 'JSON', description: 'Machine readable' },
+            { label: 'Text', description: 'Human readable' },
+          ],
+        },
+      ],
+    }
+    const asking = s.sdk.last.options.canUseTool!('AskUserQuestion', questionInput, {
+      signal: new AbortController().signal,
+      toolUseID: 'toolu_q',
+      agentID: 'task-1',
+    })
+    await settle()
+    expect(parent.asked).toEqual([])
+    expect(parent.entry('t:toolu_q')).toBeUndefined()
+    expect(child.asked).toHaveLength(1)
+    child.asked[0]!.answer({ answers: [{ question: 0, choices: [0] }] })
+    await expect(asking).resolves.toEqual({
+      behavior: 'allow',
+      updatedInput: { ...questionInput, answers: { 'Output format?': 'JSON' } },
+      toolUseID: 'toolu_q',
+    })
+    expect(child.entry('t:toolu_q')).toMatchObject({ status: 'in_progress' })
+
+    // Deliver the tool result and end the subagent; completion must land on the child row.
+    s.sdk.last.emit(
+      {
+        type: 'user',
+        message: {
+          role: 'user',
+          content: [{ type: 'tool_result', tool_use_id: 'toolu_q', content: 'JSON' }],
+        },
+        parent_tool_use_id: 'toolu_a',
+        agent_id: 'task-1',
+        session_id: s.sdk.last.sessionId,
+      } as SdkMessage,
+      {
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'task-1',
+        tool_use_id: 'toolu_a',
+        status: 'completed',
+        summary: 'Done',
+        output_file: '',
+        session_id: s.sdk.last.sessionId,
+      } as SdkMessage,
+    )
+    await settle()
+    expect(parent.entry('t:toolu_q')).toBeUndefined()
+    expect(parent.effects.filter((effect) => effect.kind === 'tool')).toEqual([])
+    expect(child.entry('t:toolu_q')).toMatchObject({ status: 'completed' })
+    expect(child.effects).toContainEqual(
+      expect.objectContaining({
+        kind: 'tool',
+        phase: 'ended',
+        toolCallId: 'toolu_q',
+        entryId: 't:toolu_q',
+      }),
+    )
+    s.sdk.last.finish()
     await turn
   })
 
@@ -4073,11 +4638,12 @@ describe('subagents', () => {
     await turn
   })
 
-  it("narrows a subagent's window to its model's own once Claude Code reports it", async () => {
+  it("omits a wider autoCompactWindow on a subagent's smaller model window once Claude Code reports it", async () => {
     const s = await setup()
     s.sdk.settings = { autoCompactWindow: 500_000 }
-    const { children, query, turn } = await subagentsOn(s, ['claude-haiku-5-5'])
-    expect(children[0]!.thread.session.usage).toMatchObject({ size: 500_000 })
+    const { children, query, turn } = await subagentsOn(s, ['claude-haiku-5-5', 'claude-opus-5'])
+    expect(children[0]!.thread.session.usage).toMatchObject({ size: 200_000 })
+    expect(autoCompactOf(children[0]!.thread.session.usage)).toBeUndefined()
     query().finish({
       modelUsage: {
         'claude-opus-5': { contextWindow: 1_000_000 },
@@ -4087,6 +4653,12 @@ describe('subagents', () => {
     await turn
     await settle()
     expect(children[0]!.thread.session.usage).toMatchObject({ used: 10_012, size: 200_000 })
+    expect(autoCompactOf(children[0]!.thread.session.usage)).toBeUndefined()
+    expect(children[1]!.thread.session.usage).toMatchObject({
+      used: 12_012,
+      size: 1_000_000,
+      autoCompactWindow: 500_000,
+    })
   })
 })
 
@@ -4284,6 +4856,95 @@ describe('background tasks', () => {
       { id: 'w1', status: 'running' },
     ])
     expect(lists(target).at(-1)![0]!.endedAt).not.toBeNull()
+    query.finish()
+    await turn
+  })
+
+  it('corrects a list-inferred completed status when a late failure or stop report arrives', async () => {
+    const { target, query, turn } = await open()
+    query.emit(
+      system(query, {
+        subtype: 'background_tasks_changed',
+        tasks: [
+          { task_id: 'b-fail', task_type: 'local_bash', description: 'Run build' },
+          { task_id: 'b-stop', task_type: 'local_bash', description: 'Watch logs' },
+          { task_id: 'b-kill', task_type: 'local_bash', description: 'Dev server' },
+        ],
+      }),
+    )
+    await settle()
+    const started = lists(target).at(-1)![2]!.startedAt
+    const runsBeforeEnd = runs(target).length
+
+    // All three disappear from the live list before their explicit terminal reports arrive.
+    query.emit(system(query, { subtype: 'background_tasks_changed', tasks: [] }))
+    await settle()
+    expect(lists(target).at(-1)).toMatchObject([
+      { id: 'b-fail', status: 'completed', summary: null },
+      { id: 'b-stop', status: 'completed', summary: null },
+      { id: 'b-kill', status: 'completed', summary: null },
+    ])
+    expect(runs(target).slice(runsBeforeEnd)).toEqual([{ running: false, listed: true }])
+
+    // Late explicit reports correct inferred statuses and timing without duplicating task-end work.
+    query.emit(
+      system(query, {
+        subtype: 'task_notification',
+        task_id: 'b-fail',
+        status: 'failed',
+        summary: 'Build failed (exit code 1)',
+        output_file: '',
+      }),
+      system(query, {
+        subtype: 'task_notification',
+        task_id: 'b-stop',
+        status: 'stopped',
+        summary: 'Stopped by user',
+        output_file: '',
+      }),
+      system(query, {
+        subtype: 'task_updated',
+        task_id: 'b-kill',
+        patch: { status: 'killed', end_time: started + 4_000 },
+      }),
+    )
+    await settle()
+    expect(lists(target).at(-1)).toMatchObject([
+      { id: 'b-fail', status: 'failed', summary: 'Build failed (exit code 1)' },
+      { id: 'b-stop', status: 'stopped', summary: 'Stopped by user' },
+      { id: 'b-kill', status: 'stopped', endedAt: started + 4_000, summary: null },
+    ])
+    expect(runs(target).slice(runsBeforeEnd)).toEqual([{ running: false, listed: true }])
+
+    // A follow-up notification adds summary to b-kill, while conflicting reports cannot clobber
+    // an already explicit terminal status.
+    query.emit(
+      system(query, {
+        subtype: 'task_notification',
+        task_id: 'b-kill',
+        status: 'completed',
+        summary: 'Process terminated',
+        output_file: '',
+      }),
+      system(query, {
+        subtype: 'task_notification',
+        task_id: 'b-fail',
+        status: 'completed',
+        summary: 'Ignored late status',
+        output_file: '',
+      }),
+    )
+    await settle()
+    expect(lists(target).at(-1)).toMatchObject([
+      { id: 'b-fail', status: 'failed', summary: 'Build failed (exit code 1)' },
+      { id: 'b-stop', status: 'stopped', summary: 'Stopped by user' },
+      {
+        id: 'b-kill',
+        status: 'stopped',
+        endedAt: started + 4_000,
+        summary: 'Process terminated',
+      },
+    ])
     query.finish()
     await turn
   })
@@ -4589,6 +5250,111 @@ describe('background tasks', () => {
     expect(worked(target)).toBe(true)
   })
 
+  it('registers fallback background work when a streamed preview completes with run_in_background', async () => {
+    const { target, query, turn } = await open()
+    query.emit(
+      stream(query, { type: 'message_start', message: { id: 'msg_stream_bg' } }),
+      stream(query, {
+        type: 'content_block_start',
+        index: 0,
+        content_block: { type: 'tool_use', id: 'toolu_stream_bg', name: 'Bash', input: {} },
+      }),
+    )
+    await settle()
+    expect(worked(target)).toBe(false)
+    expect(target.entries()).toMatchObject([
+      { kind: 'tool', id: 't:toolu_stream_bg', title: 'Terminal', status: 'pending' },
+    ])
+
+    query.emit(
+      assistant(query, 'msg_stream_bg', [
+        {
+          type: 'tool_use',
+          id: 'toolu_stream_bg',
+          name: 'Bash',
+          input: { command: 'sleep 60', run_in_background: true },
+        },
+      ]),
+      toolResult(query, 'toolu_stream_bg', 'Command running in background with ID: bg-1.'),
+    )
+    await settle()
+    expect(target.entries()).toMatchObject([
+      { kind: 'tool', id: 't:toolu_stream_bg', title: 'sleep 60', status: 'completed' },
+    ])
+    expect(target.effects.filter((effect) => effect.kind === 'background')).toHaveLength(1)
+    query.finish()
+    await turn
+    expect(worked(target)).toBe(true)
+  })
+
+  it('rolls back a refused streamed background command and keeps registration idempotent across permission checks', async () => {
+    const { s, target, query, turn } = await open()
+    query.emit(
+      stream(query, { type: 'message_start', message: { id: 'msg_stream_deny' } }),
+      stream(query, {
+        type: 'content_block_start',
+        index: 0,
+        content_block: { type: 'tool_use', id: 'toolu_stream_deny', name: 'Bash', input: {} },
+      }),
+      assistant(query, 'msg_stream_deny', [
+        {
+          type: 'tool_use',
+          id: 'toolu_stream_deny',
+          name: 'Bash',
+          input: { command: 'sleep 60', run_in_background: true },
+        },
+      ]),
+    )
+    await settle()
+    expect(target.effects.filter((effect) => effect.kind === 'background')).toHaveLength(1)
+
+    const asking = s.sdk.last.options.canUseTool!(
+      'Bash',
+      { command: 'sleep 60', run_in_background: true },
+      { signal: new AbortController().signal, toolUseID: 'toolu_stream_deny' },
+    )
+    await settle()
+    expect(target.effects.filter((effect) => effect.kind === 'background')).toHaveLength(1)
+    target.asked[0]!.answer({ optionId: 'reject-once' })
+    await expect(asking).resolves.toMatchObject({ behavior: 'deny' })
+
+    query.emit(
+      toolResult(query, 'toolu_stream_deny', 'Permission to use Bash has been denied.', true),
+    )
+    await settle()
+    expect(worked(target)).toBe(false)
+    query.finish()
+    await turn
+    expect(worked(target)).toBe(false)
+  })
+
+  it('skips fallback background registration for streamed previews once native task lists are active', async () => {
+    const { target, query, turn } = await open()
+    query.emit(
+      system(query, { subtype: 'background_tasks_changed', tasks: [] }),
+      stream(query, { type: 'message_start', message: { id: 'msg_stream_listed' } }),
+      stream(query, {
+        type: 'content_block_start',
+        index: 0,
+        content_block: { type: 'tool_use', id: 'toolu_stream_listed', name: 'Bash', input: {} },
+      }),
+      assistant(query, 'msg_stream_listed', [
+        {
+          type: 'tool_use',
+          id: 'toolu_stream_listed',
+          name: 'Bash',
+          input: { command: 'sleep 60', run_in_background: true },
+        },
+      ]),
+    )
+    await settle()
+    expect(target.effects.filter((effect) => effect.kind === 'background')).toEqual([])
+    expect(worked(target)).toBe(false)
+    query.finish()
+    await turn
+    expect(worked(target)).toBe(false)
+  })
+
   it('reads the scheduled jobs that will wake the session from its Stop hook', async () => {
     const { s, target, sessionId, query, turn } = await open()
     const stop = s.sdk.last.options.hooks?.Stop?.[0]?.hooks[0]
@@ -4841,5 +5607,381 @@ describe('the connection', () => {
     releaseRestore()
     await expect(reopening).rejects.toBeInstanceOf(AgentRequestError)
     s.connection.close()
+  })
+
+  describe('steer guards and post-result settlement (#7651)', () => {
+    it('settles a turn after postResultIdleMs when session_state_changed: idle never arrives and ignores requires_action while waiting', async () => {
+      const s = await setup({}, {}, {}, { postResultIdleMs: 40 })
+      const target = new Target()
+      const { sessionId } = await s.connection.newSession('/repo')
+      s.connection.register(sessionId, target)
+      const resultOnly = (query: FakeQuery) =>
+        ({
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          result: 'Done',
+          stop_reason: 'end_turn',
+          terminal_reason: 'completed',
+          total_cost_usd: 0.01,
+          usage: { input_tokens: 10, output_tokens: 5 },
+          modelUsage: {},
+          session_id: query.sessionId,
+        }) as SdkMessage
+      try {
+        // 1. Missing `idle` after a completed result settles cleanly once postResultIdleMs elapses.
+        let query!: FakeQuery
+        s.sdk.script = (q) => {
+          query = q
+          if (q.inputs.length === 1) {
+            q.running()
+            q.emit(assistant(q, 'msg_no_idle', [{ type: 'text', text: 'Done' }]), resultOnly(q))
+          }
+        }
+        const first = await s.connection.prompt(sessionId, [{ type: 'text', text: 'First turn' }])
+        expect(first.stopReason).toBe('end_turn')
+
+        // 2. A subsequent prompt still runs cleanly even if a late `idle` from the prior turn
+        // arrives before the new turn's `running` state.
+        s.sdk.script = (q) => {
+          q.emit({
+            type: 'system',
+            subtype: 'session_state_changed',
+            state: 'idle',
+            session_id: q.sessionId,
+          } as SdkMessage)
+          q.emit(assistant(q, 'msg_second', [{ type: 'text', text: 'Second done' }]), resultOnly(q))
+        }
+        const second = await s.connection.prompt(sessionId, [{ type: 'text', text: 'Second turn' }])
+        expect(second.stopReason).toBe('end_turn')
+
+        // 3. `requires_action` clears any pending post-result ceiling timer so an active approval
+        // never auto-settles while waiting on the user.
+        s.sdk.script = (q) => {
+          q.running()
+          q.emit(resultOnly(q))
+        }
+        const third = s.connection.prompt(sessionId, [{ type: 'text', text: 'Third turn' }])
+        await settle()
+        query.emit({
+          type: 'system',
+          subtype: 'session_state_changed',
+          state: 'requires_action',
+          session_id: query.sessionId,
+        } as SdkMessage)
+        let settledEarly = false
+        void third.then(() => {
+          settledEarly = true
+        })
+        await new Promise((resolve) => setTimeout(resolve, 90))
+        expect(settledEarly).toBe(false)
+        query.finish()
+        await expect(third).resolves.toMatchObject({ stopReason: 'end_turn' })
+      } finally {
+        s.connection.close()
+      }
+    })
+
+    it('returns promptRequired when steering during resultSettling, cancelled, or exited states, and settles cancel() immediately during resultSettling', async () => {
+      const s = await setup({}, {}, {}, { postResultIdleMs: 5_000 })
+      const target = new Target()
+      const { sessionId } = await s.connection.newSession('/repo')
+      s.connection.register(sessionId, target)
+      try {
+        let query!: FakeQuery
+        s.sdk.script = (q) => {
+          query = q
+          if (q.inputs.length === 1) {
+            q.running()
+            q.emit({
+              type: 'result',
+              subtype: 'success',
+              is_error: false,
+              result: 'First finished',
+              stop_reason: 'end_turn',
+              terminal_reason: 'completed',
+              total_cost_usd: 0.01,
+              usage: { input_tokens: 10, output_tokens: 5 },
+              modelUsage: {},
+              session_id: query.sessionId,
+            } as SdkMessage)
+          }
+        }
+        const first = s.connection.prompt(sessionId, [{ type: 'text', text: 'First' }])
+        await settle()
+
+        // Turn already received its final result and is waiting only for `idle`:
+        // steer() must refuse without writing to stdin.
+        expect(await s.connection.steer(sessionId, [{ type: 'text', text: 'Too late' }])).toBe(
+          'promptRequired',
+        )
+        expect(query.inputs).toHaveLength(1)
+
+        // cancel() while resultSettling settles immediately without waiting on interrupt/idle.
+        let interruptCalled = false
+        s.sdk.onInterrupt = () => {
+          interruptCalled = true
+        }
+        await s.connection.cancel(sessionId)
+        await expect(first).resolves.toMatchObject({ stopReason: 'cancelled' })
+        expect(interruptCalled).toBe(false)
+
+        // While a live turn is cancelling, steer() also returns promptRequired.
+        s.sdk.script = (q) => {
+          if (q.inputs.length === 2) q.running()
+        }
+        s.sdk.onInterrupt = () => {}
+        const second = s.connection.prompt(sessionId, [{ type: 'text', text: 'Second' }])
+        await settle()
+        const cancelling = s.connection.cancel(sessionId)
+        expect(await s.connection.steer(sessionId, [{ type: 'text', text: 'During cancel' }])).toBe(
+          'promptRequired',
+        )
+        query.finish({ terminal_reason: 'aborted_streaming' })
+        await cancelling
+        await expect(second).resolves.toMatchObject({ stopReason: 'cancelled' })
+
+        // Exited child process refuses steering without pushing to dead stdin.
+        s.sdk.script = (q) => {
+          if (q.inputs.length === 3) q.running()
+        }
+        const third = s.connection.prompt(sessionId, [{ type: 'text', text: 'Third' }])
+        await settle()
+        ;(query.process as FakeChild).exitCode = 1
+        expect(await s.connection.steer(sessionId, [{ type: 'text', text: 'After exit' }])).toBe(
+          'promptRequired',
+        )
+        query.finish()
+        await expect(third).resolves.toMatchObject({ stopReason: 'end_turn' })
+      } finally {
+        s.connection.close()
+      }
+    })
+
+    it('keeps a steered turn open across aborted_streaming + transient idle and pre-running aborts, with bounded idle fallback', async () => {
+      const s = await setup({}, {}, {}, { steerIdleGraceMs: 50, postResultIdleMs: 5_000 })
+      const target = new Target()
+      const { sessionId } = await s.connection.newSession('/repo')
+      s.connection.register(sessionId, target)
+      try {
+        // 1. Steer before `session_state_changed: running` (`!session.states` & `!session.busy`):
+        // pre-steer aborted_streaming must not prematurely settle as cancelled.
+        let query!: FakeQuery
+        s.sdk.script = (q) => {
+          query = q
+        }
+        const preRunningTurn = s.connection.prompt(sessionId, [{ type: 'text', text: 'Start' }])
+        await settle()
+        expect(await s.connection.steer(sessionId, [{ type: 'text', text: 'Steer early' }])).toBe(
+          'injected',
+        )
+        await settle()
+        query.emit({
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          stop_reason: null,
+          terminal_reason: 'aborted_streaming',
+          total_cost_usd: 0,
+          usage: {},
+          modelUsage: {},
+          session_id: query.sessionId,
+        } as SdkMessage)
+        await settle()
+        query.emit(
+          assistant(query, 'msg_steered_early', [{ type: 'text', text: 'Handled early steer' }]),
+        )
+        query.finish()
+        await expect(preRunningTurn).resolves.toMatchObject({ stopReason: 'end_turn' })
+
+        // 2. Steer during running turn where CLI emits aborted_streaming + transient `idle`
+        // before starting the steered turn with `running` + final result.
+        s.sdk.script = (q) => {
+          if (q.inputs.length === 3) q.running()
+        }
+        const transientIdleTurn = s.connection.prompt(sessionId, [{ type: 'text', text: 'Work' }])
+        await settle()
+        expect(
+          await s.connection.steer(sessionId, [{ type: 'text', text: 'Redirect mid-turn' }]),
+        ).toBe('injected')
+        await settle()
+        query.emit(
+          {
+            type: 'result',
+            subtype: 'success',
+            is_error: false,
+            stop_reason: null,
+            terminal_reason: 'aborted_streaming',
+            total_cost_usd: 0,
+            usage: {},
+            modelUsage: {},
+            session_id: query.sessionId,
+          } as SdkMessage,
+          {
+            type: 'system',
+            subtype: 'session_state_changed',
+            state: 'idle',
+            session_id: query.sessionId,
+          } as SdkMessage,
+        )
+        await settle()
+        query.running()
+        query.emit(
+          assistant(query, 'msg_steered_after_idle', [{ type: 'text', text: 'Applied redirect' }]),
+        )
+        query.finish()
+        await expect(transientIdleTurn).resolves.toMatchObject({ stopReason: 'end_turn' })
+
+        // 3. If transient `idle` arrives after aborted_streaming and the CLI never starts the
+        // steered segment, steerIdleGraceMs settles cleanly instead of hanging forever.
+        s.sdk.script = (q) => {
+          if (q.inputs.length === 5) q.running()
+        }
+        const droppedSteerTurn = s.connection.prompt(sessionId, [{ type: 'text', text: 'Run' }])
+        await settle()
+        expect(await s.connection.steer(sessionId, [{ type: 'text', text: 'Dropped steer' }])).toBe(
+          'injected',
+        )
+        await settle()
+        query.emit(
+          {
+            type: 'result',
+            subtype: 'success',
+            is_error: false,
+            stop_reason: null,
+            terminal_reason: 'aborted_streaming',
+            total_cost_usd: 0,
+            usage: {},
+            modelUsage: {},
+            session_id: query.sessionId,
+          } as SdkMessage,
+          {
+            type: 'system',
+            subtype: 'session_state_changed',
+            state: 'idle',
+            session_id: query.sessionId,
+          } as SdkMessage,
+        )
+        await expect(droppedSteerTurn).resolves.toMatchObject({ stopReason: 'cancelled' })
+      } finally {
+        s.connection.close()
+      }
+    })
+
+    it('waits for an injected steer when Turn 1 finishes with a user_message_uuid excluding the steer', async () => {
+      const s = await setup({}, {}, {}, { steerIdleGraceMs: 5_000, postResultIdleMs: 5_000 })
+      const target = new Target()
+      const { sessionId } = await s.connection.newSession('/repo')
+      s.connection.register(sessionId, target)
+      try {
+        let query!: FakeQuery
+        s.sdk.script = (q) => {
+          query = q
+          if (q.inputs.length === 1) q.running()
+        }
+        const turn = s.connection.prompt(sessionId, [{ type: 'text', text: 'Original task' }])
+        await settle()
+        const promptUuid = query.inputs[0]!.uuid
+
+        expect(
+          await s.connection.steer(sessionId, [{ type: 'text', text: 'Extra requirement' }]),
+        ).toBe('injected')
+        await settle()
+        const steerUuid = query.inputs[1]!.uuid
+
+        // Turn 1 had already finished before CLI read the steer from stdin:
+        // its result carries only promptUuid, followed by Turn 1's `idle`.
+        let settledBeforeSteer = false
+        void turn.then(() => {
+          settledBeforeSteer = true
+        })
+        query.finish({
+          result: 'Original done',
+          user_message_uuid: promptUuid,
+          user_message_uuids: [promptUuid],
+        })
+        await settle()
+        expect(settledBeforeSteer).toBe(false)
+
+        // CLI now picks up the steered message from stdin and completes it.
+        query.running()
+        query.emit(
+          {
+            type: 'user',
+            message: { role: 'user', content: [{ type: 'text', text: 'Extra requirement' }] },
+            parent_tool_use_id: null,
+            isReplay: true,
+            uuid: steerUuid,
+            session_id: query.sessionId,
+          } as SdkMessage,
+          assistant(query, 'msg_steer_reply', [{ type: 'text', text: 'Handled extra' }]),
+        )
+        query.finish({
+          result: 'Handled extra',
+          user_message_uuid: steerUuid,
+          user_message_uuids: [steerUuid],
+        })
+        await expect(turn).resolves.toMatchObject({ stopReason: 'end_turn' })
+      } finally {
+        s.connection.close()
+      }
+    })
+
+    it('keeps a prompt joining a settling agentTurn open until the joined prompt finishes', async () => {
+      const s = await setup({}, {}, {}, { steerIdleGraceMs: 5_000, postResultIdleMs: 5_000 })
+      const target = new Target()
+      const { sessionId } = await s.connection.newSession('/repo')
+      s.connection.register(sessionId, target)
+      try {
+        await s.connection.prompt(sessionId, [{ type: 'text', text: 'Kick off' }])
+        const query = s.sdk.last
+
+        // Agent starts a wakeup turn and emits its result without `idle` yet.
+        query.running()
+        query.emit({
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          result: 'Wakeup done',
+          stop_reason: 'end_turn',
+          terminal_reason: 'completed',
+          total_cost_usd: 0,
+          usage: {},
+          modelUsage: {},
+          session_id: query.sessionId,
+        } as SdkMessage)
+        await settle()
+
+        s.sdk.script = () => {}
+        const joined = s.connection.prompt(sessionId, [{ type: 'text', text: 'Follow up' }])
+        await settle()
+        const joinedUuid = query.inputs.at(-1)!.uuid
+
+        let settledOnAgentIdle = false
+        void joined.then(() => {
+          settledOnAgentIdle = true
+        })
+        // The agentTurn's imminent `idle` must not settle the joined prompt prematurely.
+        query.emit({
+          type: 'system',
+          subtype: 'session_state_changed',
+          state: 'idle',
+          session_id: query.sessionId,
+        } as SdkMessage)
+        await settle()
+        expect(settledOnAgentIdle).toBe(false)
+
+        query.running()
+        query.emit(assistant(query, 'msg_joined_reply', [{ type: 'text', text: 'Follow up done' }]))
+        query.finish({
+          result: 'Follow up done',
+          user_message_uuid: joinedUuid,
+          user_message_uuids: [joinedUuid],
+        })
+        await expect(joined).resolves.toMatchObject({ stopReason: 'end_turn' })
+      } finally {
+        s.connection.close()
+      }
+    })
   })
 })

@@ -4,11 +4,12 @@
 import type { ChildProcess } from 'node:child_process'
 import type { ModelProvider } from '@shared/agent-host'
 import { EventEmitter } from 'node:events'
-import { mkdir, mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { Platform } from '@shared/platform'
 import {
   applyPatches,
   threadEntries,
@@ -26,7 +27,9 @@ import {
 } from '../connection'
 import type { HostedSpawnOptions } from '../driver'
 import { newTurnScope, type MapperEffect } from '../session-updates'
-import { PiConnection, promptMessage, turnError } from './connection'
+import { PiConnection, promptMessage, turnError, type PiLaunchDeps } from './connection'
+import { SKILL_ROOTS_FILE_VARIABLE } from './extension'
+import { estimateWindowsCommandLineLength } from './windows-launch'
 import stored from './fixtures/entries.json'
 import old from './fixtures/old-081.json'
 import failed from './fixtures/provider-error.json'
@@ -253,7 +256,14 @@ interface Setup {
 }
 
 async function connect(
-  options: { version?: string | null; script?: (pi: FakePi, index: number) => void } = {},
+  options: {
+    version?: string | null
+    script?: (pi: FakePi, index: number) => void
+    env?: Record<string, string>
+    platform?: Platform
+    command?: string
+    launchDeps?: PiLaunchDeps
+  } = {},
 ): Promise<Setup> {
   const root = await tempDir()
   const agentDir = path.join(root, 'agent')
@@ -262,46 +272,53 @@ async function connect(
   const spawned: FakePi[] = []
   const logs: string[] = []
   const providers: ModelProvider[][] = []
-  const connection = new PiConnection({
-    def: PI,
-    hooks: {
-      traffic: () => {},
-      account: () => {},
-      modelProviders: (listed) => providers.push(listed),
-      ignored: () => {},
-      log: (_level, message) => logs.push(message),
+  const command = options.command ?? '/usr/local/bin/pi'
+  const connection = new PiConnection(
+    {
+      def: PI,
+      hooks: {
+        traffic: () => {},
+        account: () => {},
+        modelProviders: (listed) => providers.push(listed),
+        ignored: () => {},
+        log: (_level, message) => logs.push(message),
+      },
+      spec: {
+        command,
+        args: ['--mode', 'rpc'],
+        env: {},
+        shell: false,
+        display: { command: 'pi', args: ['--mode', 'rpc'], env: {} },
+      },
+      env: { HOME: root, PI_CODING_AGENT_DIR: agentDir, ...options.env },
+      ...(options.platform ? { platform: options.platform } : {}),
+      spawn: (spawnOptions) => {
+        const index = spawned.length
+        const pi = new FakePi(spawnOptions, (fake) => {
+          // As pi does: the session a file or an id names, else one of its own.
+          const { args } = spawnOptions
+          const file = args.includes('--session') ? args[args.indexOf('--session') + 1]! : null
+          const named = args.includes('--session-id')
+            ? args[args.indexOf('--session-id') + 1]!
+            : null
+          const sessionId =
+            named ??
+            (file ? path.basename(file, '.jsonl').split('_').pop()! : `pi-session-${index + 1}`)
+          fake.state = {
+            ...fake.state,
+            sessionId,
+            sessionFile: file ?? path.join(agentDir, 'sessions', 'x', `t_${sessionId}.jsonl`),
+          }
+          options.script?.(fake, index)
+        })
+        spawned.push(pi)
+        return pi as unknown as ChildProcess
+      },
+      cliVersion: options.version === undefined ? '1.5.2' : options.version,
+      sartoDir: path.join(root, 'extensions'),
     },
-    spec: {
-      command: '/usr/local/bin/pi',
-      args: ['--mode', 'rpc'],
-      env: {},
-      shell: false,
-      display: { command: 'pi', args: ['--mode', 'rpc'], env: {} },
-    },
-    env: { HOME: root, PI_CODING_AGENT_DIR: agentDir },
-    spawn: (spawnOptions) => {
-      const index = spawned.length
-      const pi = new FakePi(spawnOptions, (fake) => {
-        // As pi does: the session a file or an id names, else one of its own.
-        const { args } = spawnOptions
-        const file = args.includes('--session') ? args[args.indexOf('--session') + 1]! : null
-        const named = args.includes('--session-id') ? args[args.indexOf('--session-id') + 1]! : null
-        const sessionId =
-          named ??
-          (file ? path.basename(file, '.jsonl').split('_').pop()! : `pi-session-${index + 1}`)
-        fake.state = {
-          ...fake.state,
-          sessionId,
-          sessionFile: file ?? path.join(agentDir, 'sessions', 'x', `t_${sessionId}.jsonl`),
-        }
-        options.script?.(fake, index)
-      })
-      spawned.push(pi)
-      return pi as unknown as ChildProcess
-    },
-    cliVersion: options.version === undefined ? '1.5.2' : options.version,
-    sartoDir: path.join(root, 'extensions'),
-  })
+    options.launchDeps,
+  )
   connections.push(connection)
   await connection.initialize()
   return { connection, spawned, agentDir, cwd, logs, providers }
@@ -623,6 +640,151 @@ describe('stopping and steering', () => {
     await until(() => turns().length === 2)
     expect(pi.sent('prompt')[1]).toMatchObject({ message: 'an animal instead' })
     expect(turns().map((e) => e.phase)).toEqual(['started', 'ended'])
+  })
+
+  it('preserves image blocks across cancel, FIFO steer consumption, and settle flush (#5981)', async () => {
+    const { connection, spawned, cwd } = await connect()
+    const { sessionId } = await connection.newSession(cwd)
+    const seen = watch()
+    connection.register(sessionId, seen.target)
+    const pi = spawned[0]!
+
+    // 1. Steer with text + image, cancel before Pi consumes it -> next prompt keeps the image.
+    pi.runs.push([{ type: 'agent_start' }])
+    const turn1 = connection.prompt(sessionId, text('Run long task'))
+    await tick()
+    await expect(
+      connection.steer(sessionId, [
+        { type: 'text', text: 'Explain the screenshot' },
+        { type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgo=' },
+      ]),
+    ).resolves.toBe('injected')
+    await connection.cancel(sessionId)
+    await expect(turn1).resolves.toMatchObject({ stopReason: 'cancelled' })
+
+    pi.runs.push([{ type: 'agent_start' }, { type: 'agent_settled', aborted: false }])
+    await connection.prompt(sessionId, text('Continue'))
+    expect(pi.sent('prompt')[1]).toMatchObject({
+      message: 'Explain the screenshot\n\nContinue',
+      images: [{ type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgo=' }],
+    })
+
+    // 2. Two duplicate-text image steers: Pi consumes the first (FIFO), cancel keeps the second.
+    pi.runs.push([{ type: 'agent_start' }])
+    const turn2 = connection.prompt(sessionId, text('Second task'))
+    await tick()
+    await expect(
+      connection.steer(sessionId, [
+        { type: 'text', text: 'Inspect this' },
+        { type: 'image', mimeType: 'image/png', data: 'FIRST_IMG' },
+      ]),
+    ).resolves.toBe('injected')
+    await expect(
+      connection.steer(sessionId, [
+        { type: 'text', text: 'Inspect this' },
+        { type: 'image', mimeType: 'image/png', data: 'SECOND_IMG' },
+      ]),
+    ).resolves.toBe('injected')
+    pi.queue.shift()
+    pi.send({ type: 'queue_update', steering: [...pi.queue], followUp: [] })
+    await tick()
+    pi.handlers.clear_queue = () => ({ steering: pi.queue.splice(0), followUp: ['extra followUp'] })
+    await connection.cancel(sessionId)
+    await expect(turn2).resolves.toMatchObject({ stopReason: 'cancelled' })
+
+    pi.runs.push([{ type: 'agent_start' }, { type: 'agent_settled', aborted: false }])
+    await connection.prompt(sessionId, text('After duplicate'))
+    expect(pi.sent('prompt')[3]).toMatchObject({
+      message: 'Inspect this\n\nextra followUp\n\nAfter duplicate',
+      images: [{ type: 'image', mimeType: 'image/png', data: 'SECOND_IMG' }],
+    })
+
+    // 3. Unconsumed image steer flushed after a normal settle preserves images on the flushed prompt.
+    pi.handlers.clear_queue = () => ({ steering: pi.queue.splice(0), followUp: [] })
+    pi.runs.push([{ type: 'agent_start' }])
+    const turn3 = connection.prompt(sessionId, text('Third task'))
+    await tick()
+    await expect(
+      connection.steer(sessionId, [
+        { type: 'text', text: 'Analyze chart' },
+        { type: 'image', mimeType: 'image/png', data: 'CHART_IMG' },
+      ]),
+    ).resolves.toBe('injected')
+    pi.runs.push([{ type: 'agent_start' }, { type: 'agent_settled', aborted: false }])
+    pi.send({ type: 'agent_settled', aborted: false })
+    await expect(turn3).resolves.toMatchObject({ stopReason: 'end_turn' })
+    await until(() => pi.sent('prompt').length === 6)
+    expect(pi.sent('prompt')[5]).toMatchObject({
+      message: 'Analyze chart',
+      images: [{ type: 'image', mimeType: 'image/png', data: 'CHART_IMG' }],
+    })
+  })
+
+  it('rejects steered local slash commands with promptRequired and dispatches queued commands locally on flush (#5983)', async () => {
+    const { connection, spawned, cwd } = await connect()
+    const { sessionId } = await connection.newSession(cwd)
+    const seen = watch()
+    connection.register(sessionId, seen.target)
+    const pi = spawned[0]!
+    pi.handlers.set_session_name = (command) => {
+      pi.send({ type: 'session_info_changed', name: command.name })
+      return undefined
+    }
+    pi.handlers.compact = () => {
+      pi.send(
+        { type: 'compaction_start', reason: 'manual' },
+        { type: 'compaction_end', reason: 'manual', result: { summary: 'Compacted.' } },
+      )
+      return { summary: 'Compacted.' }
+    }
+
+    pi.runs.push([{ type: 'agent_start' }])
+    const turn1 = connection.prompt(sessionId, text('Long turn'))
+    await tick()
+
+    // Local commands must not enter Pi's native steering queue.
+    await expect(connection.steer(sessionId, text('/name New title'))).resolves.toBe(
+      'promptRequired',
+    )
+    await expect(connection.steer(sessionId, text('/compact keep context'))).resolves.toBe(
+      'promptRequired',
+    )
+    expect(pi.sent('steer')).toEqual([])
+
+    // Inter-session messages are not treated as user slash commands.
+    await expect(
+      connection.steer(sessionId, text('/name Child note'), { interSession: true }),
+    ).resolves.toBe('injected')
+    expect(pi.sent('steer')).toHaveLength(1)
+
+    // Even if local commands end up in Pi's native queue, settle+flush dispatches them locally
+    // rather than forwarding them as raw model prompt text.
+    pi.queue = ['/name Flushed title', '/compact keep plan']
+    pi.send({ type: 'queue_update', steering: [...pi.queue], followUp: [] })
+    await tick()
+    pi.send({ type: 'agent_settled', aborted: false })
+    await expect(turn1).resolves.toMatchObject({ stopReason: 'end_turn' })
+    await until(() => pi.sent('compact').length === 1)
+    expect(pi.sent('set_session_name')).toEqual([
+      expect.objectContaining({ type: 'set_session_name', name: 'Flushed title' }),
+    ])
+    expect(pi.sent('compact')).toEqual([
+      expect.objectContaining({ type: 'compact', customInstructions: 'keep plan' }),
+    ])
+    expect(pi.sent('prompt')).toHaveLength(1)
+
+    // A local command queued behind a normal prompt is deferred instead of merged into raw prompt text.
+    pi.runs.push([{ type: 'agent_start' }])
+    const turn2 = connection.prompt(sessionId, text('Another turn'))
+    await tick()
+    pi.queue = ['follow up text', '/name After follow up']
+    pi.send({ type: 'queue_update', steering: [...pi.queue], followUp: [] })
+    await tick()
+    pi.runs.push([{ type: 'agent_start' }, { type: 'agent_settled', aborted: false }])
+    pi.send({ type: 'agent_settled', aborted: false })
+    await expect(turn2).resolves.toMatchObject({ stopReason: 'end_turn' })
+    await until(() => pi.sent('prompt').length === 3)
+    expect(pi.sent('prompt')[2]).toMatchObject({ message: 'follow up text' })
   })
 })
 
@@ -966,5 +1128,458 @@ describe("Sarto's own commands for pi", () => {
     await expect(connection.forkSession('pi-parent', cwd, { hidden: 'suggest' })).rejects.toThrow(
       /reused an active session id/i,
     )
+  })
+})
+
+describe('Pi skill roots manifest and Windows launch hardening (#7456)', () => {
+  it('hands pi each enabled skill folder via extension manifest without --skill argv bloat', async () => {
+    const { connection, spawned, cwd } = await connect()
+    const enabledSkills = Array.from(
+      { length: 160 },
+      (_, i) =>
+        `C:\\Users\\alice\\AppData\\Roaming\\Sarto\\marketplace\\skills\\local-00000000-0000-0000-0000-${String(i).padStart(12, '0')}-abcdef12`,
+    )
+    const opened = await connection.newSession(cwd, {
+      skillRoots: [...enabledSkills, enabledSkills[0]!],
+    })
+    const { command, args, env } = spawned[0]!.options
+    expect(args).not.toContain('--skill')
+    expect(estimateWindowsCommandLineLength(command, args, true)).toBeLessThan(1_000)
+
+    const manifestFile = env[SKILL_ROOTS_FILE_VARIABLE]
+    expect(manifestFile).toBeTruthy()
+    const written = JSON.parse(await readFile(manifestFile!, 'utf8')) as string[]
+    expect(written).toEqual(enabledSkills)
+    expect(written).not.toContain('C:\\Users\\alice\\AppData\\Roaming\\Sarto\\marketplace\\skills')
+
+    // Closing the session cleans up the manifest file even if the Pi process never unlinked it.
+    await connection.closeSession(opened.sessionId)
+    let removed = false
+    for (let i = 0; i < 50 && !removed; i++) {
+      removed = await access(manifestFile!).then(
+        () => false,
+        () => true,
+      )
+      if (!removed) await tick()
+    }
+    expect(removed).toBe(true)
+  })
+
+  it('unwraps transparent Windows pi.cmd shims and guards legacy --skill argv length', async () => {
+    const piCmd = 'C:\\Users\\alice\\AppData\\Roaming\\npm\\pi.cmd'
+    const piJs =
+      'C:\\Users\\alice\\AppData\\Roaming\\npm\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\cli.js'
+    const nodeExe = 'C:\\Program Files\\nodejs\\node.exe'
+    const npmShim =
+      'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\cli.js" %*\r\n'
+    const files = new Map([
+      [piCmd.toLowerCase(), npmShim],
+      [piJs.toLowerCase(), '// cli.js'],
+      [nodeExe.toLowerCase(), 'MZ'],
+    ])
+    const shimDeps = {
+      readText: async (file: string) => {
+        const hit = files.get(file.toLowerCase())
+        if (hit === undefined) throw new Error('ENOENT')
+        return hit
+      },
+      isFile: async (file: string) => files.has(file.toLowerCase()),
+      isExecutable: async (file: string) => files.has(file.toLowerCase()),
+    }
+
+    const modern = await connect({
+      version: '1.10.0',
+      platform: 'win32',
+      command: piCmd,
+      env: { PATH: 'C:\\Program Files\\nodejs', USERPROFILE: 'C:\\Users\\alice' },
+      launchDeps: { shimDeps },
+    })
+    await modern.connection.newSession(modern.cwd, {
+      skillRoots: ['C:\\Users\\alice\\skills\\s1', 'C:\\Users\\alice\\skills\\s2'],
+    })
+    expect(modern.spawned[0]!.options.command).toBe(nodeExe)
+    expect(modern.spawned[0]!.options.args[0]).toBe(piJs)
+    expect(modern.spawned[0]!.options.args).not.toContain('--skill')
+
+    const legacy = await connect({
+      version: '0.99.2',
+      platform: 'win32',
+      command: piCmd,
+      env: { PATH: 'C:\\Empty', USERPROFILE: 'C:\\Users\\alice' },
+      launchDeps: { shimDeps },
+    })
+    await legacy.connection.newSession(legacy.cwd, {
+      skillRoots: ['/data/skills/a', '/data/skills/b'],
+    })
+    expect(
+      legacy.spawned[0]!.options.args.filter(
+        (_, i) => legacy.spawned[0]!.options.args[i - 1] === '--skill',
+      ),
+    ).toEqual(['/data/skills/a', '/data/skills/b'])
+
+    const tooManySkills = Array.from(
+      { length: 124 },
+      (_, i) =>
+        `C:\\Users\\alice\\AppData\\Roaming\\Sarto\\marketplace\\skills\\local-00000000-0000-0000-0000-${String(i).padStart(12, '0')}-abcdef12`,
+    )
+    await expect(
+      legacy.connection.newSession(legacy.cwd, { skillRoots: tooManySkills }),
+    ).rejects.toThrow(/too long|长度上限/)
+    expect(legacy.spawned).toHaveLength(1)
+  })
+
+  it('decodes Windows GBK stderr bytes cleanly while leaving valid UTF-8 stderr untouched', async () => {
+    const gbkBytes = Buffer.from('c3fcc1eed0d0ccabb3a4a1a30d0a', 'hex')
+    const gbkNoNewline = Buffer.from('c3fcc1eed0d0ccabb3a4a1a3', 'hex')
+    const utf8Bytes = Buffer.from('请配置 API key，或用 OAuth 登录一个模型厂商。\n', 'utf8')
+    let attempt = 0
+    const { connection, cwd } = await connect({
+      platform: 'win32',
+      launchDeps: { windowsStderrEncoding: 'gb18030' },
+      script: (pi) => {
+        attempt++
+        const current = attempt
+        pi.handlers.get_state = () => {
+          if (current === 1) pi.stderr.write(gbkBytes)
+          else if (current === 2) pi.stderr.write(gbkNoNewline)
+          else pi.stderr.write(utf8Bytes)
+          setImmediate(() => pi.exit(1))
+          throw new Error('never sent')
+        }
+        pi.send = () => {}
+      },
+    })
+
+    const err1 = await connection.newSession(cwd).catch((error: unknown) => error)
+    expect((err1 as Error).message).toContain('命令行太长。')
+    expect((err1 as Error).message).not.toContain('\uFFFD')
+
+    const err2 = await connection.newSession(cwd).catch((error: unknown) => error)
+    expect((err2 as Error).message).toContain('命令行太长。')
+    expect((err2 as Error).message).not.toContain('\uFFFD')
+
+    const err3 = await connection.newSession(cwd).catch((error: unknown) => error)
+    expect((err3 as Error).message).toContain('请配置 API key，或用 OAuth 登录一个模型厂商。')
+  })
+})
+
+describe('Pi process lifecycle races (#6336)', () => {
+  it('keeps replacement turn and dialogs intact when a stale process exits', async () => {
+    let releaseStaleExit!: () => void
+    const staleExitGate = new Promise<void>((resolve) => {
+      releaseStaleExit = resolve
+    })
+
+    const { connection, spawned, cwd } = await connect({
+      script: (pi, index) => {
+        if (index === 1) {
+          const realExit = pi.exit.bind(pi)
+          pi.exit = (code) => {
+            void staleExitGate.then(() => realExit(code))
+          }
+          pi.handlers.get_available_models = () => {
+            throw new Error('models boom')
+          }
+        }
+      },
+    })
+
+    const opened = await connection.newSession(cwd)
+    let resolveDialog!: (answer: PermissionAnswer) => void
+    let dialogAborted = false
+    const seen = watch(
+      (_req, signal) =>
+        new Promise<PermissionAnswer>((resolve, reject) => {
+          signal.addEventListener('abort', () => {
+            dialogAborted = true
+            reject(signal.reason)
+          })
+          resolveDialog = resolve
+        }),
+    )
+    connection.register(opened.sessionId, seen.target)
+
+    spawned[0]!.exit(0)
+    await tick()
+
+    await expect(
+      connection.setConfigOption(opened.sessionId, 'thought_level', 'low'),
+    ).rejects.toThrow(/models boom/)
+    expect(spawned).toHaveLength(2)
+
+    const p2Turn = connection.prompt(opened.sessionId, [{ type: 'text', text: 'live on P2' }])
+    await vi.waitFor(() => expect(spawned).toHaveLength(3))
+    const p2 = spawned[2]!
+    await vi.waitFor(() => expect(p2.sent('prompt')).toHaveLength(1))
+
+    p2.send({
+      type: 'extension_ui_request',
+      id: 'dlg-p2',
+      method: 'confirm',
+      title: 'Confirm action',
+      message: 'Keep running?',
+    })
+    await vi.waitFor(() => expect(seen.asked).toHaveLength(1))
+
+    type InternalPi = {
+      sessions: Map<string, { turn: unknown }>
+    }
+    const internal = connection as unknown as InternalPi
+
+    releaseStaleExit()
+    await tick()
+    await new Promise((resolve) => setTimeout(resolve, 25))
+
+    expect(dialogAborted).toBe(false)
+    expect(internal.sessions.get(opened.sessionId)?.turn).not.toBeNull()
+
+    resolveDialog({ optionId: 'yes' })
+    await tick()
+    p2.send({ type: 'agent_settled', aborted: false })
+    expect((await p2Turn).stopReason).toBe('end_turn')
+
+    await connection.closeSession(opened.sessionId)
+  })
+
+  it('rejects active turn on unexpected exit and resolves detached turn once when cancel falls back to stop()', async () => {
+    const { connection, spawned, cwd } = await connect({
+      script: (pi, index) => {
+        if (index === 1) {
+          pi.handlers.abort = () => {
+            throw new Error('abort unsupported')
+          }
+        }
+      },
+    })
+
+    const opened = await connection.newSession(cwd)
+
+    const crashTurn = connection.prompt(opened.sessionId, [{ type: 'text', text: 'crash' }])
+    await vi.waitFor(() => expect(spawned[0]!.sent('prompt')).toHaveLength(1))
+    spawned[0]!.exit(1)
+    await expect(crashTurn).rejects.toThrow(/Pi exited mid-turn/)
+
+    const cancelTurn = connection.prompt(opened.sessionId, [{ type: 'text', text: 'cancel' }])
+    await vi.waitFor(() => expect(spawned).toHaveLength(2))
+    await vi.waitFor(() => expect(spawned[1]!.sent('prompt')).toHaveLength(1))
+    await connection.cancel(opened.sessionId)
+    expect((await cancelTurn).stopReason).toBe('cancelled')
+
+    await connection.closeSession(opened.sessionId)
+  })
+
+  it('deduplicates concurrent cold ready() calls, clears failed startups for retry, and never publishes after close', async () => {
+    let failSecond = false
+    const { connection, spawned, cwd } = await connect({
+      script: (pi, index) => {
+        if (index === 2 && failSecond) {
+          pi.handlers.get_available_models = () => {
+            throw new Error('transient startup failure')
+          }
+        }
+      },
+    })
+
+    const opened = await connection.newSession(cwd)
+    spawned[0]!.exit(0)
+    await tick()
+
+    type InternalPi = {
+      sessions: Map<string, { proc: unknown; starting: unknown }>
+      fileOf: (id: string, cwd: string | null) => Promise<string | null>
+      launch: (session: unknown, start: unknown) => Promise<unknown>
+    }
+    const internal = connection as unknown as InternalPi
+    const session = internal.sessions.get(opened.sessionId)!
+
+    const origFileOf = internal.fileOf.bind(connection)
+    let releaseFileOf!: () => void
+    const fileOfGate = new Promise<void>((resolve) => {
+      releaseFileOf = resolve
+    })
+    let fileOfCalls = 0
+    const fileOfSpy = vi.spyOn(internal, 'fileOf').mockImplementation(async (id, dir) => {
+      fileOfCalls++
+      await fileOfGate
+      return await origFileOf(id, dir)
+    })
+
+    const promptPromise = connection.prompt(opened.sessionId, [{ type: 'text', text: 'hi' }])
+    const configPromise = connection.setConfigOption(opened.sessionId, 'thought_level', 'max')
+    await Promise.resolve()
+    expect(fileOfCalls).toBe(1)
+    releaseFileOf()
+
+    await vi.waitFor(() => expect(spawned).toHaveLength(2))
+    await vi.waitFor(() => expect(spawned[1]!.sent('prompt')).toHaveLength(1))
+    spawned[1]!.send({ type: 'agent_settled', aborted: false })
+
+    const [promptResult, configResult] = await Promise.all([promptPromise, configPromise])
+    expect(promptResult.stopReason).toBe('end_turn')
+    expect(configResult.find((o) => o.id === 'thought_level')?.value).toBe('max')
+    expect(spawned).toHaveLength(2)
+    expect(session.starting).toBeNull()
+    fileOfSpy.mockRestore()
+
+    spawned[1]!.exit(0)
+    await tick()
+    failSecond = true
+    await expect(
+      connection.setConfigOption(opened.sessionId, 'thought_level', 'low'),
+    ).rejects.toThrow(/transient startup failure/)
+    expect(session.starting).toBeNull()
+    expect(spawned).toHaveLength(3)
+
+    failSecond = false
+    const retried = await connection.setConfigOption(opened.sessionId, 'thought_level', 'low')
+    expect(retried.find((o) => o.id === 'thought_level')?.value).toBe('low')
+    expect(spawned).toHaveLength(4)
+
+    spawned[3]!.exit(0)
+    await tick()
+    const origLaunch = internal.launch.bind(connection)
+    let launchStarted!: () => void
+    const launchWaiting = new Promise<void>((resolve) => {
+      launchStarted = resolve
+    })
+    let resumeLaunch!: () => void
+    const launchGate = new Promise<void>((resolve) => {
+      resumeLaunch = resolve
+    })
+    const launchSpy = vi.spyOn(internal, 'launch').mockImplementation(async (s, start) => {
+      launchStarted()
+      await launchGate
+      return await origLaunch(s, start)
+    })
+
+    const pendingConfig = connection.setConfigOption(opened.sessionId, 'thought_level', 'high')
+    await launchWaiting
+    await connection.closeSession(opened.sessionId)
+    resumeLaunch()
+
+    await expect(pendingConfig).rejects.toThrow(/Pi stopped/)
+    expect(session.proc).toBeNull()
+    await vi.waitFor(() => expect(spawned.at(-1)!.exitCode).not.toBeNull())
+    launchSpy.mockRestore()
+  })
+})
+
+describe('Pi cancellation during ready() preparation (#6426)', () => {
+  it('cancels before dispatching prompt or slash command when paused in fileOf, launch, or handshake while keeping shared startup alive', async () => {
+    const { connection, cwd, spawned } = await connect()
+
+    const opened = await connection.newSession(cwd)
+    type InternalPi = {
+      fileOf: (id: string, dir: string | null) => Promise<string | null>
+      launch: (session: unknown, start: unknown) => Promise<unknown>
+      handshake: (session: unknown, proc: unknown, start: unknown) => Promise<void>
+    }
+    const internal = connection as unknown as InternalPi
+
+    // 1. Stop during fileOf() while a concurrent setConfigOption() shares session.starting.
+    spawned[0]!.exit(0)
+    await tick()
+    const origFileOf = internal.fileOf.bind(connection)
+    let fileOfStarted!: () => void
+    const fileOfWaiting = new Promise<void>((resolve) => {
+      fileOfStarted = resolve
+    })
+    let releaseFileOf!: () => void
+    const fileOfGate = new Promise<void>((resolve) => {
+      releaseFileOf = resolve
+    })
+    const fileOfSpy = vi.spyOn(internal, 'fileOf').mockImplementation(async (id, dir) => {
+      fileOfStarted()
+      await fileOfGate
+      return await origFileOf(id, dir)
+    })
+
+    const prompt1 = connection.prompt(opened.sessionId, [{ type: 'text', text: 'stop in fileOf' }])
+    const config1 = connection.setConfigOption(opened.sessionId, 'thought_level', 'low')
+    await fileOfWaiting
+    await connection.cancel(opened.sessionId)
+    await connection.cancel(opened.sessionId)
+
+    expect((await prompt1).stopReason).toBe('cancelled')
+    releaseFileOf()
+    const configResult = await config1
+    expect(configResult.find((o) => o.id === 'thought_level')?.value).toBe('low')
+    expect(spawned).toHaveLength(2)
+    expect(spawned[1]!.sent('prompt')).toHaveLength(0)
+    expect(spawned[1]!.sent('abort')).toHaveLength(0)
+    fileOfSpy.mockRestore()
+
+    // 2. Stop during launch() for a slash command -> 0 compact RPCs dispatched.
+    spawned[1]!.exit(0)
+    await tick()
+    const origLaunch = internal.launch.bind(connection)
+    let launchStarted!: () => void
+    const launchWaiting = new Promise<void>((resolve) => {
+      launchStarted = resolve
+    })
+    let releaseLaunch!: () => void
+    const launchGate = new Promise<void>((resolve) => {
+      releaseLaunch = resolve
+    })
+    const launchSpy = vi.spyOn(internal, 'launch').mockImplementation(async (s, start) => {
+      launchStarted()
+      await launchGate
+      return await origLaunch(s, start)
+    })
+
+    const cmdPrompt = connection.prompt(opened.sessionId, [{ type: 'text', text: '/compact' }])
+    await launchWaiting
+    await connection.cancel(opened.sessionId)
+    expect((await cmdPrompt).stopReason).toBe('cancelled')
+    releaseLaunch()
+    await vi.waitFor(() => expect(spawned).toHaveLength(3))
+    await tick()
+    expect(spawned[2]!.sent('compact')).toHaveLength(0)
+    expect(spawned[2]!.sent('prompt')).toHaveLength(0)
+    expect(spawned[2]!.sent('abort')).toHaveLength(0)
+    launchSpy.mockRestore()
+
+    // 3. Stop during handshake() -> 0 prompt/abort RPCs, and next prompt succeeds cleanly.
+    spawned[2]!.exit(0)
+    await tick()
+    const origHandshake = internal.handshake.bind(connection)
+    let handshakeEntered!: () => void
+    const handshakeWait = new Promise<void>((resolve) => {
+      handshakeEntered = resolve
+    })
+    let releaseHandshake!: () => void
+    const handshakeGate = new Promise<void>((resolve) => {
+      releaseHandshake = resolve
+    })
+    const handshakeSpy = vi
+      .spyOn(internal, 'handshake')
+      .mockImplementation(async (s, proc, start) => {
+        handshakeEntered()
+        await handshakeGate
+        return await origHandshake(s, proc, start)
+      })
+
+    const prompt3 = connection.prompt(opened.sessionId, [
+      { type: 'text', text: 'stop in handshake' },
+    ])
+    await handshakeWait
+    await connection.cancel(opened.sessionId)
+    expect((await prompt3).stopReason).toBe('cancelled')
+    releaseHandshake()
+    await tick()
+    await vi.waitFor(() => expect(spawned).toHaveLength(4))
+    expect(spawned[3]!.sent('prompt')).toHaveLength(0)
+    expect(spawned[3]!.sent('abort')).toHaveLength(0)
+    handshakeSpy.mockRestore()
+
+    // Next turn on the same session runs cleanly.
+    spawned[3]!.runs.push([{ type: 'agent_settled', aborted: false }])
+    const followUp = await connection.prompt(opened.sessionId, [
+      { type: 'text', text: 'next turn' },
+    ])
+    expect(followUp.stopReason).toBe('end_turn')
+    expect(spawned[3]!.sent('prompt')).toHaveLength(1)
+
+    await connection.closeSession(opened.sessionId)
   })
 })

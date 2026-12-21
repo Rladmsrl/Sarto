@@ -63,6 +63,30 @@ export type CanUseTool = (
   context: ToolPermissionContext,
 ) => Promise<PermissionResult>
 
+/** A tool call about to run; a decision here runs before permission modes and `canUseTool`. */
+export interface PreToolUseHookInput {
+  hook_event_name: 'PreToolUse'
+  session_id: string
+  tool_name: string
+  tool_input: unknown
+  tool_use_id: string
+  agent_id?: string
+}
+
+export interface PreToolUseHookOutput {
+  hookSpecificOutput?: {
+    hookEventName: 'PreToolUse'
+    permissionDecision?: 'allow' | 'deny' | 'ask'
+    permissionDecisionReason?: string
+  }
+}
+
+export type PreToolUseHook = (
+  input: PreToolUseHookInput,
+  toolUseId: string | undefined,
+  options: { signal: AbortSignal },
+) => Promise<PreToolUseHookOutput>
+
 /** Claude Code switched the session's model. */
 export interface PostModelSwitchHookInput {
   hook_event_name: 'PostModelSwitch'
@@ -168,6 +192,7 @@ export interface FlagSettings {
   ultracode?: boolean
   effortLevel?: string | null
   fastMode?: boolean
+  showThinkingSummaries?: boolean
   [key: string]: unknown
 }
 
@@ -198,6 +223,7 @@ export interface QueryOptions {
   onElicitation?: OnElicitation
   /** Callbacks Claude Code runs on its hook events, even with `disableAllHooks`. */
   hooks?: {
+    PreToolUse?: { matcher?: string; hooks: PreToolUseHook[] }[]
     PostModelSwitch?: { hooks: PostModelSwitchHook[] }[]
     Stop?: { hooks: StopHook[] }[]
   }
@@ -307,6 +333,8 @@ export interface ResultMessage {
   errors?: string[]
   stop_reason: string | null
   terminal_reason?: string
+  user_message_uuid?: string
+  user_message_uuids?: string[]
   total_cost_usd: number
   usage: ApiUsage
   modelUsage: Record<string, ModelUsage>

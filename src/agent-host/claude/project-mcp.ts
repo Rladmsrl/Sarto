@@ -37,9 +37,11 @@ async function read(file: string, log?: (message: string) => void): Promise<Fold
   } catch {
     return []
   }
+  const content = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text
+  if (content.trim() === '') return []
   let data: unknown
   try {
-    data = JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text)
+    data = JSON.parse(content)
   } catch (error) {
     log?.(`Could not read the MCP servers of ${file}: ${(error as Error).message}`)
     return []

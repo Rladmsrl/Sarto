@@ -89,6 +89,7 @@ export interface Thread {
   /** `legacy` threads give their history only with `thread/read` and `includeTurns`. */
   historyMode?: 'legacy' | 'paginated' | (string & {})
   model: string | null
+  modelProvider?: string | null
   reasoningEffort: ReasoningEffort | null
   /** Unix seconds. */
   createdAt: number
@@ -466,14 +467,29 @@ export interface RateLimitWindow {
   resetsAt: number | null
 }
 
+export interface CreditsSnapshot {
+  hasCredits: boolean
+  unlimited: boolean
+  balance?: string | null
+  overageLimitReached?: boolean | null
+}
+
 export interface RateLimitSnapshot {
   limitId: string | null
   limitName: string | null
+  planType?: PlanType | null
   primary: RateLimitWindow | null
   secondary: RateLimitWindow | null
+  credits?: CreditsSnapshot | null
+  allowed?: boolean | null
+  limitReached?: boolean | null
+  rateLimitReachedType?: string | null
+  spendControlReached?: boolean | null
 }
 
 export interface GetAccountRateLimitsResponse {
+  /** Backend permission for ordinary included usage, when supplied by newer app-server versions. */
+  ordinaryUsageAllowed?: boolean | null
   rateLimits: RateLimitSnapshot
   rateLimitsByLimitId: Record<string, RateLimitSnapshot | undefined> | null
 }

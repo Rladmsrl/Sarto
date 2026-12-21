@@ -1,6 +1,19 @@
 import type { AgentDefinition } from '../catalog'
 import { CONFIG_VARIABLES } from '@shared/settings'
 import { CLAUDE_CLI } from '../installed-cli'
+import { normalizeVersion } from '../versions'
+
+export type ClaudeUpdateChannel = 'latest' | 'stable'
+
+/** Reads Claude Code's configured `autoUpdatesChannel` from merged user settings, defaulting to `latest`. */
+export function claudeUpdateChannel(settings: Record<string, unknown>): ClaudeUpdateChannel {
+  return settings.autoUpdatesChannel === 'stable' ? 'stable' : 'latest'
+}
+
+/** Official Claude Code release version endpoint for the given update channel. */
+export function claudeReleaseUrl(channel: ClaudeUpdateChannel = 'latest'): string {
+  return `https://downloads.claude.ai/claude-code-releases/${channel}`
+}
 
 // The Claude Agent SDK runs in the agent host, so the user's Node.js only runs npm to install it.
 // Its 0.x minor versions may change its interface, so an update stays within the one the mapping
@@ -25,7 +38,17 @@ export const CLAUDE_CODE: AgentDefinition = {
     script: 'https://claude.ai/install.sh',
     scriptBin: ['.local', 'bin'],
     scriptHome: ['.local', 'share', 'claude'],
+    scriptHomeWin: ['.local', 'bin'],
+    scriptHomes: [['.local', 'bin']],
     selfUpdate: ['update'],
+    selfUpdateVersion: (version) => ['install', version],
+    // The same release endpoint the official install.sh reads, usable even without npm.
+    versionCheck: {
+      urls: (_platform, _arch, _musl, channel) => [
+        claudeReleaseUrl(channel === 'stable' ? 'stable' : 'latest'),
+      ],
+      parse: (body) => normalizeVersion(body),
+    },
     brewCask: 'claude-code',
     npm: '@anthropic-ai/claude-code',
     order: ['script', 'brew', 'npm'],

@@ -37,8 +37,12 @@ export class PortServer {
     const id = `${windowId}:${this.nextPort++}`
     this.ports.set(id, port)
     if (device) this.devices.set(id, device)
-    port.onMessage((data) => void this.receive(id, port, data))
+    port.onMessage((data) => void this.receive(id, data))
     port.onClose(() => this.closed(id))
+  }
+
+  isOpen(portId: string): boolean {
+    return this.ports.has(portId)
   }
 
   isDevice(portId: string): boolean {
@@ -72,7 +76,8 @@ export class PortServer {
     this.devices.clear()
   }
 
-  private async receive(portId: string, port: Port, data: unknown): Promise<void> {
+  private async receive(portId: string, data: unknown): Promise<void> {
+    if (!this.ports.has(portId)) return
     const request = data as ToPort
     if (
       typeof request !== 'object' ||
@@ -86,7 +91,7 @@ export class PortServer {
     const device = this.devices.get(portId)
     if (device && !this.allowDevices) {
       this.warn(`Device ${device.id} asked for a terminal while devices may not use one`)
-      this.reply(port, request.id, {
+      this.reply(portId, request.id, {
         code: 'terminal_not_allowed',
         message: t('terminal.notAllowed'),
       })
@@ -94,7 +99,7 @@ export class PortServer {
     }
     const method = request.method as TerminalMethod
     if (typeof method !== 'string' || !Object.hasOwn(validators, method)) {
-      this.reply(port, request.id, {
+      this.reply(portId, request.id, {
         code: 'unknown_method',
         message: `Unknown method "${String(method)}"`,
       })
@@ -105,9 +110,13 @@ export class PortServer {
       logRequest(method, params, device?.id ?? null)
       const handler = this.handlers[method] as (port: string, params: unknown) => unknown
       const result = await withOperation(`${portId}.${request.id}`, () => handler(portId, params))
-      this.post(port, { type: 'response', id: request.id, result: result ?? null })
+      this.post(this.ports.get(portId), {
+        type: 'response',
+        id: request.id,
+        result: result ?? null,
+      })
     } catch (error) {
-      this.reply(port, request.id, toPortError(error))
+      this.reply(portId, request.id, toPortError(error))
     }
   }
 
@@ -117,8 +126,8 @@ export class PortServer {
     this.onClose(id)
   }
 
-  private reply(port: Port, id: number, error: PortError): void {
-    this.post(port, { type: 'error', id, error })
+  private reply(portId: string, id: number, error: PortError): void {
+    this.post(this.ports.get(portId), { type: 'error', id, error })
   }
 
   private post(port: Port | undefined, message: FromPort<TerminalEvent>): void {

@@ -256,6 +256,113 @@ function isBinary(bytes: Buffer): boolean {
   return bytes.subarray(0, BINARY_PROBE_BYTES).includes(0)
 }
 
+/** Minimal file handle contract used for safe in-place overwrites (e.g. hardlinked files). */
+export interface InPlaceHandle {
+  stat(): Promise<{ size: number }>
+  read(
+    buffer: Uint8Array,
+    offset: number,
+    length: number,
+    position: number,
+  ): Promise<{ bytesRead: number }>
+  write(
+    buffer: Uint8Array,
+    offset: number,
+    length: number,
+    position: number,
+  ): Promise<{ bytesWritten: number }>
+  truncate(len?: number): Promise<void>
+  sync(): Promise<void>
+}
+
+async function readHandlePrefix(handle: InPlaceHandle, length: number): Promise<Buffer> {
+  if (length <= 0) return Buffer.alloc(0)
+  const buffer = Buffer.allocUnsafe(length)
+  let filled = 0
+  while (filled < length) {
+    const { bytesRead } = await handle.read(buffer, filled, length - filled, filled)
+    if (bytesRead <= 0) break
+    filled += bytesRead
+  }
+  return buffer.subarray(0, filled)
+}
+
+async function writeHandleAll(handle: InPlaceHandle, bytes: Buffer): Promise<number> {
+  let offset = 0
+  while (offset < bytes.length) {
+    const remaining = bytes.length - offset
+    const { bytesWritten } = await handle.write(bytes, offset, remaining, offset)
+    if (bytesWritten === 0) {
+      throw new Error('In-place write made no progress (0 bytes written)')
+    }
+    if (!Number.isInteger(bytesWritten) || bytesWritten < 0 || bytesWritten > remaining) {
+      throw new Error(`In-place write returned invalid bytesWritten (${bytesWritten})`)
+    }
+    offset += bytesWritten
+  }
+  return offset
+}
+
+/**
+ * Overwrites an already-open file in place without pre-truncating: loops short writes, truncates
+ * after writing, syncs, verifies the synced size, and restores from a bounded in-memory backup on
+ * any error without masking the original error.
+ */
+export async function writeHandleInPlace(
+  handle: InPlaceHandle,
+  bytes: Buffer,
+  maxBackupBytes = FILE_READ_LIMIT,
+): Promise<void> {
+  const originalSize = (await handle.stat()).size
+  const fullBackup = originalSize <= maxBackupBytes
+  const backupLength = fullBackup
+    ? originalSize
+    : Math.min(originalSize, bytes.length, maxBackupBytes)
+  const backup = await readHandlePrefix(handle, backupLength)
+
+  let offset = 0
+  let truncated = false
+  try {
+    while (offset < bytes.length) {
+      const remaining = bytes.length - offset
+      const { bytesWritten } = await handle.write(bytes, offset, remaining, offset)
+      if (bytesWritten === 0) {
+        throw new Error('In-place write made no progress (0 bytes written)')
+      }
+      if (!Number.isInteger(bytesWritten) || bytesWritten < 0 || bytesWritten > remaining) {
+        throw new Error(`In-place write returned invalid bytesWritten (${bytesWritten})`)
+      }
+      offset += bytesWritten
+    }
+    truncated = true
+    await handle.truncate(bytes.length)
+    await handle.sync()
+    const after = await handle.stat()
+    if (after.size !== bytes.length) {
+      throw new Error(`In-place write size mismatch: expected ${bytes.length}, got ${after.size}`)
+    }
+  } catch (error) {
+    if (offset > 0 || truncated) {
+      try {
+        if (fullBackup) {
+          if (backup.length > 0) await writeHandleAll(handle, backup)
+          const current = await handle.stat().catch(() => null)
+          if (current === null || current.size !== originalSize) {
+            await handle.truncate(originalSize)
+          }
+          await handle.sync()
+        } else if (offset > 0 && backup.length > 0) {
+          await writeHandleAll(handle, backup.subarray(0, Math.min(offset, backup.length)))
+          await handle.sync()
+        }
+      } catch {
+        // Best-effort rollback must never mask the original write/sync error.
+      }
+    }
+    throw error
+  }
+}
+
 export async function readBytes(handle: FileHandle, length: number): Promise<Buffer> {
   const buffer = Buffer.allocUnsafe(length)
   let filled = 0
@@ -341,9 +448,41 @@ export type UploadSource = { bytes: ArrayBuffer } | { path: string }
 /** Makes a new entry at a path where nothing may be, and leaves nothing there when it fails. */
 type MakeAt = (at: string) => Promise<void>
 
+class KeyLock {
+  private readonly tails = new Map<string, Promise<void>>()
+
+  async run<T>(keys: readonly string[], fn: () => Promise<T>): Promise<T> {
+    const ordered = [...new Set(keys)].sort()
+    return this.acquire(ordered, 0, fn)
+  }
+
+  private async acquire<T>(
+    keys: readonly string[],
+    index: number,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    if (index >= keys.length) return fn()
+    const key = keys[index]!
+    const prev = this.tails.get(key) ?? Promise.resolve()
+    let release!: () => void
+    const next = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    this.tails.set(key, next)
+    await prev
+    try {
+      return await this.acquire(keys, index + 1, fn)
+    } finally {
+      release()
+      if (this.tails.get(key) === next) this.tails.delete(key)
+    }
+  }
+}
+
 export class FilesService {
   private readonly limits: FilesLimits
   private readonly paths: path.PlatformPath
+  private readonly locks = new KeyLock()
   private readonly homeDir: string | undefined
   private readonly ignorePaths: readonly string[]
   /** Per root: the scan running, and the one queued to start once it ends. */
@@ -357,6 +496,11 @@ export class FilesService {
     this.paths = deps.platform === 'win32' ? path.win32 : path.posix
     this.homeDir = deps.homeDir ?? os.homedir()
     this.ignorePaths = deps.ignorePaths ?? []
+  }
+
+  private lockKey(real: string): string {
+    const key = pathKey(real, this.deps.platform)
+    return this.deps.platform === 'darwin' ? key.toLowerCase() : key
   }
 
   /**
@@ -694,18 +838,30 @@ export class FilesService {
     if (bytes.length > this.limits.read) {
       throw invalidParams(t('files.textTooLarge', { bytes: this.limits.read }))
     }
-    const real = await this.resolveInside(root, relative)
-    const info = await this.fileStat(real, relative)
-    if (version !== null) {
-      const current = info.size > this.limits.read ? null : await this.readFile(real, info.size)
-      if (current === null || versionOf(current) !== version) {
-        throw new HostError('conflict', t('files.changedSinceRead', { path: relative }))
-      }
+    // Serialize version check and atomic commit per canonical file identity so concurrent saves
+    // against the same base version cannot both pass before either writes.
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const real = await this.resolveInside(root, relative)
+      const key = this.lockKey(real)
+      const written = await this.locks.run([key], async () => {
+        const currentReal = await this.resolveInside(root, relative)
+        if (this.lockKey(currentReal) !== key) return null
+        const info = await this.fileStat(currentReal, relative)
+        if (version !== null) {
+          const current =
+            info.size > this.limits.read ? null : await this.readFile(currentReal, info.size)
+          if (current === null || versionOf(current) !== version) {
+            throw new HostError('conflict', t('files.changedSinceRead', { path: relative }))
+          }
+        }
+        // A rename would leave the other names of a hard-linked file with the old text.
+        if (info.nlink > 1) await this.writeInPlace(currentReal, bytes)
+        else await this.replace(currentReal, bytes, info.mode)
+        return { version: versionOf(bytes), size: bytes.length }
+      })
+      if (written !== null) return written
     }
-    // A rename would leave the other names of a hard-linked file with the old text.
-    if (info.nlink > 1) await this.writeInPlace(real, bytes)
-    else await this.replace(real, bytes, info.mode)
-    return { version: versionOf(bytes), size: bytes.length }
+    throw new HostError('conflict', t('files.changedSinceRead', { path: relative }))
   }
 
   /** A new empty file or folder at `relativePath`, with the folders above it made when missing. */
@@ -739,19 +895,22 @@ export class FilesService {
       throw invalidParams(t('files.moveIntoItself', { path: source }))
     }
     const destination = this.paths.join(parent, nameOf(target))
-    const there = await lstat(destination).catch((error: unknown) => {
-      if (isGone(error)) return null
-      throw error
+    await this.locks.run([this.lockKey(real), this.lockKey(destination)], async () => {
+      const currentInfo = await this.entryStat(real, source)
+      const there = await lstat(destination).catch((error: unknown) => {
+        if (isGone(error)) return null
+        throw error
+      })
+      // Only a change of case finds the entry itself there; another name of a hard link does not.
+      const itself =
+        there !== null &&
+        there.ino === currentInfo.ino &&
+        there.dev === currentInfo.dev &&
+        nameOf(source).toLowerCase() === nameOf(target).toLowerCase()
+      if (there && !itself)
+        throw new HostError('conflict', t('files.alreadyExists', { path: target }))
+      await rename(real, destination)
     })
-    // Only a change of case finds the entry itself there; another name of a hard link does not.
-    const itself =
-      there !== null &&
-      there.ino === info.ino &&
-      there.dev === info.dev &&
-      nameOf(source).toLowerCase() === nameOf(target).toLowerCase()
-    if (there && !itself)
-      throw new HostError('conflict', t('files.alreadyExists', { path: target }))
-    await rename(real, destination)
   }
 
   /**
@@ -1255,12 +1414,12 @@ export class FilesService {
   private async writeInPlace(real: string, bytes: Buffer): Promise<void> {
     const handle = await open(real, 'r+')
     try {
-      await handle.truncate(0)
-      await handle.write(bytes, 0, bytes.length, 0)
-      await handle.sync()
-    } finally {
-      await handle.close()
+      await writeHandleInPlace(handle, bytes, this.limits.read)
+    } catch (error) {
+      await handle.close().catch(() => {})
+      throw error
     }
+    await handle.close()
   }
 
   private fsError(error: unknown, subject: string): Error {

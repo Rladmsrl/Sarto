@@ -5,6 +5,7 @@
 import type * as acp from '@agentclientprotocol/sdk/unstable'
 import type { AgentAccount } from '@shared/agent-host'
 import type {
+  AgentId,
   ConfigOption,
   ContentRef,
   EntryChanges,
@@ -20,6 +21,7 @@ import type {
   ToolKind,
   UserContent,
 } from '@shared/thread'
+import { isPlaceholderSessionCost } from '@shared/turn-usage'
 import type { ModelTokens } from '../connection'
 import { currentLocale, t } from '../i18n'
 import {
@@ -567,6 +569,31 @@ function parseTime(value: string | null | undefined, fallback: number): number {
 }
 
 /**
+ * Normalizes ACP `usage_update.cost`:
+ * - `undefined` preserves the previous cost (unless it was an OpenCode `$0` placeholder);
+ * - `null` explicitly clears cost;
+ * - rejects non-finite amounts or blank currencies;
+ * - ignores OpenCode's `$0` placeholder (unpriced/subscription models) while keeping explicit `$0`
+ *   reported by other agents and positive costs reported by OpenCode.
+ */
+export function normalizeUsageCost(
+  incoming: { amount: number; currency: string } | null | undefined,
+  previous: { amount: number; currency: string } | null | undefined,
+  agentId?: AgentId | null,
+): { amount: number; currency: string } | null {
+  const prev = previous && !isPlaceholderSessionCost(previous, agentId) ? previous : null
+  if (incoming === undefined) return prev
+  if (incoming === null) return null
+  if (typeof incoming.amount !== 'number' || !Number.isFinite(incoming.amount)) {
+    return prev
+  }
+  const currency = typeof incoming.currency === 'string' ? incoming.currency.trim() : ''
+  if (currency.length === 0) return prev
+  const next = { amount: incoming.amount, currency }
+  return isPlaceholderSessionCost(next, agentId) ? prev : next
+}
+
+/**
  * Whether a `usage_update` reports a request of the session's own thread: each request reports
  * the context it read, so one that repeats the last count asked the model nothing. claude-agent-acp
  * repeats it with each turn's result, which comes after the stopped work on a cancel and after the
@@ -956,15 +983,14 @@ export function mapSessionUpdate(update: acp.SessionUpdate, ctx: MapperContext):
         : request
           ? { lastRequestAt: ctx.now, ttl: previous?.cache?.ttl ?? null }
           : previous?.cache
+      const cost = normalizeUsageCost(update.cost, previous?.cost, ctx.thread.session.agentId)
       out.patches.push({
         op: 'session.update',
         changes: {
           usage: {
             used: keepPending ? 0 : update.used,
             size: update.size,
-            cost: update.cost
-              ? { amount: update.cost.amount, currency: update.cost.currency }
-              : null,
+            cost,
             tokens: previous?.tokens ?? null,
             ...(cache ? { cache } : {}),
             ...(keepPending ? { pending: true } : {}),

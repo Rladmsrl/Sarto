@@ -56,6 +56,7 @@ import type {
 import type {
   BranchList,
   ChangedFile,
+  ChangeSelection,
   CommitDetails,
   FileDiff,
   GitOperation,
@@ -1595,7 +1596,13 @@ export interface HostContract {
     result: GitOperation
   }
   // Puts the files back as HEAD has them; an untracked or added file is removed.
-  'git.discardChanges': { params: { projectPath: string; paths: string[] }; result: GitOperation }
+  // `entries` identifies exact `(path, status)` records so same-path entries such as a staged
+  // deletion paired with an untracked file are never confused; `paths` alone is refused when
+  // ambiguous.
+  'git.discardChanges': {
+    params: { projectPath: string; paths?: string[]; entries?: ChangeSelection[] }
+    result: GitOperation
+  }
   'git.pullRequest': { params: { url: string }; result: PullRequest }
   // A github.com issue URL, which may turn out to be a pull request.
   'git.issue': { params: { url: string }; result: IssueLookup }

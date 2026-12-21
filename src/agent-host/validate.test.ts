@@ -1586,4 +1586,68 @@ describe('worktree requests', () => {
     expect(posix['host.load.watch'](undefined)).toBeUndefined()
     expect(posix['host.load.unwatch'](undefined)).toBeUndefined()
   })
+
+  it('validates git.discardChanges for legacy paths and typed change entries (#7530)', () => {
+    const discard = posix['git.discardChanges']
+    expect(discard({ projectPath: '/repo', paths: ['a'] })).toEqual({
+      projectPath: '/repo',
+      paths: ['a'],
+    })
+    expect(
+      discard({
+        projectPath: '/repo',
+        entries: [{ path: 'a', status: 'deleted' }],
+      }),
+    ).toEqual({
+      projectPath: '/repo',
+      entries: [{ path: 'a', status: 'deleted' }],
+    })
+    expect(
+      discard({
+        projectPath: '/repo',
+        entries: [
+          { path: 'a', status: 'deleted' },
+          { path: 'a', status: 'untracked' },
+        ],
+      }),
+    ).toEqual({
+      projectPath: '/repo',
+      entries: [
+        { path: 'a', status: 'deleted' },
+        { path: 'a', status: 'untracked' },
+      ],
+    })
+    expect(
+      discard({
+        projectPath: '/repo',
+        paths: ['a'],
+        entries: [{ path: 'a', status: 'deleted' }],
+      }),
+    ).toEqual({
+      projectPath: '/repo',
+      paths: ['a'],
+      entries: [{ path: 'a', status: 'deleted' }],
+    })
+
+    rejects(() => discard({ projectPath: '/repo' }))
+    rejects(() => discard({ projectPath: '/repo', entries: [] }))
+    rejects(() => discard({ projectPath: '/repo', entries: [{ path: 'a', status: 'bogus' }] }))
+    rejects(() => discard({ projectPath: '/repo', entries: [{ path: '../a', status: 'deleted' }] }))
+    rejects(() =>
+      discard({
+        projectPath: '/repo',
+        entries: [
+          { path: 'a', status: 'deleted' },
+          { path: 'a', status: 'deleted' },
+        ],
+      }),
+    )
+    rejects(() =>
+      discard({
+        projectPath: '/repo',
+        paths: ['b'],
+        entries: [{ path: 'a', status: 'deleted' }],
+      }),
+    )
+  })
 })

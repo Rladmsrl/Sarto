@@ -1,6 +1,7 @@
 // The computer use service: whether a call may use the computer, which app it touches, the user's
 // approval of that app, the one session that holds the computer, and the driver that acts.
 
+import { release as osRelease } from 'node:os'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import type {
   ComputerAct,
@@ -28,6 +29,12 @@ import type { ComputerUseView } from '@shared/thread'
 import { t } from '../i18n'
 import type { LogFn } from '../storage'
 import {
+  isDriverCrashError,
+  isMcpConnectionError,
+  isMcpTimeoutError,
+  type DriverCallOptions,
+} from './driver'
+import {
   appIdentity,
   blockedApp,
   refusedMenuItem,
@@ -53,10 +60,28 @@ export const PAUSE_POLL_MS = 500
  * an action may bring its app forward.
  */
 export const PAUSE_SETTLE_MS = 1_500
+/** Timeout for `frame()` `list_windows` polls. */
+export const FRAME_CALL_MS = 2_500
+/** Acting driver crashes against one app in a turn before pausing window input for it. */
+export const APP_ACT_CRASH_LIMIT = 2
+
+/**
+ * Whether this host runs macOS 14 (Sonoma, Darwin 23.x), where `cua-driver` hits a known
+ * SkyLight `SLPSPostEventRecordTo` crash during window input and exact-window activation.
+ */
+export function isMacOs14(platform: Platform, kernelRelease: string = osRelease()): boolean {
+  if (platform !== 'darwin') return false
+  const major = Number.parseInt(kernelRelease.split('.')[0] ?? '', 10)
+  return major === 23
+}
 
 /** What runs the driver's tools: `ComputerDriver`, or a stand-in in tests. */
 export interface DriverLike {
-  call(tool: string, args: Record<string, unknown>): Promise<CallToolResult>
+  call(
+    tool: string,
+    args: Record<string, unknown>,
+    options?: DriverCallOptions,
+  ): Promise<CallToolResult>
   stop(): Promise<void>
 }
 
@@ -100,6 +125,8 @@ export interface ComputerUseDeps {
   agent(sessionId: string): { id: string; name: string }
   /** The hold changed in any way main draws, or ended. */
   held(hold: ComputerHold | null): void
+  /** Test seam for `os.release()`, used to detect macOS 14 (Darwin 23.x) crash guards. */
+  osRelease?: string
   log: LogFn
 }
 
@@ -233,6 +260,8 @@ export class ComputerUse {
   private readonly granted = new Map<string, Set<string>>()
   /** Apps denied in the session's running turn, which it does not ask about again. */
   private readonly denied = new Map<string, Set<string>>()
+  /** Acting driver crashes in the current turn, by session id and app id. */
+  private readonly appCrashes = new Map<string, Map<string, number>>()
   /** Sessions whose turn the user stopped from using the computer. */
   private readonly stopped = new Set<string>()
   /** Which process and window each snapshot read, for the element tokens it gave. */
@@ -277,10 +306,17 @@ export class ComputerUse {
       return await this.run(sessionId, computerCall(name, input, this.deps.platform))
     } catch (error) {
       if (error instanceof ComputerToolError) return failure(error.code, error.message)
+      if (this.stopped.has(sessionId)) return failure('stopped', stoppedError().message)
+      if (!this.deps.settings().enabled) return failure('unavailable', disabledError().message)
       const message = (error as Error)?.message ?? String(error)
       this.deps.log('warn', `Computer use ${name} failed: ${message}`)
-      if (/timed? ?out/i.test(message)) {
+      if (isMcpTimeoutError(error) || /timed? ?out/i.test(message)) {
+        this.apps = null
         return failure('timeout', 'The app did not answer in time. Read the window and try again.')
+      }
+      if (isDriverCrashError(error) || isMcpConnectionError(error)) {
+        this.resetDriverCaches()
+        return failure('failed', this.driverCrashMessage(error, { tool: name }))
       }
       return failure('failed', `Computer use failed: ${message}`)
     }
@@ -318,6 +354,7 @@ export class ComputerUse {
     if (setup) this.settleSetup(setup, 'timeout')
     this.stopped.delete(sessionId)
     this.denied.delete(sessionId)
+    this.appCrashes.delete(sessionId)
     this.notSetUp.delete(sessionId)
     this.settleSession(sessionId)
     this.release(sessionId)
@@ -365,7 +402,13 @@ export class ComputerUse {
     const { pid, id } = hold.window
     // The app coming forward now is the user's wish to look at it, not their taking it over.
     this.quietSince = Date.now() + PAUSE_SETTLE_MS
-    const result = await driver.call('bring_to_front', { pid, window_id: id })
+    // On macOS 14 (Sonoma), cua-driver's exact-window `bring_to_front` posts a 0xF8-byte
+    // SkyLight record via `SLPSPostEventRecordTo` that SIGSEGVs; omitting `window_id` uses
+    // public AppKit activation instead.
+    const args = isMacOs14(this.deps.platform, this.deps.osRelease)
+      ? { pid }
+      : { pid, window_id: id }
+    const result = await driver.call('bring_to_front', args)
     if (result.isError && !cameForward(result, id)) {
       throw new Error(firstText(result) || t('computer.cannotShow'))
     }
@@ -377,7 +420,20 @@ export class ComputerUse {
     const driver = this.deps.driver
     if (!hold?.window || !driver) return null
     const { pid, id } = hold.window
-    const result = await driver.call('list_windows', { pid })
+    let result: CallToolResult
+    try {
+      result = await driver.call(
+        'list_windows',
+        { pid },
+        { timeoutMs: FRAME_CALL_MS, resetOnTimeout: false },
+      )
+    } catch (error) {
+      if (isDriverCrashError(error) || isMcpConnectionError(error)) {
+        this.resetDriverCaches()
+        return null
+      }
+      throw error
+    }
     const found = windowsOf(result).find((entry) => entry.window_id === id)
     const bounds = found ? boundsOf(found.bounds) : null
     if (!found || !bounds) return null
@@ -440,6 +496,9 @@ export class ComputerUse {
     ) {
       throw invalidToken()
     }
+    if (call.acts && this.appCrashCount(sessionId, app.id) >= APP_ACT_CRASH_LIMIT) {
+      throw new ComputerToolError('failed', this.appCrashPausedMessage(app.name))
+    }
     await this.approve(sessionId, app)
     // The user may have pressed Stop, or another session taken over, while the card waited.
     if (this.stopped.has(sessionId)) throw stoppedError()
@@ -456,6 +515,10 @@ export class ComputerUse {
     }
     try {
       if (this.stopped.has(sessionId)) throw stoppedError()
+      if (!this.deps.settings().enabled) throw disabledError()
+      if (call.acts && this.appCrashCount(sessionId, app.id) >= APP_ACT_CRASH_LIMIT) {
+        throw new ComputerToolError('failed', this.appCrashPausedMessage(app.name))
+      }
       if (call.acts) this.acted(sessionId, call)
       const read = call.tool === 'computer_get_window_state'
       // Every row's frame comes back too, for placing the agent's pointer; the agent sees none.
@@ -463,7 +526,7 @@ export class ComputerUse {
         read && call.args.include_accessibility_tree !== false
           ? { ...call.args, tree_format: 'both' }
           : call.args
-      const result = await driver.call(call.driverTool, args)
+      const result = await this.invokeDriverForApp(sessionId, app, call, driver, args)
       if (read && call.windowId !== null) {
         this.remember(result, call.pid, call.windowId, call.args.since !== undefined)
         this.titled(call.pid, call.windowId)
@@ -473,6 +536,108 @@ export class ComputerUse {
       this.quietSince = Math.max(this.quietSince, Date.now())
       end()
     }
+  }
+
+  private async invokeDriverForApp(
+    sessionId: string,
+    app: ComputerApp,
+    call: ComputerCall,
+    driver: DriverLike,
+    args: Record<string, unknown>,
+  ): Promise<CallToolResult> {
+    try {
+      return await driver.call(call.driverTool, args)
+    } catch (error) {
+      if (this.stopped.has(sessionId)) throw stoppedError()
+      if (!this.deps.settings().enabled) throw disabledError()
+      if (isDriverCrashError(error) || isMcpConnectionError(error)) {
+        this.resetDriverCaches()
+        const blockedByCircuit = isDriverCrashError(error) && error.blockedByCircuit
+        const appCrashCount = call.acts
+          ? blockedByCircuit
+            ? this.appCrashCount(sessionId, app.id)
+            : this.recordAppCrash(sessionId, app.id)
+          : 0
+        this.deps.log(
+          'warn',
+          `Computer use ${call.tool} on ${app.name} (${app.id}) failed after driver crash` +
+            (blockedByCircuit ? ' (circuit open)' : ` (app crashes: ${appCrashCount})`),
+        )
+        throw new ComputerToolError(
+          'failed',
+          this.driverCrashMessage(error, {
+            tool: call.tool,
+            appName: app.name,
+            appCrashCount,
+          }),
+        )
+      }
+      throw error
+    }
+  }
+
+  private resetDriverCaches(): void {
+    this.apps = null
+    this.snapshots.clear()
+    this.windows.clear()
+  }
+
+  private appCrashCount(sessionId: string, appId: string): number {
+    return this.appCrashes.get(sessionId)?.get(appId) ?? 0
+  }
+
+  private recordAppCrash(sessionId: string, appId: string): number {
+    const byApp = this.appCrashes.get(sessionId) ?? new Map<string, number>()
+    const next = (byApp.get(appId) ?? 0) + 1
+    byApp.set(appId, next)
+    this.appCrashes.set(sessionId, byApp)
+    return next
+  }
+
+  private macOs14CrashNote(): string {
+    return isMacOs14(this.deps.platform, this.deps.osRelease)
+      ? ' On macOS 14 (Sonoma), cua-driver has a known SkyLight crash during window input actions.'
+      : ''
+  }
+
+  private appCrashPausedMessage(appName: string): string {
+    return (
+      `The desktop automation driver (cua-driver) crashed repeatedly while acting on "${appName}", ` +
+      `so window input actions for "${appName}" are paused for the rest of this turn to prevent ` +
+      `crash loops.${this.macOs14CrashNote()} Switch to computer_screen_snapshot and ` +
+      'computer_screen_act (full-screen vision fallback) if available, or ask the user to ' +
+      'complete this step.'
+    )
+  }
+
+  private driverCrashMessage(
+    error: unknown,
+    context: { tool: string; appName?: string; appCrashCount?: number },
+  ): string {
+    const mac14Note = this.macOs14CrashNote()
+    if (isDriverCrashError(error) && error.circuitOpen) {
+      const waitSec =
+        error.retryAfterMs !== undefined ? Math.max(1, Math.ceil(error.retryAfterMs / 1_000)) : null
+      const waitNote = waitSec !== null ? ` for ${waitSec}s` : ''
+      return (
+        `The desktop automation driver (cua-driver) crashed repeatedly (${error.crashCount} times) ` +
+        `and is temporarily paused${waitNote} to prevent crash loops.${mac14Note} Do not retry ` +
+        'window-level computer_* actions right now. Switch to computer_screen_snapshot and ' +
+        'computer_screen_act (full-screen vision fallback) if available, or ask the user to ' +
+        'complete this step.'
+      )
+    }
+    if (context.appName && (context.appCrashCount ?? 0) >= APP_ACT_CRASH_LIMIT) {
+      return this.appCrashPausedMessage(context.appName)
+    }
+    const target = context.appName ? ` on "${context.appName}"` : ''
+    const detail = isDriverCrashError(error) && error.detail ? ` (${error.detail})` : ''
+    return (
+      `The desktop automation driver (cua-driver) crashed unexpectedly during ${context.tool}` +
+      `${target} and was reset${detail}. Prior window snapshots and element tokens are no longer ` +
+      `valid.${mac14Note} Re-read the window with computer_get_window_state before retrying, or ` +
+      'switch to computer_screen_snapshot and computer_screen_act if it crashes again.'
+    )
   }
 
   /**
@@ -1002,6 +1167,13 @@ function stoppedError(): ComputerToolError {
     'stopped',
     'The user stopped computer use for this turn. Do not use the computer again until they send ' +
       'another message.',
+  )
+}
+
+function disabledError(): ComputerToolError {
+  return new ComputerToolError(
+    'unavailable',
+    'Computer use was turned off. Do not use the computer again unless the user enables it.',
   )
 }
 

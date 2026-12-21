@@ -280,6 +280,7 @@ export interface TestHostOptions {
   git?: GitServiceApi | null
   agentTimings?: Partial<AgentTimings>
   sessionTimings?: Partial<SessionTimings>
+  idleRelease?: false
   treeNoteMs?: number
   processControl?: ProcessControl
   launcher?: AgentLauncher
@@ -446,6 +447,7 @@ export async function startTestHost(options: TestHostOptions = {}): Promise<Test
     ...(options.drivers ? { drivers: options.drivers } : {}),
     agentTimings: options.agentTimings ?? {},
     sessionTimings: options.sessionTimings ?? {},
+    ...(options.idleRelease === false ? { idleRelease: false as const } : {}),
     ...(options.treeNoteMs !== undefined ? { treeNoteMs: options.treeNoteMs } : {}),
     ...(options.processControl ? { processControl: options.processControl } : {}),
     threadWorker: options.threadWorker ?? inThreadWorker,

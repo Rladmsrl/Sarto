@@ -94,6 +94,7 @@ const OTHER_KINDS: Readonly<Record<string, WindowKind>> = {
   on_demand: 'on_demand',
   tool_calls: 'tool_calls',
   glm: 'usage',
+  usage: 'usage',
 }
 
 // Window ids that carry a vendor's own suffix: a budget's id, a token window's unit, a GLM limit's
@@ -123,8 +124,8 @@ function lengthOf(id: string): Pick<WindowParts, 'kind' | 'count'> | null {
  * is `<provider>:<id>` under the label `<provider> · <window>`.
  */
 export function windowParts(limit: Pick<PlanLimit, 'window' | 'label'>): WindowParts {
-  let id = limit.window
-  let label = limit.label
+  let id = typeof limit.window === 'string' ? limit.window : ''
+  let label = typeof limit.label === 'string' ? limit.label : ''
   let provider: string | null = null
   const colon = id.indexOf(':')
   if (colon >= 0) {
@@ -160,6 +161,18 @@ export function windowParts(limit: Pick<PlanLimit, 'window' | 'label'>): WindowP
   const pooled = ending && named ? lengthOf(ending[1]!) : null
   if (pooled) return { provider, ...pooled, scope: named }
 
+  const usageEnding = /^(.+)_usage$/.exec(id)
+  if (usageEnding) {
+    const scope =
+      named ??
+      /^Usage (.+)$/.exec(label)?.[1] ??
+      usageEnding[1]!
+        .split('_')
+        .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+        .join(' ')
+    return { provider, kind: 'usage', count: null, scope }
+  }
+
   const other =
     (Object.hasOwn(OTHER_KINDS, id) ? OTHER_KINDS[id] : undefined) ??
     OTHER_PREFIXES.find(([prefix]) => id.startsWith(prefix))?.[1]
@@ -187,7 +200,10 @@ export function holdingLimit(
   const resets = (limit: PlanLimit): number => limit.resetsAt ?? Infinity
   const reached = current
     .filter((limit) => limit.state === 'reached')
-    .sort((a, b) => resets(b) - resets(a))[0]
+    .sort(
+      (a, b) =>
+        Number(Boolean(a.extraUsage)) - Number(Boolean(b.extraUsage)) || resets(b) - resets(a),
+    )[0]
   if (reached) return { limit: reached, reached: true }
   const used = (limit: PlanLimit): number => Math.round(limit.usedPercent ?? -1)
   const near = current

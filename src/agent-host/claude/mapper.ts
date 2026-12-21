@@ -6,6 +6,7 @@ import path from 'node:path'
 import type {
   BackgroundTaskView,
   PlanItem,
+  SessionUsage,
   SlashCommand,
   ToolEntry,
   UserContent,
@@ -48,7 +49,10 @@ import type {
   UserMessage,
 } from './sdk'
 import { isClaudeRowlessCall, isClaudeRowWhenFailed } from '../plan-tool'
+import type { ResolvedContextWindow } from './compact-window'
 import { PLAN_TOOLS, resultContent, startsBackgroundWork, SUBAGENT_TOOLS, toolView } from './tools'
+
+type SessionUsageWithAutoCompact = SessionUsage & { autoCompactWindow?: number }
 
 /** When a main-thread request went out and started its output, and its output tokens. */
 interface RequestTiming {
@@ -194,6 +198,11 @@ export class ClaudeMapper {
   private readonly taskInputs = new Map<string, Record<string, unknown>>()
   /** The commands and monitors the agent left running and those that ended since, oldest first. */
   private readonly background = new Map<string, BackgroundTaskView>()
+  /**
+   * Tasks whose `completed` status was inferred only because they disappeared from
+   * `background_tasks_changed`; a later explicit terminal report may still correct them.
+   */
+  private readonly inferredEnded = new Set<string>()
   /** Commands still blocking their tool call, which join `background` once they move there. */
   private readonly foreground = new Map<string, BackgroundTaskView>()
   /** Background work still running, background subagents among it, by task id; ambient left out. */
@@ -228,8 +237,11 @@ export class ClaudeMapper {
     /** The session's own id, Claude Code's. */
     readonly sessionId: string,
     private readonly cwd: string,
-    /** The context window Claude Code runs a model in, as far as it is known. */
-    private readonly windowOf: (model: string) => number | null = () => null,
+    /** The context window and auto-compact threshold of a model, as far as they are known. */
+    private readonly windowOf: (model: string, main: boolean) => ResolvedContextWindow = () => ({
+      size: null,
+      autoCompactWindow: null,
+    }),
     /** The folder Claude Code keeps its Plan mode plans in, outside the project; null if unknown. */
     private readonly plans: string | null = null,
   ) {}
@@ -325,8 +337,13 @@ export class ClaudeMapper {
           tokens: 0,
         }
         const usage = event.message?.usage
+        const model =
+          event.message?.model && event.message.model !== SYNTHETIC_MODEL
+            ? event.message.model
+            : null
+        const window = model ? this.windowOf(model, true) : null
         const sentAt = this.lastSentAt
-        return [{ sessionId, map: (ctx) => this.request(ctx, usage, sentAt) }]
+        return [{ sessionId, map: (ctx) => this.request(ctx, usage, sentAt, window) }]
       }
       case 'content_block_start': {
         const block = event.content_block
@@ -401,10 +418,11 @@ export class ClaudeMapper {
         }
       | undefined,
     sentAt: number | null = null,
+    window: ResolvedContextWindow | null = null,
   ): MapperOutput {
     const out = output()
     if (ctx.replaying) return out
-    const previous = ctx.thread.session.usage
+    const previous: SessionUsageWithAutoCompact | null = ctx.thread.session.usage
     // A provider that counts no request tokens sends zeros; that is no count, not an empty context.
     const counted = usage ? contextTokens(usage) : null
     // Preserve pending post-compaction usage until real non-zero request tokens arrive.
@@ -412,20 +430,24 @@ export class ClaudeMapper {
     const used = counted === 0 && (previous?.used ?? 0) > 0 ? null : counted
     const counts = !ctx.cancelling
     if (used === null && !counts) return out
+    const size = window?.size ?? previous?.size ?? DEFAULT_CONTEXT_WINDOW
+    const autoCompactWindow = effectiveAutoCompact(window, previous, size)
+    const nextUsage: SessionUsageWithAutoCompact = {
+      used: used ?? previous?.used ?? 0,
+      size,
+      ...(autoCompactWindow !== undefined ? { autoCompactWindow } : {}),
+      cost: previous?.cost ?? null,
+      tokens: previous?.tokens ?? null,
+      ...(counts
+        ? { cache: { lastRequestAt: ctx.now, ttl: previous?.cache?.ttl ?? null } }
+        : previous?.cache
+          ? { cache: previous.cache }
+          : {}),
+    }
     out.patches.push({
       op: 'session.update',
       changes: {
-        usage: {
-          used: used ?? previous?.used ?? 0,
-          size: previous?.size ?? DEFAULT_CONTEXT_WINDOW,
-          cost: previous?.cost ?? null,
-          tokens: previous?.tokens ?? null,
-          ...(counts
-            ? { cache: { lastRequestAt: ctx.now, ttl: previous?.cache?.ttl ?? null } }
-            : previous?.cache
-              ? { cache: previous.cache }
-              : {}),
-        },
+        usage: nextUsage,
         ...(counts && usage
           ? {
               lastRequest: {
@@ -515,12 +537,15 @@ export class ClaudeMapper {
     }
     const usage = message.message.usage
     if (!replaying && usage) {
-      // A subagent's own requests fill its own context, in the window of the model it runs on.
-      const model = sessionId === this.sessionId ? null : message.message.model
-      if (model) this.subagentModels.set(sessionId, model)
-      const window = model ? this.windowOf(model) : null
+      const isMain = sessionId === this.sessionId
+      const model =
+        message.message.model && message.message.model !== SYNTHETIC_MODEL
+          ? message.message.model
+          : null
+      if (!isMain && model) this.subagentModels.set(sessionId, model)
+      const window = model ? this.windowOf(model, isMain) : null
       deliveries.push({ sessionId, map: (ctx) => this.contextUsed(ctx, usage, window) })
-      if (sessionId === this.sessionId) {
+      if (isMain) {
         deliveries.push({ sessionId, map: (ctx) => this.lastRequestInput(ctx, usage) })
       }
     }
@@ -534,15 +559,23 @@ export class ClaudeMapper {
   resized(): Delivery[] {
     const deliveries: Delivery[] = []
     for (const [sessionId, model] of this.subagentModels) {
-      const size = this.windowOf(model)
-      if (size === null) continue
+      const resolved = this.windowOf(model, false)
       deliveries.push({
         sessionId,
         map: (ctx) => {
           const out = output()
-          const usage = ctx.thread.session.usage
-          if (usage && usage.size !== size) {
-            out.patches.push({ op: 'session.update', changes: { usage: { ...usage, size } } })
+          const usage: SessionUsageWithAutoCompact | null = ctx.thread.session.usage
+          if (!usage) return out
+          const size = resolved.size ?? usage.size
+          const autoCompactWindow = effectiveAutoCompact(resolved, usage, size)
+          if (usage.size !== size || usage.autoCompactWindow !== autoCompactWindow) {
+            const nextUsage: SessionUsageWithAutoCompact = { ...usage, size }
+            if (autoCompactWindow !== undefined) nextUsage.autoCompactWindow = autoCompactWindow
+            else delete nextUsage.autoCompactWindow
+            out.patches.push({
+              op: 'session.update',
+              changes: { usage: nextUsage },
+            })
           }
           return out
         },
@@ -605,27 +638,34 @@ export class ClaudeMapper {
   private contextUsed(
     ctx: MapperContext,
     usage: NonNullable<AssistantMessage['message']['usage']>,
-    window: number | null = null,
+    window: ResolvedContextWindow | null = null,
   ): MapperOutput {
     const out = output()
-    const previous = ctx.thread.session.usage
+    const previous: SessionUsageWithAutoCompact | null = ctx.thread.session.usage
     const counted = contextTokens(usage)
     // A provider that counts no request tokens sends zeros; that is no count, not an empty context.
     if (counted === 0 && ((previous?.used ?? 0) > 0 || previous?.pending)) return out
     const used = counted + (usage.output_tokens ?? 0)
-    const size = window ?? previous?.size ?? DEFAULT_CONTEXT_WINDOW
-    if (previous?.used === used && previous.size === size) return out
+    const size = window?.size ?? previous?.size ?? DEFAULT_CONTEXT_WINDOW
+    const autoCompactWindow = effectiveAutoCompact(window, previous, size)
+    if (
+      previous?.used === used &&
+      previous.size === size &&
+      previous.autoCompactWindow === autoCompactWindow
+    ) {
+      return out
+    }
+    const nextUsage: SessionUsageWithAutoCompact = {
+      used,
+      size,
+      ...(autoCompactWindow !== undefined ? { autoCompactWindow } : {}),
+      cost: previous?.cost ?? null,
+      tokens: previous?.tokens ?? null,
+      ...(previous?.cache ? { cache: previous.cache } : {}),
+    }
     out.patches.push({
       op: 'session.update',
-      changes: {
-        usage: {
-          used,
-          size,
-          cost: previous?.cost ?? null,
-          tokens: previous?.tokens ?? null,
-          ...(previous?.cache ? { cache: previous.cache } : {}),
-        },
-      },
+      changes: { usage: nextUsage },
     })
     return out
   }
@@ -677,6 +717,9 @@ export class ClaudeMapper {
     const description = complete ? commandDescription(block.input) : undefined
     if (existing?.kind === 'tool') {
       if (!complete) return out
+      if (existing.status === 'pending' || existing.status === 'in_progress') {
+        this.noteBackgroundStart(ctx, out, block)
+      }
       const changes = {
         title: view.title,
         toolKind: view.toolKind,
@@ -691,11 +734,7 @@ export class ClaudeMapper {
       out.patches.push({ op: 'entry.update', id, changes })
       return out
     }
-    // Once Claude Code lists its background work, the list says when this command runs.
-    if (complete && !ctx.replaying && !this.listed && startsBackgroundWork(name, block.input)) {
-      this.unreported.add(block.id)
-      out.effects.push({ kind: 'background' })
-    }
+    if (complete) this.noteBackgroundStart(ctx, out, block)
     const entry: ToolEntry = {
       kind: 'tool',
       id,
@@ -712,6 +751,21 @@ export class ClaudeMapper {
     }
     addEntry(ctx, out, entry)
     return out
+  }
+
+  /** Records fallback background work once complete input arrives, before Claude Code lists tasks. */
+  private noteBackgroundStart(ctx: MapperContext, out: MapperOutput, block: ToolUseBlock): void {
+    // Once Claude Code lists its background work, the list says when this command runs.
+    if (
+      ctx.replaying ||
+      this.listed ||
+      this.unreported.has(block.id) ||
+      !startsBackgroundWork(block.name, block.input)
+    ) {
+      return
+    }
+    this.unreported.add(block.id)
+    out.effects.push({ kind: 'background' })
   }
 
   /** The tool entry a permission request belongs to, added first if the thread has none. */
@@ -1282,6 +1336,7 @@ export class ClaudeMapper {
       this.foreground.set(taskId, view)
       return []
     }
+    this.inferredEnded.delete(taskId)
     this.background.delete(taskId)
     this.background.set(taskId, view)
     return this.backgroundDelivery()
@@ -1301,6 +1356,7 @@ export class ClaudeMapper {
     const view = this.foreground.get(taskId)
     if (!view) return []
     this.foreground.delete(taskId)
+    this.inferredEnded.delete(taskId)
     this.background.set(taskId, view)
     return this.backgroundDelivery()
   }
@@ -1322,6 +1378,7 @@ export class ClaudeMapper {
       live.add(id)
       if (entry.ambient !== true) this.working.add(id)
       if (entry.ambient === true) {
+        this.inferredEnded.delete(id)
         changed = this.background.delete(id) || changed
         this.foreground.delete(id)
         continue
@@ -1330,6 +1387,7 @@ export class ClaudeMapper {
       if (kind === null || this.background.has(id)) continue
       const held = this.foreground.get(id)
       this.foreground.delete(id)
+      this.inferredEnded.delete(id)
       const command = this.taskCommand(kind, entry.tool_use_id)
       this.background.set(
         id,
@@ -1350,6 +1408,7 @@ export class ClaudeMapper {
     for (const [id, task] of this.background) {
       if (task.status !== 'running' || live.has(id)) continue
       this.background.set(id, { ...task, status: 'completed', endedAt: now })
+      this.inferredEnded.add(id)
       changed = true
     }
     return [...(changed ? this.backgroundDelivery() : []), ...this.workChanged()]
@@ -1386,7 +1445,10 @@ export class ClaudeMapper {
     return this.working.delete(taskId) ? this.workChanged() : []
   }
 
-  /** A listed task ended; one that ended already only learns how, from a later report. */
+  /**
+   * A listed task ended; an explicit report corrects a status inferred from list removal, while a
+   * task already ended explicitly only learns its summary from a later report.
+   */
   private backgroundEnded(
     taskId: string,
     status: 'completed' | 'failed' | 'stopped',
@@ -1398,19 +1460,30 @@ export class ClaudeMapper {
     const task = this.background.get(taskId)
     if (!task) return []
     const how = summary.trim() === '' ? null : clip(summary.trim(), TASK_SUMMARY_LIMIT)
-    if (task.status !== 'running') {
+    const inferred = this.inferredEnded.delete(taskId)
+    if (task.status !== 'running' && !inferred) {
       if (task.summary !== null || how === null) return []
       this.background.set(taskId, { ...task, summary: how })
       return this.backgroundDelivery()
     }
-    const endedAt = endTime ?? Date.now()
-    this.background.set(taskId, {
+    const endedAt = endTime ?? (inferred ? task.endedAt : null) ?? Date.now()
+    const next: BackgroundTaskView = {
       ...task,
       status,
       endedAt,
       startedAt: duration === null ? task.startedAt : Math.min(task.startedAt, endedAt - duration),
-      summary: how,
-    })
+      summary: how ?? task.summary,
+    }
+    if (
+      inferred &&
+      next.status === task.status &&
+      next.endedAt === task.endedAt &&
+      next.startedAt === task.startedAt &&
+      next.summary === task.summary
+    ) {
+      return []
+    }
+    this.background.set(taskId, next)
     return this.backgroundDelivery()
   }
 
@@ -1421,7 +1494,10 @@ export class ClaudeMapper {
       .map((task, index) => ({ task, index }))
       .filter(({ task }) => task.status !== 'running')
       .sort((a, b) => (b.task.endedAt ?? 0) - (a.task.endedAt ?? 0) || b.index - a.index)
-    for (const { task } of ended.slice(ENDED_TASKS_KEPT)) this.background.delete(task.id)
+    for (const { task } of ended.slice(ENDED_TASKS_KEPT)) {
+      this.background.delete(task.id)
+      this.inferredEnded.delete(task.id)
+    }
     const tasks = [...this.background.values()].map((task) => ({ ...task }))
     return [
       {
@@ -1436,6 +1512,7 @@ export class ClaudeMapper {
     this.foreground.clear()
     this.working.clear()
     this.unreported.clear()
+    this.inferredEnded.clear()
     this.listed = false
     const wasRunning = this.told?.running === true
     this.told = null
@@ -1595,6 +1672,16 @@ function planning(ctx: MapperContext): boolean {
 
 /** The context window Claude Code's models have unless it says otherwise. */
 export const DEFAULT_CONTEXT_WINDOW = 200_000
+
+function effectiveAutoCompact(
+  window: ResolvedContextWindow | null,
+  previous: { autoCompactWindow?: number } | null | undefined,
+  size: number,
+): number | undefined {
+  const candidate =
+    window !== null ? window.autoCompactWindow : (previous?.autoCompactWindow ?? null)
+  return candidate !== null && candidate > 0 && candidate < size ? candidate : undefined
+}
 
 /** Names the model a subagent's request ran on, on the subagent's own session. */
 function subagentModel(ctx: MapperContext, model: string): MapperOutput {

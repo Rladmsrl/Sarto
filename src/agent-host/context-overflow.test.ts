@@ -43,6 +43,14 @@ describe('context-overflow helpers', () => {
     expect(supportsCompactCommand('antigravity', [], '1.5.18')).toBe(true)
     expect(supportsCompactCommand('antigravity', [], '1.5.8')).toBe(false)
     expect(supportsCompactCommand('antigravity', [], null)).toBe(false)
+    expect(supportsCompactCommand('deepseek', [], '0.2.2-rc.5')).toBe(true)
+    expect(supportsCompactCommand('deepseek', [], '0.3.0-rc.4')).toBe(true)
+    expect(supportsCompactCommand('deepseek~work', [], null)).toBe(true)
+    expect(supportsCompactCommand('deepseek', [], '0.2.1-rc.5')).toBe(false)
+    expect(supportsCompactCommand('deepseek', [], '0.2.0-rc.2')).toBe(false)
+    expect(
+      supportsCompactCommand('deepseek', [{ name: 'compact', description: 'Compact history' }]),
+    ).toBe(true)
   })
 
   it('identifies provider context-overflow errors across Antigravity, Claude, Codex, and ACP', () => {

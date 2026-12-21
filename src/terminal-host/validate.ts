@@ -81,12 +81,19 @@ type Validators = { [M in TerminalMethod]: (raw: unknown) => TerminalParams<M> }
 export const validators: Validators = {
   'terminals.create': (raw) => {
     const params = object(raw, ['projectPath', 'folder', 'sessionId', 'cols', 'rows', 'command'])
+    if ((params.cols === undefined) !== (params.rows === undefined)) {
+      throw new ValidationError('"cols" and "rows" must be provided together')
+    }
     return {
       projectPath: projectPath(params),
       ...(params.folder === undefined ? {} : { folder: folder(params) }),
       ...(params.sessionId === undefined ? {} : { sessionId: string(params, 'sessionId', MAX_ID) }),
-      cols: integer(params, 'cols', 1, MAX_SIZE),
-      rows: integer(params, 'rows', 1, MAX_SIZE),
+      ...(params.cols === undefined
+        ? {}
+        : {
+            cols: integer(params, 'cols', 1, MAX_SIZE),
+            rows: integer(params, 'rows', 1, MAX_SIZE),
+          }),
       ...(params.command === undefined ? {} : { command: command(params.command) }),
     }
   },

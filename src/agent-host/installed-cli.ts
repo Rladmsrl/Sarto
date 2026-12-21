@@ -12,6 +12,7 @@ import { codexBinary, npmCodexEnv } from './codex-binary'
 import { isDesktopAppBinary } from './desktop-app-binary'
 import { findCommand, findCommands, getEnv, needsShell, type Env } from './find-command'
 import { t } from './i18n'
+import { isTransientSpawnBusyFailure } from './spawn-retry'
 import { compareVersions } from './versions'
 
 /** File access, injected so tests can lay out any platform's install. */
@@ -48,6 +49,8 @@ export interface ResolvedCli {
   env: Record<string, string>
   /** The program that runs `path`, a script, such as Node.js; none when `path` runs by itself. */
   runner?: string
+  /** Extra runtime arguments passed to `runner` before `path`. */
+  runnerArgs?: string[]
 }
 
 /** The user's CLI a harness runs: passed to its SDK, or run itself. */
@@ -78,6 +81,7 @@ export interface AdapterCli {
     platform: Platform,
     files: CliFiles,
     node: string | null,
+    env?: Env,
   ): Promise<ResolvedCli | null>
   /** The oldest CLI the SDK installed in `dir` runs, or null when it names none. */
   minimum?(dir: string, adapterPackage: string, files: CliFiles): Promise<string | null>
@@ -94,16 +98,230 @@ export function parseCliVersion(output: string): string | null {
   return FIRST_VERSION.exec(output)?.[1] ?? null
 }
 
+const RUNTIME_BIN_RE = /^(?:node|bun)(?:\.exe)?$/i
+
 /**
- * The program an npm or pnpm `.cmd` shim starts: the last path it quotes after `%dp0%\` or
- * `%~dp0\`, other than Node.js itself, taken from the shim's folder. Null for any other script.
+ * When `file` points inside an Electron `.asar` archive (e.g. `...\app.asar\...\cli.js`),
+ * returns the `.asar` archive file path on disk; otherwise null.
+ */
+export function asarArchiveOf(file: string, platform: Platform): string | null {
+  const sep = platform === 'win32' ? '[\\\\/]' : '/'
+  const match = new RegExp(`^(.*?\\.asar)${sep}.+$`, 'i').exec(file)
+  return match?.[1] ?? null
+}
+
+function expandCmdVars(raw: string, dp0: string, vars: ReadonlyMap<string, string>): string {
+  let out = raw.replace(/%~dp0/gi, dp0)
+  for (let pass = 0; pass < 4; pass++) {
+    let changed = false
+    out = out.replace(/%([A-Za-z_][A-Za-z0-9_]*)%/g, (full, name: string) => {
+      const val = vars.get(name.toUpperCase())
+      if (val === undefined) return full
+      changed = true
+      return val
+    })
+    if (!changed) break
+  }
+  return out
+}
+
+function splitCmdTokens(line: string): string[] {
+  const tokens: string[] = []
+  let i = 0
+  while (i < line.length) {
+    while (i < line.length && /\s/.test(line[i]!)) i++
+    if (i >= line.length) break
+    let token = ''
+    let inQuotes = false
+    while (i < line.length) {
+      const ch = line[i]!
+      if (ch === '"') {
+        inQuotes = !inQuotes
+        i++
+        continue
+      }
+      if (!inQuotes && /\s/.test(ch)) break
+      token += ch
+      i++
+    }
+    if (token) tokens.push(token)
+  }
+  return tokens
+}
+
+/** Extracts the command segment after the last unquoted `&` or `||` on a batch line. */
+function lastBatchSegment(line: string): string {
+  let inQuotes = false
+  let splitAt = 0
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!
+    if (ch === '"') {
+      inQuotes = !inQuotes
+      continue
+    }
+    if (inQuotes) continue
+    if (ch === '&') {
+      splitAt = i + 1
+    } else if (ch === '|' && line[i + 1] === '|') {
+      splitAt = i + 2
+      i++
+    }
+  }
+  return line.slice(splitAt).trim()
+}
+
+/**
+ * Parses a Windows `.cmd` / `.bat` wrapper that sets `ELECTRON_RUN_AS_NODE=1` and invokes an
+ * Electron desktop executable against a JS entry script (including entries inside `app.asar`),
+ * such as DeepSeek Harness Desktop's `dsh.cmd`.
+ */
+export function electronCmdShim(
+  text: string,
+  shim: string,
+  env?: Env,
+): (ResolvedCli & { runner: string }) | null {
+  const lines = text.split(/\r?\n/)
+  const shimDir = path.win32.dirname(shim)
+  const dp0 = shimDir.endsWith('\\') ? shimDir : `${shimDir}\\`
+  const vars = new Map<string, string>()
+  if (env) {
+    for (const [key, value] of Object.entries(env)) {
+      if (typeof value === 'string') vars.set(key.toUpperCase(), value)
+    }
+  }
+  vars.set('DP0', dp0)
+  let electronRunAsNode = false
+
+  for (const raw of lines) {
+    const line = raw.trim()
+    if (!line || /^@?rem\b/i.test(line) || line.startsWith('::')) continue
+    if (/^@?set\s+"?ELECTRON_RUN_AS_NODE\s*=\s*1"?$/i.test(line)) {
+      electronRunAsNode = true
+      continue
+    }
+    const forSet =
+      /^@?for\s+%%[A-Za-z]\s+in\s+\(\s*"([^"\r\n]+)"\s*\)\s+do\s+@?set\s+"?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*%%~f[A-Za-z]"?$/i.exec(
+        line,
+      )
+    if (forSet) {
+      const expanded = expandCmdVars(forSet[1]!, dp0, vars)
+      if (!expanded.includes('%')) {
+        vars.set(forSet[2]!.toUpperCase(), path.win32.resolve(shimDir, expanded))
+      }
+      continue
+    }
+    const assign =
+      /^@?set\s+(?:"([A-Za-z_][A-Za-z0-9_]*)=([^"\r\n]*)"|([A-Za-z_][A-Za-z0-9_]*)=([^\r\n]*))$/i.exec(
+        line,
+      )
+    if (assign) {
+      const name = (assign[1] ?? assign[3] ?? '').toUpperCase()
+      const value = expandCmdVars((assign[2] ?? assign[4] ?? '').trim(), dp0, vars)
+      if (name && !value.includes('%')) vars.set(name, value)
+    }
+  }
+
+  if (!electronRunAsNode) return null
+
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const raw = lines[i]!.trim()
+    if (!raw || /^@?rem\b/i.test(raw) || raw.startsWith('::')) continue
+    if (!raw.includes('%*')) continue
+    const stripped = raw
+      .replace(/^@+/, '')
+      .replace(/^call\s+/i, '')
+      .trim()
+    const expanded = expandCmdVars(stripped, dp0, vars)
+    const tokens = splitCmdTokens(expanded)
+    const starIndex = tokens.indexOf('%*')
+    if (starIndex < 2) continue
+    const beforeStar = tokens.slice(0, starIndex)
+    const runnerToken = beforeStar[0]!
+    if (
+      runnerToken.includes('%') ||
+      !/\.exe$/i.test(runnerToken) ||
+      RUNTIME_BIN_RE.test(path.win32.basename(runnerToken))
+    ) {
+      continue
+    }
+    const scriptToken = beforeStar.at(-1)!
+    if (scriptToken.includes('%') || !/\.(?:cjs|mjs|js)$/i.test(scriptToken)) continue
+    const runnerArgs = beforeStar.slice(1, -1)
+    if (runnerArgs.some((arg) => arg.includes('%'))) continue
+    const runner = path.win32.isAbsolute(runnerToken)
+      ? path.win32.normalize(runnerToken)
+      : path.win32.resolve(shimDir, runnerToken)
+    const script = path.win32.isAbsolute(scriptToken)
+      ? path.win32.normalize(scriptToken)
+      : path.win32.resolve(shimDir, scriptToken)
+    return {
+      path: script,
+      runner,
+      ...(runnerArgs.length > 0 ? { runnerArgs } : {}),
+      env: { ELECTRON_RUN_AS_NODE: '1' },
+    }
+  }
+  return null
+}
+
+/** Rejects custom wrappers carrying non-standard SET assignments. */
+function hasCustomSet(lines: readonly string[]): boolean {
+  for (const raw of lines) {
+    const line = raw.trim()
+    const match = /^@?set\s+"?([A-Za-z_][A-Za-z0-9_]*)\s*=/i.exec(line)
+    if (!match) continue
+    const name = match[1]!.toUpperCase()
+    if (name === 'DP0' || name === '_PROG' || name === 'PATHEXT' || name === 'ERRORLEVEL') continue
+    if (name.startsWith('_PNPM_')) continue
+    if (name === 'NODE_PATH' && /node_modules[\\/]\.pnpm[\\/]node_modules/i.test(line)) continue
+    return true
+  }
+  return false
+}
+
+/**
+ * The program an npm or pnpm `.cmd` / `.bat` shim starts:
+ * 1. Relative `%dp0%\...` or `%~dp0\...` targets (including pnpm 12 `%_PNPM_ESC%` escapes);
+ * 2. Without custom SET assignments, cross-drive absolute pnpm 12 / Yarn / Scoop `%*` forwarding lines.
  */
 export function shimTarget(text: string, shim: string): string | null {
-  const quoted = [...text.matchAll(/"%~?dp0%?\\([^"%]+)"/g)].map((match) => match[1] ?? '')
-  const target = quoted
-    .filter((file) => !/^node(?:\.exe)?$/i.test(path.win32.basename(file)))
+  // pnpm 12 batchless shims escape `!` / `^` in target paths using `%_PNPM_ESC%`.
+  const normalizedText = text.includes('_PNPM_ESC') ? text.replaceAll('%_PNPM_ESC%', '') : text
+  const quoted = [...normalizedText.matchAll(/"%~?dp0%?[\\/]*([^"%\\/][^"%]*)"/gi)].map(
+    (match) => match[1] ?? '',
+  )
+  const relativeTarget = quoted
+    .filter((file) => !RUNTIME_BIN_RE.test(path.win32.basename(file)))
     .at(-1)
-  return target ? path.win32.resolve(path.win32.dirname(shim), target) : null
+  if (relativeTarget) return path.win32.resolve(path.win32.dirname(shim), relativeTarget)
+
+  const lines = normalizedText.split(/\r?\n/)
+  if (hasCustomSet(lines)) return null
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!.trim()
+    if (!line || /^@?rem\b/i.test(line) || line.startsWith('::')) continue
+    if (!line.includes('%*')) continue
+    const segment = lastBatchSegment(line)
+      .replace(/^@+/, '')
+      .replace(/^call\s+/i, '')
+      .trim()
+    const tokens = splitCmdTokens(segment)
+    const starIndex = tokens.indexOf('%*')
+    if (starIndex < 1) continue
+    const beforeStar = tokens.slice(0, starIndex)
+    const candidate = beforeStar.at(-1)!
+    if (candidate.includes('%')) continue
+    if (beforeStar.length === 2) {
+      const runner = beforeStar[0]!
+      if (!/^%_prog%$/i.test(runner) && !RUNTIME_BIN_RE.test(path.win32.basename(runner))) continue
+    } else if (beforeStar.length > 2) {
+      continue
+    }
+    if (path.win32.isAbsolute(candidate) && !RUNTIME_BIN_RE.test(path.win32.basename(candidate))) {
+      return path.win32.normalize(candidate)
+    }
+  }
+  return null
 }
 
 /** On Windows, an `.exe` as found or the target of a shim; elsewhere the path as found. */
@@ -251,7 +469,17 @@ export function packageCli(command: string, installedAt: readonly string[] = [])
   return {
     command,
     pinsVersion: false,
-    resolve: async (found, platform, files, node) => {
+    resolve: async (found, platform, files, node, env) => {
+      if (platform === 'win32' && /\.(?:cmd|bat)$/i.test(found)) {
+        const text = await files.readText(found, SHIM_LIMIT).catch(() => null)
+        const electron = text === null ? null : electronCmdShim(text, found, env)
+        if (electron && (await files.isFile(electron.runner))) {
+          const asar = asarArchiveOf(electron.path, platform)
+          const scriptExists =
+            (await files.isFile(electron.path)) || (asar !== null && (await files.isFile(asar)))
+          if (scriptExists) return electron
+        }
+      }
       const file = await startable(found, platform, files)
       if (!file || platform !== 'win32' || isWindowsProgram(file)) {
         return file ? { path: file, env: {} } : null
@@ -275,6 +503,17 @@ export function packageCli(command: string, installedAt: readonly string[] = [])
 export type CliVersion = { version: string } | { error: string }
 /** Asks `<program> <words> --version`; `words` name the script a runner such as Node.js runs. */
 export type CliProbe = (program: string, env: Env, words?: readonly string[]) => Promise<CliVersion>
+
+type TransientFailure = 'timeout' | 'start' | 'busy' | 'signal' | null
+
+function transientOf(result: ProgramRun): TransientFailure {
+  if (result.timedOut) return 'timeout'
+  if (result.error) {
+    return isTransientSpawnBusyFailure(result.errorCode, result.error) ? 'busy' : 'start'
+  }
+  if (result.signal || result.aborted) return 'signal'
+  return null
+}
 
 export interface CliVersionsOptions {
   platform: Platform
@@ -321,9 +560,12 @@ export class CliVersions {
   }
 
   async probe(program: string, env: Env, words: readonly string[] = []): Promise<CliVersion> {
-    // A script changes, not the runner that runs it.
+    // A script changes, not the runner that runs it. For entries packed inside an Electron `.asar`
+    // archive (which Node's `stat` cannot descend into), stat the archive file itself.
     const file = words.at(-1) ?? program
-    const info = await (this.options.stat ?? ((file) => stat(file).catch(() => null)))(file)
+    const statFile = this.options.stat ?? ((target: string) => stat(target).catch(() => null))
+    const asar = asarArchiveOf(file, this.options.platform)
+    const info = (await statFile(file)) ?? (asar ? await statFile(asar) : null)
     if (!info) return { error: t('agent.program.fileNotFound', { file }) }
     const key = [program, ...words, info.size, info.mtimeMs].join('\0')
     let entry = this.answers.get(key)
@@ -338,8 +580,15 @@ export class CliVersions {
         }
         const first = await this.ask(program, words, env)
         if (!first.transient) return first.answer
+        if (first.transient === 'busy' && !this.options.run) {
+          // `runProgram` already retried transient EBUSY/ETXTBSY with backoff; never cache a
+          // persistent busy lock permanently for this binary stat.
+          if (this.answers.get(key)?.answer === asked) this.answers.delete(key)
+          return first.answer
+        }
         const second = await this.ask(program, words, env)
-        const kept = !second.transient || second.transient === first.transient
+        const kept =
+          !second.transient || (second.transient !== 'busy' && second.transient === first.transient)
         if (!kept && this.answers.get(key)?.answer === asked) this.answers.delete(key)
         return second.answer
       })
@@ -354,7 +603,7 @@ export class CliVersions {
     program: string,
     words: readonly string[],
     env: Env,
-  ): Promise<{ answer: CliVersion; transient: 'timeout' | 'start' | 'signal' | null }> {
+  ): Promise<{ answer: CliVersion; transient: TransientFailure }> {
     const timeoutMs = this.options.timeoutMs ?? 10_000
     const name = path.basename(words.at(-1) ?? program).replace(/\.(?:exe|com)$/i, '')
     const result = await (this.options.run ?? runProgram)({
@@ -366,13 +615,7 @@ export class CliVersions {
       timeoutMs,
     })
     const failure = programFailure(name, result, timeoutMs)
-    const transient = result.timedOut
-      ? 'timeout'
-      : result.error
-        ? 'start'
-        : result.signal || result.aborted
-          ? 'signal'
-          : null
+    const transient = transientOf(result)
     if (failure) return { answer: { error: failure }, transient }
     const version = parseCliVersion(result.stdout)
     const answer = version ? { version } : { error: t('agent.program.noVersion', { name }) }
@@ -386,6 +629,8 @@ export interface FoundCli {
   env: Record<string, string>
   /** The program that runs the CLI, a script, such as Node.js. */
   runner?: string
+  /** Extra runtime arguments passed to `runner` before the CLI script path. */
+  runnerArgs?: string[]
 }
 
 export interface FindCliContext {
@@ -469,7 +714,13 @@ export async function findInstalledCli(
 
 /** The program found as the adapter would run it, asked its version. */
 async function askCli(cli: AdapterCli, found: string, ctx: FindCliContext): Promise<FoundCli> {
-  const resolved = await cli.resolve(found, ctx.platform, ctx.files, ctx.node?.nodePath ?? null)
+  const resolved = await cli.resolve(
+    found,
+    ctx.platform,
+    ctx.files,
+    ctx.node?.nodePath ?? null,
+    ctx.env,
+  )
   if (!resolved) {
     return {
       installed: { path: found, version: null, variable: null, problem: { kind: 'unsupported' } },
@@ -477,6 +728,7 @@ async function askCli(cli: AdapterCli, found: string, ctx: FindCliContext): Prom
     }
   }
   const { runner } = resolved
+  const runnerArgs = resolved.runnerArgs?.length ? resolved.runnerArgs : undefined
   if (!runner) {
     const checkDesktopApp =
       ctx.isDesktopApp ?? ((candidate: string) => isDesktopAppBinary(candidate, ctx.platform))
@@ -492,12 +744,13 @@ async function askCli(cli: AdapterCli, found: string, ctx: FindCliContext): Prom
   }
   const env = { ...ctx.env, ...resolved.env }
   const answer = runner
-    ? await ctx.probe(runner, env, [resolved.path])
+    ? await ctx.probe(runner, env, [...(runnerArgs ?? []), resolved.path])
     : await ctx.probe(resolved.path, env)
   return {
     installed: answered({ path: resolved.path, variable: null }, answer),
     env: resolved.env,
     ...(runner ? { runner } : {}),
+    ...(runnerArgs ? { runnerArgs } : {}),
   }
 }
 

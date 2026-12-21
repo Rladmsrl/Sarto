@@ -200,7 +200,7 @@ describe('antigravityModelRequests', () => {
     expect((raw.records[0] as { callId: string }).callId).toBe('call-0')
   })
 
-  it('falls back to in-memory ACP messages when no local conversation DB exists', async () => {
+  it('falls back to in-memory ACP messages with acp: prefixed raw handles and keeps gen: SQLite-only', async () => {
     const store = new AcpMessages(() => 1_000)
     store.add('antigravity', 'out', {
       jsonrpc: '2.0',
@@ -208,9 +208,23 @@ describe('antigravityModelRequests', () => {
       method: 'session/prompt',
       params: { sessionId: 'no-db', prompt: [{ type: 'text', text: 'hello' }] },
     })
+    store.add('antigravity', 'in', {
+      jsonrpc: '2.0',
+      id: 1,
+      result: { stopReason: 'end_turn' },
+    })
     const reader = antigravityModelRequests({ home, fallback: acpModelRequests(store) })
     const page = await reader.page(target('no-db'), null)
     expect(page?.source).toBe('acp')
     expect(page?.turns).toHaveLength(1)
+    const fallbackHandle = page?.turns[0]?.requests[0]?.raw
+    expect(fallbackHandle).toMatch(/^acp:/)
+
+    // Prefixed fallback handle routes cleanly to the ACP fallback store.
+    const rawFallback = await reader.raw(target('no-db'), fallbackHandle!, false)
+    expect(rawFallback.records.length).toBeGreaterThan(0)
+
+    // Missing SQLite handle with gen: prefix throws noSessionFile rather than falling through to ACP.
+    await expect(reader.raw(target('no-db'), 'gen:0', false)).rejects.toThrow()
   })
 })

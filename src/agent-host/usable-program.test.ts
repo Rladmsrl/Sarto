@@ -34,7 +34,7 @@ function context(def: AgentDefinition, options: Options): DetectContext & { aske
     env: options.env ?? { PATH: '/usr/local/bin:/usr/bin', HOME: '/home/me' },
     nodeRuntime: { command: '/sarto/electron', env: {} },
     binaryOverride: null,
-    node: { nodePath: '/usr/bin/node', nodeVersion: '24.11.0', npmPath: '/usr/bin/npm' },
+    node: { nodePath: '/usr/bin/node', nodeVersion: '24.22.3', npmPath: '/usr/bin/npm' },
     adaptersDir: '/home/me/.sarto/harnesses',
     versions: options.versions ?? { wanted: '0.2.2-rc.2', floor: true },
     isExecutable: async (file) => file in programs,
@@ -137,7 +137,7 @@ describe('several programs of the name on PATH', () => {
     const found = await detectAgent(
       DEEPSEEK,
       context(DEEPSEEK, {
-        programs: { '/usr/local/bin/dsh': '0.3.0', '/usr/bin/dsh': '0.2.2-rc.3' },
+        programs: { '/usr/local/bin/dsh': '0.4.0', '/usr/bin/dsh': '0.2.2-rc.3' },
       }),
     )
     expect(found).toMatchObject({

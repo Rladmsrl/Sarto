@@ -17,6 +17,7 @@ import {
   parseShortstat,
   pickRemote,
   resolvePushTarget,
+  type PorcelainEntries,
   type PorcelainStatus,
 } from './parse'
 
@@ -42,6 +43,8 @@ export interface StatusContext {
   exec: Exec
   cache: RepoCache
   now(): number
+  /** Overrides `lstat` for fingerprinting in tests. */
+  lstat?: (path: string) => Promise<{ size: number; mtimeMs: number }>
 }
 
 const COMMIT_LIMIT = 20
@@ -78,21 +81,44 @@ export interface StatusRead {
    * a rewritten line, or one file swapped for another.
    */
   fingerprint: string
+  /** Wall-clock execution time of `git status` in milliseconds. */
+  statusDurationMs: number
+  /** Unique changed/untracked entry count. */
+  changedCount: number
+  /** True when `status.changes.untracked` reflects exact individual file counts. */
+  untrackedExact: boolean
+}
+
+interface FingerprintRead {
+  fingerprint: string
+  untrackedCount: number
+  untrackedExact: boolean
 }
 
 /** Runs one refresh. Throws a CommandError when git fails; a non-repository is a result. */
 export async function readStatus(ctx: StatusContext): Promise<StatusRead> {
   const info = await resolveRepo(ctx)
-  if (!info) return { status: emptyStatus(ctx.projectPath, ctx.now()), fingerprint: '' }
+  if (!info) {
+    return {
+      status: emptyStatus(ctx.projectPath, ctx.now()),
+      fingerprint: '',
+      statusDurationMs: 0,
+      changedCount: 0,
+      untrackedExact: true,
+    }
+  }
 
+  const statusStartedAt = ctx.now()
   const [statusResult, operation, lastFetchedAt, config] = await Promise.all([
     git(ctx, ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=normal']),
     readOperation(info.gitDir),
     readLastFetchedAt(info),
     readConfig(ctx, info),
   ])
+  const statusDurationMs = statusResult.durationMs ?? Math.max(0, ctx.now() - statusStartedAt)
   const porcelain = expectOk('git status', statusResult).stdout
   const parsed = parsePorcelainStatus(porcelain)
+  const entries = parsePorcelainEntries(porcelain)
   const unborn = parsed.oid === null
   // An unborn branch has a name in git's output but no commit to show or compare.
   const branch = unborn ? null : parsed.branch
@@ -109,10 +135,10 @@ export async function readStatus(ctx: StatusContext): Promise<StatusRead> {
   }
 
   const hasTrackedChanges = parsed.staged + parsed.unstaged + parsed.conflicted > 0
-  const [diffStat, baseRef, fingerprint] = await Promise.all([
+  const [diffStat, baseRef, fingerprintRead] = await Promise.all([
     hasTrackedChanges && !unborn ? readShortstat(ctx) : { insertions: 0, deletions: 0 },
     unborn ? null : resolveBaseRef(ctx, remote?.name ?? null),
-    readFingerprint(ctx, info, porcelain),
+    readFingerprint(ctx, info, entries),
   ])
 
   const onBase =
@@ -123,6 +149,8 @@ export async function readStatus(ctx: StatusContext): Promise<StatusRead> {
     unborn ? [] : readCommits(ctx, comparedBase, upstream),
   ])
 
+  const changedCount = entries.paths.length + fingerprintRead.untrackedCount
+
   return {
     status: {
       projectPath: ctx.projectPath,
@@ -130,7 +158,7 @@ export async function readStatus(ctx: StatusContext): Promise<StatusRead> {
       head: { branch, oid: parsed.oid, detached: parsed.detached },
       upstream,
       base,
-      changes: changeCounts(parsed, diffStat),
+      changes: changeCounts(parsed, diffStat, fingerprintRead.untrackedCount),
       operation,
       commits,
       remote,
@@ -140,18 +168,22 @@ export async function readStatus(ctx: StatusContext): Promise<StatusRead> {
       updatedAt: ctx.now(),
       stale: false,
     },
-    fingerprint,
+    fingerprint: fingerprintRead.fingerprint,
+    statusDurationMs,
+    changedCount,
+    untrackedExact: fingerprintRead.untrackedExact,
   }
 }
 
 function changeCounts(
   parsed: PorcelainStatus,
   stat: { insertions: number; deletions: number },
+  untrackedCount: number,
 ): GitStatus['changes'] {
   return {
     staged: parsed.staged,
     unstaged: parsed.unstaged,
-    untracked: parsed.untracked,
+    untracked: untrackedCount,
     conflicted: parsed.conflicted,
     insertions: stat.insertions,
     deletions: stat.deletions,
@@ -162,10 +194,10 @@ function changeCounts(
 async function readFingerprint(
   ctx: StatusContext,
   info: RepoInfo,
-  porcelain: string,
-): Promise<string> {
-  const entries = parsePorcelainEntries(porcelain)
+  entries: PorcelainEntries,
+): Promise<FingerprintRead> {
   let untracked = entries.untrackedPaths
+  let untrackedExact = true
   if (entries.folders.length > 0) {
     // Status lists an untracked folder as one entry, so its files come from their own listing.
     const listed = await ctx.exec('git', ['ls-files', '--others', '--exclude-standard', '-z'], {
@@ -173,16 +205,24 @@ async function readFingerprint(
       timeoutMs: GIT_TIMEOUT_MS,
       maxBuffer: UNTRACKED_LIST_MAX_BUFFER,
     })
-    untracked =
+    const expanded =
       listed.failure === null && listed.code === 0
         ? listed.stdout.split('\0').filter(Boolean)
-        : [...untracked, ...entries.folders]
+        : null
+    if (expanded !== null && expanded.length > 0) {
+      untracked = expanded
+      untrackedExact = !expanded.some((entry) => entry.endsWith('/'))
+    } else {
+      untracked = [...untracked, ...entries.folders]
+      untrackedExact = false
+    }
   }
   const paths = [...entries.paths, ...untracked]
+  const statFile = ctx.lstat ?? lstat
   const looked = await Promise.all(
     paths.slice(0, FINGERPRINT_FILES).map(async (path) => {
       try {
-        const file = await lstat(join(info.root, path))
+        const file = await statFile(join(info.root, path))
         return `${file.size}:${file.mtimeMs}`
       } catch {
         return 'missing'
@@ -198,7 +238,11 @@ async function readFingerprint(
       .update(looked[i] ?? '')
       .update('\0'),
   )
-  return hash.digest('hex')
+  return {
+    fingerprint: hash.digest('hex'),
+    untrackedCount: untracked.length,
+    untrackedExact,
+  }
 }
 
 function git(ctx: StatusContext, args: string[]): Promise<ExecResult> {
@@ -214,10 +258,34 @@ async function exists(path: string): Promise<boolean> {
   }
 }
 
+async function hasNestedGitBoundary(projectPath: string, cachedRoot: string): Promise<boolean> {
+  let current = resolve(projectPath)
+  const target = resolve(cachedRoot)
+  while (current !== target) {
+    try {
+      await lstat(join(current, '.git'))
+      return true
+    } catch {
+      // No .git entry at this level.
+    }
+    const parent = resolve(current, '..')
+    if (parent === current) break
+    current = parent
+  }
+  return false
+}
+
 async function resolveRepo(ctx: StatusContext): Promise<RepoInfo | null> {
   const cached = ctx.cache.repo
-  if (cached && (await exists(join(cached.gitDir, 'HEAD')))) return cached
+  if (
+    cached &&
+    (await exists(join(cached.gitDir, 'HEAD'))) &&
+    !(await hasNestedGitBoundary(ctx.projectPath, cached.root))
+  ) {
+    return cached
+  }
   ctx.cache.repo = null
+  ctx.cache.config = null
 
   const result = await git(ctx, [
     'rev-parse',
@@ -245,7 +313,7 @@ async function resolveRepo(ctx: StatusContext): Promise<RepoInfo | null> {
 }
 
 // Where the user's own settings live, such as push.default; system-wide ones are not watched.
-function globalConfigFiles(): string[] {
+export function globalConfigFiles(): string[] {
   const explicit = process.env.GIT_CONFIG_GLOBAL
   if (explicit) return [explicit]
   const xdg = process.env.XDG_CONFIG_HOME || join(homedir(), '.config')
@@ -274,7 +342,7 @@ async function readConfig(ctx: StatusContext, info: RepoInfo): Promise<[string, 
   return entries
 }
 
-async function fileSignature(path: string): Promise<string> {
+export async function fileSignature(path: string): Promise<string> {
   try {
     const info = await stat(path)
     return `${info.mtimeMs}:${info.size}`

@@ -1176,6 +1176,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
   relayToken?.update()
   const clockJump = watchClockJump((jumpMs) => {
     log.info(`Wall clock jumped forward by ${Math.round(jumpMs / 1000)}s; resuming connections`)
+    cloud?.onResume(jumpMs)
     relayToken?.resume()
     running.resume()
   })
@@ -1247,13 +1248,14 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         relayToken?.stop()
         cloudTheme?.stop()
         cloud?.stop()
+        const cloudFlushed = cloud?.flush()
         agentHostLink.stop()
         const gameStopped = gameLink?.stop()
         selfUpdater?.stop()
         priceUpdates.stop()
         await syncService?.stop()
         await running.stop()
-        await Promise.all([settings.flush(), marketKeys.flush(), gameStopped])
+        await Promise.all([cloudFlushed, settings.flush(), marketKeys.flush(), gameStopped])
         // Held until now, so a daemon that starts meanwhile cannot run hosts beside these.
         await release(server, options.controlSocket)
         log.info('Stopped')

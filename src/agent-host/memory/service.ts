@@ -25,7 +25,13 @@ import {
 import type { Platform } from '@shared/platform'
 import { pathKey } from '../paths'
 import { writeFileAtomic, type LogFn } from '../storage'
-import { claudeMemoryDir, readClaudeMemory, type ClaudeMemory } from './claude-import'
+import {
+  ClaudeMemoryCache,
+  claudeMemoryDir,
+  mapBounded,
+  readClaudeMemory,
+  type ClaudeMemory,
+} from './claude-import'
 import { formatEntry, newId, normalizeBody, oneLine, parseEntry } from './entry-file'
 import { MemoryError } from './errors'
 import { indexText } from './index-text'
@@ -50,6 +56,8 @@ const UNDO_VERSION = 1
 const UNDO_KEPT = 500
 const UNDO_DAYS = 30
 const DAY_MS = 24 * 60 * 60 * 1000
+/** Max concurrent directory/project filesystem operations during `importScan()`. */
+const IMPORT_SCAN_CONCURRENCY = 8
 /** `<time in base 36>-<8 hex>`, so names sort by when they were made. */
 const UNDO_ID = /^[0-9a-z]{9}-[0-9a-f]{8}$/
 const PLATFORM = process.platform as Platform
@@ -122,6 +130,11 @@ export class MemoryService {
   private tail: Promise<unknown> = Promise.resolve()
   /** Files already logged as unreadable, so a read of the layer logs each once. */
   private readonly warned = new Set<string>()
+  private importScanInFlight: { key: string; promise: Promise<MemoryImportScan> } | null = null
+  private scanVersion = 0
+  /** Stat-validated cache for external Claude Code memory folders and deduplicated warnings. */
+  private readonly claudeCache = new ClaudeMemoryCache()
+  private readonly refusedImportWarnings = new Map<string, string>()
 
   constructor(private readonly deps: MemoryServiceDeps) {}
 
@@ -136,6 +149,7 @@ export class MemoryService {
   }
 
   private changed(): void {
+    this.scanVersion++
     for (const listener of this.listeners) {
       try {
         listener()
@@ -384,14 +398,19 @@ export class MemoryService {
   // Reading.
 
   async overview(): Promise<MemoryOverview> {
-    const projects = await Promise.all(
-      this.deps.projects().map(async (project) => ({
-        path: project.path,
-        name: project.name,
-        count: (await this.ids(this.projectLayer(project))).length,
-      })),
-    )
-    const [global, scan] = await Promise.all([this.list({ layer: 'global' }), this.importScan()])
+    const readProjects = () =>
+      Promise.all(
+        this.deps.projects().map(async (project) => ({
+          path: project.path,
+          name: project.name,
+          count: (await this.ids(this.projectLayer(project))).length,
+        })),
+      )
+    const [projects, global, scan] = await Promise.all([
+      readProjects(),
+      this.list({ layer: 'global' }),
+      this.importScan(),
+    ])
     const importable = scan.sources.reduce((sum, source) => sum + source.entries.length, 0)
     return { enabled: this.on, global, projects, importable }
   }
@@ -607,62 +626,127 @@ export class MemoryService {
     return sha256(`${agentId}\u0000${pathKey(project, PLATFORM)}\u0000${file}`).slice(0, 32)
   }
 
-  /** The title and body of what the project's and global memory hold, to skip copies of them. */
-  private async heldContent(project: { path: string; name: string }): Promise<Set<string>> {
-    const [own, global] = await Promise.all([
-      this.readLayer(this.projectLayer(project)),
-      this.readLayer(this.globalLayer()),
-    ])
-    return new Set([...own, ...global].map(contentKey))
-  }
-
-  /** The entry as an import writes it, or null with a log line when it would be refused. */
-  private importable(memory: ClaudeMemory): MemoryDraft | null {
+  /** The entry as an import writes it, or null with a deduplicated warning when it would be refused. */
+  private importable(folder: string, memory: ClaudeMemory): MemoryDraft | null {
+    const warningKey = `${folder}\u0000${memory.file}`
     try {
-      return this.clean(memory.draft)
+      const cleaned = this.clean(memory.draft)
+      this.refusedImportWarnings.delete(warningKey)
+      return cleaned
     } catch (error) {
-      this.deps.log('warn', `Memory import passes over ${memory.file}: ${(error as Error).message}`)
+      const message = (error as Error).message
+      const signature = `${memory.modifiedAt}:${message}`
+      if (this.refusedImportWarnings.get(warningKey) !== signature) {
+        this.refusedImportWarnings.set(warningKey, signature)
+        this.deps.log('warn', `Memory import passes over ${memory.file}: ${message}`)
+      }
       return null
     }
   }
 
   async importScan(): Promise<MemoryImportScan> {
     const projects = this.deps.projects()
-    const sources: MemoryImportSource[] = []
-    const held = new Map<string, Set<string>>()
-    // Two agents may share a config folder, whose entries are listed once, under the first.
-    const read = new Set<string>()
-    for (const agent of this.deps.claudeAgents()) {
-      for (const project of projects) {
-        const folder = claudeMemoryDir(agent.configDir, project.path)
-        const real = await realpath(folder).catch(() => folder)
-        if (read.has(real)) continue
-        read.add(real)
-        const memories = await readClaudeMemory(folder, this.deps.log)
-        if (memories.length === 0) continue
-        if (!held.has(project.path)) held.set(project.path, await this.heldContent(project))
-        const there = held.get(project.path)!
-        const entries = memories.flatMap((memory) => {
-          const draft = this.importable(memory)
-          if (!draft || there.has(contentKey(draft))) return []
-          return [
-            {
-              key: this.importKey(agent.agentId, project.path, memory.file),
-              title: draft.title,
-              description: draft.description,
-              aboutUser: memory.aboutUser,
-            },
-          ]
-        })
-        if (entries.length === 0) continue
-        sources.push({
-          agentId: agent.agentId,
-          agentName: agent.name,
-          project: project.path,
-          projectName: project.name,
-          entries,
-        })
+    const agents = this.deps.claudeAgents()
+    const key = [
+      String(this.scanVersion),
+      projects.map((project) => `${project.path}\0${project.name}`).join('\n'),
+      agents.map((agent) => `${agent.agentId}\0${agent.configDir}`).join('\n'),
+    ].join('\u0001')
+    if (this.importScanInFlight && this.importScanInFlight.key === key) {
+      return this.importScanInFlight.promise
+    }
+    const promise = this.runImportScan(agents, projects).finally(() => {
+      if (this.importScanInFlight?.promise === promise) this.importScanInFlight = null
+    })
+    this.importScanInFlight = { key, promise }
+    return promise
+  }
+
+  private async runImportScan(
+    agents: { agentId: AgentId; name: string; configDir: string }[],
+    projects: { path: string; name: string }[],
+  ): Promise<MemoryImportScan> {
+    const pairs = agents.flatMap((agent) =>
+      projects.map((project) => ({
+        agent,
+        project,
+        folder: claudeMemoryDir(agent.configDir, project.path),
+      })),
+    )
+    if (pairs.length === 0) return { sources: [] }
+
+    // Probe candidate memory folders with bounded concurrency and drop missing folders early.
+    const probed = await mapBounded(pairs, IMPORT_SCAN_CONCURRENCY, async (pair) => {
+      try {
+        const real = await realpath(pair.folder)
+        return { ...pair, real }
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        if (code === 'ENOENT' || code === 'ENOTDIR') {
+          this.claudeCache.delete(pair.folder)
+          return null
+        }
+        return { ...pair, real: pair.folder }
       }
+    })
+
+    // Deduplicate symlinked/shared folders in deterministic (agent, project) order.
+    const seenReal = new Set<string>()
+    const targets: NonNullable<(typeof probed)[number]>[] = []
+    for (const entry of probed) {
+      if (!entry || seenReal.has(entry.real)) continue
+      seenReal.add(entry.real)
+      targets.push(entry)
+    }
+    if (targets.length === 0) return { sources: [] }
+
+    const scanned = await mapBounded(targets, IMPORT_SCAN_CONCURRENCY, async (target) => ({
+      target,
+      memories: await readClaudeMemory(target.folder, this.deps.log, this.claudeCache),
+    }))
+    const nonEmpty = scanned.filter((item) => item.memories.length > 0)
+    if (nonEmpty.length === 0) return { sources: [] }
+
+    // Read global memory once and each referenced project layer once with bounded concurrency.
+    const uniqueProjects = new Map<string, { path: string; name: string }>()
+    for (const item of nonEmpty) {
+      uniqueProjects.set(item.target.project.path, item.target.project)
+    }
+    const [globalEntries, projectHeldEntries] = await Promise.all([
+      this.readLayer(this.globalLayer()),
+      mapBounded([...uniqueProjects.values()], IMPORT_SCAN_CONCURRENCY, async (project) => {
+        const own = await this.readLayer(this.projectLayer(project))
+        return [project.path, new Set(own.map(contentKey))] as const
+      }),
+    ])
+    const globalHeld = new Set(globalEntries.map(contentKey))
+    const projectHeld = new Map<string, Set<string>>(projectHeldEntries)
+
+    const sources: MemoryImportSource[] = []
+    for (const { target, memories } of nonEmpty) {
+      const ownHeld = projectHeld.get(target.project.path)
+      const entries = memories.flatMap((memory) => {
+        const draft = this.importable(target.folder, memory)
+        if (!draft) return []
+        const content = contentKey(draft)
+        if (globalHeld.has(content) || ownHeld?.has(content)) return []
+        return [
+          {
+            key: this.importKey(target.agent.agentId, target.project.path, memory.file),
+            title: draft.title,
+            description: draft.description,
+            aboutUser: memory.aboutUser,
+          },
+        ]
+      })
+      if (entries.length === 0) continue
+      sources.push({
+        agentId: target.agent.agentId,
+        agentName: target.agent.name,
+        project: target.project.path,
+        projectName: target.project.name,
+        entries,
+      })
     }
     return { sources }
   }
@@ -701,12 +785,10 @@ export class MemoryService {
           own = await this.importPlan(layer)
           plans.set(layer.dir, own)
         }
-        const memories = await readClaudeMemory(
-          claudeMemoryDir(agent.configDir, known.path),
-          this.deps.log,
-        )
+        const folder = claudeMemoryDir(agent.configDir, known.path)
+        const memories = await readClaudeMemory(folder, this.deps.log, this.claudeCache)
         for (const memory of memories) {
-          const draft = this.importable(memory)
+          const draft = this.importable(folder, memory)
           if (!draft) continue
           const content = contentKey(draft)
           if (own.held.has(content) || globalPlan.held.has(content)) {

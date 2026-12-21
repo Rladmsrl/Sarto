@@ -401,6 +401,12 @@ export interface SessionRecord {
   customTitle?: string // the user's own title, which wins over the agent's
   cache?: PromptCache // the main thread's prompt cache as its last turn left it, for the sidebar
   model?: string // the model option as its last turn left it, which an estimate of the cache needs
+  /**
+   * Codex model pinned on the thread when compaction failed or was cancelled. Switching to a
+   * different model renews the Codex thread with carried history so pre-turn compaction runs on
+   * the new model instead of retrying the failing previous model.
+   */
+  codexStuckCompactionModel?: string
   /** Last known config option values (mode, model, effort, etc.), kept across wakes without a stored thread. */
   config?: Record<string, string | boolean>
   pinnedAt?: number // when the user pinned it, which orders the Pinned group
@@ -455,6 +461,8 @@ export interface SessionRecord {
   memorySentAt?: string
   /** Its agent said the conversation cannot be cut, as for an older Codex thread. */
   noRewind?: true
+  /** Its agent cannot fork this conversation to rewind past its first prompt (e.g. agy subagents). */
+  noForkRewind?: true
   /** When set, this local session runs its Claude Code process on another same-account computer. */
   modelHost?: ModelHostRef
 }
@@ -1160,6 +1168,9 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
       ...(isString(item.customTitle) ? { customTitle: item.customTitle } : {}),
       ...cacheOf(item.cache),
       ...(isString(item.model) ? { model: item.model } : {}),
+      ...(isString(item.codexStuckCompactionModel) && item.codexStuckCompactionModel.trim() !== ''
+        ? { codexStuckCompactionModel: item.codexStuckCompactionModel.trim() }
+        : {}),
       ...configValuesOf(item.config),
       ...(isTime(item.pinnedAt) ? { pinnedAt: item.pinnedAt } : {}),
       ...(isTime(item.archivedAt) ? { archivedAt: item.archivedAt } : {}),
@@ -1190,6 +1201,7 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
         ? { memorySentAt: item.memorySentAt }
         : {}),
       ...(item.noRewind === true ? { noRewind: true as const } : {}),
+      ...(item.noForkRewind === true ? { noForkRewind: true as const } : {}),
       ...(isRecord(item.modelHost) &&
       isString(item.modelHost.hostId) &&
       item.modelHost.hostId !== '' &&

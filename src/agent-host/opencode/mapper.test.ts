@@ -59,7 +59,7 @@ describe('a turn', () => {
     ])
     expect(root.state.session.usage).toMatchObject({
       used: 119 + 47 + 38 + 12672,
-      cost: { amount: 0, currency: 'USD' },
+      cost: null,
     })
     expect(root.state.session.lastRequest).toMatchObject({
       input: 119,
@@ -443,5 +443,41 @@ describe('ids and counts', () => {
       cacheWrite: 50,
     })
     expect(tokenTotals(undefined)).toBeNull()
+  })
+
+  it('ignores OpenCode zero-cost placeholders while preserving positive reported costs and clearing legacy zeros', () => {
+    const mapper = new SessionMapper(CWD)
+    const thread = new TestThread()
+    const model = { providerID: 'deepseek', id: 'deepseek-chat' }
+    const tokens = { input: 100, output: 20, reasoning: 0, cache: { read: 0, write: 0 } }
+    thread.state = {
+      ...thread.state,
+      session: {
+        ...thread.state.session,
+        // Legacy persisted OpenCode session that previously recorded placeholder $0.00.
+        usage: { used: 100, size: 128_000, cost: { amount: 0, currency: 'USD' }, tokens: null },
+      },
+    }
+
+    // OpenCode `cost: 0` updates do not record a confirmed $0.00, and the next step clears legacy $0.
+    for (const event of [
+      { type: 'session.usage.updated', data: { cost: 0 } },
+      { type: 'session.step.started', data: { assistantMessageID: 'msg_1', model } },
+      { type: 'session.step.ended', data: { assistantMessageID: 'msg_1', tokens } },
+    ] as const) {
+      const output = mapper.event(event, thread.context())
+      if (output) thread.apply(output)
+    }
+    expect(thread.state.session.usage?.cost).toBeNull()
+
+    // A positive reported cost is preserved and is never overwritten by a later zero placeholder.
+    for (const event of [
+      { type: 'session.usage.updated', data: { cost: 0.12 } },
+      { type: 'session.usage.updated', data: { cost: 0 } },
+    ] as const) {
+      const output = mapper.event(event, thread.context())
+      if (output) thread.apply(output)
+    }
+    expect(thread.state.session.usage?.cost).toEqual({ amount: 0.12, currency: 'USD' })
   })
 })

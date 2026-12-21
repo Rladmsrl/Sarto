@@ -1,13 +1,19 @@
 // Sarto's extension for Pi: where a session's tokens go, which of Sarto's tools Pi declares, and
 // the model scope it passes on.
 
-import { mkdtemp, rm } from 'node:fs/promises'
+import { access, mkdtemp, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { McpServer } from '../connection'
-import { DIRECT_TOOLS, piExtension, piServers } from './extension'
+import {
+  DIRECT_TOOLS,
+  SKILL_ROOTS_FILE_VARIABLE,
+  piExtension,
+  piServers,
+  writePiSkillRootsFile,
+} from './extension'
 
 const HELD = Symbol.for('sarto.session')
 const dirs: string[] = []
@@ -16,6 +22,7 @@ afterEach(async () => {
   delete (globalThis as Record<symbol, unknown>)[HELD]
   delete process.env.SARTO_MCP_SERVERS
   delete process.env.SARTO_MODEL_SCOPE
+  delete process.env[SKILL_ROOTS_FILE_VARIABLE]
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })))
 })
 
@@ -169,5 +176,48 @@ describe("Sarto's extension for Pi", () => {
     const none: unknown[] = []
     plain({ on: (...args: unknown[]) => none.push(args) })
     expect(none).toEqual([])
+  })
+
+  it('loads skill roots from manifest file via resources_discover, unlinks it, and survives reload (#7456)', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'sarto-pi-skills-'))
+    dirs.push(dir)
+    const skillRoots = Array.from(
+      { length: 150 },
+      (_, i) =>
+        `C:\\Users\\alice\\AppData\\Roaming\\Sarto\\marketplace\\skills\\local-00000000-0000-0000-0000-${String(i).padStart(12, '0')}-abcdef12`,
+    )
+    const manifest = await writePiSkillRootsFile(dir, skillRoots)
+    process.env[SKILL_ROOTS_FILE_VARIABLE] = manifest
+
+    const extension = await written()
+    const discoverHandlers: (() => { skillPaths?: string[] } | undefined)[] = []
+    const pi = {
+      on: (name: string, handler: () => { skillPaths?: string[] } | undefined) => {
+        if (name === 'resources_discover') discoverHandlers.push(handler)
+      },
+    }
+    extension(pi)
+
+    // Env var is cleared and temp manifest file is deleted right after loading.
+    expect(process.env[SKILL_ROOTS_FILE_VARIABLE]).toBeUndefined()
+    await expect(access(manifest)).rejects.toThrow()
+    expect(discoverHandlers).toHaveLength(1)
+    expect(discoverHandlers[0]!()).toEqual({ skillPaths: skillRoots })
+
+    // Reloading in the same Pi process keeps all 150 skill paths from globalThis without the file.
+    extension(pi)
+    expect(discoverHandlers).toHaveLength(2)
+    expect(discoverHandlers[1]!()).toEqual({ skillPaths: skillRoots })
+
+    // Without skill roots, resources_discover is not registered.
+    delete (globalThis as Record<symbol, unknown>)[HELD]
+    const plain = await written()
+    const plainHandlers: unknown[] = []
+    plain({
+      on: (name: string, handler: unknown) => {
+        if (name === 'resources_discover') plainHandlers.push(handler)
+      },
+    })
+    expect(plainHandlers).toEqual([])
   })
 })

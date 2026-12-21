@@ -3,6 +3,8 @@
 import type {
   BranchList,
   ChangedFile,
+  ChangeSelection,
+  ChangeTarget,
   CommitDetails,
   FileDiff,
   GitOperation,
@@ -17,6 +19,8 @@ import type {
 import type { GitEntry, ToolEntry, ToolKind } from '@shared/thread'
 import type { CommitContext } from './commit-context'
 import type { PullRequestContext } from './pull-request-context'
+
+export type { ChangeSelection, ChangeTarget }
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never
 
@@ -79,8 +83,12 @@ export interface GitServiceApi {
    * root, with a rename's old path, and leaves every other change, staged or not, as it was.
    */
   commitChanges(projectPath: string, message: string, paths: string[]): Promise<GitOperation>
-  /** Puts the changed files at `paths` back as HEAD has them; new files are deleted. */
-  discardChanges(projectPath: string, paths: string[]): Promise<GitOperation>
+  /**
+   * Puts the changed files named by `targets` back as HEAD has them; new files are deleted.
+   * Each target may be a repository-relative path (refused if multiple change records share it)
+   * or an explicit `{ path, status }` selection.
+   */
+  discardChanges(projectPath: string, targets: readonly ChangeTarget[]): Promise<GitOperation>
   createPullRequest(
     projectPath: string,
     draft: { title: string; body: string; base: string; draft: boolean },

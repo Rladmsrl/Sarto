@@ -12,8 +12,13 @@ import {
   AccountServiceError,
   DESKTOP_CLIENT,
   DEVICE_LIMIT,
+  isTransientRefreshError,
   newPkce,
   newState,
+  REFRESH_FAILURE_COOLDOWN_MS,
+  REFRESH_RETRY_WINDOW_MS,
+  REFRESH_TIMEOUT_MS,
+  retryRefresh,
   signedOutReason,
   signInFailure,
   type AccountApi,
@@ -23,15 +28,25 @@ import {
 } from './service'
 import {
   openToken,
+  peekAccount,
   readAccount,
   removeAccount,
   sealToken,
+  withAccountRefreshLock,
   writeAccount,
   type StoredAccount,
 } from './store'
 
 /** How long the browser has to come back before the loopback port closes. */
 export const SIGN_IN_TIMEOUT_MS = 10 * 60_000
+/** Short backoff delays (ms) when retrying a failed atomic write of a rotated refresh token. */
+const PERSIST_RETRY_DELAYS_MS: readonly number[] = [50, 150]
+/** Escalating backoff delays (ms) for background retries when flushing an unpersisted rotated token. */
+const PENDING_PERSIST_RETRY_DELAYS_MS: readonly number[] = [1_000, 5_000, 15_000, 30_000, 60_000]
+/** Default upper bound (ms) for waiting on local persistence during shutdown. */
+export const DEFAULT_FLUSH_TIMEOUT_MS = 3_000
+/** Maximum transient refresh failure cooldown (ms). */
+const MAX_REFRESH_COOLDOWN_MS = 60_000
 
 export interface AccountOptions {
   file: string
@@ -55,16 +70,47 @@ export interface AccountOptions {
   log: Logger
   timeoutMs?: number
   now?: () => number
+  /** Retry delays (ms) for transient refresh failures; defaults to `REFRESH_RETRY_DELAYS_MS`. */
+  refreshRetryDelaysMs?: readonly number[]
+  /** Grace window (ms) for transient refresh retries; defaults to `REFRESH_RETRY_WINDOW_MS`. */
+  refreshRetryWindowMs?: number
+  /** Per-request refresh timeout (ms) used to bound `flush()`; defaults to `REFRESH_TIMEOUT_MS`. */
+  refreshTimeoutMs?: number
+  /** Optional `writeAccount` override for deterministic persistence-failure tests. */
+  writeAccount?: (path: string, stored: StoredAccount) => Promise<void>
+  /** Backoff delays (ms) when retrying a failed `writeAccount` during refresh rotation. */
+  persistRetryDelaysMs?: readonly number[]
+  /** Backoff delays (ms) for background retries when flushing an unpersisted rotated token. */
+  pendingPersistRetryDelaysMs?: readonly number[]
 }
 
 /** The stored sign-in went while a request was out, as by Sign out. */
 class SignedOut extends Error {}
+
+/** Shutdown already started before a new refresh request was dispatched. */
+class AccountStopped extends Error {}
 
 /** The refresh token could not be decrypted, as in a data folder copied from another computer. */
 class TokenUnreadable extends Error {}
 
 /** System encryption (such as macOS Keychain) is temporarily locked/unavailable right now. */
 class CipherUnavailable extends Error {}
+
+interface PendingTokenPersist {
+  generation: number
+  accountId: string
+  /** Plaintext rotated refresh token retained in memory until disk catches up or is superseded. */
+  refreshToken: string
+  /** True once `this.stored` holds the sealed form of `refreshToken`. */
+  sealed: boolean
+  retryAttempts: number
+}
+
+type DiskWriteCheck =
+  | { kind: 'writable' }
+  | { kind: 'already-persisted' }
+  | { kind: 'external'; account: StoredAccount }
+  | { kind: 'stale' }
 
 /** A call that needs the Sarto account found the client signed out, or the service ended it. */
 export class NotSignedIn extends Error {
@@ -77,6 +123,21 @@ export class NotSignedIn extends Error {
 export class Account {
   private access: { token: string; expiresAt: number } | null = null
   private refreshing: { generation: number; promise: Promise<string> } | null = null
+  private reloadPending: Promise<void> | null = null
+  private reloading: Promise<void> | null = null
+  private refreshBackoffAbort: AbortController | null = null
+  private refreshStartedAt: number | null = null
+  private refreshPhase: 'idle' | 'starting' | 'request' | 'persisting' = 'idle'
+  private refreshAttemptStartedAt: number | null = null
+  private lastPersistedToken: string | null = null
+  private pendingPersist: PendingTokenPersist | null = null
+  private pendingPersistTimer: ReturnType<typeof setTimeout> | null = null
+  private flushingPendingPersist: Promise<void> | null = null
+  private persisting: Promise<void> = Promise.resolve()
+  private refreshFailures = 0
+  private refreshCooldownUntil = 0
+  private lastTransientError: Error | null = null
+  private stopped = false
   private signingIn: Loopback | null = null
   private signedOut: { reason: SignedOutReason | null; failure: SignInFailure | null } = {
     reason: null,
@@ -94,6 +155,7 @@ export class Account {
   ) {
     this.now = options.now ?? Date.now
     this.client = options.client ?? DESKTOP_CLIENT
+    this.lastPersistedToken = stored?.token ?? null
   }
 
   /** Reads the stored sign-in, without the network or decrypting its token. */
@@ -139,6 +201,24 @@ export class Account {
     return profile ? { id: profile.id, email: profile.email } : null
   }
 
+  /** Aborts scheduled retry backoff before sleep so stale retries do not fire after suspend. */
+  onSuspend(): void {
+    this.refreshBackoffAbort?.abort()
+  }
+
+  /**
+   * Aborts retry backoff after wake or a forward wall-clock jump when the current retry round has
+   * outlived the server grace window, without cancelling an in-flight HTTP request.
+   */
+  onResume(jumpMs?: number): void {
+    if (this.refreshStartedAt === null || !this.refreshBackoffAbort) return
+    const windowMs = this.options.refreshRetryWindowMs ?? REFRESH_RETRY_WINDOW_MS
+    const elapsed = this.now() - this.refreshStartedAt
+    if (elapsed < 0 || elapsed >= windowMs || (jumpMs !== undefined && jumpMs >= windowMs)) {
+      this.refreshBackoffAbort.abort()
+    }
+  }
+
   /**
    * Runs `call` with an access token of the signed-in account, for another of the account's
    * services: when `refused` says the service did not take the token, it is refreshed and `call`
@@ -173,7 +253,7 @@ export class Account {
     try {
       return await this.accessToken(refused)
     } catch (error) {
-      if (error instanceof AccountNetworkError) throw error
+      if (error instanceof AccountNetworkError || error instanceof AccountStopped) throw error
       await this.failed(error, generation)
       throw this.stored ? error : new NotSignedIn()
     }
@@ -188,7 +268,7 @@ export class Account {
     const generation = this.generation
     try {
       const me = await this.withToken((token) => this.options.api.me(token))
-      if (generation === this.generation) await this.update(me)
+      if (generation === this.generation) await this.update(me, generation)
     } catch (error) {
       await this.failed(error, generation)
     }
@@ -256,20 +336,30 @@ export class Account {
       this.cancelSignIn()
       return this.status()
     }
-    // After a refresh in flight, so the token revoked is the newest.
+    // Stop any scheduled retry backoff immediately, then wait for an in-flight HTTP refresh or
+    // reload so the token revoked is the newest.
+    this.refreshBackoffAbort?.abort()
+    this.clearPendingPersistTimer()
+    await this.reloadPending?.catch(() => undefined)
     await this.refreshing?.promise.catch(() => undefined)
+    await this.flushingPendingPersist?.catch(() => undefined)
     const stored = this.stored
     if (!stored) return this.status()
+    const generation = this.generation
     if (this.options.cloud()) {
       try {
-        await this.options.api.revoke(this.client, await openToken(stored, this.options.cipher))
+        const refreshToken =
+          this.pendingPersist && this.pendingPersist.generation === generation
+            ? this.pendingPersist.refreshToken
+            : await openToken(stored, this.options.cipher)
+        await this.options.api.revoke(this.client, refreshToken)
       } catch (error) {
         this.options.log.warn(
           `Signed out here, but could not sign out at the account service: ${(error as Error).message}`,
         )
       }
     }
-    if (this.stored === stored) await this.forget(null)
+    if (this.stored === stored && this.generation === generation) await this.forget(null)
     return this.status()
   }
 
@@ -308,20 +398,130 @@ export class Account {
   /** Reads the stored sign-in again, as after `sarto login` or `sarto logout` wrote it. */
   async reload(): Promise<void> {
     if (this.signingIn) return
-    const stored = await readAccount(this.options.file, (message) =>
-      this.options.log.warn(message),
-    ).catch(() => null)
-    const same =
-      stored?.profile.id === this.stored?.profile.id && stored?.token === this.stored?.token
-    if (same) return
-    this.generation++
-    this.stored = stored
-    this.access = null
-    this.emit()
+    if (this.reloadPending) return this.reloadPending
+    const run = (async () => {
+      this.refreshBackoffAbort?.abort()
+      // If disk already replaced or removed the account externally, switch immediately without
+      // blocking on the superseded account's in-flight refresh. For the same account, drain active
+      // refresh/flush work first so lock ordering stays acyclic with `accessToken()`.
+      const initialPeek = await peekAccount(this.options.file)
+      const sameAccount =
+        initialPeek.kind === 'ok' &&
+        this.stored !== null &&
+        initialPeek.account.profile.id === this.stored.profile.id
+      if (sameAccount) {
+        while (this.refreshing?.generation === this.generation || this.flushingPendingPersist) {
+          const active =
+            this.refreshing?.generation === this.generation
+              ? this.refreshing.promise
+              : this.flushingPendingPersist
+          await active?.catch(() => undefined)
+        }
+      }
+      const apply = (async () => {
+        const stored = await readAccount(this.options.file, (message) =>
+          this.options.log.warn(message),
+        ).catch(() => null)
+        const same =
+          stored?.profile.id === this.stored?.profile.id && stored?.token === this.stored?.token
+        if (same && (!this.hasPendingPersist() || this.pendingPersist?.sealed)) {
+          this.lastPersistedToken = stored?.token ?? null
+          this.clearPendingPersist()
+          return
+        }
+        // Disk still holds the pre-rotation token from before a failed write: retain the rotated
+        // in-memory credentials and retry flushing them instead of reverting to the consumed token.
+        if (
+          this.hasPendingPersist() &&
+          stored !== null &&
+          this.stored !== null &&
+          stored.profile.id === this.stored.profile.id &&
+          stored.token === this.lastPersistedToken
+        ) {
+          await this.flushPendingPersist({ retries: false })
+          return
+        }
+        this.generation++
+        this.stored = stored
+        this.lastPersistedToken = stored?.token ?? null
+        this.clearPendingPersist()
+        this.access = null
+        this.resetRefreshCooldown()
+        this.emit()
+      })().finally(() => {
+        this.reloading = null
+      })
+      this.reloading = apply
+      await apply
+    })().finally(() => {
+      this.reloadPending = null
+    })
+    this.reloadPending = run
+    return run
   }
 
   stop(): void {
+    this.stopped = true
+    this.refreshBackoffAbort?.abort()
+    this.clearPendingPersistTimer()
     this.cancelSignIn()
+  }
+
+  /**
+   * Aborts any scheduled retry backoff and waits for an in-flight refresh exchange and pending
+   * `account.json` write to finish so shutdown or update restarts do not strand a rotated refresh
+   * token in memory. When `timeoutMs` is omitted, an idle or local-only drain uses
+   * `DEFAULT_FLUSH_TIMEOUT_MS`, while an active refresh exchange extends the bound to cover the
+   * remaining refresh request timeout plus `DEFAULT_FLUSH_TIMEOUT_MS` for persistence.
+   */
+  async flush(timeoutMs?: number): Promise<void> {
+    this.refreshBackoffAbort?.abort()
+    this.clearPendingPersistTimer()
+    const effectiveTimeoutMs = timeoutMs ?? this.defaultFlushTimeoutMs()
+    const drain = async (): Promise<void> => {
+      await this.reloadPending?.catch(() => undefined)
+      await this.refreshing?.promise.catch(() => undefined)
+      await this.flushingPendingPersist?.catch(() => undefined)
+      await this.persisting.catch(() => undefined)
+      if (this.hasPendingPersist()) {
+        await this.flushPendingPersist({ retries: true })
+      }
+      await this.persisting.catch(() => undefined)
+    }
+    if (effectiveTimeoutMs <= 0) {
+      await drain()
+      return
+    }
+    let timer: ReturnType<typeof setTimeout> | null = null
+    try {
+      await Promise.race([
+        drain(),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, effectiveTimeoutMs)
+          timer.unref?.()
+        }),
+      ])
+    } finally {
+      if (timer !== null) clearTimeout(timer)
+    }
+  }
+
+  private defaultFlushTimeoutMs(): number {
+    const configured =
+      this.options.refreshTimeoutMs ??
+      (this.options.api as { refreshTimeoutMs?: unknown }).refreshTimeoutMs
+    const refreshTimeoutMs =
+      typeof configured === 'number' && Number.isFinite(configured)
+        ? Math.max(0, configured)
+        : REFRESH_TIMEOUT_MS
+    if (this.refreshPhase === 'request' && this.refreshAttemptStartedAt !== null) {
+      const elapsed = Math.max(0, this.now() - this.refreshAttemptStartedAt)
+      return Math.max(0, refreshTimeoutMs - elapsed) + DEFAULT_FLUSH_TIMEOUT_MS
+    }
+    if (this.refreshPhase === 'starting' && !this.stopped) {
+      return refreshTimeoutMs + DEFAULT_FLUSH_TIMEOUT_MS
+    }
+    return DEFAULT_FLUSH_TIMEOUT_MS
   }
 
   private async cameBack(
@@ -406,16 +606,19 @@ export class Account {
       profile: me.account,
       ...(await sealToken(tokens.refreshToken, this.options.cipher)),
     }
-    await writeAccount(this.options.file, stored)
+    await this.enqueuePersist(() => this.writeStoredAccount(stored))
     this.generation++
     this.stored = stored
+    this.lastPersistedToken = stored.token
+    this.clearPendingPersist()
     this.access = { token: tokens.accessToken, expiresAt: tokens.accessExpiresAt }
+    this.resetRefreshCooldown()
   }
 
   /** The account as the service has it now, kept when it changed. */
-  private async update(me: Me): Promise<void> {
+  private async update(me: Me, generation: number): Promise<void> {
     const stored = this.stored
-    if (!stored) return
+    if (!stored || generation !== this.generation) return
     const { profile } = stored
     if (
       profile.id === me.account.id &&
@@ -423,14 +626,70 @@ export class Account {
       profile.name === me.account.name &&
       profile.avatarUrl === me.account.avatarUrl
     ) {
+      if (this.hasPendingPersist()) {
+        await this.flushPendingPersist({ retries: false })
+      }
       return
     }
-    const next = { ...stored, profile: me.account }
-    this.stored = next
+    this.stored = { ...stored, profile: me.account }
     this.emit()
-    await writeAccount(this.options.file, next).catch((error: unknown) =>
-      this.options.log.error(`Could not write ${this.options.file}`, error),
+    let needsRetry = false
+    await withAccountRefreshLock(this.options.file, () =>
+      this.enqueuePersist(async () => {
+        if (generation !== this.generation || !this.stored) return
+        const pending =
+          this.pendingPersist && this.pendingPersist.generation === generation
+            ? this.pendingPersist
+            : null
+        const disk = await this.inspectDiskBeforeWrite(generation, null, this.stored.token)
+        if (generation !== this.generation || !this.stored) return
+        if (disk.kind === 'stale') {
+          if (pending && this.pendingPersist === pending) this.clearPendingPersist()
+          return
+        }
+        // Re-read `this.stored` inside the write queue so a concurrent refresh rotation is
+        // preserved, and adopt a newer token written by another process instead of clobbering it.
+        let base = this.stored
+        let adoptedExternal = false
+        if (disk.kind === 'external') {
+          adoptedExternal = true
+          base = disk.account
+          this.lastPersistedToken = disk.account.token
+          this.clearPendingPersist()
+        } else if (pending && !pending.sealed) {
+          try {
+            const sealed = await sealToken(pending.refreshToken, this.options.cipher)
+            if (generation !== this.generation || !this.stored) return
+            base = { ...this.stored, ...sealed }
+            pending.sealed = true
+          } catch (error) {
+            this.options.log.error(
+              `Could not encrypt rotated refresh token for ${this.options.file}`,
+              error,
+            )
+            this.stored = { ...this.stored, profile: me.account }
+            needsRetry = true
+            return
+          }
+        }
+        const next: StoredAccount = { ...base, profile: me.account }
+        this.stored = next
+        let persisted = true
+        await this.writeStoredAccount(next).catch((error: unknown) => {
+          persisted = false
+          this.options.log.error(`Could not write ${this.options.file}`, error)
+        })
+        if (persisted && generation === this.generation && this.stored) {
+          this.lastPersistedToken = next.token
+          if (!adoptedExternal && pending && this.pendingPersist === pending) {
+            this.clearPendingPersist()
+          }
+        } else if (!persisted && this.hasPendingPersist()) {
+          needsRetry = true
+        }
+      }),
     )
+    if (needsRetry) this.schedulePendingPersistRetry()
   }
 
   /** Runs `call` with an access token, refreshing it once more if the service refused it. */
@@ -450,58 +709,516 @@ export class Account {
   private accessToken(refused: string | null): Promise<string> {
     // Not even a token held from before: it is sent only to Sarto's services.
     if (!this.options.cloud()) return Promise.reject(new SignedOut())
-    const access = this.access
-    if (access && access.token !== refused && access.expiresAt > this.now()) {
-      return Promise.resolve(access.token)
-    }
     // One refresh at a time: each use of the refresh token replaces it, and a second use of the
-    // old one makes the service sign this client out.
+    // old one makes the service sign this client out. Join an active refresh for the current
+    // sign-in generation before inspecting `this.access` so concurrent callers never receive a
+    // token that is already being replaced.
     const generation = this.generation
     if (this.refreshing?.generation === generation) return this.refreshing.promise
-    const promise = this.refresh().finally(() => {
-      if (this.refreshing?.promise === promise) this.refreshing = null
-    })
-    this.refreshing = { generation, promise }
-    return promise
+    if (!this.reloading) {
+      const access = this.access
+      if (access && access.token !== refused && access.expiresAt > this.now()) {
+        if (this.hasPendingPersist()) {
+          return this.flushPendingPersist({ retries: false }).then(() => {
+            if (!this.options.cloud() || !this.stored || this.access?.token !== access.token) {
+              throw new SignedOut()
+            }
+            return access.token
+          })
+        }
+        return Promise.resolve(access.token)
+      }
+      if (this.refreshCooldownUntil > this.now()) {
+        return Promise.reject(
+          this.lastTransientError ??
+            new AccountNetworkError('Could not reach the account service; retrying shortly'),
+        )
+      }
+    }
+    if (this.stopped) return Promise.reject(new AccountStopped())
+    this.refreshPhase = 'starting'
+    const entry = { generation, promise: null as unknown as Promise<string> }
+    const run = (async () => {
+      try {
+        if (this.reloading) {
+          await this.reloading.catch(() => undefined)
+          if (!this.options.cloud()) throw new SignedOut()
+          const reloadedAccess = this.access
+          if (
+            reloadedAccess &&
+            reloadedAccess.token !== refused &&
+            reloadedAccess.expiresAt > this.now()
+          ) {
+            if (this.hasPendingPersist()) {
+              this.refreshPhase = 'persisting'
+              await this.flushPendingPersist({ retries: false })
+              if (
+                !this.options.cloud() ||
+                !this.stored ||
+                this.access?.token !== reloadedAccess.token
+              ) {
+                throw new SignedOut()
+              }
+            }
+            return reloadedAccess.token
+          }
+          if (this.refreshCooldownUntil > this.now()) {
+            throw (
+              this.lastTransientError ??
+              new AccountNetworkError('Could not reach the account service; retrying shortly')
+            )
+          }
+        }
+        return await this.refresh(refused)
+      } finally {
+        if (this.refreshing === entry) {
+          this.refreshing = null
+          this.refreshPhase = 'idle'
+          this.refreshAttemptStartedAt = null
+        }
+      }
+    })()
+    entry.promise = run
+    this.refreshing = entry
+    return run
   }
 
-  private async refresh(): Promise<string> {
-    const stored = this.stored
-    if (!stored) throw new SignedOut()
-    const generation = this.generation
-    if (stored.encrypted && !(await this.options.cipher.available())) {
+  /**
+   * Re-reads `account.json` before a refresh attempt or retry so a refresh token rotated or
+   * removed by another local process is observed before spending a stale token.
+   */
+  private async loadLatestRefreshToken(generation: number): Promise<string> {
+    if (!this.options.cloud() || generation !== this.generation || !this.stored) {
+      throw new SignedOut()
+    }
+    const peek = await peekAccount(this.options.file)
+    if (!this.options.cloud() || generation !== this.generation || !this.stored) {
+      throw new SignedOut()
+    }
+    if (peek.kind === 'missing') {
+      if (this.lastPersistedToken !== null) throw new SignedOut()
+    } else if (peek.kind === 'newer-version') {
+      throw new SignedOut()
+    } else if (peek.kind === 'ok') {
+      const disk = peek.account
+      if (disk.profile.id !== this.stored.profile.id) throw new SignedOut()
+      if (disk.token !== this.lastPersistedToken && disk.token !== this.stored.token) {
+        this.stored = disk
+        this.lastPersistedToken = disk.token
+        this.clearPendingPersist()
+      } else if (
+        this.pendingPersist &&
+        this.pendingPersist.generation === generation &&
+        this.pendingPersist.sealed &&
+        disk.token === this.stored.token
+      ) {
+        this.lastPersistedToken = disk.token
+        this.clearPendingPersist()
+      }
+    }
+    if (this.pendingPersist && this.pendingPersist.generation === generation) {
+      return this.pendingPersist.refreshToken
+    }
+    if (this.stored.encrypted && !(await this.options.cipher.available())) {
       throw new CipherUnavailable('System encryption is temporarily unavailable')
     }
-    let token: string
     try {
-      token = await openToken(stored, this.options.cipher)
+      return await openToken(this.stored, this.options.cipher)
     } catch (error) {
-      if (stored.encrypted && !(await this.options.cipher.available())) {
+      if (this.stored.encrypted && !(await this.options.cipher.available())) {
         throw new CipherUnavailable((error as Error).message)
       }
       throw new TokenUnreadable((error as Error).message)
     }
-    const info = await this.options.clientInfo().catch(() => undefined)
-    const tokens = await this.options.api.refresh(this.client, token, info)
-    const sealed = await sealToken(tokens.refreshToken, this.options.cipher)
-    if (generation !== this.generation || !this.stored) {
-      if (this.options.cloud()) {
-        void this.options.api.revoke(this.client, tokens.refreshToken).catch(() => undefined)
+  }
+
+  private async refresh(refused: string | null): Promise<string> {
+    if (!this.stored) throw new SignedOut()
+    if (this.stopped) throw new AccountStopped()
+    const generation = this.generation
+    let scheduleRetry = false
+    const accessToken = await withAccountRefreshLock(this.options.file, async () => {
+      if (!this.options.cloud() || generation !== this.generation || !this.stored) {
+        throw new SignedOut()
       }
-      throw new SignedOut()
+      const cached = this.access
+      if (cached && cached.token !== refused && cached.expiresAt > this.now()) {
+        return cached.token
+      }
+      if (this.stopped) throw new AccountStopped()
+      const abort = new AbortController()
+      this.refreshBackoffAbort = abort
+      this.refreshStartedAt = this.now()
+      let result: { kind: 'cached'; token: string } | { kind: 'rotated'; tokens: TokenSet }
+      try {
+        result = await retryRefresh(
+          async () => {
+            if (!this.options.cloud() || generation !== this.generation || !this.stored) {
+              throw new SignedOut()
+            }
+            const currentAccess = this.access
+            if (
+              currentAccess &&
+              currentAccess.token !== refused &&
+              currentAccess.expiresAt > this.now()
+            ) {
+              return { kind: 'cached' as const, token: currentAccess.token }
+            }
+            if (this.stopped) throw new AccountStopped()
+            const token = await this.loadLatestRefreshToken(generation)
+            const info = await this.options.clientInfo().catch(() => undefined)
+            if (this.stopped) throw new AccountStopped()
+            let rotated = false
+            this.refreshPhase = 'request'
+            this.refreshAttemptStartedAt = this.now()
+            try {
+              const tokens = await this.options.api.refresh(this.client, token, info)
+              rotated = true
+              return { kind: 'rotated' as const, tokens }
+            } finally {
+              this.refreshAttemptStartedAt = null
+              this.refreshPhase = rotated ? 'persisting' : 'starting'
+            }
+          },
+          {
+            delaysMs: this.options.refreshRetryDelaysMs,
+            windowMs: this.options.refreshRetryWindowMs,
+            now: this.now,
+            signal: abort.signal,
+          },
+        )
+      } catch (error) {
+        if (isTransientRefreshError(error) && generation === this.generation && this.stored) {
+          this.recordTransientRefreshFailure(error as Error)
+        }
+        throw error
+      } finally {
+        if (this.refreshBackoffAbort === abort) {
+          this.refreshBackoffAbort = null
+          this.refreshStartedAt = null
+        }
+      }
+      if (result.kind === 'cached') return result.token
+      const { tokens } = result
+      if (generation !== this.generation || !this.stored) {
+        if (this.options.cloud()) {
+          void this.options.api.revoke(this.client, tokens.refreshToken).catch(() => undefined)
+        }
+        throw new SignedOut()
+      }
+      let sealed: Pick<StoredAccount, 'token' | 'encrypted' | 'plainText'> | null = null
+      let sealError: unknown = null
+      try {
+        sealed = await sealToken(tokens.refreshToken, this.options.cipher)
+      } catch (error) {
+        sealError = error
+      }
+      const committed = await this.enqueuePersist(async () => {
+        if (generation !== this.generation || !this.stored) return { kind: 'stale' as const }
+        const disk = await this.inspectDiskBeforeWrite(
+          generation,
+          sealed?.token ?? null,
+          this.stored.token,
+        )
+        if (generation !== this.generation || !this.stored) return { kind: 'stale' as const }
+        if (disk.kind === 'stale') {
+          this.clearPendingPersist()
+          return { kind: 'stale' as const }
+        }
+        if (disk.kind === 'external') {
+          this.stored = disk.account
+          this.lastPersistedToken = disk.account.token
+          this.clearPendingPersist()
+          return { kind: 'external' as const }
+        }
+        if (!sealed) {
+          this.options.log.error(
+            `Could not encrypt rotated refresh token for ${this.options.file}; keeping rotated credentials in memory for retry`,
+            sealError,
+          )
+          this.setPendingPersist(generation, this.stored.profile.id, tokens.refreshToken, false)
+          return { kind: 'retained' as const }
+        }
+        const next: StoredAccount = { ...this.stored, ...sealed }
+        if (disk.kind === 'already-persisted') {
+          this.stored = next
+          this.lastPersistedToken = next.token
+          this.clearPendingPersist()
+          return { kind: 'ok' as const }
+        }
+        // Persist the rotated refresh token atomically before exposing the new access token or
+        // releasing the single-flight lock, so concurrent callers and restarts stay aligned with
+        // disk. Once the server has rotated the token, a local write failure must never discard
+        // the new pair or fall back to the already-consumed refresh token.
+        try {
+          await this.persistAccountWithRetry(next)
+        } catch (error) {
+          this.options.log.error(
+            `Could not persist rotated refresh token to ${this.options.file}; keeping rotated credentials in memory for retry`,
+            error,
+          )
+          if (generation !== this.generation || !this.stored) return { kind: 'stale' as const }
+          this.stored = next
+          this.setPendingPersist(generation, next.profile.id, tokens.refreshToken, true)
+          return { kind: 'retained' as const }
+        }
+        if (generation !== this.generation || !this.stored) return { kind: 'stale' as const }
+        this.stored = next
+        this.lastPersistedToken = next.token
+        this.clearPendingPersist()
+        return { kind: 'ok' as const }
+      })
+      if (committed.kind === 'stale') {
+        if (this.options.cloud()) {
+          void this.options.api.revoke(this.client, tokens.refreshToken).catch(() => undefined)
+        }
+        throw new SignedOut()
+      }
+      this.access = { token: tokens.accessToken, expiresAt: tokens.accessExpiresAt }
+      this.resetRefreshCooldown()
+      if (committed.kind === 'retained') {
+        scheduleRetry = true
+      }
+      return tokens.accessToken
+    })
+    if (scheduleRetry) {
+      this.schedulePendingPersistRetry()
     }
-    const next = { ...this.stored, ...sealed }
-    this.stored = next
-    this.access = { token: tokens.accessToken, expiresAt: tokens.accessExpiresAt }
-    // If this write fails, the next run sends the old token, which signs this client out.
-    await writeAccount(this.options.file, next).catch((error: unknown) =>
-      this.options.log.error(`Could not write ${this.options.file}`, error),
+    return accessToken
+  }
+
+  private hasPendingPersist(): boolean {
+    return (
+      this.pendingPersist !== null &&
+      this.stored !== null &&
+      this.pendingPersist.generation === this.generation &&
+      this.pendingPersist.accountId === this.stored.profile.id
     )
-    return tokens.accessToken
+  }
+
+  private clearPendingPersistTimer(): void {
+    if (this.pendingPersistTimer !== null) {
+      clearTimeout(this.pendingPersistTimer)
+      this.pendingPersistTimer = null
+    }
+  }
+
+  private clearPendingPersist(): void {
+    this.pendingPersist = null
+    this.clearPendingPersistTimer()
+  }
+
+  private setPendingPersist(
+    generation: number,
+    accountId: string,
+    refreshToken: string,
+    sealed: boolean,
+  ): void {
+    this.clearPendingPersistTimer()
+    this.pendingPersist = {
+      generation,
+      accountId,
+      refreshToken,
+      sealed,
+      retryAttempts: 0,
+    }
+  }
+
+  private schedulePendingPersistRetry(): void {
+    if (this.stopped || this.pendingPersistTimer !== null || !this.hasPendingPersist()) return
+    const pending = this.pendingPersist!
+    const delays = this.options.pendingPersistRetryDelaysMs ?? PENDING_PERSIST_RETRY_DELAYS_MS
+    if (delays.length === 0) return
+    const delay = delays[Math.min(pending.retryAttempts, delays.length - 1)]!
+    // Avoid rescheduling a zero-delay timer indefinitely when tests pass zero backoff.
+    if (delay <= 0 && pending.retryAttempts >= delays.length) return
+    const generation = pending.generation
+    const timer = setTimeout(
+      () => {
+        if (this.pendingPersistTimer === timer) this.pendingPersistTimer = null
+        if (
+          this.stopped ||
+          !this.hasPendingPersist() ||
+          this.pendingPersist?.generation !== generation
+        ) {
+          return
+        }
+        this.pendingPersist.retryAttempts++
+        void this.flushPendingPersist({ retries: false })
+      },
+      Math.max(0, delay),
+    )
+    timer.unref?.()
+    this.pendingPersistTimer = timer
+  }
+
+  private async inspectDiskBeforeWrite(
+    generation: number,
+    targetToken: string | null,
+    currentStoredToken: string,
+  ): Promise<DiskWriteCheck> {
+    if (generation !== this.generation || !this.stored) return { kind: 'stale' }
+    const peek = await peekAccount(this.options.file)
+    if (generation !== this.generation || !this.stored) return { kind: 'stale' }
+    if (peek.kind === 'missing') {
+      return this.lastPersistedToken !== null ? { kind: 'stale' } : { kind: 'writable' }
+    }
+    if (peek.kind === 'newer-version') return { kind: 'stale' }
+    if (peek.kind === 'unreadable') return { kind: 'writable' }
+    const disk = peek.account
+    if (disk.profile.id !== this.stored.profile.id) return { kind: 'stale' }
+    if (targetToken !== null && disk.token === targetToken) return { kind: 'already-persisted' }
+    if (disk.token !== this.lastPersistedToken && disk.token !== currentStoredToken) {
+      return { kind: 'external', account: disk }
+    }
+    return { kind: 'writable' }
+  }
+
+  private flushPendingPersist(options: { retries: boolean }): Promise<void> {
+    if (!this.hasPendingPersist()) return Promise.resolve()
+    if (this.flushingPendingPersist) {
+      if (!options.retries) return this.flushingPendingPersist
+      return this.flushingPendingPersist.then(() =>
+        this.hasPendingPersist() ? this.flushPendingPersist(options) : undefined,
+      )
+    }
+    let reschedule = false
+    const run = this.runPendingPersistFlush(options.retries)
+      .then((stillPending) => {
+        reschedule = stillPending
+      })
+      .finally(() => {
+        if (this.flushingPendingPersist === run) this.flushingPendingPersist = null
+        if (reschedule) this.schedulePendingPersistRetry()
+      })
+    this.flushingPendingPersist = run
+    return run
+  }
+
+  private async runPendingPersistFlush(withRetries: boolean): Promise<boolean> {
+    if (!this.hasPendingPersist()) return false
+    return withAccountRefreshLock(this.options.file, () =>
+      this.enqueuePersist(async () => {
+        if (!this.hasPendingPersist() || !this.stored) return false
+        const pending = this.pendingPersist!
+        const { generation } = pending
+        const targetToken = pending.sealed ? this.stored.token : null
+        const disk = await this.inspectDiskBeforeWrite(generation, targetToken, this.stored.token)
+        if (!this.hasPendingPersist() || !this.stored || this.pendingPersist !== pending) {
+          return false
+        }
+        if (disk.kind === 'stale') {
+          this.clearPendingPersist()
+          return false
+        }
+        if (disk.kind === 'external') {
+          this.stored = disk.account
+          this.lastPersistedToken = disk.account.token
+          this.clearPendingPersist()
+          return false
+        }
+        if (disk.kind === 'already-persisted') {
+          this.lastPersistedToken = this.stored.token
+          this.clearPendingPersist()
+          return false
+        }
+        if (!pending.sealed) {
+          try {
+            const sealed = await sealToken(pending.refreshToken, this.options.cipher)
+            if (!this.hasPendingPersist() || !this.stored || this.pendingPersist !== pending) {
+              return false
+            }
+            this.stored = { ...this.stored, ...sealed }
+            pending.sealed = true
+          } catch (error) {
+            this.options.log.error(
+              `Could not encrypt rotated refresh token for ${this.options.file}; keeping rotated credentials in memory for retry`,
+              error,
+            )
+            return this.pendingPersist === pending
+          }
+        }
+        const next = this.stored
+        try {
+          if (withRetries) {
+            await this.persistAccountWithRetry(next)
+          } else {
+            await this.writeStoredAccount(next)
+          }
+        } catch (error) {
+          this.options.log.error(
+            `Could not persist rotated refresh token to ${this.options.file}; keeping rotated credentials in memory for retry`,
+            error,
+          )
+          return this.pendingPersist === pending
+        }
+        if (generation === this.generation && this.stored) {
+          this.lastPersistedToken = next.token
+          if (this.pendingPersist === pending) {
+            this.clearPendingPersist()
+          }
+        }
+        return false
+      }),
+    )
+  }
+
+  private enqueuePersist<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.persisting.then(work, work)
+    this.persisting = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    return run
+  }
+
+  private writeStoredAccount(stored: StoredAccount): Promise<void> {
+    return (this.options.writeAccount ?? writeAccount)(this.options.file, stored)
+  }
+
+  private async persistAccountWithRetry(stored: StoredAccount): Promise<void> {
+    const delays = this.options.persistRetryDelaysMs ?? PERSIST_RETRY_DELAYS_MS
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await this.writeStoredAccount(stored)
+        return
+      } catch (error) {
+        if (attempt >= delays.length) throw error
+        const delay = delays[attempt]!
+        if (delay > 0) {
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, delay)
+            timer.unref?.()
+          })
+        }
+      }
+    }
+  }
+
+  private recordTransientRefreshFailure(error: Error): void {
+    const delay = Math.min(
+      REFRESH_FAILURE_COOLDOWN_MS * 2 ** this.refreshFailures,
+      MAX_REFRESH_COOLDOWN_MS,
+    )
+    this.refreshFailures++
+    this.refreshCooldownUntil = this.now() + delay
+    this.lastTransientError = error
+  }
+
+  private resetRefreshCooldown(): void {
+    this.refreshFailures = 0
+    this.refreshCooldownUntil = 0
+    this.lastTransientError = null
   }
 
   private async failed(error: unknown, generation: number): Promise<void> {
-    if (generation !== this.generation || error instanceof SignedOut) return
+    if (
+      generation !== this.generation ||
+      error instanceof SignedOut ||
+      error instanceof AccountStopped
+    ) {
+      return
+    }
     if (error instanceof CipherUnavailable) {
       this.options.log.warn(
         `The sign-in in ${this.options.file} is protected by locked system encryption; keeping it until unlocked`,
@@ -533,8 +1250,12 @@ export class Account {
   }
 
   private async forget(reason: SignedOutReason | null): Promise<void> {
+    this.refreshBackoffAbort?.abort()
+    this.clearPendingPersist()
+    this.resetRefreshCooldown()
     this.generation++
     this.stored = null
+    this.lastPersistedToken = null
     this.access = null
     this.avatar = null
     this.signedOut = { reason, failure: null }

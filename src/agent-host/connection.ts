@@ -7,6 +7,7 @@ import type {
   ModelProvider,
   PlanLimit,
   PromptCapabilities,
+  ProviderBalance,
 } from '@shared/agent-host'
 import type { ContextEstimates } from '@shared/context'
 import type {
@@ -90,11 +91,24 @@ export interface SessionTarget {
    * when it lies elsewhere, is not there or is not text.
    */
   readProjectFile?(path: string): Promise<string | null>
+  /** Whether the host already tracks `childId` as a subagent of this session. */
+  hasSubagent?(childId: string): boolean
+  /** Ensures the host has created and registered `childId` as a subagent of this session. */
+  prepareSubagent?(childId: string): Promise<void>
 }
 
 export interface ConnectionHooks {
   traffic(direction: 'in' | 'out', message: unknown): void
   account(account: AgentAccount): void
+  /** The account's balances read alongside its plan limits (such as Codex or Workspace AI credits). */
+  balances?(balances: ProviderBalance[]): void
+  /**
+   * Reports Codex credit availability from rate-limit reads or rolling updates.
+   * Omitted on sparse updates that carry no credit metadata.
+   */
+  codexCredits?(state: 'available' | 'unavailable', observedAt: number): void
+  /** Called when an in-process agent report (such as ACP `/usage`) observes refreshed plan limits. */
+  limitsObserved?(limits: PlanLimit[], observedAt: number): void
   /** The providers an agent that signs in to each one itself lists models from (Pi). */
   modelProviders?(providers: ModelProvider[]): void
   /**
@@ -143,6 +157,8 @@ export interface AgentInit {
     resumeSession: boolean
     closeSession: boolean
     deleteSession: boolean
+    /** Syncs session archive/unarchive state with the upstream agent (e.g. Codex `thread/archive`). */
+    archiveSession?: boolean
     forkSession: boolean
     /** A fork up to a message, which only some adapters take, outside ACP. */
     forkAtMessage: boolean
@@ -216,6 +232,32 @@ export class RewindPointMissingError extends AgentRequestError {
   constructor(message: string, code: number | null = null, data?: unknown) {
     super('agent_error', message, code, data)
     this.name = 'RewindPointMissingError'
+  }
+}
+
+/**
+ * Upstream refused `session/fork` because this conversation has invoked subagents.
+ */
+export class ForkSubagentUnsupportedError extends AgentRequestError {
+  constructor(message: string, code: number | null = null, data?: unknown) {
+    super('agent_error', message, code, data)
+    this.name = 'ForkSubagentUnsupportedError'
+  }
+}
+
+/**
+ * The agent cannot rewind this conversation due to an upstream session-level limitation
+ * (for example, an Antigravity conversation that has invoked subagents cannot be forked).
+ */
+export class RewindUnsupportedError extends AgentRequestError {
+  constructor(
+    message: string,
+    readonly reason: 'subagent' = 'subagent',
+    code: number | null = null,
+    data?: unknown,
+  ) {
+    super('agent_error', message, code, data)
+    this.name = 'RewindUnsupportedError'
   }
 }
 
@@ -343,6 +385,18 @@ export interface PromptResult {
   models: ModelTokens[]
 }
 
+/** An assistant reply part stored by the agent for its latest turn, used for crash reconciliation. */
+export interface LatestTurnReply {
+  /** Deterministic entry id suffix (e.g. OpenCode message part key), or null when unnamed. */
+  messageKey: string | null
+  /** Full assistant reply markdown stored by the agent. */
+  markdown: string
+  /** Optional timestamp (ms) recorded by the agent for this message. */
+  at?: number
+  /** User prompt text that opened the turn on the agent, when known, for alignment checks. */
+  promptText?: string | null
+}
+
 /** Per-send options for `prompt` and `steer`. */
 export interface PromptOptions {
   /**
@@ -401,6 +455,11 @@ export interface SessionOptions {
    * agy's flag, which would otherwise cost a restart right after `session/new`.
    */
   fullAccess?: boolean
+  /**
+   * Explicit initial model override when creating a fresh thread (for example when renewing a
+   * Codex thread onto a newly selected model so `thread/start` opens directly on that model).
+   */
+  initialModel?: string
   /** Ask the agent for a guess at the user's next message after each turn, where it offers one. */
   suggestions?: boolean
   /** The session has a fixed title already, so the agent writes none. */
@@ -493,6 +552,11 @@ export interface AgentConnection {
   readonly systemPromptAppend?: boolean
   /** Whether the agent starts a turn of its own to report once its background work ends. */
   readonly reportsBack?: boolean
+  /**
+   * Explicitly reports whether this live connection supports native `/compact` (false overrides
+   * version-based assumptions when a runtime rejects the underlying RPC method).
+   */
+  readonly supportsCompact?: boolean
   readonly isClosed: boolean
   close(): void
 
@@ -515,6 +579,10 @@ export interface AgentConnection {
   ): Promise<OpenedSession>
   closeSession(sessionId: string): Promise<void>
   deleteSession(sessionId: string): Promise<void>
+  /** Marks a session archived upstream when `capabilities.archiveSession` is true. */
+  archiveSession?(sessionId: string): Promise<void>
+  /** Restores an archived session upstream when `capabilities.archiveSession` is true. */
+  unarchiveSession?(sessionId: string): Promise<void>
   listSessions(
     cwd: string,
     cursor: string | null,
@@ -526,6 +594,12 @@ export interface AgentConnection {
    * may not take it. Asked without opening the session.
    */
   canRewind?(sessionId: string, cwd: string): Promise<boolean>
+  /**
+   * Whether the session can be rewound past its first prompt via native fork (for example, an
+   * Antigravity conversation that has invoked subagents cannot be forked, while resetting the
+   * first prompt still works). Asked without opening the session.
+   */
+  canForkRewind?(sessionId: string, cwd: string): Promise<boolean>
   /** `rewindSession` cuts only a session that is open. */
   readonly rewindsOpen?: boolean
   /**
@@ -618,6 +692,13 @@ export interface AgentConnection {
    * runs the agent's report command in a hidden session.
    */
   readLimits?(): Promise<PlanLimit[]>
+  /**
+   * Reads refreshed account plan limits in-process over an already-running session connection
+   * (e.g. `agy acp` 1.5.31+ `/usage`) without spawning a second CLI subprocess.
+   * Returns `[]` when `/usage` succeeds without a quota section, or `null` when unavailable,
+   * transiently unreadable, or unsupported.
+   */
+  readLiveLimits?(existingLimits?: readonly PlanLimit[]): Promise<PlanLimit[] | null>
   /** A request of the agent's own protocol outside any session, for what only its harness has. */
   request?<T>(method: string, params?: unknown): Promise<T>
   /**
@@ -626,4 +707,9 @@ export interface AgentConnection {
    */
   readContext?(sessionId: string, cwd: string, options: SessionOptions): Promise<ContextBreakdown>
   readContextEstimates?(sessionId: string, cwd: string): Promise<ContextEstimates>
+  /**
+   * Reads persisted assistant reply parts for the session's latest turn from the agent itself,
+   * used to reconcile a turn whose thread ended with `agent_stopped` before its reply reached Sarto.
+   */
+  readLatestTurnReplies?(sessionId: string): Promise<LatestTurnReply[] | null>
 }

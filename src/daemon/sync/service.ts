@@ -2155,6 +2155,8 @@ export class SartoSyncService {
     if (this.hostUsageTimer) clearTimeout(this.hostUsageTimer)
     this.stopLoops()
     await this.syncQueue.catch(() => {})
+    await this.keyStateSyncQueue.catch(() => {})
+    await this.replicaSaveQueue.catch(() => {})
   }
 
   // --- Watchers & Lifecycle ---
@@ -2312,6 +2314,10 @@ export class SartoSyncService {
     this.pushTimer = setTimeout(() => {
       this.pushTimer = null
       void this.enqueueSync(async () => {
+        if (this.replica.pendingApply) {
+          await this.applyReplicaToLocalRuntime()
+          await this.saveReplica()
+        }
         if (this.dirtyScopeGen.has('skills')) {
           await this.captureSkillsFromLocal(this.now())
         }
@@ -2686,6 +2692,7 @@ export class SartoSyncService {
 
   private async pushSingleScopeWithRetry(scope: SyncScope): Promise<void> {
     if (!this.masterKey || !this.config.accessToken) return
+    let mergedOnConflict = false
     for (let attempt = 0; attempt < 4; attempt++) {
       const baseRev = this.replica.revisions[scope] ?? 0
       const nextRev = baseRev + 1
@@ -2730,11 +2737,15 @@ export class SartoSyncService {
       ) {
         await this.mergeRemoteScopeRecord(res.body.current)
         await this.applyReplicaToLocalRuntime()
+        mergedOnConflict = true
         continue
       }
 
+      if (mergedOnConflict) await this.saveReplica()
       throw new Error(`Failed to push scope "${scope}" (${res.status})`)
     }
+    if (mergedOnConflict) await this.saveReplica()
+    throw new Error(`Failed to push scope "${scope}" after conflict retries`)
   }
 
   private async pushDirtyUsageKeys(): Promise<void> {
@@ -2750,6 +2761,7 @@ export class SartoSyncService {
 
   private async pushSingleUsageItemWithRetry(key: string): Promise<void> {
     if (!this.masterKey || !this.config.accessToken) return
+    let mergedOnConflict = false
     for (let attempt = 0; attempt < 4; attempt++) {
       const payload = this.replica.usageRecords[key]
       if (!payload) return
@@ -2806,6 +2818,7 @@ export class SartoSyncService {
             this.replica.usageRevisions[key] ?? 0,
             current.rev,
           )
+          mergedOnConflict = true
           if (JSON.stringify(merged) === JSON.stringify(normalizedRemote)) {
             return
           }
@@ -2818,12 +2831,16 @@ export class SartoSyncService {
             return
           }
           this.replica.usageRevisions[key] = res.body.currentRev
+          mergedOnConflict = true
           continue
         }
       }
 
+      if (mergedOnConflict) await this.saveReplica()
       throw new Error(`Failed to push usage item "${key}" (${res.status})`)
     }
+    if (mergedOnConflict) await this.saveReplica()
+    throw new Error(`Failed to push usage item "${key}" after conflict retries`)
   }
 
   // --- Local Capture (Host -> CRDT Replica) ---

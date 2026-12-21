@@ -190,6 +190,16 @@ describe('readTail', () => {
         outside: false,
       },
     )
+    for (const entrypoint of ['sarto', 'sdk-ts']) {
+      await expect(
+        read([message('assistant', 'a', 'cli'), message('assistant', 'b', entrypoint)], 'sarto'),
+      ).resolves.toEqual({ uuid: 'b', outside: false })
+    }
+    for (const entrypoint of ['cli', 'claude-desktop', 'another-app']) {
+      await expect(
+        read([message('assistant', 'a', 'sarto'), message('assistant', 'b', entrypoint)], 'sarto'),
+      ).resolves.toEqual({ uuid: 'b', outside: true })
+    }
   })
 
   it('does not say it for a message that records no writer, and has nothing without a message', async () => {
@@ -252,6 +262,18 @@ describe('findHolder', () => {
     })
     expect(found).toBeNull()
     expect(checked).toEqual([301])
+  })
+
+  it("skips a process under Sarto's own entry point and finds one under another", async () => {
+    await entry(3001, { sessionId: SESSION, entrypoint: 'sarto', status: 'busy' })
+    await expect(findHolder(folder, SESSION, () => true, 'sarto')).resolves.toBeNull()
+
+    await entry(3002, { sessionId: SESSION, entrypoint: 'cli', status: 'idle' })
+    await expect(findHolder(folder, SESSION, () => true, 'sarto')).resolves.toEqual({
+      pid: 3002,
+      entrypoint: 'cli',
+      busy: false,
+    })
   })
 
   it('has none when the folder is missing', async () => {

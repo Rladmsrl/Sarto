@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import type { PortDevice } from '@shared/remote/device'
-import { answerOf, browserTarget, type BrowserPorts } from './device-browser'
+import {
+  answerOf,
+  browserTarget,
+  resolveBoundRoute,
+  SessionBrowserRoutes,
+  shouldBindBrowserRoute,
+  type BrowserPorts,
+  type BrowserRoute,
+} from './device-browser'
 
 describe('answerOf', () => {
   it('keeps the codes that tell the agent how a wait on the user ended', () => {
@@ -75,5 +83,78 @@ describe('browserTarget', () => {
     expect(browserTarget({ portId: 'gone', device: { ...mac, id: 'other' } }, open)).toEqual({
       kind: 'gone',
     })
+  })
+
+  it('keeps a bound paired desktop route even when another paired device sends a follow-up turn', () => {
+    const macA: PortDevice = { id: 'mac-a', name: 'Mac A', browser: true }
+    const macB: PortDevice = { id: 'mac-b', name: 'Mac B', browser: true }
+    const open = ports({ pA: macA, pB: macB, pPhone: phone })
+    const boundA: BrowserRoute = { kind: 'device', deviceId: 'mac-a', portId: 'pA' }
+
+    // Another desktop or phone sending a turn does not hijack the bound route.
+    expect(browserTarget({ portId: 'pB', device: macB }, open, false, boundA)).toEqual({
+      kind: 'device',
+      portId: 'pA',
+    })
+    expect(browserTarget({ portId: 'pPhone', device: phone }, open, false, boundA)).toEqual({
+      kind: 'device',
+      portId: 'pA',
+    })
+
+    // Reconnecting mac-a on a new port resolves via deviceId.
+    const reconnected = ports({ pA2: macA, pB: macB })
+    expect(browserTarget({ portId: 'pB', device: macB }, reconnected, false, boundA)).toEqual({
+      kind: 'device',
+      portId: 'pA2',
+    })
+
+    // When bound paired desktop is offline, falls back to online desktop sender or gone/local.
+    const offlineA = ports({ pB: macB, pPhone: phone })
+    expect(browserTarget({ portId: 'pB', device: macB }, offlineA, false, boundA)).toEqual({
+      kind: 'device',
+      portId: 'pB',
+    })
+    expect(browserTarget({ portId: 'pPhone', device: phone }, offlineA, false, boundA)).toEqual({
+      kind: 'gone',
+    })
+    expect(browserTarget({ portId: 'pPhone', device: phone }, offlineA, true, boundA)).toEqual({
+      kind: 'main',
+    })
+  })
+
+  it('tracks sticky routes in SessionBrowserRoutes without letting passive reports hijack active bindings', () => {
+    const macA: PortDevice = { id: 'mac-a', name: 'Mac A', browser: true }
+    const macB: PortDevice = { id: 'mac-b', name: 'Mac B', browser: true }
+    const open = ports({ pA: macA, pB: macB })
+    const routes = new SessionBrowserRoutes()
+
+    const routeA: BrowserRoute = { kind: 'device', deviceId: 'mac-a', portId: 'pA' }
+    const routeB: BrowserRoute = { kind: 'device', deviceId: 'mac-b', portId: 'pB' }
+
+    expect(routes.bindIfUnbound('s1', routeA, open, false)).toBe(true)
+    expect(routes.get('s1')).toEqual(routeA)
+    // Passive bind attempt from mac-b must not overwrite live routeA.
+    expect(routes.bindIfUnbound('s1', routeB, open, false)).toBe(false)
+    expect(routes.get('s1')).toEqual(routeA)
+
+    // Once mac-a goes offline, bindIfUnbound allows rebinding to mac-b.
+    const offlineA = ports({ pB: macB })
+    expect(resolveBoundRoute(routeA, offlineA, false)).toBeNull()
+    expect(routes.bindIfUnbound('s1', routeB, offlineA, false)).toBe(true)
+    expect(routes.get('s1')).toEqual(routeB)
+
+    routes.removeSessions(['s1'])
+    expect(routes.get('s1')).toBeNull()
+
+    expect(shouldBindBrowserRoute({ result: { text: 'ok', value: {} } })).toBe(true)
+    expect(
+      shouldBindBrowserRoute({
+        error: { code: 'needs_allow', message: 'ask', tab: { id: 't1', title: 'T' } },
+      }),
+    ).toBe(true)
+    expect(shouldBindBrowserRoute({ error: { code: 'user_has_control', message: 'held' } })).toBe(
+      true,
+    )
+    expect(shouldBindBrowserRoute({ error: { code: 'unavailable', message: 'gone' } })).toBe(false)
   })
 })

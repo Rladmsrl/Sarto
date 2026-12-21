@@ -2,7 +2,7 @@
 // `adb` and `emulator` anywhere.
 
 import { execFile } from 'node:child_process'
-import { access } from 'node:fs/promises'
+import { access, readlink } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { findCommand, getEnv, isExecutableFile, type Env } from '../agent-host/find-command'
@@ -91,13 +91,44 @@ export async function findTools(env: Env, platform: Platform): Promise<Tools> {
   return { xcrun, adb, emulator }
 }
 
-/** `xcrun` when Xcode itself is installed, not only the command-line tools, which have no simctl. */
-async function hasXcode(env: Env): Promise<string | null> {
-  const xcrun = '/usr/bin/xcrun'
+const XCODE_SELECT_LINK = '/var/db/xcode_select_link'
+const DEFAULT_DEVELOPER_DIR = '/Applications/Xcode.app/Contents/Developer'
+const XCRUN_PATH = '/usr/bin/xcrun'
+const XCODEBUILD_PATH = '/usr/bin/xcodebuild'
+
+export interface XcodeProbeDeps {
+  hasSelectedSimctl?: (env: Env) => Promise<boolean>
+  access?: (file: string) => Promise<void>
+  run?: (file: string, args: string[], env: Env, timeout?: number) => Promise<string>
+}
+
+export async function hasSelectedSimctl(env: Env): Promise<boolean> {
+  const given = env.DEVELOPER_DIR
+  const selected =
+    given !== undefined && given !== ''
+      ? given
+      : await readlink(XCODE_SELECT_LINK).catch(() => DEFAULT_DEVELOPER_DIR)
+  return isExecutableFile(path.join(selected, 'usr/bin/simctl'), 'darwin')
+}
+
+/**
+ * `xcrun` when Xcode itself is installed and its first-launch components are ready.
+ * Pre-checks the selected `simctl` binary on disk and runs the non-prompting
+ * `xcodebuild -checkFirstLaunchStatus` (exits 0 when ready, 69 when components or license
+ * acceptance are missing) before invoking `xcrun simctl help`, so probing never triggers
+ * `xcodebuild -runFirstLaunch` or administrator authentication dialogs.
+ */
+export async function hasXcode(env: Env, deps: XcodeProbeDeps = {}): Promise<string | null> {
+  const checkSimctl = deps.hasSelectedSimctl ?? hasSelectedSimctl
+  const checkAccess = deps.access ?? ((file: string) => access(file))
+  const runCommand = deps.run ?? run
   try {
-    await access(xcrun)
-    await run(xcrun, ['simctl', 'help'], env, 10_000)
-    return xcrun
+    if (!(await checkSimctl(env))) return null
+    await checkAccess(XCRUN_PATH)
+    await checkAccess(XCODEBUILD_PATH)
+    await runCommand(XCODEBUILD_PATH, ['-checkFirstLaunchStatus'], env, 10_000)
+    await runCommand(XCRUN_PATH, ['simctl', 'help'], env, 10_000)
+    return XCRUN_PATH
   } catch {
     return null
   }

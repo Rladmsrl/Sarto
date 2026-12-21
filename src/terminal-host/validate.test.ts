@@ -22,6 +22,7 @@ describe('terminal request validators', () => {
     expect(
       validators['terminals.create']({ projectPath: '/p', folder: 'src/a', cols: 80, rows: 24 }),
     ).toEqual({ projectPath: '/p', folder: 'src/a', cols: 80, rows: 24 })
+    expect(validators['terminals.create']({ projectPath: '/p' })).toEqual({ projectPath: '/p' })
     expect(validators['terminals.assign']({ projectPath: '/p', sessionId: 's1' })).toEqual({
       projectPath: '/p',
       sessionId: 's1',
@@ -55,6 +56,7 @@ describe('terminal request validators', () => {
   it.each([
     ['terminals.create', null],
     ['terminals.create', { projectPath: '/p', cols: 80 }],
+    ['terminals.create', { projectPath: '/p', rows: 24 }],
     ['terminals.create', { projectPath: '', cols: 80, rows: 24 }],
     ['terminals.create', { projectPath: '/p', cols: 0, rows: 24 }],
     ['terminals.create', { projectPath: '/p', cols: 80, rows: 1001 }],

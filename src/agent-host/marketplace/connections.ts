@@ -15,6 +15,8 @@ import { HostError } from '../errors'
 import { t } from '../i18n'
 import type { LogFn } from '../storage'
 import { LocalizedError, logText } from '../localized-error'
+import { allowsLocalMcpFetch, defaultPublicFetch } from './mcp-fetch'
+import { isPublicHost } from './network-host'
 import {
   browserLogin,
   detectSignIn,
@@ -48,6 +50,8 @@ export interface ConnectionsDeps {
   /** A server's sign-in changed; `loginId` and `error` close the Connect a window started. */
   changed(serverId: string, connection: MarketConnection, loginId?: string, error?: string): void
   fetch?: typeof fetch
+  /** Anti-DNS-rebinding public HTTPS fetch used for non-local remote servers. */
+  publicFetch?: typeof fetch
   now?: () => number
   /** Waits between device flow polls. */
   sleep?: (ms: number) => Promise<void>
@@ -78,12 +82,19 @@ export class MarketConnectionsService {
   /** When a renewal that failed on the way may be tried again, by server id. */
   private readonly retryAt = new Map<string, number>()
   private readonly fetch: typeof fetch
+  private readonly publicFetch: typeof fetch
   private readonly now: () => number
   private lastSaved = 0
 
   constructor(private readonly deps: ConnectionsDeps) {
     this.fetch = deps.fetch ?? fetch
+    this.publicFetch =
+      deps.publicFetch ?? (deps.fetch && deps.fetch !== fetch ? deps.fetch : defaultPublicFetch)
     this.now = deps.now ?? Date.now
+  }
+
+  private fetcherFor(allowLocalFetch: boolean): typeof fetch {
+    return timedFetch(allowLocalFetch ? this.fetch : this.publicFetch)
   }
 
   /**
@@ -138,7 +149,10 @@ export class MarketConnectionsService {
   /** How a URL the user is adding signs in, asked with the headers they typed. */
   async detect(url: string, headers: Record<string, string>): Promise<McpOAuth | null> {
     try {
-      return await detectSignIn(url, headers, timedFetch(this.fetch))
+      const parsed = URL.parse(url)
+      const allowLocalFetch =
+        parsed !== null && (parsed.protocol === 'http:' || !isPublicHost(parsed.hostname))
+      return await detectSignIn(url, headers, this.fetcherFor(allowLocalFetch), { allowLocalFetch })
     } catch (error) {
       throw new HostError('unavailable', (error as Error).message)
     }
@@ -152,7 +166,8 @@ export class MarketConnectionsService {
       if (held.serverId === serverId) this.cancel(loginId)
     }
     const loginId = randomUUID()
-    const fetcher = timedFetch(this.fetch)
+    const allowLocalFetch = allowsLocalMcpFetch(server)
+    const fetcher = this.fetcherFor(allowLocalFetch)
     const { url } = server.spec
     try {
       if (server.spec.oauth.flow === 'device') {
@@ -160,20 +175,27 @@ export class MarketConnectionsService {
           url,
           fetch: fetcher,
           now: this.now,
+          allowLocalFetch,
           ...(this.deps.sleep ? { sleep: this.deps.sleep } : {}),
         })
         this.follow(serverId, loginId, login)
         const { userCode, verificationUri, expiresAt } = login
         return { loginId, kind: 'device', userCode, verificationUri, expiresAt }
       }
-      const asked = await probe(url, this.deps.headers(server), fetcher)
+      const asked = await probe(url, this.deps.headers(server), fetcher, { allowLocalFetch })
       if (asked.kind === 'open') {
         const sign: SignIn = { v: 1, url, savedAt: this.stamp(), kind: 'open', account: null }
         // After the answer, so the window knows the login this closes.
         setImmediate(() => this.save(serverId, sign, loginId))
         return { loginId, kind: 'open' }
       }
-      const login = await browserLogin({ url, probe: asked, fetch: fetcher, now: this.now })
+      const login = await browserLogin({
+        url,
+        probe: asked,
+        fetch: fetcher,
+        now: this.now,
+        allowLocalFetch,
+      })
       this.follow(serverId, loginId, login)
       return { loginId, kind: 'browser', url: login.url }
     } catch (error) {
@@ -252,8 +274,12 @@ export class MarketConnectionsService {
     if (!sign?.tokens) return null
     if (sign.tokens.access !== used) return sign.tokens.access
     if ((this.retryAt.get(serverId) ?? 0) > this.now()) return null
+    const server = oauthServer(this.deps.servers().find((item) => item.id === serverId))
+    const allowLocalFetch = server ? allowsLocalMcpFetch(server) : false
     try {
-      const next = await renew(sign, timedFetch(this.fetch), () => this.stamp())
+      const next = await renew(sign, this.fetcherFor(allowLocalFetch), () => this.stamp(), {
+        allowLocalFetch,
+      })
       if (this.signs.get(serverId) !== sign) return this.signs.get(serverId)?.tokens?.access ?? null
       this.save(serverId, next)
       return next.tokens!.access

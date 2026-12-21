@@ -292,6 +292,18 @@ export class CloudAccount {
     )
   }
 
+  onSuspend(): void {
+    this.current.onSuspend()
+  }
+
+  onResume(jumpMs?: number): void {
+    this.current.onResume(jumpMs)
+  }
+
+  flush(timeoutMs?: number): Promise<void> {
+    return this.current.flush(timeoutMs)
+  }
+
   stop(): void {
     this.current.stop()
   }

@@ -15,6 +15,9 @@ export interface TerminalOwner {
   fromReply?: true
 }
 
+/** Who triggered or waits on a terminal's password prompt. */
+export type TerminalWaitingSource = 'agent' | 'user'
+
 export interface TerminalInfo {
   id: string
   projectPath: string
@@ -45,10 +48,35 @@ export interface TerminalInfo {
   control: SurfaceControl
   /** What its program waits for the user to type: a password, or nothing known. */
   waiting: 'password' | null
+  /**
+   * Who triggered or waits on the current `waiting` prompt: `'agent'` when an agent's command or
+   * `terminal_wait` expects the input, `'user'` for ordinary user input, or null when not waiting.
+   * Optional on the wire so older hosts remain compatible.
+   */
+  waitingSource?: TerminalWaitingSource | null
   /** The trimmed prompt line the cursor waits on when `waiting` is set; null otherwise. */
   waitingPrompt?: string | null
   /** Up to four recent non-empty lines above `waitingPrompt` for context; null when none. */
   waitingContext?: string[] | null
+}
+
+/**
+ * Whether a terminal's password prompt is awaited by an agent (and therefore warrants the live-dock
+ * prompt card and automatic terminal focus), rather than ordinary user input.
+ */
+export function isAgentPasswordWaiting(
+  info: Pick<TerminalInfo, 'waiting' | 'waitingSource' | 'owner' | 'control'>,
+): boolean {
+  if (info.waiting !== 'password') return false
+  if (info.waitingSource !== undefined) return info.waitingSource === 'agent'
+  // Compatibility fallback for older remote hosts that do not send `waitingSource`: exclude user
+  // terminals without agent control, reply-run terminals without agent control, and user takeover.
+  if (info.control.kind === 'you') return false
+  return (
+    info.control.kind === 'agent' ||
+    info.control.kind === 'asks' ||
+    (info.owner !== null && !info.owner.fromReply)
+  )
 }
 
 export interface TerminalContract {
@@ -58,8 +86,8 @@ export interface TerminalContract {
       // Where the shell starts, relative to the project: a folder inside it, never above.
       folder?: string
       sessionId?: string
-      cols: number
-      rows: number
+      cols?: number
+      rows?: number
       command?: TerminalCommand
     }
     result: TerminalInfo
@@ -67,7 +95,10 @@ export interface TerminalContract {
   /** Hands the project's New session terminals to the session it created. */
   'terminals.assign': { params: { projectPath: string; sessionId: string }; result: void }
   'terminals.list': { params: { projectPath?: string }; result: TerminalInfo[] }
-  'terminals.attach': { params: { id: string }; result: { replay: string } }
+  'terminals.attach': {
+    params: { id: string }
+    result: { replay: string; cols?: number; rows?: number }
+  }
   'terminals.input': { params: { id: string; data: string; ifWaiting?: 'password' }; result: void }
   'terminals.resize': { params: { id: string; cols: number; rows: number }; result: void }
   'terminals.ack': { params: { id: string; chars: number }; result: void }
@@ -151,6 +182,9 @@ export interface TerminalsApi {
   /** Whether the host runs, asked without starting it: one that does not holds no terminals. */
   running(): Promise<boolean>
 }
+
+/** Fallback grid size when a terminal starts without a measured viewport. */
+export const DEFAULT_TERMINAL_SIZE = { cols: 100, rows: 24 } as const
 
 /** Flow control constants, from VS Code's pty host (MIT). */
 export const TERMINAL_FLOW = {

@@ -95,6 +95,9 @@ import {
   BROWSER_GONE,
   browserTarget,
   DeviceBrowserCalls,
+  SessionBrowserRoutes,
+  shouldBindBrowserRoute,
+  type BrowserRoute,
   type BrowserTarget,
 } from './device-browser'
 import { BrowserTurns } from './browser-turns'
@@ -114,6 +117,7 @@ import { MemoryError, type MemoryErrorCode } from './memory/errors'
 import { MemoryService } from './memory/service'
 import { catalogFile, MarketCatalogService } from './marketplace/catalog'
 import { MarketConnectionsService } from './marketplace/connections'
+import { createPublicFetch } from './marketplace/mcp-fetch'
 import { logText } from './localized-error'
 import { parseSignIns } from './marketplace/oauth'
 import { McpProxy } from './marketplace/proxy'
@@ -334,6 +338,8 @@ export interface HostOptions {
   drivers?: AgentManagerDeps['drivers']
   agentTimings?: Partial<AgentTimings>
   sessionTimings?: Partial<SessionTimings>
+  /** Set to false in tests that exercise millisecond `sessionTimings` idle release directly. */
+  idleRelease?: false
   /** How long after an agent's traffic its process tree is listed again. */
   treeNoteMs?: number
   /** Lists and stops the agents' process trees; the system's tools by default. */
@@ -499,6 +505,8 @@ export class AgentHost {
   private readonly deviceBrowser: DeviceBrowserCalls
   /** The running turns that use each session's page, whose end ends the page's agent state. */
   private readonly browserTurns = new BrowserTurns()
+  /** Sticky bound browser routes per page session, preventing cross-device hijack. */
+  private readonly browserRoutes = new SessionBrowserRoutes()
   /** The site each session's page last showed, from its calls' answers, which an asked step names. */
   private readonly browserSites = new Map<string, string>()
   /** The values of the Marketplace servers' inputs from main, held only in memory. */
@@ -563,6 +571,10 @@ export class AgentHost {
     this.env.setConfigFolders(configFolders(catalog, options.settings))
     this.execRunner = createExec(() => this.env.agentEnv() as NodeJS.ProcessEnv)
     const net = proxyFetch(() => this.env.agentEnv(), platform)
+    const publicNet = createPublicFetch({
+      env: () => this.env.agentEnv(),
+      platform,
+    })
     this.media = new MediaService({
       platform,
       homeDir: options.homeDir ?? os.homedir(),
@@ -648,6 +660,7 @@ export class AgentHost {
       changed: (serverId, connection, loginId, error) =>
         this.connectionChanged(serverId, connection, loginId, error),
       fetch: net,
+      publicFetch: publicNet,
     })
     this.mcpProxy = new McpProxy({
       servers: () => this.settings.marketplace.mcp,
@@ -655,6 +668,7 @@ export class AgentHost {
       token: (serverId) => this.marketConnections.token(serverId),
       refused: (serverId, used) => this.marketConnections.refused(serverId, used),
       fetch: net,
+      publicFetch: publicNet,
     })
     const home = options.homeDir ?? os.homedir()
     this.marketPlugins = new MarketPluginsService({
@@ -899,6 +913,7 @@ export class AgentHost {
       removed: (agentId) => this.hub.broadcast({ type: 'agent.removed', agentId }),
       processes: (processes) => this.reportProcesses(processes),
       trees: this.trees,
+      options: this.agentOptions,
       authCommands: (commands) => options.send({ type: 'host:auth-commands', commands }),
       remember: (file) => this.remembered.save(file),
       rememberUpdates: (file) => this.updates.save(file),
@@ -1115,7 +1130,7 @@ export class AgentHost {
           },
           log,
         }),
-      idleRelease: this.idleRelease,
+      ...(options.idleRelease !== false ? { idleRelease: this.idleRelease } : {}),
       remoteClaude: this.remoteClaudeManager,
       diagnostics: this.diagnostics,
       git: () => this.git,
@@ -1151,12 +1166,14 @@ export class AgentHost {
             this.hub.send(portIds, { type: 'session.removed', sessionId })
             return
           }
+          this.browserRoutes.removeSessions([sessionId])
           this.hub.broadcast({ type: 'session.removed', sessionId })
           this.workFacts.forget(sessionId)
           this.sendFolders()
           this.scheduleActivity()
         },
         ended: (sessionIds) => {
+          this.browserRoutes.removeSessions(sessionIds)
           this.htmlPreviews.end(sessionIds)
           options.send({ type: 'host:sessions-ended', sessionIds })
         },
@@ -2328,10 +2345,11 @@ export class AgentHost {
     caller = request.sessionId,
   ): Promise<BrowserCallAnswer> {
     const page = request.sessionId
-    const target = browserTarget(this.sessions.browserSender(page), this.hub)
+    const target = this.resolveBrowserTarget(page)
     if (target.kind === 'gone') {
       return { error: { code: 'unavailable', message: BROWSER_GONE } }
     }
+    const routeForCall = this.routeForBrowserTarget(target)
     const left = this.browserTurns.used(caller, page, target)
     if (left) this.tellTurnEnded(page, left)
     const asking = request.tool === 'browser_ask_user'
@@ -2348,6 +2366,9 @@ export class AgentHost {
       target.kind === 'device'
         ? await this.deviceBrowser.call(target.portId, request)
         : await this.mainBrowserCall(request)
+    if (routeForCall && shouldBindBrowserRoute(answer)) {
+      this.browserRoutes.bind(page, routeForCall)
+    }
     if ('result' in answer) {
       const site = siteOf(answer.result.value.url)
       if (site) this.browserSites.set(page, site)
@@ -2362,6 +2383,25 @@ export class AgentHost {
       }
     }
     return answer
+  }
+
+  private resolveBrowserTarget(sessionId: string): BrowserTarget {
+    const page = this.sessions.browserSession(sessionId) ?? sessionId
+    return browserTarget(
+      this.sessions.browserSender(page),
+      this.hub,
+      false,
+      this.browserRoutes.get(page),
+    )
+  }
+
+  private routeForBrowserTarget(
+    target: Exclude<BrowserTarget, { kind: 'gone' }>,
+  ): BrowserRoute | null {
+    if (target.kind === 'main') return null
+    const device = this.hub.deviceOf(target.portId)
+    if (!device?.browser) return null
+    return { kind: 'device', deviceId: device.id, portId: target.portId }
   }
 
   /** Sends a browser call to main, which drives the page of the host's own windows. */
@@ -2750,10 +2790,11 @@ export class AgentHost {
       this.idleRelease.stop()
       this.load.stop()
       this.usage.stop()
-      this.execRunner.killAll()
+      const stopExec = this.execRunner.killAll()
       this.fileWatches.stop()
       for (const unsubscribe of this.gitUnsubscribe) unsubscribe()
       await Promise.all([
+        stopExec.catch(() => {}),
         this.agents.stopAll(),
         this.git?.dispose().catch((error: unknown) => {
           this.diagnostics.log(
@@ -2785,6 +2826,7 @@ export class AgentHost {
       ])
       this.stopStorageWatch()
       this.hub.closeAll()
+      this.browserRoutes.clear()
       this.failPendingCalls()
       this.options.send({ type: 'host:stopped' })
     })()
@@ -3167,12 +3209,15 @@ export class AgentHost {
         this.forgetSharedSurfaces(sessionId)
       },
       'sessions.pin': ({ sessionId, pinned }) => sessions.pin(sessionId, pinned),
-      'sessions.archive': ({ sessionId, subSessions }) =>
-        sessions.archive(sessionId, subSessions ?? true),
+      'sessions.archive': ({ sessionId, subSessions }) => {
+        this.browserRoutes.removeSessions([sessionId])
+        return sessions.archive(sessionId, subSessions ?? true)
+      },
       'sessions.unarchive': ({ sessionId }) => sessions.unarchive(sessionId),
       'sessions.markUnread': ({ sessionId, unread }) => sessions.markUnread(sessionId, unread),
       'sessions.delete': async ({ sessionId }) => {
         await sessions.delete(sessionId)
+        this.browserRoutes.removeSessions([sessionId])
         this.forgetSharedSurfaces(sessionId)
         this.options.send({ type: 'host:media-revoke', sessionId })
       },
@@ -3181,6 +3226,7 @@ export class AgentHost {
         sessions.takeReturned(sessionId, portId),
       'sessions.removeAll': async () => {
         await sessions.removeAll()
+        this.browserRoutes.clear()
         this.sharedTerminals.clear()
         this.sharedTabs.clear()
         this.sharedDevices.clear()
@@ -3246,8 +3292,8 @@ export class AgentHost {
         this.gitProjectCall(projectPath, (g, p) => g.publishBranch(p, remote)),
       'git.commitChanges': ({ projectPath, message, paths }) =>
         this.gitProjectCall(projectPath, (g, p) => g.commitChanges(p, message, paths)),
-      'git.discardChanges': ({ projectPath, paths }) =>
-        this.gitProjectCall(projectPath, (g, p) => g.discardChanges(p, paths)),
+      'git.discardChanges': ({ projectPath, paths, entries }) =>
+        this.gitProjectCall(projectPath, (g, p) => g.discardChanges(p, entries ?? paths ?? [])),
       'git.pullRequest': ({ url }) => this.gitCall((g) => g.pullRequest(url)),
       'git.issue': ({ url }) => this.gitCall((g) => g.issue(url)),
       // Its first sweep probes gh, so it waits for the environment as every other git call does.
@@ -3368,7 +3414,8 @@ export class AgentHost {
       'browser.origin': ({ sessionId, requestId, origin }, ctx) => {
         browserApp(ctx)
         // Only the app the session's calls go to asks for its page.
-        const target = browserTarget(sessions.browserSender(sessionId), this.hub)
+        const page = sessions.browserSession(sessionId) ?? sessionId
+        const target = this.browserTurns.targetOf(page) ?? this.resolveBrowserTarget(page)
         if (target.kind !== 'device' || target.portId !== ctx.portId) {
           throw new HostError('forbidden', 'This port does not drive the session’s browser')
         }
@@ -3389,10 +3436,11 @@ export class AgentHost {
       // The first answer goes to the page, whose waiting call then settles the card.
       'control.answerAsk': ({ sessionId, entryId, outcome }, { device }) => {
         sessions.answerControlAsk(sessionId, entryId, outcome, fromDevice(device))
-        const target = this.browserTurns.targetOf(sessionId)
-        if (!target || target.kind === 'main') {
+        const page = sessions.browserSession(sessionId) ?? sessionId
+        const target = this.browserTurns.targetOf(page) ?? this.resolveBrowserTarget(page)
+        if (target.kind === 'main') {
           this.options.send({ type: 'host:browser-ask-answer', sessionId, outcome })
-        } else {
+        } else if (target.kind === 'device') {
           this.hub.send([target.portId], { type: 'browser.askAnswered', sessionId, outcome })
         }
       },

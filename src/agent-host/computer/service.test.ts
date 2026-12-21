@@ -4,9 +4,19 @@ import type { ComputerApp, ComputerHold, ComputerUseSettings } from '@shared/com
 import { COMPUTER_APP_WAIT_MS } from '@shared/computer-use'
 import { CONTROL_WAIT_MS } from '@shared/control'
 import {
+  ComputerDriver,
+  ComputerDriverCrashError,
+  MCP_CONNECTION_CLOSED_CODE,
+  isDriverCrashError,
+  type DriverClientLike,
+  type DriverConnection,
+} from './driver'
+import {
+  APP_ACT_CRASH_LIMIT,
   ComputerUse,
   PAUSE_POLL_MS,
   PAUSE_SETTLE_MS,
+  isMacOs14,
   type ComputerUseDeps,
   type DriverLike,
 } from './service'
@@ -447,5 +457,136 @@ describe('who has the app', () => {
     h.service.takeOver('a')
     h.service.handBack('b')
     expect(last(h)?.control).toBe('you')
+  })
+
+  it('opens ComputerDriver crash circuit breaker after repeated crashes and resets after cooldown (#6683)', async () => {
+    vi.useFakeTimers()
+    let spawns = 0
+    const driver = new ComputerDriver({
+      path: '/fake/cua-driver',
+      log: () => {},
+      crashWindowMs: 60_000,
+      crashLimit: 2,
+      crashCooldownMs: 30_000,
+      closeTimeoutMs: 50,
+      createConnection: async (): Promise<DriverConnection> => {
+        spawns++
+        const client: DriverClientLike = {
+          connect: async () => {},
+          callTool: async () => {
+            client.onclose?.()
+            throw Object.assign(new Error('MCP error -32000: Connection closed'), {
+              code: MCP_CONNECTION_CLOSED_CODE,
+            })
+          },
+          close: async () => {},
+        }
+        return {
+          client,
+          transport: { pid: 100 + spawns, close: async () => {} },
+        }
+      },
+    })
+
+    // First crash -> driver_crashed, circuit still closed.
+    const first = await driver.call('click', {}).catch((e: unknown) => e)
+    expect(isDriverCrashError(first)).toBe(true)
+    expect((first as ComputerDriverCrashError).crashCount).toBe(1)
+    expect((first as ComputerDriverCrashError).circuitOpen).toBe(false)
+
+    // Second crash -> opens circuit breaker.
+    const second = await driver.call('click', {}).catch((e: unknown) => e)
+    expect(isDriverCrashError(second)).toBe(true)
+    expect((second as ComputerDriverCrashError).crashCount).toBe(2)
+    expect((second as ComputerDriverCrashError).circuitOpen).toBe(true)
+    expect((second as ComputerDriverCrashError).blockedByCircuit).toBe(false)
+    expect(spawns).toBe(2)
+
+    // Third call during cooldown -> refused BEFORE spawning another child process!
+    const third = await driver.call('click', {}).catch((e: unknown) => e)
+    expect(isDriverCrashError(third)).toBe(true)
+    expect((third as ComputerDriverCrashError).blockedByCircuit).toBe(true)
+    expect(spawns).toBe(2)
+
+    // After cooldown expires, respawns again.
+    await vi.advanceTimersByTimeAsync(30_001)
+    await driver.call('click', {}).catch(() => {})
+    expect(spawns).toBe(3)
+    await driver.stop()
+    vi.useRealTimers()
+  })
+
+  it('pauses per-app acting after repeated crashes, omits window_id on macOS 14 show(), and survives frame() crashes (#6683)', async () => {
+    expect(isMacOs14('darwin', '23.6.0')).toBe(true)
+    expect(isMacOs14('darwin', '24.1.0')).toBe(false)
+    expect(isMacOs14('linux', '23.6.0')).toBe(false)
+
+    const h = harness()
+    h.settings.allowedApps = TEXTEDIT
+    const mac14Service = new ComputerUse({
+      platform: 'darwin',
+      driver: h.driver,
+      self: { pids: [13], ids: ['dev.sarto.app'] },
+      settings: () => h.settings,
+      turnRefusal: () => null,
+      sessionTitle: (id) => id,
+      asked: () => {},
+      settled: () => {},
+      allowAlways: () => {},
+      using: () => {},
+      permissions: async () => ({ accessibility: true, screenRecording: true }),
+      setupAsked: () => {},
+      setupDone: () => {},
+      setupSettled: () => {},
+      stopped: () => {},
+      handedBack: () => {},
+      paused: () => {},
+      agent: () => ({ id: 'claude-code', name: 'Claude Code' }),
+      held: () => {},
+      osRelease: '23.6.0',
+      log: () => {},
+    })
+
+    // Show on macOS 14 omits window_id to avoid SkyLight SIGSEGV.
+    await mac14Service.call('a', 'computer_get_window_state', READ)
+    h.driver.calls.length = 0
+    await mac14Service.show('a')
+    expect(h.driver.calls).toEqual([{ tool: 'bring_to_front', args: { pid: 10 } }])
+
+    // Crash on frame() returns null cleanly instead of throwing.
+    const origCall = h.driver.call.bind(h.driver)
+    let failTool: string | null = 'list_windows'
+    h.driver.call = async (tool, args) => {
+      if (tool === failTool) {
+        throw new ComputerDriverCrashError('Cua Driver crashed', {
+          tool,
+          crashCount: 1,
+          circuitOpen: false,
+          blockedByCircuit: false,
+        })
+      }
+      return origCall(tool, args)
+    }
+    expect(await mac14Service.frame()).toBeNull()
+
+    // Per-app acting crash limit pauses further acting calls for that app in the same turn.
+    failTool = 'click'
+    for (let i = 0; i < APP_ACT_CRASH_LIMIT; i++) {
+      const res = await mac14Service.call('a', 'computer_click', { ...READ, x: 1, y: 1 })
+      expect(res.isError).toBe(true)
+    }
+    h.driver.calls.length = 0
+    const blocked = await mac14Service.call('a', 'computer_click', { ...READ, x: 1, y: 1 })
+    expect(blocked.isError).toBe(true)
+    expect((blocked.structuredContent as { message?: string })?.message).toContain(
+      'paused for the rest of this turn',
+    )
+    expect(h.driver.calls.filter((c) => c.tool === 'click')).toHaveLength(0)
+
+    // Ending the turn clears the per-app crash pause.
+    failTool = null
+    mac14Service.turnEnded('a')
+    const recovered = await mac14Service.call('a', 'computer_click', { ...READ, x: 1, y: 1 })
+    expect(recovered.isError).not.toBe(true)
   })
 })

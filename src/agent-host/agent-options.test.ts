@@ -199,3 +199,121 @@ describe('parseAgentOptionsFile', () => {
     expect(parsed.agents.codex).not.toHaveProperty('recent')
   })
 })
+
+describe('AgentOptionsStore degraded model catalog guards', () => {
+  const modeOption: ConfigOption = {
+    id: 'mode',
+    name: 'Mode',
+    category: 'mode',
+    type: 'select',
+    value: 'default',
+    choices: [{ value: 'default', name: 'Default' }],
+  }
+
+  function makeStore() {
+    let changedCalls = 0
+    const file = {
+      load: async () => ({ version: 1, agents: {} }),
+      save: () => {},
+      flush: async () => {},
+    } as unknown as JsonFile<AgentOptionsFile>
+    const options = new AgentOptionsStore({
+      file,
+      changed: () => {
+        changedCalls++
+      },
+      now: () => 1,
+    })
+    return { options, changedCalls: () => changedCalls }
+  }
+
+  it('guards Antigravity against degraded single-model shrink unless allowAgyShrink is explicitly set', () => {
+    const { options, changedCalls } = makeStore()
+    const fullModels: ConfigOption = {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      value: 'gemini-4-neon',
+      choices: [
+        { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+        { value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+        { value: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6' },
+      ],
+    }
+    const singleModel: ConfigOption = {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      value: 'gemini-4-neon',
+      choices: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+    }
+    const emptyModel: ConfigOption = {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      value: '',
+      choices: [],
+    }
+
+    options.started('antigravity', [modeOption, fullModels], '/repo')
+    const afterSeed = changedCalls()
+
+    // Degraded empty or single-model shrink is ignored on started() and opened().
+    expect(options.started('antigravity', [modeOption, emptyModel], '/repo')).toEqual([])
+    expect(options.started('antigravity', [modeOption, singleModel], '/repo')).toEqual([])
+    options.opened('antigravity', [modeOption, emptyModel])
+    options.opened('antigravity', [modeOption, singleModel])
+    expect(changedCalls()).toBe(afterSeed)
+    expect(options.get('antigravity')?.config.find((o) => o.category === 'model')?.choices).toEqual(
+      fullModels.choices,
+    )
+
+    // Explicit downgrade (allowAgyShrink: true) updates cleanly.
+    options.started('antigravity', [modeOption, singleModel], '/repo', { allowAgyShrink: true })
+    expect(options.get('antigravity')?.config.find((o) => o.category === 'model')?.choices).toEqual(
+      singleModel.choices,
+    )
+  })
+
+  it.each(['codebuddy', 'devin'] as const)(
+    'preserves cached %s models against degraded model-less started() and opened() updates',
+    (agentId) => {
+      const { options, changedCalls } = makeStore()
+      const populated: ConfigOption = {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        value: 'model-a',
+        choices: [
+          { value: 'model-a', name: 'Model A' },
+          { value: 'model-b', name: 'Model B' },
+        ],
+      }
+      const empty: ConfigOption = {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        value: '',
+        choices: [],
+      }
+
+      options.started(agentId, [modeOption, populated], '/repo')
+      const afterSeed = changedCalls()
+
+      expect(options.started(agentId, [modeOption, empty], '/repo')).toEqual([])
+      expect(options.started(agentId, [modeOption], '/repo')).toEqual([])
+      options.opened(agentId, [modeOption, empty])
+      options.opened(agentId, [modeOption])
+
+      expect(changedCalls()).toBe(afterSeed)
+      expect(options.get(agentId)?.config.find((o) => o.category === 'model')?.choices).toEqual(
+        populated.choices,
+      )
+    },
+  )
+})

@@ -97,6 +97,11 @@ export interface SessionView {
   rewound?: RewoundView | null
   /** The agent said this conversation cannot be cut, as a Codex thread of the older format. */
   noRewind?: boolean
+  /**
+   * The agent cannot fork this conversation to rewind past its first prompt (for example, an
+   * Antigravity session that has invoked subagents); only editing the first prompt remains valid.
+   */
+  noForkRewind?: boolean
   /** When set, this local session runs its Claude Code process on another same-account computer. */
   modelHost?: ModelHostRef | null
 }
@@ -276,6 +281,8 @@ export interface FromDevice {
 export interface SessionUsage {
   used: number // tokens in the context window now
   size: number // the context window
+  /** Auto-compact threshold in tokens when configured strictly below `size`. */
+  autoCompactWindow?: number
   cost: { amount: number; currency: string } | null
   tokens: TokenTotals | null // session totals, when the agent reports them
   cache?: PromptCache // the main thread's prompt cache, from its first request on

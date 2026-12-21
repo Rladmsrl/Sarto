@@ -5,9 +5,10 @@
 
 import path from 'node:path'
 import { MAX_PINNED_MODELS, MAX_RECENT_MODELS, type AgentOptions } from '@shared/agent-host'
-import { isStartMode } from '@shared/agents'
+import { harnessOf, isStartMode } from '@shared/agents'
 import type { HostSettings } from '@shared/settings'
 import { isAgentId, isConfigValue, type AgentId, type ConfigOption } from '@shared/thread'
+import { hasEmptyAgyModelTable, isSuspiciousAgyModelShrink } from './acp/agy-model'
 import { HostError, notFound } from './errors'
 import { t } from './i18n'
 import { JsonFile, type LogFn } from './storage'
@@ -66,6 +67,14 @@ export function startOrder(config: readonly ConfigOption[], wanted: readonly str
 /** Whether `value` is one the option takes. */
 export const isValueOf = isConfigValue
 
+/** Whether `config` includes at least one selectable model choice. */
+function hasModelOption(config: readonly ConfigOption[]): boolean {
+  return config.some(
+    (option) =>
+      option.category === 'model' && option.type === 'select' && (option.choices?.length ?? 0) > 0,
+  )
+}
+
 function levelsOf(config: readonly ConfigOption[]): [string, ConfigOption] | null {
   const model = config.find((o) => o.category === 'model' && o.type === 'select')
   const level = config.find((o) => o.category === 'thought_level' && o.type === 'select')
@@ -108,9 +117,36 @@ export class AgentOptionsStore {
    * it was last seen there is dropped and returned: the change outside Sarto came after the
    * user's choice, so it wins.
    */
-  started(agentId: AgentId, config: readonly ConfigOption[], folderKey?: string): ReplacedValue[] {
+  started(
+    agentId: AgentId,
+    config: readonly ConfigOption[],
+    folderKey?: string,
+    options?: { allowAgyShrink?: boolean },
+  ): ReplacedValue[] {
     if (config.length === 0) return []
     const current = this.byAgent.get(agentId)
+    const harness = harnessOf(agentId)
+    // Transient network or upstream model-table errors can cause Antigravity `session/new` to
+    // return a degraded mode-only config or a single-model fallback (e.g. Hydrogen-only); never
+    // let it wipe an existing cached multi-model catalog unless a switch or downgrade allows it.
+    if (
+      harness === 'antigravity' &&
+      current &&
+      hasModelOption(current.config) &&
+      (hasEmptyAgyModelTable(config, { requireModelOption: true }) ||
+        !hasModelOption(config) ||
+        (!options?.allowAgyShrink && isSuspiciousAgyModelShrink(current.config, config)))
+    ) {
+      return []
+    }
+    if (
+      (harness === 'codebuddy' || harness === 'devin') &&
+      current &&
+      hasModelOption(current.config) &&
+      !hasModelOption(config)
+    ) {
+      return []
+    }
     const remembered = { ...current?.remembered }
     const replaced: ReplacedValue[] = []
     const before = folderKey === undefined ? undefined : current?.defaults?.[folderKey]
@@ -153,6 +189,25 @@ export class AgentOptionsStore {
   opened(agentId: AgentId, config: readonly ConfigOption[]): void {
     const current = this.byAgent.get(agentId)
     if (current) {
+      const harness = harnessOf(agentId)
+      // Do not let an old pre-upgrade session update or a transient degraded Antigravity response
+      // clobber an existing cached model catalog with an empty or single-model fallback list.
+      if (
+        harness === 'antigravity' &&
+        hasModelOption(current.config) &&
+        (hasEmptyAgyModelTable(config, { requireModelOption: true }) ||
+          !hasModelOption(config) ||
+          isSuspiciousAgyModelShrink(current.config, config))
+      ) {
+        return
+      }
+      if (
+        (harness === 'codebuddy' || harness === 'devin') &&
+        hasModelOption(current.config) &&
+        !hasModelOption(config)
+      ) {
+        return
+      }
       // The models it lists are what the agent offers now; the values stay its own.
       this.put({
         ...current,

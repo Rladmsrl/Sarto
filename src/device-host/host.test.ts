@@ -15,6 +15,11 @@ import { ValidationError, validators } from './validate'
 const fake = vi.hoisted(() => {
   const fake = {
     devices: [] as FoundDevice[],
+    findToolsCalls: 0,
+    simulatorsCalls: 0,
+    simulatorsError: null as Error | null,
+    physicalIosError: null as Error | null,
+    androidCalls: 0,
     drivers: [] as Array<{ events: DriverEvents | null; sent: DeviceInput[]; stopped: boolean }>,
     /** While set, a stream does not finish starting. */
     starting: null as Promise<void> | null,
@@ -68,14 +73,27 @@ const fake = vi.hoisted(() => {
 })
 
 vi.mock('./discovery', () => ({
-  findTools: async () => ({
-    xcrun: '/usr/bin/xcrun',
-    adb: '/sdk/adb',
-    emulator: '/sdk/emulator/emulator',
-  }),
-  listSimulators: async () => fake.devices.filter((device) => device.kind === 'simulator'),
-  listPhysicalIos: async () => [],
-  listAndroid: async () => fake.devices.filter((device) => device.platform === 'android'),
+  findTools: async () => {
+    fake.findToolsCalls += 1
+    return {
+      xcrun: '/usr/bin/xcrun',
+      adb: '/sdk/adb',
+      emulator: '/sdk/emulator/emulator',
+    }
+  },
+  listSimulators: async () => {
+    fake.simulatorsCalls += 1
+    if (fake.simulatorsError) throw fake.simulatorsError
+    return fake.devices.filter((device) => device.kind === 'simulator')
+  },
+  listPhysicalIos: async () => {
+    if (fake.physicalIosError) throw fake.physicalIosError
+    return []
+  },
+  listAndroid: async () => {
+    fake.androidCalls += 1
+    return fake.devices.filter((device) => device.platform === 'android')
+  },
   run: async (_file: string, args: string[]) => {
     if (args[2] === 'emu' && args[3] === 'kill') {
       fake.shutdowns.push(args[1]!)
@@ -1134,5 +1152,59 @@ describe('who uses a device in a turn', () => {
       deviceId: EMULATOR.id,
       at: null,
     })
+  })
+
+  it('backs off failing providers during polling without affecting healthy providers and deduplicates logs (#6561, #6573)', async () => {
+    vi.useFakeTimers()
+    fake.findToolsCalls = 0
+    fake.simulatorsCalls = 0
+    fake.androidCalls = 0
+    fake.simulatorsError = new Error('simctl timed out')
+    fake.physicalIosError = null
+    let now = 100_000
+    const logs: string[] = []
+    const mgr = new DeviceManager({
+      platform: 'darwin',
+      dataDir: null,
+      env: async () => ({}),
+      resourcesPath: null,
+      emit: () => {},
+      now: () => now,
+      log: (message) => logs.push(message),
+    })
+    try {
+      // Concurrent loadTools callers deduplicate to a single findTools() probe.
+      await Promise.all([mgr.environment(), mgr.toolPaths()])
+      expect(fake.findToolsCalls).toBe(1)
+
+      // Start polling: first poll fails simulators (backoff = 10s) and logs once.
+      mgr.setPolling(true)
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect(fake.simulatorsCalls).toBe(1)
+      expect(fake.androidCalls).toBe(1)
+      expect(logs.filter((l) => l.includes('Cannot list simulators'))).toHaveLength(1)
+
+      // Next poll at +5s skips simulators (still inside 10s backoff) while android still polls.
+      now += 5_000
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect(fake.simulatorsCalls).toBe(1)
+      expect(fake.androidCalls).toBe(2)
+
+      // Explicit list() bypasses backoff; identical error is not logged again.
+      await mgr.list()
+      expect(fake.simulatorsCalls).toBe(2)
+      expect(logs.filter((l) => l.includes('Cannot list simulators'))).toHaveLength(1)
+
+      // Once simulators recover, logs recovery and resumes normal polling.
+      fake.simulatorsError = null
+      now += 25_000
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect(fake.simulatorsCalls).toBe(3)
+      expect(logs.some((l) => l.includes('Listed simulators again after 2 failures'))).toBe(true)
+    } finally {
+      fake.simulatorsError = null
+      await mgr.dispose()
+      vi.useRealTimers()
+    }
   })
 })

@@ -1,3 +1,5 @@
+import { mkdir, writeFile } from 'node:fs/promises'
+import path from 'node:path'
 import {
   agent,
   methods,
@@ -8,7 +10,9 @@ import {
   type CreateElicitationResponse,
 } from '@agentclientprotocol/sdk/unstable'
 import { describe, expect, it } from 'vitest'
-import type { ConnectionHooks } from '../connection'
+import { writeAgyTokenFile } from '../antigravity-token'
+import { AgentRequestError, type ConnectionHooks } from '../connection'
+import { tempFolder } from '../testing/temp'
 import { AcpConnection, inProcessTransport } from './connection'
 import { delegatedSignInStart, requestUrlElicitation } from './sign-in'
 
@@ -228,5 +232,104 @@ describe('signing in through the client', () => {
     expect(opened).toEqual([])
     expect(recorded.elicitations).toEqual([{ action: 'decline' }, { action: 'decline' }])
     connection.close()
+  })
+
+  it('classifies Antigravity ACP v1 transient OAuth network EOF on -32000 as retryable agent_error while preserving real auth rejections', async () => {
+    const usableToken = JSON.stringify({
+      token: {
+        access_token: 'ya29.test',
+        refresh_token: '1//test-refresh',
+        expiry: '2099-01-01T00:00:00Z',
+      },
+      auth_method: 'oauth-personal',
+      id_token_email: 'user@example.com',
+    })
+    const home = await tempFolder('sarto-acp-v1-eof-')
+    await writeAgyTokenFile(home, usableToken)
+    const logDir = path.join(home, '.gemini', 'antigravity-cli', 'log')
+    await mkdir(logDir, { recursive: true })
+
+    let mode:
+      'inline-eof' | 'bare-eof' | 'bare-invalid-grant' | 'inline-invalid-grant' | 'inline-401' =
+      'inline-eof'
+    const app = agent({ name: 'agy-v1-auth-test' })
+      .onRequest(methods.agent.initialize, () => ({
+        protocolVersion: 1,
+        agentCapabilities: { sessionCapabilities: { resume: {} } },
+        authMethods: [],
+      }))
+      .onRequest(methods.agent.session.new, () => ({ sessionId: 's-agy-v1' }))
+      .onRequest(methods.agent.session.resume, async () => {
+        if (mode === 'inline-eof') {
+          throw new RequestError(-32000, 'Authentication required', {
+            details:
+              'token refresh failed due to network error: Post "https://oauth2.googleapis.com/token": EOF',
+          })
+        }
+        if (mode === 'bare-eof') {
+          await writeFile(
+            path.join(logDir, 'acp-server-20261215_185352-101.log'),
+            'token refresh failed due to network error: Post "https://oauth2.googleapis.com/token": EOF\n',
+          )
+          throw new RequestError(-32000, 'Authentication required')
+        }
+        if (mode === 'bare-invalid-grant') {
+          await writeFile(
+            path.join(logDir, 'acp-server-20261215_185352-101.log'),
+            'oauth2: "invalid_grant" Token has been expired or revoked\n',
+          )
+          throw new RequestError(-32000, 'Authentication required')
+        }
+        if (mode === 'inline-invalid-grant') {
+          throw new RequestError(-32000, 'Authentication required', {
+            details:
+              'token refresh failed: oauth2: "invalid_grant" Token has been expired or revoked',
+          })
+        }
+        throw new RequestError(-32000, 'Authentication required', {
+          details: 'HTTP 401 Unauthorized',
+        })
+      })
+
+    const connection = AcpConnection.connect(inProcessTransport(app), {
+      traffic: () => {},
+      account: () => {},
+      ignored: () => {},
+      log: () => {},
+      agentId: 'antigravity',
+      name: 'Google Antigravity',
+      home,
+      process: { pid: 101 },
+    })
+    try {
+      await connection.initialize('1.0.0')
+
+      mode = 'inline-eof'
+      await expect(connection.resumeSession('s-agy-v1', '/repo')).rejects.toSatisfy(
+        (err) => err instanceof AgentRequestError && err.kind === 'agent_error',
+      )
+
+      mode = 'bare-eof'
+      await expect(connection.resumeSession('s-agy-v1', '/repo')).rejects.toSatisfy(
+        (err) => err instanceof AgentRequestError && err.kind === 'agent_error',
+      )
+
+      mode = 'bare-invalid-grant'
+      await expect(connection.resumeSession('s-agy-v1', '/repo')).rejects.toSatisfy(
+        (err) => err instanceof AgentRequestError && err.kind === 'auth_required',
+      )
+
+      mode = 'inline-invalid-grant'
+      await expect(connection.resumeSession('s-agy-v1', '/repo')).rejects.toSatisfy(
+        (err) => err instanceof AgentRequestError && err.kind === 'auth_required',
+      )
+
+      mode = 'inline-401'
+      await expect(connection.resumeSession('s-agy-v1', '/repo')).rejects.toSatisfy(
+        (err) => err instanceof AgentRequestError && err.kind === 'auth_required',
+      )
+    } finally {
+      connection.close()
+    }
   })
 })

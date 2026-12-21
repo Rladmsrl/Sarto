@@ -1209,4 +1209,68 @@ describe('the host files', () => {
       'reason',
     )
   })
+
+  it('preserves codexStuckCompactionModel, noForkRewind, and retired agoragentic/harn sessions in parseSessionsFile', () => {
+    const parsed = parseSessionsFile({
+      version: 1,
+      sessions: [
+        {
+          id: 'sess-codex-stuck',
+          agentId: 'codex',
+          acpSessionId: 'thread-stuck',
+          projectPath: '/tmp/project',
+          title: 'Stuck compaction',
+          createdAt: 1_700_000_000_000,
+          updatedAt: 1_700_000_000_000,
+          lastViewedAt: null,
+          parentId: null,
+          origin: 'user',
+          description: null,
+          branch: null,
+          codexStuckCompactionModel: '  gpt-6.3-astra  ',
+          noForkRewind: true,
+        },
+        {
+          id: 'sess-codex-blank',
+          agentId: 'codex',
+          acpSessionId: 'thread-blank',
+          projectPath: '/tmp/project',
+          title: 'Blank field dropped',
+          createdAt: 1_700_000_000_000,
+          updatedAt: 1_700_000_000_000,
+          lastViewedAt: null,
+          parentId: null,
+          origin: 'user',
+          description: null,
+          branch: null,
+          codexStuckCompactionModel: '   ',
+          noForkRewind: false,
+        },
+        {
+          id: 'sess-retired',
+          agentId: 'agoragentic',
+          acpSessionId: 'acp-old',
+          projectPath: '/tmp/project',
+          title: 'Retired harness',
+          createdAt: 1_700_000_000_000,
+          updatedAt: 1_700_000_000_000,
+          lastViewedAt: null,
+          parentId: null,
+          origin: 'user',
+          description: null,
+          branch: null,
+          earlier: [{ agentId: 'harn', acpSessionId: 'acp-harn', endedAt: 'e1' }],
+        },
+      ],
+    })
+    expect(typeof parsed).not.toBe('string')
+    if (typeof parsed !== 'string') {
+      expect(parsed.sessions[0]?.codexStuckCompactionModel).toBe('gpt-6.3-astra')
+      expect(parsed.sessions[0]?.noForkRewind).toBe(true)
+      expect(parsed.sessions[1]?.codexStuckCompactionModel).toBeUndefined()
+      expect(parsed.sessions[1]?.noForkRewind).toBeUndefined()
+      expect(parsed.sessions[2]?.agentId).toBe('agoragentic')
+      expect(parsed.sessions[2]?.earlier?.[0]?.agentId).toBe('harn')
+    }
+  })
 })

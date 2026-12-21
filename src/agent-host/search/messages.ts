@@ -34,7 +34,10 @@ export function messageChanges(entries: readonly { pos: number; entry: ThreadEnt
   const upserts: IndexedMessage[] = []
   const removed: number[] = []
   for (const { pos, entry } of entries) {
-    if (entry.kind !== 'user' && entry.kind !== 'agent') continue
+    if (entry.kind !== 'user' && entry.kind !== 'agent') {
+      removed.push(pos)
+      continue
+    }
     if (entry.kind === 'agent' && entry.streaming) continue
     const text = messageText(entry)
     if (text) upserts.push({ pos, entryId: entry.id, role: entry.kind, text })

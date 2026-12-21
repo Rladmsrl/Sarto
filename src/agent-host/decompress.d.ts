@@ -1,14 +1,23 @@
 // The part of decompress's API Sarto uses; the package ships no types of its own.
 declare module 'decompress' {
-  interface DecompressFile {
+  export interface DecompressFile {
     path: string
     type: 'file' | 'directory' | 'symlink' | 'link'
+    mode?: number
+    data?: Buffer
+    linkname?: string
   }
 
-  /** Extracts `input` into `output`, keeping each entry's mode bits. */
+  export interface DecompressOptions {
+    filter?(file: DecompressFile): boolean
+    map?(file: DecompressFile): DecompressFile
+    strip?: number
+  }
+
+  /** Decodes `input` into memory when `output` is omitted, or extracts into `output`. */
   export default function decompress(
-    input: string,
+    input: string | Buffer,
     output?: string,
-    options?: { filter?(file: DecompressFile): boolean; strip?: number },
+    options?: DecompressOptions,
   ): Promise<DecompressFile[]>
 }

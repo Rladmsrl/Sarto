@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { hasAgentOutput } from './rewind'
-import type { StopReason, ThreadEntry } from './thread'
+import { canEditAt, hasAgentOutput, isEditablePrompt, isForkRewindBlockedAt } from './rewind'
+import type { AgentId, StopReason, ThreadEntry } from './thread'
 
 const userEntry = (id = 'e:1', text = 'hello'): ThreadEntry => ({
   kind: 'user',
@@ -121,5 +121,84 @@ describe('hasAgentOutput', () => {
     for (const card of cards) {
       expect(hasAgentOutput([userEntry(), card])).toBe(false)
     }
+  })
+})
+
+describe('Antigravity subagent fork-rewind blocking', () => {
+  const makeThread = (agentId: AgentId, entries: ThreadEntry[], noForkRewind = false) => ({
+    order: entries.map((e) => e.id),
+    byId: Object.fromEntries(entries.map((e) => [e.id, e])),
+    session: { agentId, ...(noForkRewind ? { noForkRewind: true } : {}) },
+  })
+
+  const agentReply = (id: string): ThreadEntry => ({
+    kind: 'agent',
+    id,
+    markdown: 'ok',
+    attachments: [],
+    streaming: false,
+  })
+
+  const subagentEntry = (id: string): ThreadEntry => ({
+    kind: 'subagent',
+    id,
+    sessionId: `child-${id}`,
+  })
+
+  const takeoverEntry = (id: string, agentId: AgentId): ThreadEntry => ({
+    kind: 'takeover',
+    id,
+    agentId,
+    turns: 1,
+    omitted: 0,
+    carried: '',
+    after: null,
+  })
+
+  it('allows turn 1 reset and blocks turn 2+ when an Antigravity session has invoked subagents', () => {
+    const thread = makeThread('antigravity', [
+      userEntry('u:1', 'first'),
+      subagentEntry('s:1'),
+      agentReply('a:1'),
+      userEntry('u:2', 'second'),
+      agentReply('a:2'),
+    ])
+    expect(isEditablePrompt(thread, 0)).toBe(true)
+    expect(isEditablePrompt(thread, 3)).toBe(true)
+    expect(isForkRewindBlockedAt(thread, 0)).toBe(false)
+    expect(isForkRewindBlockedAt(thread, 3)).toBe(true)
+    expect(canEditAt(thread, 0)).toBe(true)
+    expect(canEditAt(thread, 3)).toBe(false)
+    // When older pages exist before index 0, index 0 is not the first turn.
+    expect(canEditAt(thread, 0, -1, true)).toBe(false)
+  })
+
+  it('scopes subagent blocking to the current native session after a takeover', () => {
+    const beforeOnly = makeThread('antigravity', [
+      userEntry('u:1', 'claude turn'),
+      subagentEntry('s:old'),
+      agentReply('a:1'),
+      takeoverEntry('tk:1', 'antigravity'),
+      userEntry('u:2', 'agy first'),
+      agentReply('a:2'),
+      userEntry('u:3', 'agy second'),
+      agentReply('a:3'),
+    ])
+    expect(canEditAt(beforeOnly, 0)).toBe(false)
+    expect(canEditAt(beforeOnly, 4)).toBe(true)
+    expect(canEditAt(beforeOnly, 6)).toBe(true)
+
+    const afterTakeover = makeThread('antigravity', [
+      userEntry('u:1', 'claude turn'),
+      agentReply('a:1'),
+      takeoverEntry('tk:1', 'antigravity'),
+      userEntry('u:2', 'agy first'),
+      subagentEntry('s:new'),
+      agentReply('a:2'),
+      userEntry('u:3', 'agy second'),
+      agentReply('a:3'),
+    ])
+    expect(canEditAt(afterTakeover, 3, 2, true)).toBe(true)
+    expect(canEditAt(afterTakeover, 6, 2, true)).toBe(false)
   })
 })

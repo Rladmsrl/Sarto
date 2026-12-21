@@ -5,7 +5,7 @@ import { FolderConnections } from '../folder-connections'
 import { AcpConnection, processTransport, type AcpTransport } from './connection'
 
 function connect(transport: AcpTransport | AgentTransport, context: DriverContext): AcpConnection {
-  const { def, hooks, spec, env, home } = context
+  const { def, hooks, spec, env, home, platform, process: proc } = context
   return AcpConnection.connect(transport, {
     ...hooks,
     agentId: def.id,
@@ -14,6 +14,8 @@ function connect(transport: AcpTransport | AgentTransport, context: DriverContex
     ...(spec ? { spec } : {}),
     ...(env ? { env } : {}),
     ...(home ? { home } : {}),
+    ...(platform ? { platform } : {}),
+    ...(proc ? { process: proc } : {}),
   })
 }
 
@@ -52,6 +54,7 @@ export const ACP_FOLDERS_DRIVER: HostedDriver = {
             {
               ...context,
               env,
+              process: child,
             },
           )
           void connection.closed.then(() => abort.abort())

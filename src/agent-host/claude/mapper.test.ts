@@ -3,7 +3,7 @@
 import os from 'node:os'
 import { describe, expect, it } from 'vitest'
 import { applyPatches, threadEntries, threadFromSnapshot, type ThreadState } from '@shared/thread'
-import { newTurnScope, type MapperContext } from '../session-updates'
+import { newTurnScope, type MapperContext, type MapperEffect } from '../session-updates'
 import { ClaudeMapper } from './mapper'
 import type { SdkMessage } from './sdk'
 
@@ -37,6 +37,7 @@ function run(messages: Record<string, unknown>[]) {
   const scope = newTurnScope()
   let n = 0
   const patches: unknown[] = []
+  const effects: MapperEffect[] = []
   for (const message of messages) {
     for (const delivery of mapper.live(message as unknown as SdkMessage) ?? []) {
       const ctx: MapperContext = {
@@ -50,10 +51,11 @@ function run(messages: Record<string, unknown>[]) {
       }
       const out = delivery.map(ctx)
       patches.push(...out.patches)
+      effects.push(...out.effects)
       thread = applyPatches(thread, out.patches)
     }
   }
-  return { entries: threadEntries(thread), patches }
+  return { entries: threadEntries(thread), patches, effects }
 }
 
 const status = (uuid: string, extra: Record<string, unknown> = {}) => ({
@@ -169,5 +171,110 @@ describe('holdsIdleBack', () => {
       description: 'Remote worker',
     } as unknown as SdkMessage)
     expect(mapper.holdsIdleBack()).toBe(true)
+  })
+
+  it('registers fallback background work when a streamed preview finishes with run_in_background', () => {
+    const { entries, effects } = run([
+      {
+        type: 'stream_event',
+        event: { type: 'message_start', message: { id: 'm-bg' } },
+      },
+      {
+        type: 'stream_event',
+        event: {
+          type: 'content_block_start',
+          index: 0,
+          content_block: { type: 'tool_use', id: 'tu-bg', name: 'Bash', input: {} },
+        },
+      },
+      {
+        type: 'assistant',
+        message: {
+          id: 'm-bg',
+          content: [
+            {
+              type: 'tool_use',
+              id: 'tu-bg',
+              name: 'Bash',
+              input: { command: 'sleep 60', run_in_background: true },
+            },
+          ],
+        },
+      },
+    ])
+    expect(entries).toMatchObject([
+      { kind: 'tool', id: 't:tu-bg', title: 'sleep 60', status: 'pending' },
+    ])
+    expect(effects.filter((effect) => effect.kind === 'background')).toHaveLength(1)
+  })
+
+  it('matches final task status for failed and stopped outcomes regardless of list-removal order', () => {
+    for (const reported of ['failed', 'stopped'] as const) {
+      for (const listFirst of [false, true]) {
+        const listRemoval = {
+          type: 'system',
+          subtype: 'background_tasks_changed',
+          tasks: [],
+        }
+        const terminal = {
+          type: 'system',
+          subtype: 'task_notification',
+          task_id: 'b1',
+          status: reported,
+          summary: `${reported} summary`,
+          usage: { duration_ms: 5_000 },
+        }
+        const { effects } = run([
+          {
+            type: 'system',
+            subtype: 'background_tasks_changed',
+            tasks: [{ task_id: 'b1', task_type: 'local_bash', description: 'Build' }],
+          },
+          ...(listFirst ? [listRemoval, terminal] : [terminal, listRemoval]),
+        ])
+        const snapshots = effects.flatMap((effect) =>
+          effect.kind === 'tasks' ? [effect.tasks] : [],
+        )
+        expect(snapshots.at(-1)).toMatchObject([
+          { id: 'b1', status: reported, summary: `${reported} summary` },
+        ])
+        expect(effects.filter((effect) => effect.kind === 'backgroundRunning')).toEqual([
+          { kind: 'backgroundRunning', running: true, listed: true },
+          { kind: 'backgroundRunning', running: false, listed: true },
+        ])
+      }
+    }
+  })
+
+  it('allows explicit task_updated without summary to correct inferred status and timing, then locks it', () => {
+    const { effects } = run([
+      {
+        type: 'system',
+        subtype: 'background_tasks_changed',
+        tasks: [{ task_id: 'b1', task_type: 'local_bash', description: 'Build' }],
+      },
+      {
+        type: 'system',
+        subtype: 'background_tasks_changed',
+        tasks: [],
+      },
+      {
+        type: 'system',
+        subtype: 'task_updated',
+        task_id: 'b1',
+        patch: { status: 'failed', end_time: 123_456 },
+      },
+      {
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'b1',
+        status: 'completed',
+        summary: 'Exit code 2',
+      },
+    ])
+    const snapshots = effects.flatMap((effect) => (effect.kind === 'tasks' ? [effect.tasks] : []))
+    expect(snapshots.at(-1)).toMatchObject([
+      { id: 'b1', status: 'failed', endedAt: 123_456, summary: 'Exit code 2' },
+    ])
   })
 })

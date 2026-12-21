@@ -86,3 +86,50 @@ export function isSubscriptionAccount(
   if (limits && limits.length > 0) return true
   return undefined
 }
+
+export interface SessionCostLike {
+  amount: number
+  currency: string
+  source?: 'reported' | 'estimated'
+}
+
+/** Whether a session cost carries a finite non-negative amount and a non-empty currency/unit. */
+export function hasValidSessionCost(
+  cost: SessionCostLike | null | undefined,
+): cost is SessionCostLike {
+  return (
+    cost !== null &&
+    cost !== undefined &&
+    typeof cost.amount === 'number' &&
+    Number.isFinite(cost.amount) &&
+    cost.amount >= 0 &&
+    typeof cost.currency === 'string' &&
+    cost.currency.trim() !== ''
+  )
+}
+
+/**
+ * Whether a session cost is a protocol-level zero placeholder rather than a real billed zero:
+ * OpenCode always emits `cost: 0` for unpriced models, custom providers, or subscriptions, so it
+ * must not be treated as a confirmed `$0.00` reported cost.
+ */
+export function isPlaceholderSessionCost(
+  cost: SessionCostLike | null | undefined,
+  agentId?: AgentId | null,
+): boolean {
+  if (!hasValidSessionCost(cost)) return false
+  if (cost.source === 'estimated') return false
+  return Boolean(agentId && harnessOf(agentId) === 'opencode' && cost.amount === 0)
+}
+
+/** Whether a session cost is a trusted protocol-reported cost (excluding estimates and OpenCode zero placeholders). */
+export function hasReportedSessionCost(
+  cost: SessionCostLike | null | undefined,
+  agentId?: AgentId | null,
+): cost is SessionCostLike {
+  return (
+    hasValidSessionCost(cost) &&
+    cost.source !== 'estimated' &&
+    !isPlaceholderSessionCost(cost, agentId)
+  )
+}

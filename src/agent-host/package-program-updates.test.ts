@@ -82,7 +82,7 @@ async function manager(version: string, published: string[]) {
         warning: null,
       }),
       probe: async () => ({
-        nodeVersion: '24.11.0',
+        nodeVersion: '24.22.3',
         npmPath: path.join(root, 'npm'),
         nodePath: path.join(root, 'node'),
       }),
@@ -113,7 +113,7 @@ describe('the user dsh, installed with npm', () => {
     const { agents, prefix, program } = await manager('0.2.2-rc.2', [
       '0.2.2-rc.2',
       '0.2.2-rc.5',
-      '0.3.0',
+      '0.4.0',
     ])
     await agents.list()
     expect(agents.status('deepseek').cli?.installed?.path).toBe(program)
@@ -129,8 +129,21 @@ describe('the user dsh, installed with npm', () => {
     )
   })
 
+  it('offers the checked 0.3.x release line when published within range', async () => {
+    const { agents, prefix } = await manager('0.2.2-rc.2', ['0.2.2-rc.2', '0.3.0-rc.2', '0.4.0'])
+    await agents.list()
+    await agents.checkUpdates()
+
+    await vi.waitFor(() =>
+      expect(agents.status('deepseek').cli?.update).toEqual({
+        version: '0.3.0-rc.2',
+        command: `npm install -g --prefix ${prefix} ${PACKAGE}@0.3.0-rc.2`,
+      }),
+    )
+  })
+
   it('is offered nothing when the only newer version is outside what the harness runs', async () => {
-    const { agents } = await manager('0.2.2-rc.2', ['0.2.2-rc.2', '0.3.0'])
+    const { agents } = await manager('0.2.2-rc.2', ['0.2.2-rc.2', '0.4.0'])
     await agents.list()
     await agents.checkUpdates()
 

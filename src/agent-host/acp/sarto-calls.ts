@@ -8,6 +8,7 @@ import { isRowlessCall, isRowWhenFailed } from '../plan-tool'
 import { SERVICE_NAME } from '../service-name'
 import type { MapperContext, TurnScope } from '../session-updates'
 import { compareVersions } from '../versions'
+import { agyMcpOrigin } from './agy-tools'
 
 /**
  * How an agent names the MCP tool a call runs: in the call's title as Claude Code does,
@@ -62,6 +63,10 @@ const ended = (status: acp.ToolCallUpdate['status']): boolean =>
 
 /** Sarto's tool a call runs, in a naming of one tool per call; null for any other call. */
 function ownTool(call: acp.ToolCallUpdate, naming: 'claude' | 'agy'): string | null {
+  if (naming === 'agy') {
+    const origin = agyMcpOrigin(call)
+    if (origin !== null) return origin.server === SERVICE_NAME ? origin.tool : null
+  }
   const name = naming === 'claude' ? call.title : (call as { name?: unknown }).name
   const prefix = naming === 'claude' ? CLAUDE_PREFIX : AGY_PREFIX
   return typeof name === 'string' && name.startsWith(prefix) ? name.slice(prefix.length) : null

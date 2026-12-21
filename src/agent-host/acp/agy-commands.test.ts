@@ -18,6 +18,7 @@ async function agySession(): Promise<{ window: TestPort; id: string }> {
   host = await startTestHost({
     fakeAs: ['antigravity'],
     agentEnv: { FAKE_AGENT_VERSION: '1.5.15' },
+    idleRelease: false,
     sessionTimings: {
       releaseHiddenMs: RELEASE_MS,
       releaseShownMs: RELEASE_MS,

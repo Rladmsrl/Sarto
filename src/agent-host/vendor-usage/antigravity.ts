@@ -5,12 +5,11 @@
 // `_meta.antigravity.tier` in `initialize`:
 // `{ antigravity: { tier: { name: 'Google AI Pro', id: 'g1-pro-tier', upgradeUri } } }`.
 //
-// The limits: `agy acp` has no `/usage` command, so it would send one to the model. agy's print
-// mode answers its read-only `/usage` and `/credits` itself, with its own sign-in, in no
-// conversation and with no model request (1.5.9): `agy -p "/usage" --output-format json` gives
-// `command.data.groups[]`, each `{ name, description: 'Models within this group: ...', buckets }`
-// with `{ window: 'weekly' | '5h', remaining_fraction, reset_time }`, and `/credits` gives
-// `command.data.remaining_credits`.
+// The limits: agy 1.5.22+ exposes `agy usage --json` (older versions use print mode
+// `agy -p "/usage" --output-format json`), returning `command.data.groups[]`, each
+// `{ name, description: 'Models within this group: ...', buckets }` with timed windows (`5h`,
+// `weekly`), untimed Workspace Team / PAYG summaries, or numeric credit balances; agy 1.5.31+
+// also answers `/usage` in-process over ACP with markdown session context/tokens and quota rows.
 
 import path from 'node:path'
 import type { PlanLimit, ProviderBalance } from '@shared/agent-host'
@@ -26,6 +25,9 @@ export const ANTIGRAVITY_USAGE_VERSION = '1.5.9'
 /** The version that added the standalone `agy usage --json` subcommand. */
 export const ANTIGRAVITY_USAGE_SUBCOMMAND_VERSION = '1.5.22'
 
+/** The version that added in-process ACP `/usage` markdown reporting without a model call. */
+export const ANTIGRAVITY_ACP_USAGE_VERSION = '1.5.31'
+
 const answerTier = (meta: unknown) => object(object(object(meta)?.antigravity)?.tier)
 
 /** The plan's name in an answer's `_meta`, or null when it names none. */
@@ -35,17 +37,128 @@ export function antigravityTier(meta: unknown): string | null {
   return name || null
 }
 
+/** Plan family for a Google Antigravity tier id. */
+export type AntigravityTierCategory = 'personal' | 'workspace' | 'enterprise'
+
 /**
- * The sign-in the plan in an answer's `_meta` shows, by its id: Google's personal plans (the free
- * tier and Google One's `g1-` AI plans) or Gemini Enterprise and Google Cloud ones (`gcp-`,
- * `business-`), the ids agy 1.5.9 knows. Null for an answer with no plan, which an API key or a
- * cloud project gives, or with one of an id Sarto does not know.
+ * Known tier ids from `agy` (matching its `UserTier` enum names lower-cased with `_` -> `-`).
+ * Kept in one table with tolerant prefix fallbacks below for newer tier ids Sarto has not seen yet.
+ */
+export const ANTIGRAVITY_TIER_CATEGORIES: Readonly<Record<string, AntigravityTierCategory>> = {
+  // Personal Google Accounts (consumer and developer plans)
+  'free-tier': 'personal',
+  'g1-plus-tier': 'personal',
+  'g1-pro-tier': 'personal',
+  'g1-ultra-tier': 'personal',
+  'g1-ultra-lite-tier': 'personal',
+  'gdp-premium-tier': 'personal',
+  'standard-tier': 'personal',
+  'legacy-tier': 'personal',
+
+  // Google Workspace (Gemini for business Team plans, Ultra for Business, Workspace editions,
+  // Gemini Business, Workspace Pay-As-You-Go, and unlicensed Workspace Starter Quota)
+  'ws-gemini-teams-standard-tier': 'workspace',
+  'ws-gemini-teams-premium-tier': 'workspace',
+  'ws-ai-ultra-business-tier': 'workspace',
+  'ge-workspace-business-starter-tier': 'workspace',
+  'ge-workspace-business-standard-tier': 'workspace',
+  'ge-workspace-business-plus-tier': 'workspace',
+  'ge-workspace-enterprise-starter-tier': 'workspace',
+  'ge-workspace-enterprise-standard-tier': 'workspace',
+  'ge-workspace-enterprise-plus-tier': 'workspace',
+  'ge-workspace-ai-expanded-access-tier': 'workspace',
+  'ge-business-tier': 'workspace',
+  'ge-business-trial-tier': 'workspace',
+  'ge-business-premium-tier': 'workspace',
+  'agy-business-paygo-tier': 'workspace',
+  'unlicensed-tier': 'workspace',
+
+  // Gemini Enterprise and Google Cloud
+  'gcp-enterprise-tier': 'enterprise',
+  'gcp-standard-tier': 'enterprise',
+  'gcp-ge-paygo-tier': 'enterprise',
+  'gcp-ge-plus-tier': 'enterprise',
+  'gcp-ge-standard-tier': 'enterprise',
+  'gcp-ge-standard-emerging-tier': 'enterprise',
+  'gcp-ge-ultra-tier': 'enterprise',
+  'gcp-ge-edu-tier': 'enterprise',
+  'gcp-ge-edu-pro-tier': 'enterprise',
+  'gcp-ge-edu-emerging-tier': 'enterprise',
+  'gcp-ge-edu-pro-emerging-tier': 'enterprise',
+  'gcp-ge-edu-gov-emerging-tier': 'enterprise',
+  'gcp-ge-frontline-worker-tier': 'enterprise',
+  'gcp-ge-frontline-starter-tier': 'enterprise',
+  'enterprise-agent-tier': 'enterprise',
+}
+
+const ANTIGRAVITY_TIER_PREFIXES: readonly (readonly [string, AntigravityTierCategory])[] = [
+  ['g1-', 'personal'],
+  ['gdp-', 'personal'],
+  ['ws-', 'workspace'],
+  ['ge-workspace-', 'workspace'],
+  ['ge-business-', 'workspace'],
+  ['agy-business-', 'workspace'],
+  ['gcp-', 'enterprise'],
+  ['business-', 'enterprise'],
+]
+
+/**
+ * Classifies a Google Antigravity tier id (raw string or `_meta` payload containing
+ * `_meta.antigravity.tier.id`) into `'personal'`, `'workspace'`, or `'enterprise'`.
+ * Returns `null` for missing or unrecognized tier ids.
+ */
+export function classifyAntigravityTier(input: unknown): AntigravityTierCategory | null {
+  const raw = typeof input === 'string' ? input : answerTier(input)?.id
+  if (typeof raw !== 'string') return null
+  const id = raw.trim().toLowerCase()
+  if (!id) return null
+  if (Object.hasOwn(ANTIGRAVITY_TIER_CATEGORIES, id)) {
+    return ANTIGRAVITY_TIER_CATEGORIES[id]!
+  }
+  for (const [prefix, category] of ANTIGRAVITY_TIER_PREFIXES) {
+    if (id.startsWith(prefix)) return category
+  }
+  return null
+}
+
+/**
+ * Extracts the consumer Ultra tier multiplier (`5x` / `20x`) from `_meta.antigravity.tier`, or
+ * null when none matches. Populates `AgentAccount.tier` badges on account cards and menus.
+ * Never applies consumer Ultra badges to Google Workspace / Team plans (for example Team
+ * Premium's "5x Team Standard" description).
+ */
+export function antigravityTierMultiple(meta: unknown): string | null {
+  const tier = answerTier(meta)
+  if (!tier) return null
+  if (classifyAntigravityTier(meta) === 'workspace') return null
+  const id = typeof tier.id === 'string' ? tier.id.trim().toLowerCase() : ''
+  const name = typeof tier.name === 'string' ? tier.name.trim() : ''
+  const description = typeof tier.description === 'string' ? tier.description.trim() : ''
+  if (/\bteams?\b/i.test(name)) return null
+  const text = `${id} ${name} ${description}`
+  if (/(?:^|[-_\s])5x(?:$|[-_\s])|ultra[-_]?lite/i.test(text)) return '5x'
+  if (
+    /(?:^|[-_\s])20x(?:$|[-_\s])|(?:^|[-_\s])ultra(?:$|[-_\s])/i.test(text) &&
+    !/ultra[-_]?lite/i.test(text)
+  ) {
+    return '20x'
+  }
+  return null
+}
+
+/**
+ * The sign-in the plan in an answer's `_meta` shows, by its id:
+ * - Personal and Google Workspace tiers map to `'oauth-personal'`, matching agy's unified Google
+ *   ACP sign-in (`oauth-personal`; agy 1.5.31+ folds legacy `oauth-business` into `oauth-personal`
+ *   and only accepts `oauth-personal` in ACP `authenticate`).
+ * - Gemini Enterprise and Google Cloud tiers map to `'oauth-business'`.
+ * Null for an answer with no plan, which an API key or a cloud project gives, or with an id Sarto
+ * does not know.
  */
 export function antigravityTierSignIn(meta: unknown): 'oauth-personal' | 'oauth-business' | null {
-  const id = answerTier(meta)?.id
-  if (typeof id !== 'string') return null
-  if (id === 'free-tier' || id.startsWith('g1-')) return 'oauth-personal'
-  if (id.startsWith('gcp-') || id.startsWith('business-')) return 'oauth-business'
+  const category = classifyAntigravityTier(meta)
+  if (category === 'personal' || category === 'workspace') return 'oauth-personal'
+  if (category === 'enterprise') return 'oauth-business'
   return null
 }
 
@@ -146,7 +259,10 @@ export function antigravitySignIn(input: {
 
 const WINDOWS: Readonly<Record<string, { window: string; label: string }>> = {
   '5h': { window: 'five_hour', label: '5-hour' },
+  '5-hour': { window: 'five_hour', label: '5-hour' },
+  five_hour: { window: 'five_hour', label: '5-hour' },
   weekly: { window: 'seven_day', label: 'Weekly' },
+  seven_day: { window: 'seven_day', label: 'Weekly' },
 }
 
 const SIX_HOURS_MS = 6 * 60 * 60 * 1000
@@ -173,75 +289,854 @@ export function replyError(reply: unknown): string | null {
   return typeof body.error === 'string' && body.error.trim() ? body.error.trim() : 'failed'
 }
 
+const QUOTA_UNAVAILABLE_RE =
+  /unavailable|unable to retrieve|no (?:account )?quota summary is available/i
+const QUOTA_EXHAUSTED_RE =
+  /\b(?:quota\s+exhausted|exhausted|depleted|out\s+of\s+(?:prepaid\s+)?(?:ai\s+)?credits?|spending\s+limit\s+reached|disabled)\b/i
+const GENERIC_BUCKET_LABEL_RE = /^(?:remaining|balance|limit|quota|available|usage)$/i
+const KNOWN_SUMMARY_TITLE_RE = /^(Gemini Teams Quota|Workspace AI Credits)\b/i
+
+function stripModelsLine(description: string): string {
+  return description
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*Models within this group:/i.test(line))
+    .join('\n')
+    .trim()
+}
+
+function groupModels(group: Record<string, unknown>): string[] {
+  if (typeof group.description !== 'string') return []
+  for (const line of group.description.split(/\r?\n/)) {
+    const listed = /^\s*Models within this group:\s*(.+)$/i.exec(line.trim())
+    if (listed?.[1]) {
+      return listed[1]
+        .split(',')
+        .map((model) => model.trim())
+        .filter(Boolean)
+    }
+  }
+  return []
+}
+
+function inferBucketWindow(
+  bucket: { window?: unknown; name?: unknown },
+  resetsAt: number | null,
+  now: number,
+): { window: string; label: string } | undefined {
+  const rawWindow = typeof bucket.window === 'string' ? bucket.window.trim().toLowerCase() : ''
+  if (rawWindow !== '') {
+    return Object.hasOwn(WINDOWS, rawWindow) ? WINDOWS[rawWindow] : undefined
+  }
+  const rawName = typeof bucket.name === 'string' ? bucket.name.trim().toLowerCase() : ''
+  if (/\b(?:five[\s-]*hour|5[\s-]*h(?:our)?)\b/.test(rawName)) return WINDOWS['5h']
+  if (/\b(?:weekly|7[\s-]*d(?:ay)?|seven[\s-]*day)\b/.test(rawName)) return WINDOWS.weekly
+  if (resetsAt !== null && resetsAt > now) {
+    return resetsAt <= now + SIX_HOURS_MS ? WINDOWS['5h'] : WINDOWS.weekly
+  }
+  return undefined
+}
+
+function untimedWindowFor(scope: string): { window: string; label: string } {
+  const key = slug(scope)
+  if (!key) return { window: 'usage', label: 'Usage' }
+  return { window: `${key}_usage`, label: `Usage · ${scope}` }
+}
+
+function untimedBucketWindowFor(
+  groupName: string,
+  bucketName: string,
+  usedWindows: ReadonlySet<string>,
+): { window: string; label: string } {
+  const base = untimedWindowFor(groupName)
+  if (!usedWindows.has(base.window)) return base
+  const groupKey = slug(groupName)
+  const bucketKey = slug(bucketName)
+  if (bucketKey && bucketKey !== groupKey) {
+    const scope = groupName ? `${groupName} (${bucketName})` : bucketName
+    const key = groupKey ? `${groupKey}_${bucketKey}_usage` : `${bucketKey}_usage`
+    return { window: key, label: `Usage · ${scope}` }
+  }
+  return base
+}
+
+function balanceTitle(groupName: string, bucketName: string): string {
+  if (bucketName && !GENERIC_BUCKET_LABEL_RE.test(bucketName)) return bucketName
+  return groupName || bucketName || 'Balance'
+}
+
 /**
- * The quota groups' windows in agy's `/usage` reply, each window per group as
- * `five_hour_<group>` or `seven_day_<group>` with the group's models; null for a reply that is not
- * a successful `/usage`. No groups is no limits; a window or value Sarto does not know gives none.
+ * The quota groups' windows in agy's `/usage` reply, each timed window per group as
+ * `five_hour_<group>` or `seven_day_<group>` with the group's models, plus untimed quota summaries
+ * (`<group>_usage`, `resetsAt: null`) and numeric credit balances (`remaining_amount`) used by
+ * Google Workspace Team and pay-as-you-go plans; null for a reply that is not a successful
+ * `/usage`.
  */
 export function parseAntigravityUsage(reply: unknown, now: number): VendorUsage | null {
   const data = commandData(reply, 'usage')
   if (!data) return null
   const groups = Array.isArray(data.groups) ? data.groups : []
   const limits: PlanLimit[] = []
+  const balances: ProviderBalance[] = []
+  const usedWindows = new Set<string>()
+  const pushLimit = (limit: PlanLimit, models: readonly string[]): void => {
+    usedWindows.add(limit.window)
+    limits.push(models.length > 0 ? { ...limit, models: [...models] } : limit)
+  }
+
   for (const value of groups) {
     const group = object(value)
-    const name = typeof group?.name === 'string' ? group.name.trim() : ''
-    if (!group || !name) continue
-    const listed =
-      typeof group.description === 'string'
-        ? /^Models within this group:\s*(.+)$/i.exec(group.description.trim())
-        : null
-    const models = (listed?.[1] ?? '')
-      .split(',')
-      .map((model) => model.trim())
-      .filter(Boolean)
-    for (const item of Array.isArray(group.buckets) ? group.buckets : []) {
+    if (!group) continue
+    const name = typeof group.name === 'string' ? group.name.trim() : ''
+    const description = typeof group.description === 'string' ? group.description.trim() : ''
+    const models = groupModels(group)
+    const rawBuckets = Array.isArray(group.buckets) ? group.buckets : []
+
+    if (rawBuckets.length === 0) {
+      // Workspace Team and PAYG accounts report an informational summary group with no buckets
+      // (e.g. "Gemini Teams Quota" or "Workspace AI Credits"). Ignore groups whose description only
+      // lists models or reports quota unavailability.
+      const summary = stripModelsLine(description)
+      if (!summary || QUOTA_UNAVAILABLE_RE.test(summary)) continue
+      const untimed = name ? untimedWindowFor(name) : { window: 'usage', label: 'Usage' }
+      if (usedWindows.has(untimed.window)) continue
+      const exhausted = QUOTA_EXHAUSTED_RE.test(summary)
+      pushLimit(percentLimit(untimed.window, untimed.label, exhausted ? 100 : 0, now, null), models)
+      continue
+    }
+
+    if (!name) continue
+    for (const item of rawBuckets) {
       const bucket = object(item)
       if (!bucket) continue
       const parsedReset = typeof bucket.reset_time === 'string' ? time(bucket.reset_time) : null
       // agy emits Unix epoch (`1970-01-01T00:00:00Z`) for untouched buckets that have no active
       // reset window yet; treat non-positive timestamps as unset so UI never treats them as expired.
       const resetsAt = parsedReset !== null && parsedReset > 0 ? parsedReset : null
-      const rawWindow = typeof bucket.window === 'string' ? bucket.window.trim().toLowerCase() : ''
-      const kind =
-        rawWindow !== ''
-          ? Object.hasOwn(WINDOWS, rawWindow)
-            ? WINDOWS[rawWindow]
-            : undefined
-          : resetsAt !== null && resetsAt > now
-            ? resetsAt <= now + SIX_HOURS_MS
-              ? WINDOWS['5h']
-              : WINDOWS.weekly
-            : undefined
-      if (!kind) continue
+      const kind = inferBucketWindow(bucket, resetsAt, now)
+      const bucketName = typeof bucket.name === 'string' ? bucket.name.trim() : ''
+      const bucketDesc = typeof bucket.description === 'string' ? bucket.description.trim() : ''
+      const hasExplicitWindow = typeof bucket.window === 'string' && bucket.window.trim() !== ''
 
       const rawLeft = bucket.remaining_fraction
       let left = number(rawLeft)
-      // Proto3 JSON omits zero-valued defaults; treat an explicitly disabled bucket or an omitted
-      // fraction paired with a future reset timestamp as 0% remaining.
-      if (left === null) {
-        const omitted = rawLeft === undefined || rawLeft === null
-        if (bucket.disabled === true || (omitted && resetsAt !== null && resetsAt > now)) {
-          left = 0
+      const amount = number(bucket.remaining_amount)
+
+      if (kind) {
+        // Proto3 JSON omits zero-valued defaults; treat an explicitly disabled bucket or an omitted
+        // fraction paired with a future reset timestamp as 0% remaining.
+        if (left === null) {
+          const omitted = rawLeft === undefined || rawLeft === null
+          if (bucket.disabled === true || (omitted && resetsAt !== null && resetsAt > now)) {
+            left = 0
+          }
+        }
+        if (left !== null && left >= 0 && left <= 1) {
+          pushLimit(
+            percentLimit(
+              `${kind.window}_${slug(name)}`,
+              `${kind.label} · ${name}`,
+              100 - left * 100,
+              now,
+              resetsAt,
+            ),
+            models,
+          )
+        } else if (amount !== null && amount >= 0) {
+          balances.push(balance(balanceTitle(name, bucketName), amount, 'credits'))
+        }
+        continue
+      }
+
+      // Skip buckets with an explicit unknown timed window name (e.g. "monthly", prototype keys)
+      // or an expired past reset timestamp that failed timed-window inference.
+      if (hasExplicitWindow || parsedReset !== null) continue
+
+      // Untimed bucket (no 5h/weekly window and no reset time), such as Workspace shared quota or
+      // pay-as-you-go AI credits.
+      if (left === null && bucket.disabled === true) left = 0
+      if (left !== null && left >= 0 && left <= 1) {
+        const untimed = untimedBucketWindowFor(name, bucketName, usedWindows)
+        if (!usedWindows.has(untimed.window)) {
+          pushLimit(
+            percentLimit(untimed.window, untimed.label, 100 - left * 100, now, null),
+            models,
+          )
+        }
+      } else if (amount !== null && amount >= 0) {
+        balances.push(balance(balanceTitle(name, bucketName), amount, 'credits'))
+      } else if (bucketDesc && !QUOTA_UNAVAILABLE_RE.test(bucketDesc)) {
+        const untimed = untimedBucketWindowFor(name, bucketName, usedWindows)
+        if (!usedWindows.has(untimed.window)) {
+          const exhausted = QUOTA_EXHAUSTED_RE.test(bucketDesc)
+          pushLimit(
+            percentLimit(untimed.window, untimed.label, exhausted ? 100 : 0, now, null),
+            models,
+          )
         }
       }
-      if (left === null || left < 0 || left > 1) continue
-
-      const limit = percentLimit(
-        `${kind.window}_${slug(name)}`,
-        `${kind.label} · ${name}`,
-        100 - left * 100,
-        now,
-        resetsAt,
-      )
-      limits.push(models.length > 0 ? { ...limit, models: [...models] } : limit)
     }
   }
-  return { limits, balances: [] }
+
+  if (limits.length === 0 && balances.length === 0) {
+    const topDescription = typeof data.description === 'string' ? data.description.trim() : ''
+    if (topDescription && !QUOTA_UNAVAILABLE_RE.test(topDescription)) {
+      const knownTitle = KNOWN_SUMMARY_TITLE_RE.exec(topDescription)?.[1] ?? ''
+      const untimed = knownTitle
+        ? untimedWindowFor(knownTitle)
+        : { window: 'usage', label: 'Usage' }
+      const exhausted = QUOTA_EXHAUSTED_RE.test(topDescription)
+      pushLimit(percentLimit(untimed.window, untimed.label, exhausted ? 100 : 0, now, null), [])
+    }
+  }
+
+  return { limits, balances }
 }
 
 /** The G1 credits left in agy's `/credits` reply; null for a reply that is not one. */
 export function parseAntigravityCredits(reply: unknown): ProviderBalance | null {
   const left = number(commandData(reply, 'credits')?.remaining_credits)
   return left === null || left < 0 ? null : balance('G1 credits', left, 'credits')
+}
+
+/** Parsed result of an `agy acp` 1.5.31+ `/usage` markdown response. */
+export interface AntigravityAcpUsageReport {
+  usage: VendorUsage
+  context: { used: number; size: number } | null
+  totalTokens: number | null
+  /** Whether the reply included a `### Quota` section (false for session-only gateway replies). */
+  hasQuotaSection: boolean
+}
+
+const ACP_CONTEXT_RE = /^-\s*Context:\s*([\d,]+)\s*\/\s*([\d,]+)\s*tokens\b/i
+const ACP_TOTAL_TOKENS_RE = /^-\s*Total tokens:\s*([\d,]+)\b/i
+const ACP_GROUP_SUMMARY_RE = /^[-*]\s+\*\*(.+?)\*\*:\s*(.+)$/
+const ACP_GROUP_RE = /^[-*]\s+\*\*(.+?)\*\*\s*$/
+const ACP_BUCKET_RE = /^[-*]\s+([^:]+):\s*(.+)$/
+const ACP_PLAIN_BULLET_RE = /^[-*]\s+(.+)$/
+const ACP_PLAIN_AMOUNT_RE = /^(\d[\d,]*)(?:\s+(?:credits?|remaining))?(?:\s*\(|$)/i
+const ACP_RESET_RE = /\(\s*resets?\s+([^)]+)\s*\)/i
+const ACP_DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?(?:\s+([^\s]+))?$/
+const NUMERIC_OFFSET_RE = /^(?:(?:UTC|GMT))?([+-])(\d{1,2})(?::?(\d{2}))?$/i
+
+const TZ_OFFSETS_MINUTES: Readonly<Record<string, number>> = {
+  UTC: 0,
+  GMT: 0,
+  PST: -8 * 60,
+  PDT: -7 * 60,
+  MST: -7 * 60,
+  MDT: -6 * 60,
+  CST: -6 * 60,
+  CDT: -5 * 60,
+  EST: -5 * 60,
+  EDT: -4 * 60,
+  AST: -4 * 60,
+  BST: 60,
+  CET: 60,
+  CEST: 2 * 60,
+  EET: 2 * 60,
+  EEST: 3 * 60,
+  IST: 5 * 60 + 30,
+  SGT: 8 * 60,
+  HKT: 8 * 60,
+  JST: 9 * 60,
+  KST: 9 * 60,
+  AEST: 10 * 60,
+  AEDT: 11 * 60,
+}
+
+/**
+ * Valid UTC offsets (in minutes) for ambiguous POSIX/tzdb abbreviations whose ICU `en-US` short
+ * name is generic (`GMT+/-X`) rather than the abbreviation itself.
+ */
+const AMBIGUOUS_TZ_OFFSETS_MINUTES: Readonly<Record<string, readonly number[]>> = {
+  CST: [-6 * 60, -5 * 60, 8 * 60], // North America Central, Cuba, China/Taipei/Macau
+  CDT: [-5 * 60, -4 * 60], // North America Central Daylight, Cuba Daylight
+  IST: [60, 2 * 60, 5 * 60 + 30], // Ireland, Israel, India
+  BST: [60, 6 * 60, 11 * 60], // British Summer Time, Bangladesh, Bougainville
+  AST: [-4 * 60, 3 * 60], // Atlantic Standard Time, Arabia Standard Time
+}
+
+/**
+ * Explicit IANA time zones (lowercased) whose POSIX abbreviation collides with another region's
+ * fallback in `TZ_OFFSETS_MINUTES` or shares an offset with unrelated zones (such as `PST` in
+ * `Asia/Manila` vs `Asia/Shanghai`).
+ */
+const IANA_TZ_ABBREV_OFFSETS: Readonly<Record<string, Readonly<Record<string, number>>>> = {
+  CST: {
+    'asia/shanghai': 8 * 60,
+    'asia/taipei': 8 * 60,
+    'asia/macau': 8 * 60,
+    'asia/macao': 8 * 60,
+    'asia/chongqing': 8 * 60,
+    'asia/chungking': 8 * 60,
+    'asia/harbin': 8 * 60,
+    'asia/urumqi': 8 * 60,
+    prc: 8 * 60,
+    roc: 8 * 60,
+    'america/havana': -5 * 60,
+    cuba: -5 * 60,
+  },
+  CDT: {
+    'america/havana': -4 * 60,
+    cuba: -4 * 60,
+  },
+  IST: {
+    'asia/kolkata': 5 * 60 + 30,
+    'asia/calcutta': 5 * 60 + 30,
+    'asia/jerusalem': 2 * 60,
+    'asia/tel_aviv': 2 * 60,
+    israel: 2 * 60,
+    'europe/dublin': 60,
+    eire: 60,
+  },
+  BST: {
+    'europe/london': 60,
+    'europe/belfast': 60,
+    gb: 60,
+    'gb-eire': 60,
+    'asia/dhaka': 6 * 60,
+    'asia/dacca': 6 * 60,
+    'pacific/bougainville': 11 * 60,
+  },
+  AST: {
+    'asia/riyadh': 3 * 60,
+    'asia/kuwait': 3 * 60,
+    'asia/qatar': 3 * 60,
+    'asia/bahrain': 3 * 60,
+    'asia/baghdad': 3 * 60,
+    'asia/aden': 3 * 60,
+  },
+  PST: {
+    'asia/manila': 8 * 60,
+  },
+}
+
+const GENERIC_SHORT_TZ_RE = /^(?:GMT|UTC)[+-]/i
+
+/** Optional host time zone context for deterministic parsing of local `agy acp /usage` times. */
+export interface AntigravityAcpTimeOptions {
+  /** IANA time zone name to treat as the local host time zone (defaults to system time zone). */
+  timeZone?: string
+}
+
+interface ResolvedLocalZone {
+  localMs: number
+  offsetMinutes: number
+  short: string | null
+  iana: string | null
+}
+
+interface ParsedResetTime {
+  ms: number
+  ambiguous: boolean
+  candidateMs?: readonly number[]
+}
+
+function parseIntTokens(raw: string): number | null {
+  const value = Number(raw.replaceAll(',', ''))
+  return Number.isFinite(value) && value >= 0 ? Math.round(value) : null
+}
+
+function shortTimeZoneAt(at: Date, timeZone?: string): string | null {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      ...(timeZone ? { timeZone } : {}),
+      timeZoneName: 'short',
+    }).formatToParts(at)
+    const tz = parts.find((part) => part.type === 'timeZoneName')?.value.trim()
+    return tz ? tz.toUpperCase() : null
+  } catch {
+    return null
+  }
+}
+
+function offsetMinutesInTimeZone(at: Date, timeZone: string): number | null {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      timeZoneName: 'shortOffset',
+    }).formatToParts(at)
+    const value = parts.find((part) => part.type === 'timeZoneName')?.value.trim()
+    if (!value) return null
+    const upper = value.toUpperCase()
+    if (upper === 'GMT' || upper === 'UTC') return 0
+    const match = NUMERIC_OFFSET_RE.exec(upper)
+    if (!match) return null
+    const sign = match[1] === '-' ? -1 : 1
+    const offsetH = Number(match[2])
+    const offsetM = match[3] ? Number(match[3]) : 0
+    if (offsetH > 14 || offsetM >= 60) return null
+    const offset = sign * (offsetH * 60 + offsetM)
+    return offset === 0 ? 0 : offset
+  } catch {
+    return null
+  }
+}
+
+function localIanaTimeZone(): string | null {
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone?.trim()
+    return tz ? tz : null
+  } catch {
+    return null
+  }
+}
+
+function resolveLocalZone(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  second: number,
+  timeZone?: string,
+): ResolvedLocalZone | null {
+  if (timeZone) {
+    const wallUtcMs = Date.UTC(year, month - 1, day, hour, minute, second)
+    const firstOffset = offsetMinutesInTimeZone(new Date(wallUtcMs), timeZone)
+    if (firstOffset === null) return null
+    const refinedOffset =
+      offsetMinutesInTimeZone(new Date(wallUtcMs - firstOffset * 60_000), timeZone) ?? firstOffset
+    const localMs = wallUtcMs - refinedOffset * 60_000
+    if (!Number.isFinite(localMs) || localMs <= 0) return null
+    return {
+      localMs,
+      offsetMinutes: refinedOffset,
+      short: shortTimeZoneAt(new Date(localMs), timeZone),
+      iana: timeZone,
+    }
+  }
+  const localCandidate = new Date(year, month - 1, day, hour, minute, second)
+  const localMs = localCandidate.getTime()
+  if (!Number.isFinite(localMs) || localMs <= 0) return null
+  const rawOffset = -localCandidate.getTimezoneOffset()
+  return {
+    localMs,
+    offsetMinutes: rawOffset === 0 ? 0 : rawOffset,
+    short: shortTimeZoneAt(localCandidate),
+    iana: localIanaTimeZone(),
+  }
+}
+
+function parseAntigravityAcpResetTimeDetailed(
+  raw: string,
+  options?: AntigravityAcpTimeOptions,
+): ParsedResetTime | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  if (/^\d{4}-\d{2}-\d{2}T/.test(trimmed)) {
+    const parsed = time(trimmed)
+    return parsed !== null && parsed > 0 ? { ms: parsed, ambiguous: false } : null
+  }
+  const match = ACP_DATETIME_RE.exec(trimmed)
+  if (!match) {
+    const parsed = time(trimmed)
+    return parsed !== null && parsed > 0 ? { ms: parsed, ambiguous: false } : null
+  }
+  const year = Number(match[1])
+  const month = Number(match[2])
+  const day = Number(match[3])
+  const hour = Number(match[4])
+  const minute = Number(match[5])
+  const second = match[6] ? Number(match[6]) : 0
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+    return null
+  }
+  const wallUtcMs = Date.UTC(year, month - 1, day, hour, minute, second)
+  const tz = match[7]?.trim()
+  if (!tz) {
+    const local = resolveLocalZone(year, month, day, hour, minute, second, options?.timeZone)
+    return local ? { ms: local.localMs, ambiguous: false } : null
+  }
+  const upper = tz.toUpperCase()
+  if (upper === 'UTC' || upper === 'GMT' || upper === 'Z') {
+    return Number.isFinite(wallUtcMs) && wallUtcMs > 0 ? { ms: wallUtcMs, ambiguous: false } : null
+  }
+  const numeric = NUMERIC_OFFSET_RE.exec(upper)
+  if (numeric) {
+    const sign = numeric[1] === '-' ? -1 : 1
+    const offsetH = Number(numeric[2])
+    const offsetM = numeric[3] ? Number(numeric[3]) : 0
+    if (offsetH <= 14 && offsetM < 60) {
+      const offsetMinutes = sign * (offsetH * 60 + offsetM)
+      const utcMs = wallUtcMs - offsetMinutes * 60_000
+      return Number.isFinite(utcMs) && utcMs > 0 ? { ms: utcMs, ambiguous: false } : null
+    }
+  }
+  // Prefer the host's local timezone when `tz` matches its short name, IANA zone mapping, or
+  // valid ambiguous-abbreviation offset set (ICU `en-US` returns `GMT+8` for `Asia/Shanghai`, so
+  // `local.short === upper` alone fails for POSIX `CST`, `IST`, `BST`, `AST`, etc.).
+  const local = resolveLocalZone(year, month, day, hour, minute, second, options?.timeZone)
+  if (local) {
+    if (local.short && local.short === upper) {
+      return { ms: local.localMs, ambiguous: false }
+    }
+    const ianaKey = local.iana?.toLowerCase()
+    const ianaOffset = ianaKey ? IANA_TZ_ABBREV_OFFSETS[upper]?.[ianaKey] : undefined
+    if (ianaOffset !== undefined && ianaOffset === local.offsetMinutes) {
+      return { ms: local.localMs, ambiguous: false }
+    }
+    const ambiguousOffsets = AMBIGUOUS_TZ_OFFSETS_MINUTES[upper]
+    const shortIsGeneric = local.short === null || GENERIC_SHORT_TZ_RE.test(local.short)
+    if (ambiguousOffsets && shortIsGeneric && ambiguousOffsets.includes(local.offsetMinutes)) {
+      return { ms: local.localMs, ambiguous: false }
+    }
+  }
+  const knownOffset = TZ_OFFSETS_MINUTES[upper]
+  if (knownOffset !== undefined) {
+    const utcMs = wallUtcMs - knownOffset * 60_000
+    if (!Number.isFinite(utcMs) || utcMs <= 0) return null
+    const ambiguousOffsets = AMBIGUOUS_TZ_OFFSETS_MINUTES[upper]
+    if (ambiguousOffsets) {
+      return {
+        ms: utcMs,
+        ambiguous: true,
+        candidateMs: ambiguousOffsets.map((offset) => wallUtcMs - offset * 60_000),
+      }
+    }
+    return { ms: utcMs, ambiguous: false }
+  }
+  const fallback = Date.parse(trimmed)
+  return Number.isFinite(fallback) && fallback > 0 ? { ms: fallback, ambiguous: true } : null
+}
+
+/**
+ * Parses `agy acp` `/usage` reset timestamps such as `2026-12-22 08:22 PST`, `2026-12-22 16:22 UTC`,
+ * `2026-12-22 16:22 GMT+8`, `2026-12-16 18:51 CST`, or RFC 3339 strings into epoch milliseconds.
+ */
+export function parseAntigravityAcpResetTime(
+  raw: string,
+  options?: AntigravityAcpTimeOptions,
+): number | null {
+  return parseAntigravityAcpResetTimeDetailed(raw, options)?.ms ?? null
+}
+
+/**
+ * Parses `agy acp` 1.5.31+ `/usage` markdown output into session context/token counts and
+ * `VendorUsage` plan limits / balances. When `existingLimits` is supplied, matching windows
+ * preserve their cached `models` lists and accurate reset timestamps from `agy usage --json`.
+ */
+export function parseAntigravityAcpUsage(
+  markdown: string,
+  now: number,
+  existingLimits?: readonly PlanLimit[],
+  options?: AntigravityAcpTimeOptions,
+): AntigravityAcpUsageReport | null {
+  let section: 'session' | 'quota' | null = null
+  let sawSessionHeading = false
+  let sawQuotaHeading = false
+  let context: { used: number; size: number } | null = null
+  let totalTokens: number | null = null
+  let currentGroup: string | null = null
+  const limits: PlanLimit[] = []
+  const balances: ProviderBalance[] = []
+  const usedWindows = new Set<string>()
+  const quotaNotes: string[] = []
+  const existingByWindow = new Map<string, PlanLimit>()
+  for (const item of existingLimits ?? []) existingByWindow.set(item.window, item)
+  const pushLimit = (limit: PlanLimit): void => {
+    if (usedWindows.has(limit.window)) return
+    usedWindows.add(limit.window)
+    const models = existingByWindow.get(limit.window)?.models
+    limits.push(models && models.length > 0 ? { ...limit, models: [...models] } : limit)
+  }
+
+  for (const rawLine of markdown.split(/\r?\n/)) {
+    const trimmed = rawLine.trim()
+    if (!trimmed) continue
+    if (/^#{1,6}\s+Session\b/i.test(trimmed)) {
+      section = 'session'
+      sawSessionHeading = true
+      currentGroup = null
+      continue
+    }
+    if (/^#{1,6}\s+Quota\b/i.test(trimmed)) {
+      section = 'quota'
+      sawQuotaHeading = true
+      currentGroup = null
+      continue
+    }
+    if (/^#{1,6}\s+/.test(trimmed)) {
+      section = null
+      currentGroup = null
+      continue
+    }
+
+    if (section === 'session') {
+      const ctxMatch = ACP_CONTEXT_RE.exec(trimmed)
+      if (ctxMatch) {
+        const used = parseIntTokens(ctxMatch[1]!)
+        const size = parseIntTokens(ctxMatch[2]!)
+        if (used !== null && size !== null && size > 0) context = { used, size }
+        continue
+      }
+      const totalMatch = ACP_TOTAL_TOKENS_RE.exec(trimmed)
+      if (totalMatch) {
+        const total = parseIntTokens(totalMatch[1]!)
+        if (total !== null) totalTokens = total
+      }
+      continue
+    }
+
+    if (section !== 'quota') continue
+
+    // Bucketless informational group formatted by agy's ACP `/usage` as `- **Name**: Description`
+    // (for example Workspace "Gemini Teams Quota" or "Workspace AI Credits").
+    const groupSummaryMatch = ACP_GROUP_SUMMARY_RE.exec(trimmed)
+    if (groupSummaryMatch) {
+      currentGroup = null
+      const name = groupSummaryMatch[1]!.trim()
+      const detail = groupSummaryMatch[2]!.trim()
+      if (!detail || QUOTA_UNAVAILABLE_RE.test(detail)) continue
+      const amountMatch = ACP_PLAIN_AMOUNT_RE.exec(detail)
+      const pctMatch = /(\d+(?:\.\d+)?)\s*%/.exec(detail)
+      if (!pctMatch && amountMatch) {
+        const amount = parseIntTokens(amountMatch[1]!)
+        if (amount !== null) {
+          balances.push(balance(name || 'Balance', amount, 'credits'))
+          continue
+        }
+      }
+      const untimed = name ? untimedWindowFor(name) : { window: 'usage', label: 'Usage' }
+      let usedPercent = QUOTA_EXHAUSTED_RE.test(detail) ? 100 : 0
+      if (pctMatch) {
+        const pct = Number(pctMatch[1])
+        if (Number.isFinite(pct) && pct >= 0 && pct <= 100) usedPercent = 100 - pct
+      }
+      pushLimit(percentLimit(untimed.window, untimed.label, usedPercent, now, null))
+      continue
+    }
+
+    const groupMatch = ACP_GROUP_RE.exec(trimmed)
+    if (groupMatch) {
+      const name = groupMatch[1]!.trim()
+      if (name) currentGroup = name
+      continue
+    }
+
+    const isIndented = /^\s/.test(rawLine)
+    const bucketMatch = ACP_BUCKET_RE.exec(trimmed)
+    if (currentGroup && bucketMatch) {
+      const labelPart = bucketMatch[1]!.trim()
+      const detailPart = bucketMatch[2]!.trim()
+      if (QUOTA_UNAVAILABLE_RE.test(detailPart)) continue
+
+      const resetMatch = ACP_RESET_RE.exec(detailPart)
+      const parsedReset = resetMatch?.[1]
+        ? parseAntigravityAcpResetTimeDetailed(resetMatch[1], options)
+        : null
+      let resetsAt = parsedReset?.ms ?? null
+      const kind = inferBucketWindow({ name: labelPart }, resetsAt, now)
+
+      let remainingPercent: number | null = null
+      const pctMatch = /(\d+(?:\.\d+)?)\s*%/.exec(detailPart)
+      if (pctMatch) {
+        const pct = Number(pctMatch[1])
+        if (Number.isFinite(pct) && pct >= 0 && pct <= 100) remainingPercent = pct
+      } else if (/\b(?:exhausted|disabled)\b/i.test(detailPart)) {
+        remainingPercent = 0
+      } else {
+        const amountMatch = ACP_PLAIN_AMOUNT_RE.exec(detailPart)
+        if (amountMatch) {
+          const amount = parseIntTokens(amountMatch[1]!)
+          if (amount !== null) {
+            balances.push(balance(balanceTitle(currentGroup, labelPart), amount, 'credits'))
+            continue
+          }
+        }
+      }
+      if (remainingPercent === null) continue
+
+      if (!kind) {
+        const untimed = untimedBucketWindowFor(currentGroup, labelPart, usedWindows)
+        pushLimit(percentLimit(untimed.window, untimed.label, 100 - remainingPercent, now, null))
+        continue
+      }
+
+      const window = `${kind.window}_${slug(currentGroup)}`
+      const existing = existingByWindow.get(window)
+      const existingReset =
+        existing?.resetsAt !== null && existing?.resetsAt !== undefined ? existing.resetsAt : null
+      // ACP `/usage` prints local minute-level strings; preserve accurate cached `agy usage --json`
+      // timestamps when the minute matches or when an ambiguous/implausible parse would clobber an
+      // active future reset window.
+      if (resetsAt !== null && existingReset !== null) {
+        const sameMinute = Math.abs(existingReset - resetsAt) < 60_000
+        const matchesCandidate =
+          parsedReset?.candidateMs?.some(
+            (candidate) => Math.abs(existingReset - candidate) < 60_000,
+          ) === true
+        const activeExisting = existingReset > now
+        const ambiguousCoarse = parsedReset?.ambiguous === true && activeExisting
+        const implausibleFiveHour =
+          kind.window === 'five_hour' &&
+          activeExisting &&
+          existingReset <= now + SIX_HOURS_MS &&
+          resetsAt > now + SIX_HOURS_MS
+        if (sameMinute || matchesCandidate || ambiguousCoarse || implausibleFiveHour) {
+          resetsAt = existingReset
+        }
+      }
+
+      pushLimit(
+        percentLimit(
+          window,
+          `${kind.label} · ${currentGroup}`,
+          100 - remainingPercent,
+          now,
+          resetsAt,
+        ),
+      )
+      continue
+    }
+
+    if (!isIndented) {
+      currentGroup = null
+      const bullet = ACP_PLAIN_BULLET_RE.exec(trimmed)
+      if (bullet) {
+        const text = bullet[1]!.trim()
+        if (!text || QUOTA_UNAVAILABLE_RE.test(text)) continue
+        const pair = /^([^:]+):\s*(.+)$/.exec(text)
+        if (pair) {
+          const labelPart = pair[1]!.trim()
+          const detailPart = pair[2]!.trim()
+          if (QUOTA_UNAVAILABLE_RE.test(detailPart)) continue
+          const amountMatch = ACP_PLAIN_AMOUNT_RE.exec(detailPart)
+          const pctMatch = /(\d+(?:\.\d+)?)\s*%/.exec(detailPart)
+          if (!pctMatch && amountMatch) {
+            const amount = parseIntTokens(amountMatch[1]!)
+            if (amount !== null) {
+              balances.push(balance(labelPart || 'Balance', amount, 'credits'))
+              continue
+            }
+          }
+          if (pctMatch || KNOWN_SUMMARY_TITLE_RE.test(labelPart)) {
+            const untimed = untimedWindowFor(labelPart)
+            let usedPercent = QUOTA_EXHAUSTED_RE.test(detailPart) ? 100 : 0
+            if (pctMatch) {
+              const pct = Number(pctMatch[1])
+              if (Number.isFinite(pct) && pct >= 0 && pct <= 100) usedPercent = 100 - pct
+            }
+            pushLimit(percentLimit(untimed.window, untimed.label, usedPercent, now, null))
+            continue
+          }
+        }
+        const exhausted = QUOTA_EXHAUSTED_RE.test(text)
+        pushLimit(percentLimit('usage', 'Usage', exhausted ? 100 : 0, now, null))
+        continue
+      }
+      quotaNotes.push(trimmed)
+    }
+  }
+
+  if (limits.length === 0 && balances.length === 0 && quotaNotes.length > 0) {
+    const note = quotaNotes.join(' ').trim()
+    if (note && !QUOTA_UNAVAILABLE_RE.test(note)) {
+      const knownTitle = KNOWN_SUMMARY_TITLE_RE.exec(note)?.[1] ?? ''
+      const untimed = knownTitle
+        ? untimedWindowFor(knownTitle)
+        : { window: 'usage', label: 'Usage' }
+      const exhausted = QUOTA_EXHAUSTED_RE.test(note)
+      pushLimit(percentLimit(untimed.window, untimed.label, exhausted ? 100 : 0, now, null))
+    }
+  }
+
+  if (!sawSessionHeading && !sawQuotaHeading) return null
+  if (limits.length === 0 && balances.length === 0 && context === null && totalTokens === null) {
+    return null
+  }
+  return {
+    usage: { limits, balances },
+    context,
+    totalTokens,
+    hasQuotaSection: sawQuotaHeading,
+  }
+}
+
+/** Extracts the normalized quota group key (e.g. `gemini_models`, `claude_and_gpt_models`) from a window id. */
+export function antigravityQuotaGroupKey(window: string): string {
+  const normalized = window.trim().toLowerCase()
+  const withoutPrefix = normalized.replace(/^(?:five_hour|seven_day)_/, '')
+  return withoutPrefix.replace(/_(?:usage|unlimited)$/, '')
+}
+
+function antigravityQuotaGroupKeys(limits: readonly PlanLimit[]): string[] {
+  const keys = new Set<string>()
+  for (const limit of limits) {
+    const key = antigravityQuotaGroupKey(limit.window)
+    if (key) keys.add(key)
+  }
+  return [...keys].sort()
+}
+
+function antigravityQuotaModels(limits: readonly PlanLimit[]): string[] {
+  const models = new Set<string>()
+  for (const limit of limits) {
+    for (const model of limit.models ?? []) {
+      const normalized = model.trim().toLowerCase()
+      if (normalized) models.add(normalized)
+    }
+  }
+  return [...models].sort()
+}
+
+function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((value, index) => value === b[index])
+}
+
+/** Stable signature of an Antigravity account's quota groups and listed models. */
+export function antigravityQuotaSignature(limits: readonly PlanLimit[]): string {
+  const groups = antigravityQuotaGroupKeys(limits)
+  const models = antigravityQuotaModels(limits)
+  return `groups:${groups.join(',')}|models:${models.join(',')}`
+}
+
+/**
+ * Returns true when Antigravity's reported quota groups or listed models changed between two
+ * non-empty readings (for example, when upgrading adds a Claude/GPT group or expands Gemini models).
+ */
+export function antigravityQuotaGroupsChanged(
+  before: readonly PlanLimit[],
+  after: readonly PlanLimit[],
+): boolean {
+  if (before.length === 0 || after.length === 0) return false
+  const beforeGroups = antigravityQuotaGroupKeys(before)
+  const afterGroups = antigravityQuotaGroupKeys(after)
+  if (!sameStringArray(beforeGroups, afterGroups)) return true
+  const beforeModels = antigravityQuotaModels(before)
+  const afterModels = antigravityQuotaModels(after)
+  if (
+    beforeModels.length > 0 &&
+    afterModels.length > 0 &&
+    !sameStringArray(beforeModels, afterModels)
+  ) {
+    return true
+  }
+  return false
+}
+
+/**
+ * Returns true when Antigravity's reported quota shrank from a multi-group or multi-model tier
+ * down to a single quota group with at most one listed model (indicating a plan downgrade).
+ */
+export function antigravityQuotaGroupsShrank(
+  before: readonly PlanLimit[],
+  after: readonly PlanLimit[],
+): boolean {
+  if (before.length === 0 || after.length === 0) return false
+  const beforeGroups = antigravityQuotaGroupKeys(before)
+  const afterGroups = antigravityQuotaGroupKeys(after)
+  const beforeModels = antigravityQuotaModels(before)
+  const afterModels = antigravityQuotaModels(after)
+  if (beforeGroups.length >= 2 && afterGroups.length === 1 && afterModels.length <= 1) return true
+  if (beforeModels.length >= 2 && afterModels.length === 1 && afterGroups.length <= 1) return true
+  return false
+}
+
+/**
+ * Returns true when Antigravity's quota limits prove the account has access to more than one model
+ * (either 2+ distinct quota groups such as Gemini + Claude/GPT, or 2+ distinct listed model names).
+ */
+export function antigravityLimitsExpectMultipleModels(limits: readonly PlanLimit[]): boolean {
+  return antigravityQuotaGroupKeys(limits).length >= 2 || antigravityQuotaModels(limits).length >= 2
 }

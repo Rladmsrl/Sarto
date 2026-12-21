@@ -219,3 +219,44 @@ it('does not stop for a failed update: it is logged and checked again', async ()
   await done
   expect(s.found('missed')).toEqual([['s1', 1, 1]])
 })
+
+it('removes stale indexed rows when a position is overwritten by a non-searchable entry', async () => {
+  const s = setup({ start: true })
+  await s.idle()
+  s.write('s-sync', [
+    { pos: 0, entry: say('u0', 'Sync question') },
+    { pos: 1, entry: reply('a1', 'STALE_AGENT_PHANTOM') },
+  ])
+  expect(s.found('STALE_AGENT_PHANTOM')).toEqual([['s-sync', 1, 1]])
+
+  const notice: ThreadEntry = {
+    kind: 'notice',
+    id: 'n1',
+    severity: 'error',
+    title: 'OpenCode stopped',
+    cause: 'agent_stopped',
+  }
+  const before = s.indexer.markBefore('s-sync')
+  const cutChange: ThreadWrite = {
+    head,
+    cut: 1,
+    entries: [{ pos: 1, entry: notice }],
+  }
+  s.db.write('s-sync', cutChange)
+  s.indexer.written('s-sync', cutChange, before)
+  expect(s.found('STALE_AGENT_PHANTOM')).toEqual([])
+  expect(s.indexer.current().mark('s-sync')).toBe(s.db.threadState('s-sync')!.updatedAt)
+
+  // Direct non-cut write placing a non-searchable entry at an already-indexed position drops the stale row.
+  s.write('s-sync', [{ pos: 2, entry: reply('a2', 'OVERWRITTEN_BY_NOTICE') }])
+  expect(s.found('OVERWRITTEN_BY_NOTICE')).toEqual([['s-sync', 2, 1]])
+  s.indexer.written(
+    's-sync',
+    {
+      head,
+      entries: [{ pos: 2, entry: { ...notice, id: 'n2' } }],
+    },
+    s.db.threadState('s-sync')!.updatedAt,
+  )
+  expect(s.found('OVERWRITTEN_BY_NOTICE')).toEqual([])
+})

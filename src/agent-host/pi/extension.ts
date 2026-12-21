@@ -19,6 +19,8 @@ export const SERVERS_VARIABLE = 'SARTO_MCP_SERVERS'
 export const SCOPE_VARIABLE = 'SARTO_MODEL_SCOPE'
 /** The status the extension sets to the session's model scope, as `{"models": [...]}`. */
 export const SCOPE_STATUS = 'sarto.model-scope'
+/** Path to a per-session JSON manifest listing skill root folders for `resources_discover`. */
+export const SKILL_ROOTS_FILE_VARIABLE = 'SARTO_SKILL_ROOTS_FILE'
 
 /**
  * Sarto's tools that pi declares to the model from the start, as it does its built-in ones: the
@@ -92,7 +94,8 @@ export function piServers(servers: readonly McpServer[]): PiServer[] {
  * `globalThis` for a `/reload`, which loads the extension again in the same process. Without
  * `registerMcpServer` (pi before 1.0.0) it registers nothing.
  */
-export const PI_EXTENSION_SOURCE = `// Written by Sarto: gives Pi's Sarto sessions Sarto's MCP servers and reports their model scope.
+export const PI_EXTENSION_SOURCE = `// Written by Sarto: gives Pi's Sarto sessions Sarto's MCP servers, skill roots, and reports their model scope.
+import { readFileSync, unlinkSync } from 'node:fs'
 const HELD = Symbol.for('sarto.session')
 
 function parse(text) {
@@ -104,16 +107,37 @@ function parse(text) {
   }
 }
 
+function readSkillPaths(file) {
+  if (typeof file !== 'string' || file === '') return []
+  try {
+    const raw = readFileSync(file, 'utf8')
+    return parse(raw).filter((entry) => typeof entry === 'string' && entry !== '')
+  } catch (error) {
+    console.error('Sarto could not read skill roots file ' + file + ': ' + error)
+    return []
+  } finally {
+    try {
+      unlinkSync(file)
+    } catch {}
+  }
+}
+
 export default function sarto(pi) {
   const env = process.env
+  const skillRootsFile = env.${SKILL_ROOTS_FILE_VARIABLE}
   const held = globalThis[HELD] ?? {
     servers: parse(env.${SERVERS_VARIABLE}),
+    skillPaths: readSkillPaths(skillRootsFile),
     scope: env.${SCOPE_VARIABLE} === '1',
     scopeSent: false,
   }
   globalThis[HELD] = held
   delete env.${SERVERS_VARIABLE}
+  delete env.${SKILL_ROOTS_FILE_VARIABLE}
   delete env.${SCOPE_VARIABLE}
+  if (Array.isArray(held.skillPaths) && held.skillPaths.length > 0 && typeof pi.on === 'function') {
+    pi.on('resources_discover', () => ({ skillPaths: [...held.skillPaths] }))
+  }
   if (held.scope && typeof pi.on === 'function') {
     pi.on('session_start', (_event, ctx) => {
       if (held.scopeSent || typeof ctx?.ui?.setStatus !== 'function') return
@@ -165,5 +189,19 @@ async function ensureFile(file: string, contents: string, mode: number): Promise
 export async function piExtension(dir: string): Promise<string> {
   const file = path.join(dir, `sarto-${digest(PI_EXTENSION_SOURCE)}.mjs`)
   await ensureFile(file, PI_EXTENSION_SOURCE, 0o644)
+  return file
+}
+
+/**
+ * Writes a per-session JSON manifest of skill root folders for Sarto's Pi extension to read via
+ * `resources_discover`, avoiding Windows `cmd.exe` (8,191) and `CreateProcessW` (32,767) argv limits.
+ */
+export async function writePiSkillRootsFile(
+  dir: string,
+  skillRoots: readonly string[],
+): Promise<string> {
+  await mkdir(dir, { recursive: true })
+  const file = path.join(dir, `skill-roots-${process.pid}-${randomBytes(6).toString('hex')}.json`)
+  await writeFile(file, JSON.stringify(skillRoots), { mode: 0o600 })
   return file
 }

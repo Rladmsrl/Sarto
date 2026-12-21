@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import {
+  hasReportedSessionCost,
+  hasValidSessionCost,
+  isPlaceholderSessionCost,
   isSubscriptionAccount,
   isTurnModelUsage,
   isTurnUsage,
@@ -82,5 +85,46 @@ describe('isSubscriptionAccount', () => {
       true,
     )
     expect(isSubscriptionAccount('opencode', null, [])).toBeUndefined()
+  })
+})
+
+describe('OpenCode zero-cost placeholder vs explicit agent-reported zero cost', () => {
+  it('validates session cost shapes', () => {
+    expect(hasValidSessionCost({ amount: 0, currency: 'USD' })).toBe(true)
+    expect(hasValidSessionCost({ amount: 0.42, currency: 'credits', source: 'reported' })).toBe(
+      true,
+    )
+    expect(hasValidSessionCost(null)).toBe(false)
+    expect(hasValidSessionCost(undefined)).toBe(false)
+    expect(hasValidSessionCost({ amount: -1, currency: 'USD' })).toBe(false)
+    expect(hasValidSessionCost({ amount: Number.NaN, currency: 'USD' })).toBe(false)
+    expect(hasValidSessionCost({ amount: 1, currency: '   ' })).toBe(false)
+  })
+
+  it('identifies OpenCode non-estimated $0 as placeholder while preserving other harnesses and positive/estimated costs', () => {
+    expect(isPlaceholderSessionCost({ amount: 0, currency: 'USD' }, 'opencode')).toBe(true)
+    expect(
+      isPlaceholderSessionCost({ amount: 0, currency: 'USD', source: 'reported' }, 'opencode'),
+    ).toBe(true)
+    expect(isPlaceholderSessionCost({ amount: 0, currency: 'USD' }, 'opencode~work')).toBe(true)
+
+    // Positive OpenCode cost and price-list estimated $0 are real, never placeholders.
+    expect(isPlaceholderSessionCost({ amount: 0.05, currency: 'USD' }, 'opencode')).toBe(false)
+    expect(
+      isPlaceholderSessionCost({ amount: 0, currency: 'USD', source: 'estimated' }, 'opencode'),
+    ).toBe(false)
+
+    // Non-OpenCode harnesses explicitly reporting $0.00 / 0 credits are never placeholders.
+    expect(isPlaceholderSessionCost({ amount: 0, currency: 'USD' }, 'claude-code')).toBe(false)
+    expect(isPlaceholderSessionCost({ amount: 0, currency: 'USD' }, 'pi')).toBe(false)
+    expect(isPlaceholderSessionCost({ amount: 0, currency: 'credits' }, 'codebuddy')).toBe(false)
+    expect(isPlaceholderSessionCost({ amount: 0, currency: 'USD' }, null)).toBe(false)
+
+    expect(hasReportedSessionCost({ amount: 0, currency: 'USD' }, 'opencode')).toBe(false)
+    expect(hasReportedSessionCost({ amount: 0.42, currency: 'USD' }, 'opencode')).toBe(true)
+    expect(hasReportedSessionCost({ amount: 0, currency: 'USD' }, 'claude-code')).toBe(true)
+    expect(
+      hasReportedSessionCost({ amount: 0, currency: 'USD', source: 'estimated' }, 'claude-code'),
+    ).toBe(false)
   })
 })

@@ -92,19 +92,131 @@ export interface BrowserPorts {
 export type BrowserTarget = { kind: 'main' } | { kind: 'device'; portId: string } | { kind: 'gone' }
 
 /**
- * Where the calls of a session whose latest turn `sender` sent go: a desktop app's own port, or
- * another of the same app's once that one closed. A window, a device without a browser (a phone)
- * and a turn nobody sent (a routine's) use this host's own desktop app when it is open, and main
- * otherwise.
+ * Sticky browser route bound to a session: either this host's own desktop browser (`main`) or a
+ * desktop device (`device`, keyed by stable `deviceId` with its last observed `portId`).
  */
-export function browserTarget(sender: TurnSender | null, ports: BrowserPorts): BrowserTarget {
+export type BrowserRoute = { kind: 'main' } | { kind: 'device'; deviceId: string; portId: string }
+
+/** Resolves a bound browser route to a live execution target, or null when unreachable. */
+export function resolveBoundRoute(
+  bound: BrowserRoute,
+  ports: BrowserPorts,
+  hasMainBrowser = false,
+): Exclude<BrowserTarget, { kind: 'gone' }> | null {
+  if (bound.kind === 'main') {
+    const local = ports.localBrowserPort()
+    if (local) return { kind: 'device', portId: local }
+    return hasMainBrowser ? { kind: 'main' } : null
+  }
+  const direct = ports.deviceOf(bound.portId)
+  if (direct?.browser && direct.id === bound.deviceId) {
+    return { kind: 'device', portId: bound.portId }
+  }
+  const portId = ports.browserPort(bound.deviceId)
+  return portId ? { kind: 'device', portId } : null
+}
+
+function resolveSenderBrowserTarget(
+  sender: TurnSender | null,
+  ports: BrowserPorts,
+  hasMainBrowser: boolean,
+): BrowserTarget {
   if (!sender?.device?.browser) {
     const local = ports.localBrowserPort()
     return local ? { kind: 'device', portId: local } : { kind: 'main' }
   }
-  if (ports.deviceOf(sender.portId)?.browser) return { kind: 'device', portId: sender.portId }
+  const direct = ports.deviceOf(sender.portId)
+  if (direct?.browser && direct.id === sender.device.id) {
+    return { kind: 'device', portId: sender.portId }
+  }
   const portId = ports.browserPort(sender.device.id)
-  return portId ? { kind: 'device', portId } : { kind: 'gone' }
+  if (portId) return { kind: 'device', portId }
+  return hasMainBrowser ? { kind: 'main' } : { kind: 'gone' }
+}
+
+/**
+ * Resolves where a session's browser tool calls run:
+ * - When `bound` is present and reachable (`main` / local desktop app, or an online paired desktop
+ *   device, including after reconnecting on a new port), keeps that route so messages from another
+ *   paired device do not silently hijack the session's browser.
+ * - When a bound paired desktop is offline, routes to an online paired desktop sender if one sent
+ *   the turn, otherwise falls back to this host's local desktop app, `main` (when `hasMainBrowser`
+ *   is true), or `gone`.
+ * - When unbound, prefers the turn sender's paired desktop browser (or its reconnected port),
+ *   falling back to this host's own desktop app when open or `main` for phone/headless turns, and
+ *   `gone` when a desktop sender disconnected.
+ */
+export function browserTarget(
+  sender: TurnSender | null,
+  ports: BrowserPorts,
+  hasMainBrowser = false,
+  bound: BrowserRoute | null = null,
+): BrowserTarget {
+  if (bound) {
+    const boundTarget = resolveBoundRoute(bound, ports, hasMainBrowser)
+    if (boundTarget) return boundTarget
+    if (bound.kind === 'device') {
+      if (sender?.device?.browser) {
+        return resolveSenderBrowserTarget(sender, ports, hasMainBrowser)
+      }
+      const local = ports.localBrowserPort()
+      if (local) return { kind: 'device', portId: local }
+      return hasMainBrowser ? { kind: 'main' } : { kind: 'gone' }
+    }
+  }
+  return resolveSenderBrowserTarget(sender, ports, hasMainBrowser)
+}
+
+/**
+ * Whether a browser call answer proves the target holds live browser state or a pending approval
+ * for the session, so subsequent cross-device messages must not overwrite its browser route.
+ */
+export function shouldBindBrowserRoute(answer: BrowserCallAnswer): boolean {
+  if ('result' in answer) return true
+  return answer.error.code === 'needs_allow' || answer.error.code === 'user_has_control'
+}
+
+/** Tracks each session's sticky browser route until the session is removed or ended. */
+export class SessionBrowserRoutes {
+  private readonly routes = new Map<string, BrowserRoute>()
+
+  get(sessionId: string): BrowserRoute | null {
+    return this.routes.get(sessionId) ?? null
+  }
+
+  /** Binds or refreshes `sessionId` to `route`. */
+  bind(sessionId: string, route: BrowserRoute): void {
+    this.routes.set(sessionId, route)
+  }
+
+  /**
+   * Binds `sessionId` to `route` only when it does not already hold a reachable bound route, so
+   * passive signals (such as tab reports from another device) never hijack an active binding.
+   */
+  bindIfUnbound(
+    sessionId: string,
+    route: BrowserRoute,
+    ports: BrowserPorts,
+    hasMainBrowser = false,
+  ): boolean {
+    const existing = this.routes.get(sessionId)
+    if (existing && resolveBoundRoute(existing, ports, hasMainBrowser) !== null) {
+      return false
+    }
+    this.routes.set(sessionId, route)
+    return true
+  }
+
+  /** Drops bound routes for removed or ended sessions. */
+  removeSessions(sessionIds: readonly string[]): void {
+    for (const sessionId of sessionIds) {
+      this.routes.delete(sessionId)
+    }
+  }
+
+  clear(): void {
+    this.routes.clear()
+  }
 }
 
 export interface DeviceBrowserDeps {

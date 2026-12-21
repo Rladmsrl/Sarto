@@ -11,6 +11,11 @@ export const CODEBUDDY: AgentDefinition = {
     package: '@tencent-ai/codebuddy-code',
     command: 'codebuddy',
     args: ['--acp'],
+    // Run each session in its own process via the session router (staying in the home directory).
+    perSession: true,
+    // Hidden option-probe sessions pass this flag through the session router so CodeBuddy skips
+    // writing empty session transcripts on disk during `session/new`.
+    sessionFlag: '--no-session-persistence',
   },
   install: {
     hint: 'detect.hint.node',
