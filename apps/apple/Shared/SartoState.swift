@@ -2327,7 +2327,8 @@ public final class SartoState {
         forAgent agentId: String,
         overrides: [String: JSONValue],
         includeStartMode: Bool,
-        preparedOverride: [ConfigOption]? = nil
+        preparedOverride: [ConfigOption]? = nil,
+        projectPath: String? = nil
     ) -> [ConfigOption] {
         let baseConfig: [ConfigOption]
         if let preparedOverride, !preparedOverride.isEmpty {
@@ -2339,7 +2340,9 @@ public final class SartoState {
         }
 
         let entry = agentOptionsById[agentId]
-        let defaults = defaultOptionValues(for: agentId, projectPath: effectiveNewSessionProjectPath, includeStartMode: includeStartMode)
+        let resolvedProjectPath: String? = projectPath
+            ?? (includeStartMode && !effectiveNewSessionIsScratch ? effectiveNewSessionProjectPath : nil)
+        let defaults = defaultOptionValues(for: agentId, projectPath: resolvedProjectPath, includeStartMode: includeStartMode)
 
         // Resolve current model first so model-specific thought_level choices from `entry.levels`
         // and per-(agent, model) remembered permission modes apply.
@@ -2380,7 +2383,7 @@ public final class SartoState {
                 } else if Self.isValidConfigValue(defVal, for: working) {
                     effectiveVal = defVal
                 } else if working.category == "model" && working.type == "select",
-                          let projectDefault = projectDefaultModel(for: effectiveNewSessionProjectPath),
+                          let projectDefault = projectDefaultModel(for: resolvedProjectPath),
                           projectDefault.agentId == agentId {
                     effectiveVal = .string(projectDefault.model)
                 } else {
@@ -3393,10 +3396,13 @@ public final class SartoState {
                 let used = lim.usedPercent ?? 0
                 let rem = max(0, min(100, 100 - used))
                 let isFiveHour = lim.window.hasPrefix("five_hour")
+                let isUntimedUsage = lim.window == "usage" || lim.window.hasSuffix("_usage")
                 let cleanName = lim.label
                     .replacingOccurrences(of: "5-hour · ", with: "5h · ")
                     .replacingOccurrences(of: "Weekly · ", with: "7d · ")
-                let resetStr = formatResetCountdown(resetsAtMs: lim.resetsAt, nowMs: nowMs, fallback: isFiveHour ? "5h" : "7d")
+                    .replacingOccurrences(of: "Usage · ", with: "")
+                let resetFallback = isUntimedUsage ? "" : (isFiveHour ? "5h" : "7d")
+                let resetStr = formatResetCountdown(resetsAtMs: lim.resetsAt, nowMs: nowMs, fallback: resetFallback)
                 pools.append((
                     priority: isFiveHour ? 0 : 1,
                     pool: StudioQuotaPool(
@@ -3614,7 +3620,7 @@ public final class SartoState {
         syncActiveComposerState()
 
         func isUsable(_ agent: AgentStatusInfo) -> Bool {
-            agent.state != "not-installed" && (agent.disabled ?? false) == false
+            isInstalledSelectableAgent(agent)
         }
         if isReattach, previousShowStudioHome,
            let kept = agents.first(where: { $0.id == previousAgentID && isUsable($0) }) {
@@ -3624,7 +3630,7 @@ public final class SartoState {
             selectedAgentID = match.id
         } else if let agy = agents.first(where: { $0.id == "antigravity" && isUsable($0) }) {
             selectedAgentID = agy.id
-        } else if let top = selectableAgents.first(where: { $0.state != "not-installed" }) {
+        } else if let top = selectableAgents.first(where: { !AgentAvailability.isNotInstalled($0) }) {
             selectedAgentID = top.id
         }
         if mode.isRemote || !isReattach || !previousShowStudioHome || selectedAgentID != "claude-code" {
@@ -4471,6 +4477,7 @@ public final class SartoState {
             agentOptionsById[options.agentId] = options
             if showStudioHome && options.agentId == selectedAgentID {
                 syncEffortFromActiveConfig()
+                reconcilePreparedSessionProjectDefaultIfNeeded(for: options)
             }
 
         case .agentSignInLink(_, let rawURL):
@@ -4659,6 +4666,56 @@ public final class SartoState {
 
     // MARK: - New Session Stage, Prepared Sessions & Git Branches
 
+    private func isInstalledSelectableAgent(_ agent: AgentStatusInfo) -> Bool {
+        (agent.disabled ?? false) == false && !AgentAvailability.isNotInstalled(agent)
+    }
+
+    private func ensureSelectedAgentInstalledIfAvailable() {
+        guard selectedModelHostID == nil else { return }
+        if let current = agents.first(where: { $0.id == selectedAgentID }),
+           isInstalledSelectableAgent(current) {
+            return
+        }
+        if let fallback = selectableAgents.first(where: { !AgentAvailability.isNotInstalled($0) }) {
+            selectedAgentID = fallback.id
+        }
+    }
+
+    private func reconcilePreparedSessionProjectDefaultIfNeeded(for options: AgentOptionsInfo) {
+        guard showStudioHome,
+              !effectiveNewSessionIsScratch,
+              selectedModelHostID == nil,
+              options.agentId == selectedAgentID,
+              let projectDefault = projectDefaultModel(for: effectiveNewSessionProjectPath),
+              projectDefault.agentId == selectedAgentID,
+              let prep = preparedSession,
+              prep.agentId == selectedAgentID,
+              prep.modelHost == nil
+        else { return }
+        let modelOpt = options.config.first(where: { $0.category == "model" && $0.type == "select" })
+        let modelOptId = modelOpt?.id ?? "model"
+        let manualPicks = newSessionOptionPicks[selectedAgentID] ?? [:]
+        guard manualPicks["model"] == nil && manualPicks[modelOptId] == nil else { return }
+        let desiredModel = modelOpt.flatMap { Self.resolvedChoiceValue(projectDefault.model, for: $0) } ?? projectDefault.model
+        let currentPrepModel = prep.prepared?.config
+            .first(where: { $0.category == "model" && $0.type == "select" })?
+            .value.stringValue
+        guard currentPrepModel != desiredModel else { return }
+        let targetPrepId = prep.id
+        Task { [weak self] in
+            guard let self,
+                  self.showStudioHome,
+                  let currentPrep = self.preparedSession,
+                  currentPrep.id == targetPrepId
+            else { return }
+            _ = await self.reconcilePreparedSessionOptions(
+                currentPrep,
+                desired: [modelOptId: .string(desiredModel)]
+            )
+            self.syncEffortFromActiveConfig()
+        }
+    }
+
     public func openStudioHome() {
         openNewSession(projectPath: effectiveNewSessionProjectPath, scratch: effectiveNewSessionIsScratch, parentId: nil)
     }
@@ -4693,6 +4750,7 @@ public final class SartoState {
                 selectedModelHostID = (!isViewingRemoteHost && parent.agentId == "claude-code")
                     ? parent.modelHost?.hostId
                     : nil
+                ensureSelectedAgentInstalledIfAvailable()
             }
         } else {
             if isViewingRemoteHost || selectedAgentID != "claude-code" {
@@ -4721,7 +4779,7 @@ public final class SartoState {
                 clearNewSessionModelPick(for: selectedAgentID)
                 if !newSessionIsScratch,
                    let projectDefault = projectDefaultModel(for: newSessionProjectPath),
-                   agents.contains(where: { $0.id == projectDefault.agentId && ($0.disabled ?? false) == false }) {
+                   agents.contains(where: { $0.id == projectDefault.agentId && isInstalledSelectableAgent($0) }) {
                     selectedAgentID = projectDefault.agentId
                     selectedModelHostID = nil
                     clearNewSessionModelPick(for: projectDefault.agentId)
@@ -4732,10 +4790,11 @@ public final class SartoState {
                     )
                 } else if selectedModelHostID == nil,
                           let preferred = defaultAgentID,
-                          agents.contains(where: { $0.id == preferred && ($0.disabled ?? false) == false }) {
+                          agents.contains(where: { $0.id == preferred && isInstalledSelectableAgent($0) }) {
                     selectedAgentID = preferred
                     clearNewSessionModelPick(for: preferred)
                 }
+                ensureSelectedAgentInstalledIfAvailable()
             }
         }
 
@@ -4771,7 +4830,7 @@ public final class SartoState {
         clearNewSessionModelPick(for: previousAgentID)
         if !scratch,
            let projectDefault = projectDefaultModel(for: path),
-           agents.contains(where: { $0.id == projectDefault.agentId && ($0.disabled ?? false) == false }) {
+           agents.contains(where: { $0.id == projectDefault.agentId && isInstalledSelectableAgent($0) }) {
             selectedAgentID = projectDefault.agentId
             selectedModelHostID = nil
             newSessionHasManualAgentPick = false
@@ -4785,11 +4844,12 @@ public final class SartoState {
             newSessionHasManualAgentPick = false
             if selectedModelHostID == nil,
                let preferred = defaultAgentID,
-               agents.contains(where: { $0.id == preferred && ($0.disabled ?? false) == false }) {
+               agents.contains(where: { $0.id == preferred && isInstalledSelectableAgent($0) }) {
                 selectedAgentID = preferred
                 clearNewSessionModelPick(for: preferred)
             }
         }
+        ensureSelectedAgentInstalledIfAvailable()
         if let old = preparedSession, preparedTargetKey != currentPrepareKey() {
             discardPreparedSessionNow(old.id)
         }
@@ -5671,8 +5731,15 @@ public final class SartoState {
     private func effectiveStartOptionsForNewSession() -> [String: JSONValue]? {
         let opts = activeConfigOptions
         guard !opts.isEmpty else {
-            let raw = newSessionOptionPicks[selectedAgentID]
-            return raw?.isEmpty == false ? raw : nil
+            var result = newSessionOptionPicks[selectedAgentID] ?? [:]
+            if !effectiveNewSessionIsScratch,
+               selectedModelHostID == nil,
+               result["model"] == nil,
+               let projectDefault = projectDefaultModel(for: effectiveNewSessionProjectPath),
+               projectDefault.agentId == selectedAgentID {
+                result["model"] = .string(projectDefault.model)
+            }
+            return result.isEmpty ? nil : result
         }
         var result: [String: JSONValue] = [:]
         for opt in opts {
@@ -6694,7 +6761,7 @@ public final class SartoState {
                !effectiveNewSessionIsScratch,
                effectiveNewSessionProjectPath == path {
                 if let def = defaultModel,
-                   agents.contains(where: { $0.id == def.agentId && ($0.disabled ?? false) == false }) {
+                   agents.contains(where: { $0.id == def.agentId && isInstalledSelectableAgent($0) }) {
                     selectedAgentID = def.agentId
                     selectedModelHostID = nil
                     newSessionHasManualAgentPick = false
@@ -6710,11 +6777,12 @@ public final class SartoState {
                         newSessionHasManualAgentPick = false
                         if selectedModelHostID == nil,
                            let preferred = defaultAgentID,
-                           agents.contains(where: { $0.id == preferred && ($0.disabled ?? false) == false }) {
+                           agents.contains(where: { $0.id == preferred && isInstalledSelectableAgent($0) }) {
                             selectedAgentID = preferred
                             clearNewSessionModelPick(for: preferred)
                         }
                     }
+                    ensureSelectedAgentInstalledIfAvailable()
                 }
                 if let old = preparedSession {
                     discardPreparedSessionNow(old.id)
@@ -7956,7 +8024,11 @@ extension SartoState {
               let hostSession,
               !rewindBusySessionIDs.contains(sessionId)
         else { return false }
-        let heldText = draftTextByScope[sessionId] ?? ""
+        let rawHeldText = draftTextByScope[sessionId] ?? ""
+        let heldText = ComposerQuoteLogic.serialize(
+            text: rawHeldText,
+            quotes: draftQuotesByScope[sessionId] ?? []
+        )
         let heldAttachments = (draftAttachmentsByScope[sessionId] ?? []).compactMap(\.readyAttachment)
         var draft: [UserContent] = []
         if !heldText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

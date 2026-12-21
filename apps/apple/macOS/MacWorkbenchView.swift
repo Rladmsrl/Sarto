@@ -3500,12 +3500,16 @@ struct MacWorkbenchView: View {
         ui.requestComposerFocus()
     }
 
+    fileprivate func canJumpToQuotedEntry(_ entryId: String) -> Bool {
+        !state.showStudioHome && state.activeReplica?.byId[entryId] != nil
+    }
+
     fileprivate func handleChipClick(_ chip: ComposerChip) {
         switch chip {
         case .command:
             break
         case .quote(_, _, _, let quote, _):
-            if let entryId = quote.entryId {
+            if let entryId = quote.entryId, canJumpToQuotedEntry(entryId) {
                 jumpToEntry(entryId)
             }
         case .session(_, _, _, let sessionId, _, _, let missing):
@@ -3540,7 +3544,7 @@ struct MacWorkbenchView: View {
 
     fileprivate func handleMentionDeleted(_ deletedIDs: [UUID]) {
         let currentAttachments = state.activeDraftAttachments
-        let currentText = ui.editorController.currentPlainText()
+        let currentText = state.activeDraftText
         for id in deletedIDs {
             if let item = currentAttachments.first(where: { $0.id == id }),
                let relPath = item.projectRelativePath {
@@ -4355,6 +4359,10 @@ struct MacWorkbenchView: View {
                 ui.activePopover = nil
                 // Runs once the popover has closed, since a fix may open a sheet or an open panel.
                 Task { @MainActor in runAgentFix(agentId) }
+            },
+            onOpenAgentSettings: {
+                ui.activePopover = nil
+                settingsRouter.open(section: .agents, rowID: "agents.list")
             }
         )
     }
@@ -4534,7 +4542,8 @@ struct MacWorkbenchView: View {
                 let shownModelID: String? = def.map { d in
                     let opt = state.agentOptionsById[d.agentId]?.config
                         .first(where: { $0.category == "model" && $0.type == "select" })
-                    return opt?.choices?.first(where: { $0.value == d.model })?.shownAs ?? d.model
+                    let shown = opt?.choices?.first(where: { $0.value == d.model })?.shownAs
+                    return (shown?.isEmpty == false) ? shown! : d.model
                 }
                 return PrismProjectDefaultModelContext(
                     projectName: project.name,
@@ -4550,17 +4559,29 @@ struct MacWorkbenchView: View {
                 else { return }
                 let opt = state.agentOptionsById[selectionId]?.config
                     .first(where: { $0.category == "model" && $0.type == "select" })
-                let rawModelValue = opt?.choices?
-                    .first(where: { $0.value == shownModelId || $0.shownAs == shownModelId })?.value
+                let rawModelValue = opt?.choices?.first(where: { $0.value == shownModelId })?.value
+                    ?? opt?.choices?.first(where: { $0.shownAs == shownModelId })?.value
                     ?? shownModelId
+                let currentShownModelID: String? = project.defaultModel.map { d in
+                    let defOpt = state.agentOptionsById[d.agentId]?.config
+                        .first(where: { $0.category == "model" && $0.type == "select" })
+                    let shown = defOpt?.choices?.first(where: { $0.value == d.model })?.shownAs
+                    return (shown?.isEmpty == false) ? shown! : d.model
+                }
+                let targetShownRaw = opt?.choices?.first(where: { $0.value == rawModelValue })?.shownAs
+                let targetShownModelID = (targetShownRaw?.isEmpty == false) ? targetShownRaw! : rawModelValue
                 let isSame = project.defaultModel?.agentId == selectionId
-                    && project.defaultModel?.model == rawModelValue
+                    && currentShownModelID == targetShownModelID
                 let next: ProjectDefaultModel? = isSame
                     ? nil
                     : ProjectDefaultModel(agentId: selectionId, model: rawModelValue)
                 Task {
                     await state.setProjectDefaultModel(path: project.path, defaultModel: next)
                 }
+            },
+            onOpenAgentSettings: {
+                ui.activePopover = nil
+                settingsRouter.open(section: .agents, rowID: "agents.list")
             },
             onDone: {
                 ui.activePopover = nil
@@ -4967,7 +4988,10 @@ struct MacWorkbenchView: View {
             )
         }
 
-        let list = state.selectableAgents
+        let availability = state.agentAvailability
+        let list = state.selectableAgents.filter { agent in
+            !AgentAvailability.isNotInstalled(agent, need: availability[agent.id]?.need)
+        }
         if !list.isEmpty {
             return list.map { agent in
                 let ver = agent.version.map { "v\($0)" } ?? agent.state
@@ -4996,6 +5020,9 @@ struct MacWorkbenchView: View {
                     tag: tag
                 )
             }
+        }
+        if !state.agents.isEmpty {
+            return []
         }
 
         return [
@@ -5852,6 +5879,7 @@ extension MacWorkbenchView {
                     ComposerChipHoverPreviewView(
                         chip: hovered.chip,
                         attachment: att,
+                        canJumpToQuoteEntry: { entryId in host.canJumpToQuotedEntry(entryId) },
                         loadFileLines: { rel in await host.loadFileLinesForPreview(relativePath: rel) },
                         loadSessionPreview: { sid in await host.state.fetchSessionPreview(sessionId: sid) }
                     )

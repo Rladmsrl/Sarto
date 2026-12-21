@@ -29,7 +29,9 @@ struct GameSurfaceProbe: NSViewRepresentable {
             if let oldStore = view.store {
                 oldStore.setSurface(ObjectIdentifier(view), shown: false)
             }
-            view.resetReported()
+            if view.isReportedShown {
+                store?.setSurface(ObjectIdentifier(view), shown: true)
+            }
         }
         let needsEval = view.requiresActiveApp != requiresActiveApp || storeChanged
         view.store = store
@@ -64,9 +66,7 @@ struct GameSurfaceProbe: NSViewRepresentable {
             Task { @MainActor [weak self] in self?.evaluate() }
         }
 
-        func resetReported() {
-            reported = false
-        }
+        var isReportedShown: Bool { reported }
 
         func stop() {
             stopped = true

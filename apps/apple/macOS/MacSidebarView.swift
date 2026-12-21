@@ -95,14 +95,29 @@ private struct SidebarFolderDragConfig {
     let onReorder: (_ movedID: String, _ targetID: String, _ placeAfter: Bool) -> Void
 }
 
+private let sidebarReorderUTType = UTType(exportedAs: "dev.sarto.sidebar-reorder")
+
+private func makeSidebarReorderItemProvider(_ itemID: String) -> NSItemProvider {
+    let provider = NSItemProvider()
+    let data = Data(itemID.utf8)
+    provider.registerDataRepresentation(
+        forTypeIdentifier: sidebarReorderUTType.identifier,
+        visibility: .ownProcess
+    ) { completion in
+        completion(data, nil)
+        return nil
+    }
+    return provider
+}
+
 private struct SidebarDefaultModelChoice: Identifiable, Equatable {
     let value: String
-    let shownAs: String?
+    let aliases: Set<String>
     let label: String
     var id: String { value }
 
     func matches(_ configuredModel: String) -> Bool {
-        configuredModel == value || (shownAs != nil && configuredModel == shownAs)
+        configuredModel == value || aliases.contains(configuredModel)
     }
 }
 
@@ -165,7 +180,9 @@ private struct SidebarReorderDropDelegate: DropDelegate {
     }
 
     func validateDrop(info: DropInfo) -> Bool {
-        guard let drag = dragState.activeDrag else { return false }
+        guard info.hasItemsConforming(to: [sidebarReorderUTType]),
+              let drag = dragState.activeDrag
+        else { return false }
         return drag.groupKey == groupKey && drag.itemID != targetID
     }
 
@@ -206,7 +223,8 @@ private struct SidebarReorderDropDelegate: DropDelegate {
     }
 
     func performDrop(info: DropInfo) -> Bool {
-        guard let drag = dragState.activeDrag,
+        guard info.hasItemsConforming(to: [sidebarReorderUTType]),
+              let drag = dragState.activeDrag,
               drag.groupKey == groupKey,
               drag.itemID != targetID
         else {
@@ -946,7 +964,7 @@ struct MacSidebarView: View {
             let pinnedSort = prefsHost?.noProjectInfo.pinnedSessionSort ?? .pin
             let savedPinnedSessionOrder = prefsHost?.noProjectInfo.pinnedSessionOrder
             let savedPinnedProjectOrder = prefsHost?.noProjectInfo.pinnedProjectOrder
-            let untitledLabel = l10n.tr("sidebar.untitled")
+            let untitledLabel = l10n.tr("sidebar.untitledSession")
 
             let collected: (projects: [SidebarPinnedProjectItem], sessions: [SidebarScopedSessionItem]) = {
                 var rawProjects: [SidebarPinnedProjectItem] = []
@@ -1080,10 +1098,10 @@ struct MacSidebarView: View {
                         .onDrag {
                             onHoverPreviewChanged(nil)
                             dragState.activeDrag = SidebarDragPayload(groupKey: "global-pinsess", itemID: sessionKey)
-                            return NSItemProvider(object: sessionKey as NSString)
+                            return makeSidebarReorderItemProvider(sessionKey)
                         }
                         .onDrop(
-                            of: [.plainText],
+                            of: [sidebarReorderUTType],
                             delegate: SidebarReorderDropDelegate(
                                 groupKey: "global-pinsess",
                                 targetID: sessionKey,
@@ -1133,7 +1151,7 @@ struct MacSidebarView: View {
         let isOpen = !collapsedGroups.contains(pinKey)
         let pinnedSort = host.noProjectInfo.pinnedSessionSort ?? .pin
         let savedPinnedSessionOrder = host.noProjectInfo.pinnedSessionOrder
-        let untitledLabel = l10n.tr("sidebar.untitled")
+        let untitledLabel = l10n.tr("sidebar.untitledSession")
 
         let sortedPinnedProjects: [SidebarPinnedProjectItem] = {
             var raw: [SidebarPinnedProjectItem] = []
@@ -1205,8 +1223,9 @@ struct MacSidebarView: View {
                     groupKey: "pinproj::\(host.id)",
                     itemID: itemKey,
                     onReorder: { movedID, targetID, placeAfter in
-                        guard let nextOrder = SidebarTreeBuilder.reorderRowIDs(
-                            allPinnedProjectKeys,
+                        guard let nextOrder = SidebarTreeBuilder.reorderFilteredRowIDs(
+                            visibleIDs: allPinnedProjectKeys,
+                            existingOrder: host.noProjectInfo.pinnedProjectOrder,
                             movedID: movedID,
                             targetID: targetID,
                             placeAfter: placeAfter
@@ -1231,18 +1250,19 @@ struct MacSidebarView: View {
                     .onDrag {
                         onHoverPreviewChanged(nil)
                         dragState.activeDrag = SidebarDragPayload(groupKey: "pinsess::\(host.id)", itemID: node.id)
-                        return NSItemProvider(object: node.id as NSString)
+                        return makeSidebarReorderItemProvider(node.id)
                     }
                     .onDrop(
-                        of: [.plainText],
+                        of: [sidebarReorderUTType],
                         delegate: SidebarReorderDropDelegate(
                             groupKey: "pinsess::\(host.id)",
                             targetID: node.id,
                             rowHeight: 27,
                             dragState: dragState,
                             onReorder: { movedID, targetID, placeAfter in
-                                guard let nextOrder = SidebarTreeBuilder.reorderRowIDs(
-                                    allPinnedSessionIDs,
+                                guard let nextOrder = SidebarTreeBuilder.reorderFilteredRowIDs(
+                                    visibleIDs: allPinnedSessionIDs,
+                                    existingOrder: savedPinnedSessionOrder,
                                     movedID: movedID,
                                     targetID: targetID,
                                     placeAfter: placeAfter
@@ -1408,7 +1428,7 @@ struct MacSidebarView: View {
             nodes,
             mode: currentSort,
             customOrder: savedOrder,
-            untitledLabel: l10n.tr("sidebar.untitled")
+            untitledLabel: l10n.tr("sidebar.untitledSession")
         )
         let allSortedIDs = sortedNodes.map(\.id)
         let limited = SidebarTreeBuilder.limitRows(sortedNodes, showAll: showAll, shownSessionID: activeShownInHost)
@@ -1484,10 +1504,10 @@ struct MacSidebarView: View {
                 .onDrag {
                     onHoverPreviewChanged(nil)
                     dragState.activeDrag = SidebarDragPayload(groupKey: folderDrag.groupKey, itemID: folderDrag.itemID)
-                    return NSItemProvider(object: folderDrag.itemID as NSString)
+                    return makeSidebarReorderItemProvider(folderDrag.itemID)
                 }
                 .onDrop(
-                    of: [.plainText],
+                    of: [sidebarReorderUTType],
                     delegate: SidebarReorderDropDelegate(
                         groupKey: folderDrag.groupKey,
                         targetID: folderDrag.itemID,
@@ -1509,10 +1529,10 @@ struct MacSidebarView: View {
                     .onDrag {
                         onHoverPreviewChanged(nil)
                         dragState.activeDrag = SidebarDragPayload(groupKey: sessionDragGroup, itemID: node.id)
-                        return NSItemProvider(object: node.id as NSString)
+                        return makeSidebarReorderItemProvider(node.id)
                     }
                     .onDrop(
-                        of: [.plainText],
+                        of: [sidebarReorderUTType],
                         delegate: SidebarReorderDropDelegate(
                             groupKey: sessionDragGroup,
                             targetID: node.id,
@@ -1605,7 +1625,7 @@ struct MacSidebarView: View {
             case .pin, .custom:
                 let lp = ls.pinnedAt ?? 0
                 let rp = rs.pinnedAt ?? 0
-                if lp != rp { return lp > rp }
+                if lp != rp { return lp < rp }
                 if ls.updatedAt != rs.updatedAt { return ls.updatedAt > rs.updatedAt }
                 return lhs.id < rhs.id
             case .activity:
@@ -1692,25 +1712,34 @@ struct MacSidebarView: View {
         guard let project else { return [] }
         let optionsByAgent = state.agentOptions(forHost: host.id)
         let enabledAgents = PrismSettingsStore.visibleAgents(from: host.agents).filter { agent in
-            (agent.disabled ?? false) == false
+            (agent.disabled ?? false) == false && !AgentAvailability.isNotInstalled(agent)
         }
         var groups: [SidebarDefaultModelAgentGroup] = []
         var seenAgentIds: Set<String> = []
 
         for agent in enabledAgents {
             let modelOption = optionsByAgent[agent.id]?.config.first { $0.category == "model" }
-            var models: [SidebarDefaultModelChoice] = (modelOption?.choices ?? []).map { choice in
-                SidebarDefaultModelChoice(
-                    value: choice.value,
-                    shownAs: choice.shownAs,
-                    label: choice.name.isEmpty ? choice.value : choice.name
-                )
+            let allChoices = modelOption?.choices ?? []
+            var aliasesByTarget: [String: Set<String>] = [:]
+            for choice in allChoices {
+                if let target = choice.shownAs, !target.isEmpty {
+                    aliasesByTarget[target, default: []].insert(choice.value)
+                }
             }
+            var models: [SidebarDefaultModelChoice] = allChoices
+                .filter { ($0.shownAs ?? "").isEmpty }
+                .map { choice in
+                    SidebarDefaultModelChoice(
+                        value: choice.value,
+                        aliases: aliasesByTarget[choice.value] ?? [],
+                        label: choice.name.isEmpty ? choice.value : choice.name
+                    )
+                }
             if let configured = project.defaultModel,
                configured.agentId == agent.id,
                !models.contains(where: { $0.matches(configured.model) }) {
                 models.insert(
-                    SidebarDefaultModelChoice(value: configured.model, shownAs: nil, label: configured.model),
+                    SidebarDefaultModelChoice(value: configured.model, aliases: [], label: configured.model),
                     at: 0
                 )
             }
@@ -1732,7 +1761,7 @@ struct MacSidebarView: View {
                     agentId: configured.agentId,
                     agentName: agentName,
                     models: [
-                        SidebarDefaultModelChoice(value: configured.model, shownAs: nil, label: configured.model),
+                        SidebarDefaultModelChoice(value: configured.model, aliases: [], label: configured.model),
                     ]
                 )
             )
@@ -1746,17 +1775,25 @@ struct MacSidebarView: View {
     ) -> String? {
         guard let configured = project?.defaultModel else { return nil }
         let agentName = host.agents.first(where: { $0.id == configured.agentId })?.name ?? configured.agentId
-        let modelOption = state.agentOptions(forHost: host.id)[configured.agentId]?.config.first { $0.category == "model" }
-        let modelName = modelOption?.choices?.first {
-            $0.value == configured.model || ($0.shownAs != nil && $0.shownAs == configured.model)
-        }?.name
-        let resolvedModel = (modelName?.isEmpty == false) ? modelName! : configured.model
+        let choices = state.agentOptions(forHost: host.id)[configured.agentId]?.config
+            .first { $0.category == "model" }?.choices ?? []
+        let resolvedChoice: ConfigChoice? = {
+            if let exact = choices.first(where: { $0.value == configured.model }) {
+                if let target = exact.shownAs, !target.isEmpty,
+                   let concrete = choices.first(where: { $0.value == target }) {
+                    return concrete
+                }
+                return exact
+            }
+            return choices.first(where: { $0.shownAs == configured.model })
+        }()
+        let resolvedModel = (resolvedChoice?.name.isEmpty == false) ? resolvedChoice!.name : configured.model
         return "\(agentName) · \(resolvedModel)"
     }
 
     private func prepareDefaultModelOptions(for host: UnifiedHostSnapshot, projectPath: String?) {
         let enabledAgents = PrismSettingsStore.visibleAgents(from: host.agents).filter { agent in
-            (agent.disabled ?? false) == false
+            (agent.disabled ?? false) == false && !AgentAvailability.isNotInstalled(agent)
         }
         for agent in enabledAgents {
             state.ensureAgentOptionsLoaded(for: agent.id, onHost: host.id, projectPath: projectPath)
@@ -3357,6 +3394,9 @@ private struct MacSidebarProjectHeaderRow: View {
         .onTapGesture { onToggle() }
         .onHover { hovered in
             isHovered = hovered
+            if hovered && !isMissing {
+                onPrepareDefaultModelMenu?()
+            }
         }
         .overlay {
             SidebarRowRightClickOverlay(items: menuItems)

@@ -1065,15 +1065,6 @@ function isIgnoredCodexTitle(agentId: AgentId, title: string | null | undefined)
   return harnessOf(agentId) === 'codex' && typeof title === 'string' && isReservedCodexTitle(title)
 }
 
-/** Optional Codex credit feedback hooks exposed by `AgentManager`. */
-type CodexCreditFeedbackAgent = AgentManager & {
-  noteCodexTurnSucceeded?: (
-    agentId: AgentId,
-    details: { model: string | null; turnStartedAt: number; now?: number },
-  ) => void
-  noteCodexLimitRejected?: (agentId: AgentId, now?: number) => void
-}
-
 /**
  * Claude Code takes its effort from the command line it resumes with, not from the session, so a
  * resumed session's effort and model go out again even when they look unchanged. A default needs
@@ -1567,8 +1558,8 @@ export class SessionManager {
       signedIn: (agentId) => this.agentSignedIn(agentId),
       accountChanged: (agentId) => this.accountChanged(agentId),
       optionsKnown: (agentId) => !deps.options || deps.options.known(agentId),
-      optionsSeen: (agentId, config, folder) => {
-        deps.options?.started(agentId, config, pathKey(folder, deps.platform))
+      optionsSeen: (agentId, config, folder, options) => {
+        deps.options?.started(agentId, config, pathKey(folder, deps.platform), options)
       },
       configChanged: (agentId) => this.configChanged(agentId),
     }
@@ -11318,14 +11309,11 @@ export class SessionManager {
       !live.record.modelHost &&
       (turn.hadOutput || (turnTokens?.total ?? 0) > 0)
     ) {
-      ;(this.deps.agents as CodexCreditFeedbackAgent).noteCodexTurnSucceeded?.(
-        live.record.agentId,
-        {
-          model: modelOf(live.thread.session.config) ?? live.record.model ?? null,
-          turnStartedAt: turn.startedAt,
-          now,
-        },
-      )
+      this.deps.agents.noteCodexTurnSucceeded?.(live.record.agentId, {
+        model: live.thread.session.config.find((option) => option.category === 'model'),
+        turnStartedAt: turn.startedAt,
+        now,
+      })
     }
     if (turnTokens) {
       const usage = live.thread.session.usage
@@ -11720,10 +11708,7 @@ export class SessionManager {
       !live.record.modelHost &&
       isCodexLimitRejectionError(error, mapped)
     ) {
-      ;(this.deps.agents as CodexCreditFeedbackAgent).noteCodexLimitRejected?.(
-        live.record.agentId,
-        now,
-      )
+      this.deps.agents.noteCodexLimitRejected?.(live.record.agentId, now)
     }
     live.record.lastTurn = this.failedTurn(live, failureText, now)
     this.planContinue(live.record)
@@ -11912,10 +11897,7 @@ export class SessionManager {
       !live.record.modelHost &&
       isCodexLimitRejectionError(error, failure)
     ) {
-      ;(this.deps.agents as CodexCreditFeedbackAgent).noteCodexLimitRejected?.(
-        live.record.agentId,
-        failedAt,
-      )
+      this.deps.agents.noteCodexLimitRejected?.(live.record.agentId, failedAt)
     }
     live.record.lastTurn = this.failedTurn(live, failure.message, failedAt)
     this.planContinue(live.record)
@@ -15315,7 +15297,29 @@ export class SessionManager {
         this.clearContinueTimer(item.id)
         this.continueRetries.delete(item.id)
       }
-      await this.closeAll(all, false)
+      const ownedOf = (item: SessionRecord) =>
+        item.origin === 'subagent'
+          ? []
+          : // Every agent that had the session keeps a session of its own for it.
+            [
+              { agentId: item.agentId, acpSessionId: item.acpSessionId },
+              ...(item.earlier ?? []),
+            ].filter(
+              (owner) =>
+                owner.acpSessionId !== '' &&
+                this.deps.agents.has(owner.agentId) &&
+                !this.deps.agents.isDisabled?.(owner.agentId) &&
+                // Its Claude Code session is the model host's, which a run's close already ended.
+                !(
+                  item.modelHost &&
+                  owner.agentId === item.agentId &&
+                  owner.acpSessionId === item.acpSessionId
+                ),
+            )
+      const mayAbortDelete = all.some((item) =>
+        ownedOf(item).some(({ agentId }) => harnessOf(agentId) === 'codex'),
+      )
+      await this.closeAll(all, mayAbortDelete)
       const deletingByItem = new Map<
         string,
         {
@@ -15327,18 +15331,7 @@ export class SessionManager {
       >()
       const deletingAgents = new Set<AgentId>()
       for (const item of all) {
-        if (item.origin === 'subagent') continue
-        // Every agent that had the session keeps a session of its own for it.
-        const owned = [
-          { agentId: item.agentId, acpSessionId: item.acpSessionId },
-          ...(item.earlier ?? []),
-        ].filter((owner) => owner.acpSessionId !== '')
-        for (const { agentId, acpSessionId } of owned) {
-          if (!this.deps.agents.has(agentId) || this.deps.agents.isDisabled?.(agentId)) continue
-          // Its Claude Code session is the model host's, which a run's close already ended.
-          if (item.modelHost && agentId === item.agentId && acpSessionId === item.acpSessionId) {
-            continue
-          }
+        for (const { agentId, acpSessionId } of ownedOf(item)) {
           try {
             const runtime = await this.deps.agents.ensureReady(agentId)
             if (runtime.init.capabilities.deleteSession) {

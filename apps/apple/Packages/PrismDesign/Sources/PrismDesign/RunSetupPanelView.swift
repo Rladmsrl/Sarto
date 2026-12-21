@@ -41,6 +41,7 @@ public struct RunSetupPanelView: View {
     public let onFixAgent: ((String) -> Void)?
     public let projectDefaultContext: PrismProjectDefaultModelContext?
     public let onToggleProjectDefaultModel: ((String, String) -> Void)?
+    public let onOpenAgentSettings: (() -> Void)?
     public let onDone: () -> Void
 
     @State private var focus: PrismRunSetupColumn
@@ -75,6 +76,7 @@ public struct RunSetupPanelView: View {
         onFixAgent: ((String) -> Void)? = nil,
         projectDefaultContext: PrismProjectDefaultModelContext? = nil,
         onToggleProjectDefaultModel: ((String, String) -> Void)? = nil,
+        onOpenAgentSettings: (() -> Void)? = nil,
         onDone: @escaping () -> Void
     ) {
         self.sections = sections
@@ -90,6 +92,7 @@ public struct RunSetupPanelView: View {
         self.onFixAgent = onFixAgent
         self.projectDefaultContext = projectDefaultContext
         self.onToggleProjectDefaultModel = onToggleProjectDefaultModel
+        self.onOpenAgentSettings = onOpenAgentSettings
         self.onDone = onDone
         _focus = State(initialValue: initialFocus)
     }
@@ -133,13 +136,30 @@ public struct RunSetupPanelView: View {
             Rectangle().fill(tokens.borderEtched).frame(height: 1)
 
             if list.isEmpty {
-                Text(l10n.tr(sections.isEmpty ? "agents.noAgent" : "newSession.noMatch"))
-                    .font(.system(size: 12))
-                    .foregroundStyle(tokens.placeholder)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 24)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 372)
+                VStack(spacing: 12) {
+                    Text(l10n.tr(sections.isEmpty ? "agents.noAgent" : "newSession.noMatch"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(tokens.placeholder)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                    if sections.isEmpty, let onOpenAgentSettings {
+                        Button(action: onOpenAgentSettings) {
+                            Text(l10n.tr("agents.setUpAgents"))
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(tokens.onPrimary)
+                                .padding(.horizontal, 12)
+                                .frame(height: 26)
+                                .background(
+                                    RoundedRectangle(cornerRadius: tokens.rSM, style: .continuous)
+                                        .fill(tokens.primary)
+                                )
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 372)
             } else {
                 HStack(alignment: .top, spacing: 0) {
                     agentColumn(list)
@@ -165,7 +185,9 @@ public struct RunSetupPanelView: View {
         .frame(minWidth: 560, idealWidth: 712, maxWidth: 712)
         .background(tokens.surface1)
         .onAppear {
-            let initial = selectedAgentID ?? sections.first?.id ?? ""
+            let initial = sections.first(where: { $0.id == selectedAgentID })?.id
+                ?? sections.first?.id
+                ?? ""
             inspectedAgentID = initial
             if !initial.isEmpty { onInspectAgent(initial) }
         }

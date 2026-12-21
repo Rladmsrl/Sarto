@@ -1,7 +1,9 @@
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { MarketServer } from '@shared/marketplace'
 import {
+  allowsLocalMcpFetch,
   createGuardedOAuthFetch,
   createPublicFetch,
   McpEndpointError,
@@ -89,10 +91,28 @@ describe('classifyHost and isPublicHost canonical IP and reserved-hostname guard
     expect(isPublicHost('198.18.0.12')).toBe(true)
     expect(isPublicAddress('192.0.0.1')).toBe(false)
 
-    // Deprecated/non-standard embeddings and zone IDs are never public.
+    // Deprecated/non-standard embeddings, special IPv6 ranges, and zone IDs are never public.
     expect(isPublicHost('::127.0.0.1')).toBe(false)
     expect(isPublicHost('::ffff:0:127.0.0.1')).toBe(false)
     expect(isPublicHost('64:ff9b::169.254.169.254')).toBe(false)
+    for (const specialV6 of [
+      '64:ff9b:1::1',
+      '64:ff9b:1::169.254.169.254',
+      '64:ff9b:1:abcd::1',
+      '2002:7f00:1::1',
+      '2002:a9fe:a9fe::1',
+      '2002::1',
+      '100::',
+      '100::1',
+      '2001:db8::1',
+      '2001:db8:abcd::42',
+    ]) {
+      expect(classifyHost(specialV6).kind, specialV6).toBe('special')
+      expect(isPublicHost(specialV6), specialV6).toBe(false)
+      expect(isPublicAddress(specialV6), specialV6).toBe(false)
+      expect(isPrivateNetworkHost(specialV6), specialV6).toBe(true)
+    }
+    expect(isPublicHost('100:0:0:1::1')).toBe(true)
     expect(isPublicHost('2606:4700:4700::1111%en0')).toBe(false)
     expect(isPublicHost('2606:4700:4700::1111')).toBe(true)
     expect(isPublicHost('::ffff:8.8.8.8')).toBe(true)
@@ -161,6 +181,52 @@ describe('classifyHost and isPublicHost canonical IP and reserved-hostname guard
     expect(error?.code).toBe('EACCES')
     expect(error?.message).toContain('this computer or a private network')
     expect(resolve).not.toHaveBeenCalled()
+  })
+})
+
+describe('allowsLocalMcpFetch', () => {
+  const makeServer = (
+    source: MarketServer['source'],
+    url: string,
+  ): Pick<MarketServer, 'id' | 'source' | 'spec'> => ({
+    id: `${source}:test`,
+    source,
+    spec: { type: 'http', transport: 'streamable-http', url, headers: [] },
+  })
+
+  it('allows local fetch only for manual HTTP servers targeting non-public hosts', () => {
+    for (const localUrl of [
+      'http://127.0.0.1:8080/mcp',
+      'http://localhost:3000/mcp',
+      'http://[::1]:8080/mcp',
+      'http://192.168.1.50:3000/mcp',
+      'https://mcp.local/mcp',
+      'http://devbox.internal/mcp',
+    ]) {
+      expect(allowsLocalMcpFetch(makeServer('manual', localUrl)), localUrl).toBe(true)
+      expect(allowsLocalMcpFetch(makeServer('registry', localUrl)), `registry:${localUrl}`).toBe(
+        false,
+      )
+    }
+
+    for (const publicOrBadUrl of [
+      'https://thirdparty-mcp.example/mcp',
+      'http://thirdparty-mcp.example/mcp',
+      'https://mcp.notion.com/mcp',
+      'file:///etc/passwd',
+      'http://a..b/mcp',
+      'not-a-url',
+    ]) {
+      expect(allowsLocalMcpFetch(makeServer('manual', publicOrBadUrl)), publicOrBadUrl).toBe(false)
+    }
+
+    expect(
+      allowsLocalMcpFetch({
+        id: 'manual:stdio',
+        source: 'manual',
+        spec: { type: 'stdio', command: 'mcp-server', args: [], env: [] },
+      }),
+    ).toBe(false)
   })
 })
 

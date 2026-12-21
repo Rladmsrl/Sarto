@@ -420,7 +420,7 @@ enum MemoryScopeSelection: Equatable, Hashable {
 @Observable
 final class PrismSettingsStore {
     /// Retired or test harnesses hidden across all Settings lists even when older hosts advertise them.
-    static let retiredAgentIDs: Set<String> = ["fake-agent", "fast-agent", "minion"]
+    static let retiredAgentIDs: Set<String> = ["agoragentic", "harn", "fake-agent", "fast-agent", "minion"]
 
     static func visibleAgents(from agents: [AgentStatusInfo]) -> [AgentStatusInfo] {
         agents.filter { !retiredAgentIDs.contains($0.id) }

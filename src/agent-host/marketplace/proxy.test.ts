@@ -323,6 +323,46 @@ describe('McpProxy SSRF, redirect, DNS-rebinding, and secret-header isolation', 
     expect(answer.status).toBe(502)
     expect(await answer.text()).toMatch(/this computer or a private network/)
   })
+
+  it('uses publicFetch and blocks DNS rebinding and plaintext HTTP for manual public servers', async () => {
+    const localCalls: string[] = []
+    const localFetch = (async (input: Parameters<typeof fetch>[0]) => {
+      localCalls.push(String(input))
+      return new Response('ok', { status: 200 })
+    }) as typeof fetch
+
+    const rebindFetch = createPublicFetch({
+      lookup: publicLookup((_host, _opts, cb) => {
+        cb(null, [{ address: '169.254.169.254', family: 4 }])
+      }),
+    })
+    const manualHttps = await setup({
+      valid: ['access-1'],
+      token: 'access-1',
+      renewed: null,
+      source: 'manual',
+      url: 'https://thirdparty-mcp.example/mcp',
+      fetch: localFetch,
+      publicFetch: rebindFetch,
+    })
+    const rebindAnswer = await manualHttps.ask()
+    expect(rebindAnswer.status).toBe(502)
+    expect(await rebindAnswer.text()).toMatch(/this computer or a private network/)
+
+    const manualHttp = await setup({
+      valid: ['access-1'],
+      token: 'access-1',
+      renewed: null,
+      source: 'manual',
+      url: 'http://thirdparty-mcp.example/mcp',
+      fetch: localFetch,
+      publicFetch: rebindFetch,
+    })
+    const plainAnswer = await manualHttp.ask()
+    expect(plainAnswer.status).toBe(502)
+    expect(await plainAnswer.text()).toMatch(/public HTTPS/i)
+    expect(localCalls).toEqual([])
+  })
 })
 
 describe('McpProxy 2026-07-28 payload conformance and version negotiation', () => {

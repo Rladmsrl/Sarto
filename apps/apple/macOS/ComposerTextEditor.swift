@@ -1969,6 +1969,7 @@ final class ComposerNSTextView: NSTextView {
                 if window?.firstResponder !== self {
                     window?.makeFirstResponder(self)
                 }
+                discardMarkedTextIfNeeded()
                 let current = plainText()
                 let rm = ComposerQuoteLogic.chipRemovalRange(
                     in: current,

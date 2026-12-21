@@ -155,7 +155,7 @@ final class PrismIslandPanelController {
     private var overFullscreenSpace = false
     /// The resting island is faded out over that Space; it takes no pointer while it is.
     private var concealed = false
-    private var concealWork: DispatchWorkItem?
+    private var concealTask: Task<Void, Never>?
 
     init(
         screenID: UInt32,
@@ -435,31 +435,29 @@ final class PrismIslandPanelController {
             && model.requests.isEmpty
         guard conceal != concealed else { return }
         concealed = conceal
-        concealWork?.cancel()
-        concealWork = nil
+        concealTask?.cancel()
+        concealTask = nil
         guard conceal else {
             model.concealedScreenIDs.remove(screenID)
             fadePanel(to: 1, duration: 0)
             return
         }
-        let work = DispatchWorkItem { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self, self.concealed else { return }
-                let still = self.model.reduceMotion || self.model.motionTier == .off
-                let fadeDuration: TimeInterval = still ? 0 : 0.18
-                self.fadePanel(to: 0, duration: fadeDuration)
-                if fadeDuration <= 0 {
-                    self.model.concealedScreenIDs.insert(self.screenID)
-                } else {
-                    try? await Task.sleep(nanoseconds: UInt64(fadeDuration * 1_000_000_000))
-                    if self.concealed {
-                        self.model.concealedScreenIDs.insert(self.screenID)
-                    }
-                }
+        concealTask = Task { @MainActor [weak self] in
+            if delay > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            }
+            guard let self, !Task.isCancelled, self.concealed else { return }
+            let still = self.model.reduceMotion || self.model.motionTier == .off
+            let fadeDuration: TimeInterval = still ? 0 : 0.18
+            self.fadePanel(to: 0, duration: fadeDuration)
+            if fadeDuration <= 0 {
+                self.model.concealedScreenIDs.insert(self.screenID)
+            } else {
+                try? await Task.sleep(nanoseconds: UInt64(fadeDuration * 1_000_000_000))
+                guard !Task.isCancelled, self.concealed else { return }
+                self.model.concealedScreenIDs.insert(self.screenID)
             }
         }
-        concealWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     /// Through the animator either way, so revealing replaces a fade still running.
@@ -473,8 +471,9 @@ final class PrismIslandPanelController {
     func tearDown() {
         hideWork?.cancel()
         hideWork = nil
-        concealWork?.cancel()
-        concealWork = nil
+        concealTask?.cancel()
+        concealTask = nil
+        concealed = false
         model.concealedScreenIDs.remove(screenID)
         yieldKeyFocus()
         panel.ignoresMouseEvents = true

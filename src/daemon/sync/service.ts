@@ -2693,59 +2693,61 @@ export class SartoSyncService {
   private async pushSingleScopeWithRetry(scope: SyncScope): Promise<void> {
     if (!this.masterKey || !this.config.accessToken) return
     let mergedOnConflict = false
-    for (let attempt = 0; attempt < 4; attempt++) {
-      const baseRev = this.replica.revisions[scope] ?? 0
-      const nextRev = baseRev + 1
-      const envelope = await sealScopeJson(
-        this.masterKey,
-        scope,
-        nextRev,
-        this.scopePayload(scope),
-        {
-          keyEpoch: this.keyEpoch,
-        },
-      )
-      const res = await this.httpJson<{
-        rev?: number
-        error?: string
-        current?: SyncScopeRecord | null
-      }>(`${this.config.serverUrl}/v1/sync/scopes/${scope}`, {
-        method: 'PUT',
-        headers: {
-          authorization: `Bearer ${this.config.accessToken}`,
-          'content-type': 'application/json',
-        },
-        body: JSON.stringify({
-          baseRev,
-          updatedBy: this.config.nodeId,
-          envelope,
-        }),
-      })
+    try {
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const baseRev = this.replica.revisions[scope] ?? 0
+        const nextRev = baseRev + 1
+        const envelope = await sealScopeJson(
+          this.masterKey,
+          scope,
+          nextRev,
+          this.scopePayload(scope),
+          {
+            keyEpoch: this.keyEpoch,
+          },
+        )
+        const res = await this.httpJson<{
+          rev?: number
+          error?: string
+          current?: SyncScopeRecord | null
+        }>(`${this.config.serverUrl}/v1/sync/scopes/${scope}`, {
+          method: 'PUT',
+          headers: {
+            authorization: `Bearer ${this.config.accessToken}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            baseRev,
+            updatedBy: this.config.nodeId,
+            envelope,
+          }),
+        })
 
-      if (res.ok && isValidRevision(res.body?.rev) && res.body.rev >= baseRev) {
-        this.replica.revisions[scope] = res.body.rev
-        return
+        if (res.ok && isValidRevision(res.body?.rev) && res.body.rev >= baseRev) {
+          this.replica.revisions[scope] = res.body.rev
+          return
+        }
+
+        if (
+          res.status === 409 &&
+          res.body?.current &&
+          res.body.current.scope === scope &&
+          isValidRevision(res.body.current.rev) &&
+          res.body.current.rev >= (this.replica.revisions[scope] ?? 0) &&
+          isEncryptedSyncEnvelope(res.body.current.envelope)
+        ) {
+          await this.mergeRemoteScopeRecord(res.body.current)
+          await this.applyReplicaToLocalRuntime()
+          mergedOnConflict = true
+          continue
+        }
+
+        throw new Error(`Failed to push scope "${scope}" (${res.status})`)
       }
-
-      if (
-        res.status === 409 &&
-        res.body?.current &&
-        res.body.current.scope === scope &&
-        isValidRevision(res.body.current.rev) &&
-        res.body.current.rev >= (this.replica.revisions[scope] ?? 0) &&
-        isEncryptedSyncEnvelope(res.body.current.envelope)
-      ) {
-        await this.mergeRemoteScopeRecord(res.body.current)
-        await this.applyReplicaToLocalRuntime()
-        mergedOnConflict = true
-        continue
-      }
-
+      throw new Error(`Failed to push scope "${scope}" after conflict retries`)
+    } finally {
       if (mergedOnConflict) await this.saveReplica()
-      throw new Error(`Failed to push scope "${scope}" (${res.status})`)
     }
-    if (mergedOnConflict) await this.saveReplica()
-    throw new Error(`Failed to push scope "${scope}" after conflict retries`)
   }
 
   private async pushDirtyUsageKeys(): Promise<void> {
@@ -2762,85 +2764,87 @@ export class SartoSyncService {
   private async pushSingleUsageItemWithRetry(key: string): Promise<void> {
     if (!this.masterKey || !this.config.accessToken) return
     let mergedOnConflict = false
-    for (let attempt = 0; attempt < 4; attempt++) {
-      const payload = this.replica.usageRecords[key]
-      if (!payload) return
-      const baseRev = this.replica.usageRevisions[key] ?? 0
-      const nextRev = baseRev + 1
-      const envelope = await sealItemJson(this.masterKey, 'usage', key, nextRev, payload, {
-        compress: true,
-        keyEpoch: this.keyEpoch,
-      })
-      const res = await this.httpJson<{
-        rev?: number
-        error?: string
-        current?: SyncItemRecord | null
-        currentRev?: number
-      }>(`${this.config.serverUrl}/v1/sync/scopes/usage/items/${encodeURIComponent(key)}`, {
-        method: 'PUT',
-        headers: {
-          authorization: `Bearer ${this.config.accessToken}`,
-          'content-type': 'application/json',
-        },
-        body: JSON.stringify({
-          baseRev,
-          updatedBy: this.config.nodeId,
-          envelope,
-        }),
-      })
+    try {
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const payload = this.replica.usageRecords[key]
+        if (!payload) return
+        const baseRev = this.replica.usageRevisions[key] ?? 0
+        const nextRev = baseRev + 1
+        const envelope = await sealItemJson(this.masterKey, 'usage', key, nextRev, payload, {
+          compress: true,
+          keyEpoch: this.keyEpoch,
+        })
+        const res = await this.httpJson<{
+          rev?: number
+          error?: string
+          current?: SyncItemRecord | null
+          currentRev?: number
+        }>(`${this.config.serverUrl}/v1/sync/scopes/usage/items/${encodeURIComponent(key)}`, {
+          method: 'PUT',
+          headers: {
+            authorization: `Bearer ${this.config.accessToken}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            baseRev,
+            updatedBy: this.config.nodeId,
+            envelope,
+          }),
+        })
 
-      if (res.ok && isValidRevision(res.body?.rev) && res.body.rev >= baseRev) {
-        this.replica.usageRevisions[key] = res.body.rev
-        return
-      }
-
-      if (res.status === 409) {
-        const current = res.body?.current
-        if (
-          current &&
-          current.scope === 'usage' &&
-          current.key === key &&
-          isValidRevision(current.rev) &&
-          current.rev >= (this.replica.usageRevisions[key] ?? 0) &&
-          isEncryptedSyncEnvelope(current.envelope)
-        ) {
-          const remotePlain = await openItemJson<SyncedUsageRecord>(
-            this.masterKey,
-            'usage',
-            key,
-            current.rev,
-            current.envelope,
-          )
-          const normalizedRemote: SyncedUsageRecord = { ...remotePlain, deviceId: key }
-          const merged = mergeUsageRecords(this.replica.usageRecords[key], normalizedRemote)
-          this.replica.usageRecords[key] = merged
-          this.replica.usageRevisions[key] = Math.max(
-            this.replica.usageRevisions[key] ?? 0,
-            current.rev,
-          )
-          mergedOnConflict = true
-          if (JSON.stringify(merged) === JSON.stringify(normalizedRemote)) {
-            return
-          }
-          continue
+        if (res.ok && isValidRevision(res.body?.rev) && res.body.rev >= baseRev) {
+          this.replica.usageRevisions[key] = res.body.rev
+          return
         }
-        if (res.body?.current === null && isValidRevision(res.body?.currentRev)) {
-          if (key !== this.usageIds.deviceId) {
-            delete this.replica.usageRecords[key]
-            delete this.replica.usageRevisions[key]
-            return
-          }
-          this.replica.usageRevisions[key] = res.body.currentRev
-          mergedOnConflict = true
-          continue
-        }
-      }
 
+        if (res.status === 409) {
+          const current = res.body?.current
+          if (
+            current &&
+            current.scope === 'usage' &&
+            current.key === key &&
+            isValidRevision(current.rev) &&
+            current.rev >= (this.replica.usageRevisions[key] ?? 0) &&
+            isEncryptedSyncEnvelope(current.envelope)
+          ) {
+            const remotePlain = await openItemJson<SyncedUsageRecord>(
+              this.masterKey,
+              'usage',
+              key,
+              current.rev,
+              current.envelope,
+            )
+            const normalizedRemote: SyncedUsageRecord = { ...remotePlain, deviceId: key }
+            const merged = mergeUsageRecords(this.replica.usageRecords[key], normalizedRemote)
+            this.replica.usageRecords[key] = merged
+            this.replica.usageRevisions[key] = Math.max(
+              this.replica.usageRevisions[key] ?? 0,
+              current.rev,
+            )
+            mergedOnConflict = true
+            if (JSON.stringify(merged) === JSON.stringify(normalizedRemote)) {
+              return
+            }
+            continue
+          }
+          if (res.body?.current === null && isValidRevision(res.body?.currentRev)) {
+            if (key !== this.usageIds.deviceId) {
+              delete this.replica.usageRecords[key]
+              delete this.replica.usageRevisions[key]
+              return
+            }
+            this.replica.usageRevisions[key] = res.body.currentRev
+            mergedOnConflict = true
+            continue
+          }
+        }
+
+        throw new Error(`Failed to push usage item "${key}" (${res.status})`)
+      }
+      throw new Error(`Failed to push usage item "${key}" after conflict retries`)
+    } finally {
       if (mergedOnConflict) await this.saveReplica()
-      throw new Error(`Failed to push usage item "${key}" (${res.status})`)
     }
-    if (mergedOnConflict) await this.saveReplica()
-    throw new Error(`Failed to push usage item "${key}" after conflict retries`)
   }
 
   // --- Local Capture (Host -> CRDT Replica) ---

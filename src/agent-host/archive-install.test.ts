@@ -11,6 +11,7 @@ import {
   extractSingleTarGzEntry,
   installArchive,
   listArchiveInstalls,
+  MAX_ARCHIVE_DOWNLOAD_BYTES,
   normalizeArchiveEntry,
   removeStaleArchives,
   type InstalledArchive,
@@ -108,6 +109,220 @@ describe('an update from a registry archive', () => {
     ).rejects.toThrow(/does not match its SHA-256/)
     expect(await readdir(path.join(root, 'harn'))).toEqual(['1.0.0'])
     expect(await readFile(path.join(current, 'installed.json'), 'utf8')).toBe(before)
+  })
+
+  it('enforces download size limits on both Content-Length pre-check and chunked streaming', async () => {
+    const root = await tempFolder('sarto-archive-size-')
+
+    // 1. Oversized Content-Length rejected before streaming body.
+    let bodySent = false
+    server = createServer((_request, response) => {
+      response.writeHead(200, {
+        'content-type': 'application/octet-stream',
+        'content-length': String(MAX_ARCHIVE_DOWNLOAD_BYTES + 1),
+      })
+      bodySent = true
+      response.end()
+    })
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve))
+    const oversizedHeaderUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/huge`
+    await expect(
+      installArchive({
+        root,
+        agentId: 'harn',
+        version: '1.1.0',
+        url: oversizedHeaderUrl,
+        cmd: './tool',
+        bare: true,
+        platform: process.platform,
+        env: {},
+        timeoutMs: 10_000,
+      }),
+    ).rejects.toThrow(/maximum allowed size/i)
+    expect(bodySent).toBe(true)
+    expect(await readdir(path.join(root, 'harn'))).toEqual([])
+    await new Promise<void>((resolve) => server!.close(() => resolve()))
+    server = null
+
+    // 2. Chunked stream without Content-Length exceeding maxDownloadBytes is aborted mid-stream.
+    server = createServer((_request, response) => {
+      response.writeHead(200, { 'content-type': 'application/octet-stream' })
+      response.write(Buffer.alloc(256, 0x61))
+      response.write(Buffer.alloc(256, 0x62))
+      response.end(Buffer.alloc(256, 0x63))
+    })
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve))
+    const chunkedUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/chunked`
+    await expect(
+      installArchive({
+        root,
+        agentId: 'harn',
+        version: '1.1.1',
+        url: chunkedUrl,
+        cmd: './tool',
+        bare: true,
+        platform: process.platform,
+        env: {},
+        timeoutMs: 10_000,
+        maxDownloadBytes: 512,
+      }),
+    ).rejects.toThrow(/maximum allowed size/i)
+    expect(await readdir(path.join(root, 'harn'))).toEqual([])
+  })
+
+  it('guards archive download redirects against downgrades, private hosts, userinfo, and redirect loops', async () => {
+    const root = await tempFolder('sarto-archive-redirect-')
+
+    // 1. Valid HTTPS -> HTTPS public redirect succeeds.
+    const validUrls: string[] = []
+    const validFetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      expect(init?.redirect).toBe('manual')
+      const url = String(input)
+      validUrls.push(url)
+      if (url === 'https://releases.example.com/tool') {
+        return new Response('', {
+          status: 302,
+          headers: { Location: 'https://cdn.example.com/assets/tool' },
+        })
+      }
+      return new Response(PROGRAM, { status: 200 })
+    }) as typeof fetch
+    const ok = await installArchive({
+      root,
+      agentId: 'harn',
+      version: '2.0.0',
+      url: 'https://releases.example.com/tool',
+      sha256: sha256(PROGRAM),
+      cmd: './tool',
+      bare: true,
+      platform: process.platform,
+      env: {},
+      timeoutMs: 10_000,
+      fetch: validFetch,
+    })
+    expect(ok.version).toBe('2.0.0')
+    expect(validUrls).toEqual([
+      'https://releases.example.com/tool',
+      'https://cdn.example.com/assets/tool',
+    ])
+
+    // 2. HTTPS -> HTTP downgrade rejected.
+    const downgradeCalls: string[] = []
+    const downgradeFetch = (async (input: Parameters<typeof fetch>[0]) => {
+      downgradeCalls.push(String(input))
+      return new Response('', {
+        status: 302,
+        headers: { Location: 'http://cdn.example.com/assets/tool' },
+      })
+    }) as typeof fetch
+    await expect(
+      installArchive({
+        root,
+        agentId: 'harn',
+        version: '2.0.1',
+        url: 'https://releases.example.com/tool',
+        cmd: './tool',
+        bare: true,
+        platform: process.platform,
+        env: {},
+        timeoutMs: 10_000,
+        fetch: downgradeFetch,
+      }),
+    ).rejects.toThrow(/downgrade/i)
+    expect(downgradeCalls).toEqual(['https://releases.example.com/tool'])
+
+    // 3. HTTPS -> private/loopback/metadata redirect rejected.
+    for (const privateTarget of [
+      'https://169.254.169.254/latest/meta-data/',
+      'https://127.0.0.1/tool',
+      'https://internal.local/tool',
+    ]) {
+      const calls: string[] = []
+      const ssrfFetch = (async (input: Parameters<typeof fetch>[0]) => {
+        calls.push(String(input))
+        return new Response('', {
+          status: 302,
+          headers: { Location: privateTarget },
+        })
+      }) as typeof fetch
+      await expect(
+        installArchive({
+          root,
+          agentId: 'harn',
+          version: '2.0.2',
+          url: 'https://releases.example.com/tool',
+          cmd: './tool',
+          bare: true,
+          platform: process.platform,
+          env: {},
+          timeoutMs: 10_000,
+          fetch: ssrfFetch,
+        }),
+        privateTarget,
+      ).rejects.toThrow(/non-public host/i)
+      expect(calls).toEqual(['https://releases.example.com/tool'])
+    }
+
+    // 4. Userinfo in initial URL or redirect target rejected.
+    await expect(
+      installArchive({
+        root,
+        agentId: 'harn',
+        version: '2.0.3',
+        url: 'https://user:pass@releases.example.com/tool',
+        cmd: './tool',
+        bare: true,
+        platform: process.platform,
+        env: {},
+        timeoutMs: 10_000,
+        fetch: validFetch,
+      }),
+    ).rejects.toThrow(/credentials/i)
+
+    const userinfoRedirectFetch = (async () =>
+      new Response('', {
+        status: 302,
+        headers: { Location: 'https://user:secret@cdn.example.com/tool' },
+      })) as typeof fetch
+    await expect(
+      installArchive({
+        root,
+        agentId: 'harn',
+        version: '2.0.4',
+        url: 'https://releases.example.com/tool',
+        cmd: './tool',
+        bare: true,
+        platform: process.platform,
+        env: {},
+        timeoutMs: 10_000,
+        fetch: userinfoRedirectFetch,
+      }),
+    ).rejects.toThrow(/credentials/i)
+
+    // 5. Redirect limit (> 5 hops) rejected.
+    let hops = 0
+    const loopFetch = (async () => {
+      hops++
+      return new Response('', {
+        status: 302,
+        headers: { Location: `https://releases.example.com/hop-${hops}` },
+      })
+    }) as typeof fetch
+    await expect(
+      installArchive({
+        root,
+        agentId: 'harn',
+        version: '2.0.5',
+        url: 'https://releases.example.com/start',
+        cmd: './tool',
+        bare: true,
+        platform: process.platform,
+        env: {},
+        timeoutMs: 10_000,
+        fetch: loopFetch,
+      }),
+    ).rejects.toThrow(/maximum redirects/i)
+    expect(hops).toBe(6)
   })
 })
 
@@ -548,6 +763,22 @@ describe('extractArchive', () => {
     )
     await expect(
       extractArchive(bigTgz, path.join(dir, 'big-tgz-out'), { maxTotalBytes: 4096 }),
+    ).rejects.toThrow(/size limit/i)
+
+    // Oversized ZIP and tar.bz2 files are rejected via stat() BEFORE readFile()/parsing.
+    const oversizedRawZip = path.join(dir, 'oversized-raw.zip')
+    await writeFile(
+      oversizedRawZip,
+      Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.alloc(2048)]),
+    )
+    await expect(
+      extractArchive(oversizedRawZip, path.join(dir, 'oversized-zip-out'), { maxTotalBytes: 512 }),
+    ).rejects.toThrow(/size limit/i)
+
+    const oversizedBz2 = path.join(dir, 'oversized.tar.bz2')
+    await writeFile(oversizedBz2, Buffer.concat([Buffer.from('BZh'), Buffer.alloc(2048)]))
+    await expect(
+      extractArchive(oversizedBz2, path.join(dir, 'oversized-bz2-out'), { maxTotalBytes: 512 }),
     ).rejects.toThrow(/size limit/i)
   })
 

@@ -43,6 +43,7 @@ public struct GitChangesSummary: Codable, Sendable, Equatable {
     public let conflicted: Int
     public let insertions: Int
     public let deletions: Int
+    public let untrackedExact: Bool?
 
     public init(
         staged: Int = 0,
@@ -50,7 +51,8 @@ public struct GitChangesSummary: Codable, Sendable, Equatable {
         untracked: Int = 0,
         conflicted: Int = 0,
         insertions: Int = 0,
-        deletions: Int = 0
+        deletions: Int = 0,
+        untrackedExact: Bool? = nil
     ) {
         self.staged = staged
         self.unstaged = unstaged
@@ -58,6 +60,7 @@ public struct GitChangesSummary: Codable, Sendable, Equatable {
         self.conflicted = conflicted
         self.insertions = insertions
         self.deletions = deletions
+        self.untrackedExact = untrackedExact
     }
 
     public var totalChanged: Int {
@@ -155,8 +158,23 @@ public enum GitChangeStatus: String, Codable, Sendable, Equatable {
     }
 }
 
+public struct GitChangeSelection: Codable, Hashable, Sendable {
+    public let path: String
+    public let status: String
+
+    public init(path: String, status: String) {
+        self.path = path
+        self.status = status
+    }
+
+    public init(file: ChangedFileInfo) {
+        self.path = file.path
+        self.status = file.status.rawValue
+    }
+}
+
 public struct ChangedFileInfo: Codable, Sendable, Equatable, Identifiable {
-    public var id: String { path }
+    public var id: String { "\(status.rawValue)\u{0}\(path)" }
     public let path: String
     public let oldPath: String?
     public let status: GitChangeStatus
@@ -455,6 +473,7 @@ public struct TerminalInfo: Codable, Sendable, Equatable, Identifiable {
     public let agentAsks: Bool
     public let control: TerminalControlInfo
     public let waiting: String?
+    public let waitingSource: String?
     public let waitingPrompt: String?
     public let waitingContext: [String]?
 
@@ -475,7 +494,8 @@ public struct TerminalInfo: Codable, Sendable, Equatable, Identifiable {
         control: TerminalControlInfo = .idle,
         waiting: String? = nil,
         waitingPrompt: String? = nil,
-        waitingContext: [String]? = nil
+        waitingContext: [String]? = nil,
+        waitingSource: String? = nil
     ) {
         self.id = id
         self.projectPath = projectPath
@@ -492,6 +512,7 @@ public struct TerminalInfo: Codable, Sendable, Equatable, Identifiable {
         self.agentAsks = agentAsks
         self.control = control
         self.waiting = waiting
+        self.waitingSource = waitingSource
         self.waitingPrompt = waitingPrompt
         self.waitingContext = waitingContext
     }
@@ -513,6 +534,7 @@ public struct TerminalInfo: Codable, Sendable, Equatable, Identifiable {
         self.agentAsks = try c.decodeIfPresent(Bool.self, forKey: .agentAsks) ?? false
         self.control = try c.decodeIfPresent(TerminalControlInfo.self, forKey: .control) ?? .idle
         self.waiting = try c.decodeIfPresent(String.self, forKey: .waiting)
+        self.waitingSource = try c.decodeIfPresent(String.self, forKey: .waitingSource)
         self.waitingPrompt = try c.decodeIfPresent(String.self, forKey: .waitingPrompt)
         self.waitingContext = try c.decodeIfPresent([String].self, forKey: .waitingContext)
     }
@@ -524,6 +546,17 @@ public struct TerminalInfo: Codable, Sendable, Equatable, Identifiable {
 
     public var isWaitingForPassword: Bool {
         waiting == "password"
+    }
+
+    /// Mirrors `isAgentPasswordWaiting` in `src/shared/terminal-host.ts`: true only when an agent
+    /// awaits this terminal's password prompt (not ordinary user `sudo`/SSH input).
+    public var isAgentWaitingForPassword: Bool {
+        guard waiting == "password" else { return false }
+        if let waitingSource { return waitingSource == "agent" }
+        guard control.kind != "you" else { return false }
+        return control.kind == "agent"
+            || control.kind == "asks"
+            || (owner != nil && owner?.fromReply != true)
     }
 }
 

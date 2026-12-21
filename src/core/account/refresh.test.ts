@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, rm, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -6,7 +6,13 @@ import type { Logger } from '../log'
 import type { IdentityCipher } from '../remote-identity'
 import { Account, DEFAULT_FLUSH_TIMEOUT_MS } from './index'
 import { AccountApi, type AccountFetch } from './service'
-import { accountFile, readAccount, writeAccount, type StoredAccount } from './store'
+import {
+  accountFile,
+  readAccount,
+  withAccountRefreshLock,
+  writeAccount,
+  type StoredAccount,
+} from './store'
 
 const log: Logger = {
   debug: () => {},
@@ -390,5 +396,36 @@ describe('Account refresh locking, retry, persistence, and flush safety', () => 
     failWrites = false
     await account.flush()
     expect((await readAccount(file, () => {}))?.token).toBe('refresh-external')
+  })
+
+  it('creates and narrows the account parent directory to 0o700 for both writeAccount and refresh lock', async () => {
+    if (process.platform === 'win32') return
+
+    // 1. Fresh directory created via withAccountRefreshLock before writeAccount.
+    const lockDir = path.join(dir, 'fresh-lock')
+    const lockFile = accountFile(lockDir)
+    await withAccountRefreshLock(lockFile, async () => {
+      expect((await stat(path.dirname(lockFile))).mode & 0o777).toBe(0o700)
+      expect((await stat(`${lockFile}.refresh.lock`)).mode & 0o777).toBe(0o600)
+    })
+
+    // 2. Fresh directory created via writeAccount.
+    const writeDir = path.join(dir, 'fresh-write')
+    const writeFileTarget = accountFile(writeDir)
+    await seedAccount(writeFileTarget, 'refresh-1')
+    expect((await stat(path.dirname(writeFileTarget))).mode & 0o777).toBe(0o700)
+    expect((await stat(writeFileTarget)).mode & 0o777).toBe(0o600)
+
+    // 3. Existing overly permissive 0o755 directory is narrowed to 0o700.
+    const looseDir = path.join(dir, 'loose')
+    const looseFile = accountFile(looseDir)
+    await mkdir(path.dirname(looseFile), { recursive: true, mode: 0o755 })
+    await chmod(path.dirname(looseFile), 0o755)
+    await withAccountRefreshLock(looseFile, async () => {})
+    expect((await stat(path.dirname(looseFile))).mode & 0o777).toBe(0o700)
+
+    await chmod(path.dirname(looseFile), 0o755)
+    await seedAccount(looseFile, 'refresh-2')
+    expect((await stat(path.dirname(looseFile))).mode & 0o777).toBe(0o700)
   })
 })

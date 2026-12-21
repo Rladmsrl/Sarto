@@ -687,6 +687,7 @@ enum IslandProjector {
             }
             for limit in agent.limits ?? [] {
                 if let resets = limit.resetsAt, resets <= nowMs { continue }
+                if limit.extraUsage == true { continue }
                 let reached = limit.state == "reached"
                 let pct = limit.usedPercent ?? 0
                 guard reached || pct >= 90 else { continue }

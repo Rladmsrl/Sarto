@@ -86,6 +86,7 @@ public struct ContextBreakdownInfo: Codable, Sendable, Equatable {
     public let model: String?
     public let used: Double
     public let size: Double
+    public let autoCompactWindow: Double?
     public let categories: [ContextCategoryInfo]
     public let lists: [ContextListInfo]
     public let observedAt: Double
@@ -96,11 +97,13 @@ public struct ContextBreakdownInfo: Codable, Sendable, Equatable {
         size: Double,
         categories: [ContextCategoryInfo] = [],
         lists: [ContextListInfo] = [],
-        observedAt: Double = 0
+        observedAt: Double = 0,
+        autoCompactWindow: Double? = nil
     ) {
         self.model = model
         self.used = used
         self.size = size
+        self.autoCompactWindow = autoCompactWindow
         self.categories = categories
         self.lists = lists
         self.observedAt = observedAt
@@ -111,6 +114,7 @@ public struct ContextBreakdownInfo: Codable, Sendable, Equatable {
         self.model = try c.decodeIfPresent(String.self, forKey: .model)
         self.used = try c.decodeIfPresent(Double.self, forKey: .used) ?? 0
         self.size = try c.decodeIfPresent(Double.self, forKey: .size) ?? 0
+        self.autoCompactWindow = try c.decodeIfPresent(Double.self, forKey: .autoCompactWindow)
         self.categories = try c.decodeIfPresent([ContextCategoryInfo].self, forKey: .categories) ?? []
         self.lists = try c.decodeIfPresent([ContextListInfo].self, forKey: .lists) ?? []
         self.observedAt = try c.decodeIfPresent(Double.self, forKey: .observedAt) ?? 0

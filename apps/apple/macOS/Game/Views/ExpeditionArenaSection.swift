@@ -626,7 +626,9 @@ private struct StageTimerSpec: Equatable {
 }
 
 /// Leaf countdown capsule for timed mainline push monsters and Boss enrage deadlines.
-/// Mounted only when an active deadline exists, and ticks at 5 Hz only while visible and motion is allowed.
+/// Mounted only when an active deadline exists: ticks at 5 Hz (tenths) while on screen with full
+/// motion and unconstrained power, 1 Hz (whole seconds) under Reduce Motion / Motion Off / Low
+/// Power / thermal pressure, and stays still off screen or when the app is inactive.
 private struct StageCountdownCapsule: View {
     @Environment(\.prismTokens) private var tokens
     @Environment(\.prismL10n) private var l10n
@@ -637,13 +639,18 @@ private struct StageCountdownCapsule: View {
     let spec: StageTimerSpec
 
     @State private var onScreen = false
+    @State private var isConstrained = PrismEnergyMonitor.shared.conditions.isConstrained
 
     var body: some View {
-        let liveTicking = onScreen && !reduceMotion && motionTier != .off
+        let fineTicking = onScreen && !reduceMotion && motionTier != .off && !isConstrained
         Group {
-            if liveTicking {
+            if fineTicking {
                 TimelineView(.periodic(from: .now, by: 0.2)) { context in
                     capsuleContent(at: context.date, showTenths: true)
+                }
+            } else if onScreen {
+                TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                    capsuleContent(at: context.date, showTenths: false)
                 }
             } else {
                 capsuleContent(at: Date(), showTenths: false)
@@ -651,9 +658,12 @@ private struct StageCountdownCapsule: View {
         }
         .fixedSize()
         .background(
-            GameSurfaceProbe(store: nil, requiresActiveApp: false, onScreen: $onScreen)
+            GameSurfaceProbe(store: nil, requiresActiveApp: true, onScreen: $onScreen)
                 .allowsHitTesting(false)
         )
+        .onReceive(NotificationCenter.default.publisher(for: PrismEnergyMonitor.conditionsDidChangeNotification)) { _ in
+            isConstrained = PrismEnergyMonitor.shared.conditions.isConstrained
+        }
     }
 
     private func resolvedWindow() -> (startedAtMs: Double?, deadlineMs: Double) {

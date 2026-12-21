@@ -31,7 +31,9 @@ final class TerminalSecretPromptPanelController: NSObject, NSWindowDelegate {
         boundState = state
         applyPresentationStyle(from: state)
 
-        let resolvedWaiting = waitingTerminals.map { resolvedTerminalInfo($0, state: state) }
+        let resolvedWaiting = waitingTerminals
+            .filter(\.isAgentWaitingForPassword)
+            .map { resolvedTerminalInfo($0, state: state) }
         let activePromptKeys = Set(resolvedWaiting.map(Self.promptKey(for:)))
         dismissedPromptKeys = dismissedPromptKeys.intersection(activePromptKeys)
         model.terminals = resolvedWaiting
@@ -513,7 +515,8 @@ final class TerminalSecretPromptPanelController: NSObject, NSWindowDelegate {
             control: info.control,
             waiting: info.waiting,
             waitingPrompt: fallback.prompt,
-            waitingContext: info.waitingContext ?? fallback.context
+            waitingContext: info.waitingContext ?? fallback.context,
+            waitingSource: info.waitingSource
         )
     }
 

@@ -11,7 +11,7 @@ import type { MarketServer } from '@shared/marketplace'
 import type { Platform } from '@shared/platform'
 import type { Env } from '../find-command'
 import { proxyEnvFor, type Fetch } from '../proxy-fetch'
-import { isPublicHost, publicLookup } from './network-host'
+import { isPrivateNetworkHost, isPublicHost, publicLookup } from './network-host'
 
 export const REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308])
 const NULL_BODY_STATUSES: ReadonlySet<number> = new Set([101, 103, 204, 205, 304])
@@ -77,7 +77,13 @@ export class McpEndpointError extends Error {
 
 /** Whether `server` is allowed to connect to local/LAN or plain HTTP MCP addresses. */
 export function allowsLocalMcpFetch(server: Pick<MarketServer, 'id' | 'source' | 'spec'>): boolean {
-  return server.source === 'manual'
+  if (server.source !== 'manual' || server.spec.type !== 'http') return false
+  const parsed = URL.parse(server.spec.url)
+  return (
+    parsed !== null &&
+    (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+    isPrivateNetworkHost(parsed.hostname)
+  )
 }
 
 /** Whether `url` is a public HTTPS address without embedded userinfo. */

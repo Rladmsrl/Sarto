@@ -82,15 +82,16 @@ struct GeneralSettingsSectionView: View {
                     title: l10n.tr("settings.general.defaultAgent"),
                     subtitle: l10n.tr("settings.general.defaultAgentSub")
                 ) {
+                    let currentDefaultAgent = state.connectionMode.isRemote
+                        ? (store.hostSettings.defaultAgent ?? "")
+                        : (state.defaultAgentID ?? "")
+                    let installedAgents = PrismSettingsStore.visibleAgents(from: state.agents).filter {
+                        ($0.disabled ?? false) == false && !AgentAvailability.isNotInstalled($0)
+                    }
                     Picker(
                         "",
                         selection: Binding<String>(
-                            get: {
-                                if state.connectionMode.isRemote {
-                                    return store.hostSettings.defaultAgent ?? ""
-                                }
-                                return state.defaultAgentID ?? ""
-                            },
+                            get: { currentDefaultAgent },
                             set: { next in
                                 let value: String? = next.isEmpty ? nil : next
                                 let previous = store.hostSettings
@@ -119,7 +120,12 @@ struct GeneralSettingsSectionView: View {
                         )
                     ) {
                         Text(l10n.tr("settings.general.defaultAgentAsk")).tag("")
-                        ForEach(PrismSettingsStore.visibleAgents(from: state.agents).filter { ($0.disabled ?? false) == false }) { agent in
+                        if !currentDefaultAgent.isEmpty,
+                           !installedAgents.contains(where: { $0.id == currentDefaultAgent }) {
+                            let savedName = state.agents.first(where: { $0.id == currentDefaultAgent })?.name ?? currentDefaultAgent
+                            Text(savedName).tag(currentDefaultAgent)
+                        }
+                        ForEach(installedAgents) { agent in
                             Text(agent.name).tag(agent.id)
                         }
                     }

@@ -298,6 +298,7 @@ describe('unsafeCommand', () => {
 
   it('flags find, rsync and awk when they delete, write or run a command', () => {
     unsafe('find . -delete')
+    unsafe('gfind . -delete')
     unsafe("find . -exec rm '{}' \\;")
     unsafe('find . -execdir rm x')
     unsafe('find . -ok rm')
@@ -307,6 +308,7 @@ describe('unsafeCommand', () => {
     unsafe('awk \'BEGIN { system("rm -rf x") }\'')
     unsafe('awk \'{ print > "x" }\' f')
     safe("find . -name '*.ts' -type f")
+    safe("gfind . -name '*.ts' -type f")
     safe('rsync -a src/ dst/')
     safe("awk '{ print $1 }' f")
   })
@@ -327,6 +329,12 @@ describe('unsafeCommand', () => {
       "sed 's/a/b/w /tmp/out' file",
       "sed -n '1,20p' file -i",
       "sed -e '1p' -e '2e id' file",
+      "sed -l 80 '1e id' /etc/hosts",
+      "sed -nl 80 '1e id' /etc/hosts",
+      "sed '80' /etc/hosts",
+      "sed '1,5' /etc/hosts",
+      "gsed -n '1e id' /etc/hosts",
+      "gsed -i '' 's/a/b/' f",
     ]) {
       unsafe(command)
     }
@@ -336,6 +344,7 @@ describe('unsafeCommand', () => {
       "sed -E -n '/export/p' src/index.ts",
       "sed -e 's/web/app/g' -e '/edge/d' file",
       "sed -ne '1,20p' file",
+      "gsed -n '1,20p' file",
     ]) {
       safe(command)
     }
@@ -343,6 +352,7 @@ describe('unsafeCommand', () => {
 
   it('flags tar and cpio when they run a program or remove files', () => {
     unsafe('tar --use-compress-program=rm -xf x')
+    unsafe('gtar --use-compress-program=rm -xf x')
     unsafe('tar -I rm -xf x')
     unsafe('tar -xIrm -f x')
     unsafe('tar xIf rm x')
@@ -352,7 +362,9 @@ describe('unsafeCommand', () => {
     unsafe('cpio -i < x')
     unsafe('cpio --rsh-command=sh -o')
     expect(unsafeCommandPrefix('tar -xf')).toBe(true)
+    expect(unsafeCommandPrefix('gtar -xf')).toBe(true)
     safe('tar -xzf release.tar.gz')
+    safe('gtar -xzf release.tar.gz')
     safe('tar czf out.tar.gz src')
   })
 
@@ -389,6 +401,8 @@ describe('unsafeCommand', () => {
       'git config alias.x "!rm"',
       'git add -f x',
       'git diff --output=src/index.ts',
+      'git stash show --output=x',
+      'git stash show --output x',
       'git fetch --upload-pack=x origin',
       'git grep -O foo',
       'git st',
@@ -414,6 +428,8 @@ describe('unsafeCommand', () => {
       'git remote -v',
       'git remote get-url origin',
       'git stash list',
+      'git stash show',
+      'git stash show -p',
       'git worktree list',
       'git rev-parse HEAD',
     ]) {
@@ -479,9 +495,19 @@ describe('unsafeCommandPrefix', () => {
       'python3 -m pip',
       'sed',
       "sed -n '1,20p'",
+      'gsed',
+      "gsed -n '1,20p'",
       'git --git-dir=/tmp/evil/.git status',
       'git --work-tree=/tmp status',
+      'git diff --output=x',
+      'git diff --output x',
+      'git add -f',
+      'git add --force',
+      'git commit --hard',
+      'git log -D',
+      'git stash show --output=x',
       'find',
+      'gfind',
       'find . -name x',
       'rsync -a',
       'awk',
@@ -550,6 +576,10 @@ describe('unsafeArgvPrefix', () => {
     expect(unsafeArgvPrefix(['python3', '-m', 'unittest'])).toBe(false)
     expect(unsafeArgvPrefix(['git', '--git-dir=/tmp/evil/.git', 'status'])).toBe(true)
     expect(unsafeArgvPrefix(['git', '--work-tree=/tmp', 'status'])).toBe(true)
+    expect(unsafeArgvPrefix(['git', 'diff', '--output=x'])).toBe(true)
+    expect(unsafeArgvPrefix(['git', 'add', '-f'])).toBe(true)
+    expect(unsafeArgvPrefix(['git', 'stash', 'show', '--output=x'])).toBe(true)
+    expect(unsafeArgvPrefix(['gsed', '-n'])).toBe(true)
   })
 
   it('flags words a shell would read differently, or the option could not show', () => {

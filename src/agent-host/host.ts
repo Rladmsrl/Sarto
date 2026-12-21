@@ -188,6 +188,7 @@ import { ComputerDriver, probePermissions } from './computer/driver'
 import { ComputerUse } from './computer/service'
 import { SessionFiles } from './session-files'
 import { SessionManager, type SessionTimings } from './sessions'
+import { warmWindowsFallbackEncoding } from './pi/stderr-decode'
 import { EnvironmentService, type EnvironmentServiceDeps } from './shell-env'
 import {
   agentProcessesFile,
@@ -1282,6 +1283,9 @@ export class AgentHost {
 
   /** Loads the state, answers `host:ready`, and resolves the environment in the background. */
   static async start(options: HostOptions): Promise<AgentHost> {
+    if (options.platform === 'win32') {
+      void warmWindowsFallbackEncoding(options.baseEnv, options.platform)
+    }
     // Before any agent starts: what a run before this one left is no process's any more.
     await clearFlagSettings(flagSettingsFolder(options.userDataPath)).catch((error: unknown) =>
       writeLog('warn', 'host', `Could not clear Claude Code's settings files: ${String(error)}`),

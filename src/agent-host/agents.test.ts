@@ -22,7 +22,7 @@ import { formatCommand } from './quote'
 import type { AgentDefinition, DetectContext, Detection } from './catalog'
 import type { AgentConnection, AgentInit, ConnectionHooks, SessionOptions } from './connection'
 import { Diagnostics } from './diagnostics'
-import type { AgentDriver } from './driver'
+import type { AgentDriver, DriverContext } from './driver'
 import { TextRing } from './ring'
 import { EnvironmentService } from './shell-env'
 import { SpawnRetryAbortedError } from './spawn-retry'
@@ -627,6 +627,7 @@ describe('Antigravity busy ACP /usage guard, isolated probes, options deferral, 
       authCommands: () => {},
     })
 
+    const startedSpy = vi.spyOn(optionsStore, 'started')
     agents.hooks = {
       liveSessions: () => activeTurns,
       activeSessions: () => activeTurns,
@@ -636,8 +637,9 @@ describe('Antigravity busy ACP /usage guard, isolated probes, options deferral, 
       signedIn: () => {},
       accountChanged: () => {},
       optionsKnown: () => true,
-      optionsSeen: (_id, config, _folder, opts) => {
+      optionsSeen: (id, config, folder, opts) => {
         optionsSeenCalls.push({ config, options: opts })
+        optionsStore.started(id, config, folder, opts)
       },
       configChanged: () => {},
     }
@@ -716,6 +718,7 @@ describe('Antigravity busy ACP /usage guard, isolated probes, options deferral, 
         expect(hiddenProbes).toBe(1)
       })
       expect(optionsSeenCalls.at(-1)?.options).toEqual({ allowAgyShrink: true })
+      expect(startedSpy).toHaveBeenCalledTimes(1)
       // Store accepted the shrunk catalog instead of guarding against it.
       expect(
         optionsStore.get('antigravity')?.config.find((o) => o.category === 'model')?.choices,
@@ -1452,6 +1455,84 @@ describe('Restoring an uninstalled harness via custom binary (#6538)', () => {
         uninstalled: false,
         registered: true,
       })
+    } finally {
+      await agents.stopAll()
+    }
+  })
+})
+
+describe('Process driver DriverContext wiring', () => {
+  it('passes platform, launched process pid, and merged launchEnv with addedEnv into process driver connect', async () => {
+    const root = await tempFolder('sarto-process-driver-ctx-')
+    const ownHome = path.join(root, 'agy-home')
+    await mkdir(ownHome, { recursive: true })
+    const platform: Platform =
+      process.platform === 'win32' ? 'win32' : process.platform === 'darwin' ? 'darwin' : 'linux'
+
+    const captured: {
+      context?: DriverContext
+      launchedEnv?: Record<string, string | undefined>
+    } = {}
+    const spawned = mockSpawned()
+    Object.defineProperty(spawned, 'pid', { value: 42424, configurable: true })
+
+    const testDef: AgentDefinition = {
+      ...ANTIGRAVITY,
+      // Give the built-in slot a configVariable so ownHome(slot) resolves without slot.added,
+      // exercising connect()'s launchEnv merge of slot.def.addedEnv directly.
+      configVariable: 'AGY_TEST_CONFIG_DIR',
+    }
+    const agents = new AgentManager({
+      catalog: [testDef],
+      platform,
+      nodeRuntime: { command: process.execPath, env: {} },
+      appVersion: '0.1.87',
+      env: makeEnv({ PATH: '/usr/bin', HOME: root }, platform),
+      diagnostics: new Diagnostics(),
+      launcher: {
+        launch: (_def, _spec, env) => {
+          captured.launchedEnv = { ...env }
+          return spawned
+        },
+      },
+      drivers: {
+        acp: {
+          kind: 'process',
+          connect: (_transport, ctx) => {
+            captured.context = ctx
+            return {
+              closed: new Promise<void>(() => {}),
+              isClosed: false,
+              initialize: async () => mockInit({ name: 'agy', version: '1.5.31' }),
+              close: () => {},
+            } as unknown as AgentConnection
+          },
+        },
+      },
+      settings: () =>
+        makeSettings({
+          agents: { antigravity: { enabled: true, configDir: ownHome } },
+        }),
+      reportsDir: path.join(root, 'reports'),
+      adaptersDir: root,
+      detect: async () => ({
+        ...availableBinaryDetection('/usr/bin/agy'),
+        cli: { path: '/usr/bin/agy', version: '1.5.31', variable: null, problem: null },
+      }),
+      status: () => {},
+      processes: () => {},
+      authCommands: () => {},
+    })
+
+    try {
+      await agents.list()
+      await agents.ensureReady('antigravity')
+      expect(captured.context).toBeDefined()
+      expect(captured.context?.home).toBe(ownHome)
+      expect(captured.context?.platform).toBe(platform)
+      expect(captured.context?.process).toEqual({ pid: 42424 })
+      expect(captured.context?.env?.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe('1')
+      expect(captured.launchedEnv?.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe('1')
     } finally {
       await agents.stopAll()
     }

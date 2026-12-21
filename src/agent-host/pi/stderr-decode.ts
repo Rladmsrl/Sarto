@@ -1,10 +1,13 @@
 // Decodes child-process output streams without corrupting Windows ANSI/OEM code-page messages
 // (such as `cmd.exe`'s CP936/GBK errors) while leaving valid UTF-8 output untouched.
 
-import { execFileSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import path from 'node:path'
+import { promisify } from 'node:util'
 import type { Platform } from '@shared/platform'
 import { getEnv, type Env } from '../find-command'
+
+const execFileAsync = promisify(execFile)
 
 const UTF8_FATAL = new TextDecoder('utf-8', { fatal: true })
 const UTF8_LOOSE = new TextDecoder('utf-8', { fatal: false })
@@ -150,29 +153,44 @@ export function localeToWindowsEncoding(locale: string): string {
 }
 
 export interface WindowsCodePageDeps {
-  /** Overrides `process.platform` when testing code-page probing cross-platform. */
-  hostPlatform?: Platform
-  /** Queries `HKLM\...\Nls\CodePage` value (`OEMCP` or `ACP`) and returns raw `reg.exe` stdout. */
-  queryRegistry?(valueName: 'OEMCP' | 'ACP'): string | null
-  /** Locale override used when the Windows registry lookup is unavailable or maps to UTF-8. */
+  /** Locale override used when resolving the Windows fallback encoding synchronously. */
   locale?: string
-  /** Optional process environment for `SystemRoot` and locale fallback. */
+  /** Optional process environment for locale fallback. */
   env?: Env
 }
 
-let cachedWindowsEncoding: string | null = null
+export interface WarmWindowsCodePageDeps {
+  /** Queries `HKLM\...\Nls\CodePage` value (`OEMCP` or `ACP`) and returns raw `reg.exe` stdout. */
+  queryRegistry?(valueName: 'OEMCP' | 'ACP'): Promise<string | null> | string | null
+  /** Locale override used when the Windows registry lookup is unavailable or maps to UTF-8. */
+  locale?: string
+  /** When true with custom `deps`, stores the resolved encoding in the process cache. */
+  populateCache?: boolean
+}
 
-function queryWindowsRegistryCodePage(valueName: 'OEMCP' | 'ACP', env?: Env): string | null {
+let cachedWindowsEncoding: string | null = null
+let warmingWindowsEncoding: Promise<string> | null = null
+
+/** Resets the cached Windows fallback encoding (for tests). */
+export function resetWindowsFallbackEncodingCache(): void {
+  cachedWindowsEncoding = null
+  warmingWindowsEncoding = null
+}
+
+async function queryWindowsRegistryCodePageAsync(
+  valueName: 'OEMCP' | 'ACP',
+  env?: NodeJS.ProcessEnv,
+): Promise<string | null> {
   const systemRoot =
     (env ? getEnv(env, 'SystemRoot', 'win32') : process.env.SystemRoot)?.trim() || 'C:\\Windows'
   const regExe = path.win32.join(systemRoot, 'System32', 'reg.exe')
   try {
-    return execFileSync(regExe, ['query', CODEPAGE_REG_KEY, '/v', valueName], {
+    const { stdout } = await execFileAsync(regExe, ['query', CODEPAGE_REG_KEY, '/v', valueName], {
       encoding: 'utf8',
       timeout: REG_TIMEOUT_MS,
       windowsHide: true,
-      stdio: ['ignore', 'pipe', 'ignore'],
     })
+    return stdout
   } catch {
     return null
   }
@@ -189,37 +207,66 @@ function runtimeLocale(env?: Env): string {
 }
 
 /**
- * Resolves the fallback single/multi-byte encoding used when Windows child output is not valid
- * UTF-8 (for example, `cmd.exe` writing CP936/GBK errors). Queries `HKLM\...\Nls\CodePage` once
- * per process on real Windows hosts (`OEMCP` first since console/cmd.exe uses OEMCP, then `ACP`),
- * and falls back to the runtime locale.
+ * Asynchronously resolves and caches the fallback single/multi-byte encoding used when Windows
+ * child output is not valid UTF-8 (for example, `cmd.exe` writing CP936/GBK errors). Queries
+ * `HKLM\...\Nls\CodePage` once per process on Windows (`OEMCP` first since console/cmd.exe uses
+ * OEMCP, then `ACP`) without blocking the event loop, and falls back to the runtime locale.
  */
-export function detectWindowsFallbackEncoding(deps?: WindowsCodePageDeps): string {
+export async function warmWindowsFallbackEncoding(
+  env?: NodeJS.ProcessEnv,
+  platform?: NodeJS.Platform,
+  deps?: WarmWindowsCodePageDeps,
+): Promise<string> {
+  const hostPlatform = platform ?? process.platform
   const useCache = deps === undefined
-  if (useCache && cachedWindowsEncoding !== null) return cachedWindowsEncoding
+  if (useCache && hostPlatform === 'win32') {
+    if (cachedWindowsEncoding !== null) return cachedWindowsEncoding
+    if (warmingWindowsEncoding !== null) return warmingWindowsEncoding
+  }
 
-  const hostPlatform = deps?.hostPlatform ?? (process.platform as Platform)
-  let resolved: string | null = null
+  const resolveEncoding = async (): Promise<string> => {
+    let resolved: string | null = null
 
-  if (hostPlatform === 'win32') {
-    const query = deps?.queryRegistry ?? ((name) => queryWindowsRegistryCodePage(name, deps?.env))
-    for (const valueName of ['OEMCP', 'ACP'] as const) {
-      const raw = query(valueName)
-      const cp = raw === null ? null : parseWindowsCodePageRegOutput(raw)
-      const enc = cp === null ? null : codePageToEncoding(cp)
-      if (enc && enc !== 'utf-8') {
-        resolved = enc
-        break
+    if (hostPlatform === 'win32') {
+      const query = deps?.queryRegistry ?? ((name) => queryWindowsRegistryCodePageAsync(name, env))
+      for (const valueName of ['OEMCP', 'ACP'] as const) {
+        const raw = await query(valueName)
+        const cp = raw === null ? null : parseWindowsCodePageRegOutput(raw)
+        const enc = cp === null ? null : codePageToEncoding(cp)
+        if (enc && enc !== 'utf-8') {
+          resolved = enc
+          break
+        }
       }
     }
+
+    if (!resolved) {
+      resolved = localeToWindowsEncoding(deps?.locale ?? runtimeLocale(env))
+    }
+
+    if (hostPlatform === 'win32' && (useCache || deps?.populateCache)) {
+      cachedWindowsEncoding = resolved
+    }
+    return resolved
   }
 
-  if (!resolved) {
-    resolved = localeToWindowsEncoding(deps?.locale ?? runtimeLocale(deps?.env))
-  }
+  if (!useCache || hostPlatform !== 'win32') return resolveEncoding()
 
-  if (useCache) cachedWindowsEncoding = resolved
-  return resolved
+  const pending = resolveEncoding().finally(() => {
+    if (warmingWindowsEncoding === pending) warmingWindowsEncoding = null
+  })
+  warmingWindowsEncoding = pending
+  return pending
+}
+
+/**
+ * Synchronously returns the cached Windows fallback encoding when already warmed via
+ * `warmWindowsFallbackEncoding()`, or falls back to the runtime locale without blocking the event
+ * loop or spawning a subprocess.
+ */
+export function detectWindowsFallbackEncoding(deps?: WindowsCodePageDeps): string {
+  if (deps === undefined && cachedWindowsEncoding !== null) return cachedWindowsEncoding
+  return localeToWindowsEncoding(deps?.locale ?? runtimeLocale(deps?.env))
 }
 
 type Decoder = InstanceType<typeof TextDecoder>

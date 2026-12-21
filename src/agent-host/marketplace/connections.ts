@@ -16,7 +16,7 @@ import { t } from '../i18n'
 import type { LogFn } from '../storage'
 import { LocalizedError, logText } from '../localized-error'
 import { allowsLocalMcpFetch, defaultPublicFetch } from './mcp-fetch'
-import { isPublicHost } from './network-host'
+import { isPrivateNetworkHost } from './network-host'
 import {
   browserLogin,
   detectSignIn,
@@ -151,7 +151,9 @@ export class MarketConnectionsService {
     try {
       const parsed = URL.parse(url)
       const allowLocalFetch =
-        parsed !== null && (parsed.protocol === 'http:' || !isPublicHost(parsed.hostname))
+        parsed !== null &&
+        (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+        isPrivateNetworkHost(parsed.hostname)
       return await detectSignIn(url, headers, this.fetcherFor(allowLocalFetch), { allowLocalFetch })
     } catch (error) {
       throw new HostError('unavailable', (error as Error).message)

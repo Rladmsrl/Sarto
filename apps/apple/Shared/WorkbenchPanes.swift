@@ -2627,14 +2627,14 @@ public struct TerminalWorkbenchView: View {
                     HStack(spacing: 4) {
                         ForEach(workspace.terminals) { tab in
                             let selected = workspace.activeTerminal?.id == tab.id
-                            let dotColor: Color = tab.info.isWaitingForPassword
+                            let dotColor: Color = tab.info.isAgentWaitingForPassword
                                 ? tokens.warning
                                 : (tab.info.control.isAgent || tab.info.owner != nil ? tokens.prismCobalt : (tab.isRemote ? tokens.prismIris : tokens.success))
                             HStack(spacing: 5) {
                                 Circle()
                                     .fill(dotColor)
                                     .frame(width: 5.5, height: 5.5)
-                                if tab.info.isWaitingForPassword {
+                                if tab.info.isAgentWaitingForPassword {
                                     Image(systemName: "lock.fill")
                                         .font(.system(size: 8.5, weight: .bold))
                                         .foregroundStyle(tokens.warning)
@@ -2758,7 +2758,7 @@ public struct TerminalWorkbenchView: View {
             .background(tokens.codeHeaderBackground)
 
             if let activeInfo = workspace.activeTerminal?.info,
-               activeInfo.isWaitingForPassword || activeInfo.control.isAgent || activeInfo.control.isYou || (activeInfo.owner == nil && activeInfo.agentAllowed) {
+               activeInfo.isAgentWaitingForPassword || activeInfo.control.isAgent || activeInfo.control.isYou || (activeInfo.owner == nil && activeInfo.agentAllowed) {
                 Rectangle().fill(tokens.borderEtched).frame(height: 1)
                 terminalCollaborationBanner(info: activeInfo)
             }
@@ -2801,7 +2801,7 @@ public struct TerminalWorkbenchView: View {
     @ViewBuilder
     private func terminalCollaborationBanner(info: TerminalInfo) -> some View {
         HStack(spacing: 8) {
-            if info.isWaitingForPassword {
+            if info.isAgentWaitingForPassword {
                 Image(systemName: "lock.shield.fill")
                     .font(.system(size: 11.5))
                     .foregroundStyle(tokens.prismAmberInk)
@@ -2837,7 +2837,7 @@ public struct TerminalWorkbenchView: View {
 
             Spacer(minLength: 6)
 
-            if info.isWaitingForPassword, let openPrompt = workspace.onOpenTerminalSecretPrompt {
+            if info.isAgentWaitingForPassword, let openPrompt = workspace.onOpenTerminalSecretPrompt {
                 Button {
                     openPrompt(info.id)
                 } label: {
@@ -2896,7 +2896,7 @@ public struct TerminalWorkbenchView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5.5)
-        .background(info.isWaitingForPassword ? tokens.warningSoft : tokens.surface1)
+        .background(info.isAgentWaitingForPassword ? tokens.warningSoft : tokens.surface1)
     }
 }
 

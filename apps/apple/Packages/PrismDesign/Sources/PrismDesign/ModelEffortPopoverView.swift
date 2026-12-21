@@ -1342,6 +1342,7 @@ public struct AgentSwitcherPopoverView: View {
     public let onToggleOption: (String, String, Bool) -> Void
     public let onBackToModels: (() -> Void)?
     public let onFixAgent: ((String) -> Void)?
+    public let onOpenAgentSettings: (() -> Void)?
 
     @State private var inspectedAgentID: String = ""
     @State private var searchQuery: String = ""
@@ -1361,7 +1362,8 @@ public struct AgentSwitcherPopoverView: View {
         onSelectEffort: @escaping (String, String) -> Void,
         onToggleOption: @escaping (String, String, Bool) -> Void,
         onBackToModels: (() -> Void)? = nil,
-        onFixAgent: ((String) -> Void)? = nil
+        onFixAgent: ((String) -> Void)? = nil,
+        onOpenAgentSettings: (() -> Void)? = nil
     ) {
         self.sections = sections
         self.activeAgentID = activeAgentID
@@ -1376,6 +1378,7 @@ public struct AgentSwitcherPopoverView: View {
         self.onToggleOption = onToggleOption
         self.onBackToModels = onBackToModels
         self.onFixAgent = onFixAgent
+        self.onOpenAgentSettings = onOpenAgentSettings
     }
 
     private var resolvedInspectedID: String {
@@ -1457,13 +1460,30 @@ public struct AgentSwitcherPopoverView: View {
             Rectangle().fill(tokens.borderEtched).frame(height: 1)
 
             if currentSections.isEmpty {
-                Text(l10n.tr(sections.isEmpty ? "agents.noAgent" : "newSession.noMatch"))
-                    .font(.system(size: 12))
-                    .foregroundStyle(tokens.placeholder)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 24)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 32)
+                VStack(spacing: 12) {
+                    Text(l10n.tr(sections.isEmpty ? "agents.noAgent" : "newSession.noMatch"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(tokens.placeholder)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                    if sections.isEmpty, let onOpenAgentSettings {
+                        Button(action: onOpenAgentSettings) {
+                            Text(l10n.tr("agents.setUpAgents"))
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(tokens.onPrimary)
+                                .padding(.horizontal, 12)
+                                .frame(height: 26)
+                                .background(
+                                    RoundedRectangle(cornerRadius: tokens.rSM, style: .continuous)
+                                        .fill(tokens.primary)
+                                )
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 32)
             } else {
                 HStack(alignment: .top, spacing: 0) {
                     ScrollView {
@@ -1513,7 +1533,10 @@ public struct AgentSwitcherPopoverView: View {
         .background(useSystemPopoverChrome ? tokens.surface1 : Color.clear)
         .modifier(OptionalPopoverChrome(useSystemPopoverChrome: useSystemPopoverChrome, cornerRadius: tokens.rLG))
         .onAppear {
-            let initial = pendingAgentID ?? activeAgentID ?? sections.first?.id ?? ""
+            let preferred = pendingAgentID ?? activeAgentID
+            let initial = sections.first(where: { $0.id == preferred })?.id
+                ?? sections.first?.id
+                ?? ""
             inspectedAgentID = initial
             if !initial.isEmpty {
                 onInspectAgent(initial)

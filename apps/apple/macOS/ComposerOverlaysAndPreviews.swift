@@ -735,6 +735,7 @@ struct ComposerChipHoverPreviewView: View {
 
     let chip: ComposerChip
     let attachment: DraftAttachmentItem?
+    let canJumpToQuoteEntry: (String) -> Bool
     let loadFileLines: (String) async -> [String]?
     let loadSessionPreview: (String) async -> ComposerSessionPreview?
 
@@ -779,7 +780,7 @@ struct ComposerChipHoverPreviewView: View {
                     }
 
                 HStack(spacing: 12) {
-                    if quote.entryId != nil {
+                    if let entryId = quote.entryId, canJumpToQuoteEntry(entryId) {
                         Text(l10n.tr("composer.chips.clickToJump"))
                     }
                     Text(l10n.tr("composer.chips.removeQuote"))

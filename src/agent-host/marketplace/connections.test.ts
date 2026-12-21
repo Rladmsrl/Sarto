@@ -69,7 +69,14 @@ const authRoutes: Record<string, Handler> = {
       : json({ error: 'invalid_grant' }, 400),
 }
 
-function setup(options: { fetch?: typeof fetch; now?: () => number } = {}) {
+function setup(
+  options: {
+    servers?: MarketServer[]
+    fetch?: typeof fetch
+    publicFetch?: typeof fetch
+    now?: () => number
+  } = {},
+) {
   const logged: string[] = []
   const kept: [string, string | null][] = []
   const changes: {
@@ -80,7 +87,7 @@ function setup(options: { fetch?: typeof fetch; now?: () => number } = {}) {
   }[] = []
   const service = new MarketConnectionsService({
     log: (_level, message) => logged.push(message),
-    servers: () => [server],
+    servers: () => options.servers ?? [server],
     headers: () => ({}),
     keep: (serverId, text) => kept.push([serverId, text]),
     changed: (serverId, connection, loginId, error) =>
@@ -92,6 +99,7 @@ function setup(options: { fetch?: typeof fetch; now?: () => number } = {}) {
       }),
     now: options.now ?? (() => 0),
     ...(options.fetch ? { fetch: options.fetch } : {}),
+    ...(options.publicFetch ? { publicFetch: options.publicFetch } : {}),
   })
   return { service, kept, changes, logged }
 }
@@ -173,6 +181,103 @@ describe('MarketConnectionsService', () => {
       service.load({ 'com.notion/mcp': JSON.stringify(expiring()) })
       expect(await service.token('com.notion/mcp')).toBeNull()
       expect(service.access(server)).toBe('proxy')
+    })
+  })
+
+  describe('SSRF isolation for detect and manual public servers', () => {
+    it('rejects plaintext public HTTP URLs in detect so they cannot pivot OAuth discovery into private networks', async () => {
+      const localCalls: string[] = []
+      const publicCalls: string[] = []
+      const { service } = setup({
+        fetch: (async (input: Parameters<typeof fetch>[0]) => {
+          localCalls.push(String(input))
+          return new Response('', {
+            status: 401,
+            headers: {
+              'WWW-Authenticate':
+                'Bearer resource_metadata="http://169.254.169.254/latest/meta-data/"',
+            },
+          })
+        }) as typeof fetch,
+        publicFetch: (async (input: Parameters<typeof fetch>[0]) => {
+          publicCalls.push(String(input))
+          return new Response('', { status: 200 })
+        }) as typeof fetch,
+      })
+
+      await expect(service.detect('http://attacker.example/mcp', {})).rejects.toThrow(
+        /public HTTPS/i,
+      )
+      expect(localCalls).toEqual([])
+      expect(publicCalls).toEqual([])
+    })
+
+    it('still allows local loopback HTTP URLs in detect', async () => {
+      const seen: string[] = []
+      const { service } = setup({
+        fetch: (async (input: Parameters<typeof fetch>[0]) => {
+          seen.push(String(input))
+          return new Response('{}', { status: 200 })
+        }) as typeof fetch,
+        publicFetch: (async () => {
+          throw new Error('should not use publicFetch for loopback')
+        }) as typeof fetch,
+      })
+
+      expect(await service.detect('http://127.0.0.1:8080/mcp', {})).toBeNull()
+      expect(seen).toEqual(['http://127.0.0.1:8080/mcp'])
+    })
+
+    it('routes manual public HTTPS servers through publicFetch and blocks private OAuth redirects', async () => {
+      const manualPublic: MarketServer = {
+        ...server,
+        id: 'manual:thirdparty',
+        source: 'manual',
+        spec: {
+          type: 'http',
+          transport: 'streamable-http',
+          url: 'https://thirdparty-mcp.example/mcp',
+          headers: [],
+          oauth: { flow: 'browser' },
+        },
+      }
+      const localCalls: string[] = []
+      const publicCalls: string[] = []
+      const { service } = setup({
+        servers: [manualPublic],
+        fetch: (async (input: Parameters<typeof fetch>[0]) => {
+          localCalls.push(String(input))
+          return new Response('', { status: 200 })
+        }) as typeof fetch,
+        publicFetch: (async (input: Parameters<typeof fetch>[0]) => {
+          const url = String(input)
+          publicCalls.push(url)
+          if (url === 'https://thirdparty-mcp.example/mcp') {
+            return new Response('', {
+              status: 401,
+              headers: {
+                'WWW-Authenticate':
+                  'Bearer resource_metadata="https://thirdparty-mcp.example/.well-known/oauth-protected-resource"',
+              },
+            })
+          }
+          if (url === 'https://thirdparty-mcp.example/.well-known/oauth-protected-resource') {
+            return new Response('', {
+              status: 302,
+              headers: { Location: 'http://169.254.169.254/latest/meta-data/' },
+            })
+          }
+          return new Response('', { status: 404 })
+        }) as typeof fetch,
+      })
+
+      await expect(service.connect('manual:thirdparty')).rejects.toThrow(/public HTTPS/i)
+      expect(localCalls).toEqual([])
+      expect(publicCalls).toContain('https://thirdparty-mcp.example/mcp')
+      expect(publicCalls).toContain(
+        'https://thirdparty-mcp.example/.well-known/oauth-protected-resource',
+      )
+      expect(publicCalls.some((u) => u.includes('169.254.169.254'))).toBe(false)
     })
   })
 })

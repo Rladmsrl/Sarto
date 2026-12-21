@@ -42,6 +42,9 @@ extension SessionView {
         if let value = changes["noRewind"] {
             noRewind = value == .null ? nil : value.boolValue
         }
+        if let value = changes["noForkRewind"] {
+            noForkRewind = value == .null ? nil : value.boolValue
+        }
     }
 }
 
@@ -309,19 +312,86 @@ extension ThreadReplica {
         } ?? -1
     }
 
+    /// Strips any `~slug` suffix from an added agent id to match `harnessOf` in `src/shared/agents.ts`.
+    private static func harnessOf(_ agentId: String) -> String {
+        if let tilde = agentId.firstIndex(of: "~") {
+            return String(agentId[..<tilde])
+        }
+        return agentId
+    }
+
+    private func sessionSpan(after switchAt: Int) -> (firstUserAt: Int, hasSubagent: Bool) {
+        var firstUserAt = -1
+        var hasSubagent = false
+        let start = switchAt + 1
+        if start < order.count {
+            for idx in start..<order.count {
+                guard let entry = byId[order[idx]] else { continue }
+                if firstUserAt < 0, case .user(_, _, _, _, _, let steered) = entry, !steered {
+                    firstUserAt = idx
+                }
+                if case .subagent = entry {
+                    hasSubagent = true
+                }
+                if firstUserAt >= 0 && hasSubagent { break }
+            }
+        }
+        return (firstUserAt, hasSubagent)
+    }
+
+    private func isForkRewindBlocked(
+        at index: Int,
+        switchAt: Int,
+        span: (firstUserAt: Int, hasSubagent: Bool),
+        hasOlder: Bool
+    ) -> Bool {
+        guard Self.harnessOf(session.agentId) == "antigravity" else { return false }
+        if session.noForkRewind != true && !span.hasSubagent { return false }
+        let isFirst = (switchAt >= 0 || !hasOlder) && index == span.firstUserAt
+        return !isFirst
+    }
+
+    /// Mirrors `isForkRewindBlockedAt` in `src/shared/rewind.ts`: Antigravity refuses `session/fork`
+    /// once a conversation has invoked subagents, so only editing the first turn remains valid.
+    public func isForkRewindBlockedAt(
+        _ index: Int,
+        switchAt: Int? = nil,
+        hasOlder: Bool? = nil
+    ) -> Bool {
+        let resolvedSwitchAt = switchAt ?? lastSwitchIndex
+        let span = sessionSpan(after: resolvedSwitchAt)
+        return isForkRewindBlocked(
+            at: index,
+            switchAt: resolvedSwitchAt,
+            span: span,
+            hasOlder: hasOlder ?? (older != nil)
+        )
+    }
+
     /// Whether an edit can start from the entry, judged on the loaded thread.
     public func canEditFrom(_ entryId: String) -> Bool {
         guard let at = order.firstIndex(of: entryId) else { return false }
-        return at > lastSwitchIndex && isOwnPrompt(entryId)
+        let switchAt = lastSwitchIndex
+        guard at > switchAt, isOwnPrompt(entryId) else { return false }
+        let span = sessionSpan(after: switchAt)
+        return !isForkRewindBlocked(at: at, switchAt: switchAt, span: span, hasOlder: older != nil)
     }
 
-    /// Every message an edit can start from: the user's own prompts after the latest agent switch.
+    /// Every message an edit can start from: the user's own prompts after the latest agent switch,
+    /// excluding turns blocked from fork-rewind.
     public var editableEntryIDs: Set<String> {
+        let switchAt = lastSwitchIndex
+        let start = switchAt + 1
+        guard start < order.count else { return [] }
+        let span = sessionSpan(after: switchAt)
+        let hasOlder = older != nil
         var ids: Set<String> = []
-        for id in order.reversed() {
-            guard let entry = byId[id] else { continue }
-            if case .takeover = entry { break }
-            if case .user = entry, isOwnPrompt(id) { ids.insert(id) }
+        for idx in start..<order.count {
+            let id = order[idx]
+            guard case .user? = byId[id], isOwnPrompt(id) else { continue }
+            if !isForkRewindBlocked(at: idx, switchAt: switchAt, span: span, hasOlder: hasOlder) {
+                ids.insert(id)
+            }
         }
         return ids
     }

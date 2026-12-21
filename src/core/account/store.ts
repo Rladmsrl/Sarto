@@ -3,14 +3,23 @@
 // only the user can read either way. The access token is never written down.
 
 import { randomUUID } from 'node:crypto'
-import { mkdir, open, readFile, rm, stat } from 'node:fs/promises'
+import { chmod, mkdir, open, readFile, rm, stat } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import type { IdentityCipher } from '../remote-identity'
 import { quarantineFile, readJsonFile, writeFileAtomic } from '../json-file'
 
 const VERSION = 1
+const DIR_MODE = 0o700
 const FILE_MODE = 0o600
 const MAX_STORED_CHARS = 8192
+
+async function ensurePrivateDir(dir: string): Promise<void> {
+  await mkdir(dir, { recursive: true, mode: DIR_MODE })
+  if (process.platform !== 'win32') {
+    const info = await stat(dir)
+    if ((info.mode & 0o777) !== DIR_MODE) await chmod(dir, DIR_MODE)
+  }
+}
 
 export interface StoredProfile {
   id: string
@@ -107,6 +116,7 @@ export async function openToken(stored: StoredAccount, cipher: IdentityCipher): 
 
 export async function writeAccount(path: string, stored: StoredAccount): Promise<void> {
   const file = { version: VERSION, ...stored }
+  await ensurePrivateDir(dirname(path))
   await writeFileAtomic(path, `${JSON.stringify(file, null, 2)}\n`, FILE_MODE)
 }
 
@@ -182,7 +192,7 @@ function sleepUnref(ms: number): Promise<void> {
 async function acquireRefreshLockFile(lockPath: string, owner: string): Promise<boolean> {
   const deadline = Date.now() + REFRESH_LOCK_WAIT_MS
   try {
-    await mkdir(dirname(lockPath), { recursive: true })
+    await ensurePrivateDir(dirname(lockPath))
   } catch {
     return false
   }

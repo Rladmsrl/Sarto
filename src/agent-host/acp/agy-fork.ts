@@ -3,7 +3,6 @@
 //   with missing method or invalid fork-point errors).
 // - Distinguishes unsupported `session/fork` (-32601) and invalid fork point (-32602).
 
-import { AgentRequestError } from '../connection'
 import { compareVersions } from '../versions'
 import { formatRpcErrorMessage } from './rpc-error'
 
@@ -19,17 +18,6 @@ const SUBAGENT_FORK_UNSUPPORTED_TEXT =
   /\bfork(?:ing)?\b[^.\n]*\b(?:not supported|unsupported|cannot|disallowed)\b[^.\n]*\bsub-?agents?\b|\bsub-?agents?\b[^.\n]*\bfork(?:ing)?\b[^.\n]*\b(?:not supported|unsupported|cannot|disallowed)\b/i
 
 const INVALID_FORK_POINT_TEXT = /\bfork point\b|\bfork step\b|\bmessage(?:Id)?\b.*\bnot found\b/i
-
-/**
- * Upstream Antigravity refused `session/fork` because this conversation has invoked subagents.
- * Wave 2 can alias or re-export this as `ForkSubagentUnsupportedError` from `src/agent-host/connection.ts`.
- */
-export class AgyForkSubagentUnsupportedError extends AgentRequestError {
-  constructor(message: string, code: number | null = null, data?: unknown) {
-    super('agent_error', message, code, data)
-    this.name = 'AgyForkSubagentUnsupportedError'
-  }
-}
 
 /** Whether an Antigravity CLI version is known to support native ACP `session/fork`. */
 export function supportsAgyForkVersion(version: string | null): boolean {

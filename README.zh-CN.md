@@ -6,7 +6,7 @@
 
 **边 Coding 边挂机。生于 macOS 的原生多 Agent 智能体开发环境（ADE）。**
 
-同时调度 Claude Code、Codex、Gemini CLI 等 46 个编程 Agent 并行交付代码；内置正式上线的 **像素街机（Pixel Arcade）** 挂机游戏，让日常编码与 Todo 推进实时驱动像素战场、5 槽芯片构筑与 Boss 闯关。
+同时调度 Claude Code、Codex、Gemini CLI 等 44 个编程 Agent 并行交付代码；内置正式上线的 **像素街机（Pixel Arcade）** 挂机游戏，让日常编码与 Todo 推进实时驱动像素战场、5 槽芯片构筑与 Boss 闯关。
 
 纯原生 SwiftUI + Metal · 刘海灵动岛 · 远程 Claude Code · 零 Electron · 零遥测端到端加密
 
@@ -14,12 +14,12 @@
 [![Pixel Arcade](https://img.shields.io/badge/vibe%20coding-像素街机%20Pixel%20Arcade-D97706)](#像素街机边-coding-边挂机)
 [![macOS 15+](https://img.shields.io/badge/macOS-15%2B%20Native-111111?logo=apple&logoColor=white)](#纯血-mac-质感prism灵动岛与液态额度)
 [![iOS TestFlight](https://img.shields.io/badge/iOS-TestFlight%20公测-0A84FF?logo=apple&logoColor=white)](https://testflight.apple.com/join/U477bmyH)
-[![Agents](https://img.shields.io/badge/agents-46-2F80ED)](#支持的-agent)
+[![Agents](https://img.shields.io/badge/agents-44-2F80ED)](#支持的-agent)
 [![Telemetry](https://img.shields.io/badge/telemetry-none-2EA043)](./PRIVACY.zh-CN.md)
 [![Version](https://img.shields.io/badge/version-0.3.8-7C5CFF)](https://sarto.1o.ink/releases/latest)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue)](./LICENSE)
 
-[下载](https://sarto.1o.ink/releases/latest) · [iOS TestFlight](https://testflight.apple.com/join/U477bmyH) · [双循环理念](#双循环左边硬核交付右边轻松挂机) · [46 个 Agent](#主舞台严肃硬核的多-agent-ade) · [像素街机](#像素街机边-coding-边挂机) · [安全](./SECURITY.zh-CN.md) · [隐私](./PRIVACY.zh-CN.md) · [English](./README.md)
+[下载](https://sarto.1o.ink/releases/latest) · [iOS TestFlight](https://testflight.apple.com/join/U477bmyH) · [双循环理念](#双循环左边硬核交付右边轻松挂机) · [44 个 Agent](#主舞台严肃硬核的多-agent-ade) · [像素街机](#像素街机边-coding-边挂机) · [安全](./SECURITY.zh-CN.md) · [隐私](./PRIVACY.zh-CN.md) · [English](./README.md)
 
 <br/>
 
@@ -42,7 +42,7 @@
 ```mermaid
 flowchart LR
     subgraph ADE["左侧主工作台 · 硬核工程交付"]
-        W1["46 个编程 Agent<br/>Claude Code · Codex · Gemini · ACP"]
+        W1["44 个编程 Agent<br/>Claude Code · Codex · Gemini · ACP"]
         W2["Git Worktree 隔离 · 统一 Diff<br/>Markdown、浏览器与移动端预览"]
         W3["MacBook 刘海灵动岛<br/>跨机实时审批与套餐额度"]
         W1 --> W2 --> W3
@@ -57,7 +57,7 @@ flowchart LR
 
 ## 主舞台：严肃硬核的多 Agent ADE
 
-- **46 个编程 Agent，复用自有账号**：为 **Claude Code**、**Codex**、**OpenCode**、**Pi**、**DeepSeek Harness** 与 **Cline** 提供专门的 SDK、Server 与 RPC 原生驱动（OpenCode 与 Cline 可回退至 ACP），另通过 **ACP（Agent Client Protocol）** 接入 40 个 Agent，含深度适配的 **Google Antigravity**（上下文明细、逐请求遥测、子 Agent、插话与插件）、**Gemini CLI**、**Cursor**、**GitHub Copilot**、**Qwen Code** 与 **Kimi Code**。
+- **44 个编程 Agent，复用自有账号**：为 **Claude Code**、**Codex**、**OpenCode**、**Pi**、**DeepSeek Harness** 与 **Cline** 提供专门的 SDK、Server 与 RPC 原生驱动（OpenCode 与 Cline 可回退至 ACP），另通过 **ACP（Agent Client Protocol）** 接入 38 个 Agent，含深度适配的 **Google Antigravity**（上下文明细、逐请求遥测、子 Agent、插话与插件）、**Gemini CLI**、**Cursor**、**GitHub Copilot**、**Qwen Code** 与 **Kimi Code**。
 - **自由并行与中途接力**：用 **Git Worktree** 隔离并行跑多个 Agent；两轮之间带上下文把会话交给另一个 Agent；一键导入各 CLI 历史会话；编辑已发消息即可连同文件改动一起回退，反悔还能恢复。
 - **围绕对话的完整开发台**：双层悬浮输入框（`@` 引用文件/会话、`/` 命令、思考深度与 Codex `/fast` `/ultrafast` 速度档位、实时上下文与缓存浮窗）、每条回复费用与分模型明细、段落内联评论、统一项目配置信任卡片、离线交互式 Mermaid/SVG 图表查看器、按文件暂存提交与 AI 起草 PR、快速文件检索与防冲突文件编辑器（内置 Markdown HTML 实时预览）、可随时接管再交还的 PTY 终端（遇密码提示弹出安全密码输入面板），以及并排的 **内置浏览器、iOS 模拟器与 Android 模拟器/真机** 预览。
 - **远程 Claude Code**：让 Claude Code 的模型回合跑在你账号下另一台已登录的 Mac 上，而项目文件、Shell 命令与权限全部留在眼前这台 Mac。
@@ -170,7 +170,7 @@ Sarto 驱动拥有 Shell 权限的 Agent，因此**从设计上保证你无需�
 | [Cindy](https://github.com/makecindy/cindy)                 | 菜单栏用量面板与对话时间轴                      |
 | [Obsidian Prism](https://github.com/RMvdesi/obsidian-prism) | Prism 视觉系统的调色板与动效                    |
 | [Code Island](https://github.com/wxtsky/CodeIsland)         | 灵动岛的轮廓                                    |
-| 46 个编程 Agent                                             | 各按最适合的方式驱动：SDK、Server 或 ACP        |
+| 44 个编程 Agent                                             | 各按最适合的方式驱动：SDK、Server 或 ACP        |
 
 完整出处与许可见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。
 
@@ -191,22 +191,21 @@ Sarto 驱动拥有 Shell 权限的 Agent，因此**从设计上保证你无需�
 ## 支持的 Agent
 
 <details>
-<summary><b>全部 46 个 Agent</b></summary>
+<summary><b>全部 44 个 Agent</b></summary>
 
-|                                                                     |                                                                                     |                                                          |                                                                             |
-| ------------------------------------------------------------------- | ----------------------------------------------------------------------------------- | -------------------------------------------------------- | --------------------------------------------------------------------------- |
-| [Claude Code](https://github.com/anthropics/claude-code)            | [Codex](https://github.com/openai/codex)                                            | [OpenCode](https://opencode.ai)                          | [Pi](https://pi.dev)                                                        |
-| [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) | [Cline](https://cline.bot/cli)                                                      | [Google Antigravity](https://antigravity.google)         | [Gemini CLI](https://github.com/google-gemini/gemini-cli)                   |
-| [Cursor](https://cursor.com/docs/cli/acp)                           | [GitHub Copilot](https://github.com/github/copilot-cli)                             | [Qwen Code](https://github.com/QwenLM/qwen-code)         | [Kimi Code](https://github.com/MoonshotAI/kimi-code)                        |
-| [Grok](https://x.ai/cli)                                            | [Amp](https://ampcode.com)                                                          | [goose](https://block.github.io/goose/)                  | [Kilo Code](https://kilo.ai)                                                |
-| [Factory Droid](https://factory.ai/product/cli)                     | [OMP (Oh My Pi)](https://omp.sh)                                                    | [Hermes Agent](https://hermes-agent.nousresearch.com)    | [Devin](https://docs.devin.ai/cli)                                          |
-| [Mistral Vibe](https://github.com/mistralai/mistral-vibe)           | [Junie](https://junie.jetbrains.com)                                                | [Auggie CLI](https://github.com/augmentcode/auggie)      | [VT Code](https://github.com/vinhnx/VTCode)                                 |
-| [Qoder CLI](https://qoder.com)                                      | [Qoder CN](https://qoder.cn)                                                        | [Codebuddy Code](https://www.codebuddy.cn/cli/)          | [DeepAgents](https://docs.langchain.com/oss/javascript/deepagents/overview) |
-| [DimCode](https://dimagent.cn/)                                     | [Dirac](https://dirac.run)                                                          | [GLM Agent](https://github.com/stefandevo/glm-acp-agent) | [Nova](https://www.compassap.ai/portfolio/nova.html)                        |
-| [siGit Code](https://github.com/getsigit/sigit)                     | [Agoragentic](https://agoragentic.com)                                              | [Autohand Code](https://www.autohand.ai/cli/)            | [Muse Code](https://dev.meta.ai)                                            |
-| [CodeWhale](https://codewhale.net)                                  | [Bob](https://bob.ibm.com)                                                          | [MiniMax Code](https://agent.minimax.io)                 | [Harn](https://harnlang.com)                                                |
-| [Kimchi](https://kimchi.dev)                                        | [Cortex Code](https://docs.snowflake.com/en/user-guide/cortex-code/cortex-code-cli) | [Corust Agent](https://corust.ai)                        | [crow-cli](https://github.com/crow-cli/crow-cli)                            |
-| [Poolside](https://poolside.ai)                                     | [Stakpak](https://stakpak.dev)                                                      |                                                          |                                                                             |
+|                                                                     |                                                         |                                                          |                                                                                     |
+| ------------------------------------------------------------------- | ------------------------------------------------------- | -------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| [Claude Code](https://github.com/anthropics/claude-code)            | [Codex](https://github.com/openai/codex)                | [OpenCode](https://opencode.ai)                          | [Pi](https://pi.dev)                                                                |
+| [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) | [Cline](https://cline.bot/cli)                          | [Google Antigravity](https://antigravity.google)         | [Gemini CLI](https://github.com/google-gemini/gemini-cli)                           |
+| [Cursor](https://cursor.com/docs/cli/acp)                           | [GitHub Copilot](https://github.com/github/copilot-cli) | [Qwen Code](https://github.com/QwenLM/qwen-code)         | [Kimi Code](https://github.com/MoonshotAI/kimi-code)                                |
+| [Grok](https://x.ai/cli)                                            | [Amp](https://ampcode.com)                              | [goose](https://block.github.io/goose/)                  | [Kilo Code](https://kilo.ai)                                                        |
+| [Factory Droid](https://factory.ai/product/cli)                     | [OMP (Oh My Pi)](https://omp.sh)                        | [Hermes Agent](https://hermes-agent.nousresearch.com)    | [Devin](https://docs.devin.ai/cli)                                                  |
+| [Mistral Vibe](https://github.com/mistralai/mistral-vibe)           | [Junie](https://junie.jetbrains.com)                    | [Auggie CLI](https://github.com/augmentcode/auggie)      | [VT Code](https://github.com/vinhnx/VTCode)                                         |
+| [Qoder CLI](https://qoder.com)                                      | [Qoder CN](https://qoder.cn)                            | [Codebuddy Code](https://www.codebuddy.cn/cli/)          | [DeepAgents](https://docs.langchain.com/oss/javascript/deepagents/overview)         |
+| [DimCode](https://dimagent.cn/)                                     | [Dirac](https://dirac.run)                              | [GLM Agent](https://github.com/stefandevo/glm-acp-agent) | [Nova](https://www.compassap.ai/portfolio/nova.html)                                |
+| [siGit Code](https://github.com/getsigit/sigit)                     | [Autohand Code](https://www.autohand.ai/cli/)           | [Muse Code](https://dev.meta.ai)                         | [CodeWhale](https://codewhale.net)                                                  |
+| [Bob](https://bob.ibm.com)                                          | [MiniMax Code](https://agent.minimax.io)                | [Kimchi](https://kimchi.dev)                             | [Cortex Code](https://docs.snowflake.com/en/user-guide/cortex-code/cortex-code-cli) |
+| [Corust Agent](https://corust.ai)                                   | [crow-cli](https://github.com/crow-cli/crow-cli)        | [Poolside](https://poolside.ai)                          | [Stakpak](https://stakpak.dev)                                                      |
 
 </details>
 

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 import {
   ChildOutputDecoder,
   codePageToEncoding,
@@ -6,6 +6,8 @@ import {
   detectWindowsFallbackEncoding,
   localeToWindowsEncoding,
   parseWindowsCodePageRegOutput,
+  resetWindowsFallbackEncodingCache,
+  warmWindowsFallbackEncoding,
 } from './stderr-decode'
 
 // Exact GBK bytes emitted by Chinese Windows `cmd.exe` for "命令行太长。" (Issue #7456).
@@ -55,20 +57,26 @@ describe('Windows code-page detection and mapping', () => {
     expect(localeToWindowsEncoding('en-US')).toBe('windows-1252')
   })
 
-  it('prefers OEMCP then ACP from registry on Windows, falling back to locale', () => {
+  afterEach(() => {
+    resetWindowsFallbackEncodingCache()
+  })
+
+  it('prefers OEMCP then ACP asynchronously in warmWindowsFallbackEncoding and populates cache on Windows', async () => {
     expect(
-      detectWindowsFallbackEncoding({
-        hostPlatform: 'win32',
-        queryRegistry: (name) => (name === 'OEMCP' ? '    OEMCP    REG_SZ    936\r\n' : null),
+      await warmWindowsFallbackEncoding(undefined, 'win32', {
+        queryRegistry: async (name) => (name === 'OEMCP' ? '    OEMCP    REG_SZ    936\r\n' : null),
         locale: 'en-US',
+        populateCache: true,
       }),
     ).toBe('gb18030')
 
+    // Once warmed, synchronous detectWindowsFallbackEncoding() returns the cached Windows encoding.
+    expect(detectWindowsFallbackEncoding()).toBe('gb18030')
+
     // US/Western Windows has OEMCP 437 (unmapped in WHATWG) and ACP 1252.
     expect(
-      detectWindowsFallbackEncoding({
-        hostPlatform: 'win32',
-        queryRegistry: (name) =>
+      await warmWindowsFallbackEncoding(undefined, 'win32', {
+        queryRegistry: async (name) =>
           name === 'OEMCP' ? '    OEMCP    REG_SZ    437\r\n' : '    ACP    REG_SZ    1252\r\n',
         locale: 'zh-CN',
       }),
@@ -76,9 +84,8 @@ describe('Windows code-page detection and mapping', () => {
 
     // Russian cmd.exe uses OEMCP 866 (ibm866).
     expect(
-      detectWindowsFallbackEncoding({
-        hostPlatform: 'win32',
-        queryRegistry: (name) =>
+      await warmWindowsFallbackEncoding(undefined, 'win32', {
+        queryRegistry: async (name) =>
           name === 'OEMCP' ? '    OEMCP    REG_SZ    866\r\n' : '    ACP    REG_SZ    1251\r\n',
         locale: 'ru-RU',
       }),
@@ -86,12 +93,24 @@ describe('Windows code-page detection and mapping', () => {
 
     // Falls back to locale when registry lookup fails or reports 65001 (UTF-8 beta).
     expect(
-      detectWindowsFallbackEncoding({
-        hostPlatform: 'win32',
-        queryRegistry: () => '    ACP    REG_SZ    65001\r\n',
+      await warmWindowsFallbackEncoding(undefined, 'win32', {
+        queryRegistry: async () => '    ACP    REG_SZ    65001\r\n',
         locale: 'zh-CN',
       }),
     ).toBe('gb18030')
+  })
+
+  it('keeps detectWindowsFallbackEncoding strictly synchronous and locale-backed when unwarmed', async () => {
+    resetWindowsFallbackEncodingCache()
+    expect(detectWindowsFallbackEncoding({ locale: 'zh-CN' })).toBe('gb18030')
+    expect(detectWindowsFallbackEncoding({ env: { LANG: 'ja_JP.UTF-8' } })).toBe('shift_jis')
+    expect(detectWindowsFallbackEncoding({ locale: 'en-US' })).toBe('windows-1252')
+
+    // Non-Windows warmup does not overwrite the Windows cache.
+    expect(await warmWindowsFallbackEncoding({ LANG: 'ru_RU.UTF-8' }, 'darwin')).toBe(
+      'windows-1251',
+    )
+    expect(detectWindowsFallbackEncoding({ locale: 'en-US' })).toBe('windows-1252')
   })
 })
 

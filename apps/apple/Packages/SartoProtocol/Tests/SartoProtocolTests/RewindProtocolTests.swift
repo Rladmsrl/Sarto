@@ -474,4 +474,146 @@ struct RewindProtocolTests {
         let encoded = try JSONEncoder().encode(withRound)
         #expect(try decoder.decode(FromSessionEnded.self, from: encoded) == withRound)
     }
+
+    @Test("Antigravity post-subagent noForkRewind blocks editing turns 2+ while keeping turn 1 editable")
+    func antigravityNoForkRewindRules() throws {
+        // 1. Snapshot and patch decoding of noForkRewind
+        let snapshotJSON = """
+        {
+          "session": {
+            "id": "s-agy",
+            "agentId": "antigravity",
+            "projectPath": "/repo",
+            "status": "ready",
+            "noForkRewind": true
+          },
+          "entries": [
+            { "kind": "user", "id": "u1", "content": [{ "type": "text", "text": "Turn 1" }] },
+            { "kind": "agent", "id": "a1", "markdown": "Done 1", "streaming": false },
+            { "kind": "user", "id": "u2", "content": [{ "type": "text", "text": "Turn 2" }] },
+            { "kind": "agent", "id": "a2", "markdown": "Done 2", "streaming": false }
+          ],
+          "seq": 1,
+          "older": null
+        }
+        """
+        var replica = ThreadReplica(snapshot: try JSONDecoder().decode(SessionSnapshot.self, from: Data(snapshotJSON.utf8)))
+        #expect(replica.session.noForkRewind == true)
+        #expect(replica.editableEntryIDs == ["u1"])
+        #expect(replica.canEditFrom("u1"))
+        #expect(!replica.canEditFrom("u2"))
+
+        // Clearing noForkRewind via session.update patch re-enables turn 2 when no subagent entry is present.
+        let cleared = PatchBatch(sessionId: "s-agy", seq: 2, patches: [
+            .sessionUpdate(changes: ["noForkRewind": .null]),
+        ])
+        let appliedClear = replica.apply(cleared)
+        #expect(appliedClear)
+        #expect(replica.session.noForkRewind == nil)
+        #expect(replica.editableEntryIDs == ["u1", "u2"])
+        #expect(replica.canEditFrom("u2"))
+
+        // Setting noForkRewind via session.update patch blocks turn 2 again.
+        let setAgain = PatchBatch(sessionId: "s-agy", seq: 3, patches: [
+            .sessionUpdate(changes: ["noForkRewind": .bool(true)]),
+        ])
+        let appliedSet = replica.apply(setAgain)
+        #expect(appliedSet)
+        #expect(replica.session.noForkRewind == true)
+        #expect(replica.editableEntryIDs == ["u1"])
+
+        // 2. Added Antigravity agent ("antigravity~work") with an inline subagent entry blocks turns 2+ even without flag.
+        let subagentEntry = ThreadEntry.subagent(id: "sub1", sessionId: "child-1")
+        let withSubagent = ThreadReplica(snapshot: SessionSnapshot(
+            session: SessionView(id: "s-agy2", agentId: "antigravity~work", projectPath: "/repo", status: .ready),
+            entries: [
+                .user(id: "u1", text: "First", at: nil, approval: false),
+                subagentEntry,
+                .user(id: "u2", text: "Second", at: nil, approval: false),
+            ],
+            seq: 1,
+            older: nil
+        ))
+        #expect(withSubagent.editableEntryIDs == ["u1"])
+        #expect(withSubagent.canEditFrom("u1"))
+        #expect(!withSubagent.canEditFrom("u2"))
+
+        // 3. When older pages exist and there is no takeover, even the first loaded user turn is not turn 1.
+        let paged = ThreadReplica(snapshot: SessionSnapshot(
+            session: SessionView(id: "s-agy3", agentId: "antigravity", projectPath: "/repo", status: .ready, noForkRewind: true),
+            entries: [
+                .user(id: "u5", text: "Loaded first", at: nil, approval: false),
+                .user(id: "u6", text: "Loaded second", at: nil, approval: false),
+            ],
+            seq: 1,
+            older: 4
+        ))
+        #expect(paged.editableEntryIDs.isEmpty)
+        #expect(!paged.canEditFrom("u5"))
+        #expect(!paged.canEditFrom("u6"))
+
+        // 4. With older pages AND a takeover, the first turn after takeover IS editable; turns after it are blocked.
+        let pagedAfterTakeover = ThreadReplica(snapshot: SessionSnapshot(
+            session: SessionView(id: "s-agy4", agentId: "antigravity", projectPath: "/repo", status: .ready, noForkRewind: true),
+            entries: [
+                .user(id: "u4", text: "Before switch", at: nil, approval: false),
+                .takeover(id: "tk1", agentId: "antigravity", turns: 1, omitted: 0, carried: "", summarize: nil),
+                .user(id: "u5", text: "First after switch", at: nil, approval: false),
+                .user(id: "u6", text: "Second after switch", at: nil, approval: false),
+            ],
+            seq: 1,
+            older: 4
+        ))
+        #expect(pagedAfterTakeover.editableEntryIDs == ["u5"])
+        #expect(pagedAfterTakeover.canEditFrom("u5"))
+        #expect(!pagedAfterTakeover.canEditFrom("u6"))
+
+        // 5. Non-Antigravity agents are unaffected.
+        let claude = ThreadReplica(snapshot: SessionSnapshot(
+            session: SessionView(id: "s-cl", agentId: "claude-code", projectPath: "/repo", status: .ready, noForkRewind: true),
+            entries: [
+                .user(id: "u1", text: "First", at: nil, approval: false),
+                subagentEntry,
+                .user(id: "u2", text: "Second", at: nil, approval: false),
+            ],
+            seq: 1,
+            older: nil
+        ))
+        #expect(claude.editableEntryIDs == ["u1", "u2"])
+        #expect(claude.canEditFrom("u2"))
+    }
+
+    @Test("git.discardChanges sends typed entries when provided and legacy paths otherwise")
+    func gitDiscardChangesWireParams() async throws {
+        let log = RequestLog()
+        let okResult = """
+        {"status":{"projectPath":"/repo","repo":null,"head":{"branch":"main","oid":null,"detached":false},"changes":{"staged":0,"unstaged":0,"untracked":0,"conflicted":0,"insertions":0,"deletions":0},"commits":[],"defaultBranch":"main","updatedAt":1,"stale":false},"log":""}
+        """
+        let transport = RewindMockTransport { data in
+            guard let env = try? JSONValue(jsonData: data).objectValue,
+                  let id = env["id"]?.doubleValue.flatMap(Int.wholePart(of:)),
+                  let method = env["method"]?.stringValue,
+                  let params = env["params"]
+            else { return [] }
+            await log.record(method, params)
+            return [Data("{\"type\":\"response\",\"id\":\(id),\"ok\":true,\"result\":\(okResult)}".utf8)]
+        }
+        let session = SartoHostSession(transport: transport)
+        defer { Task { await session.close() } }
+
+        _ = try await session.gitDiscardChanges(
+            projectPath: "/repo",
+            entries: [GitChangeSelection(path: "foo.swift", status: "deleted")]
+        )
+        let entriesParams = await log.params["git.discardChanges"]?.objectValue
+        #expect(entriesParams?["paths"] == nil)
+        #expect(entriesParams?["entries"] == .array([
+            .object(["path": .string("foo.swift"), "status": .string("deleted")]),
+        ]))
+
+        _ = try await session.gitDiscardChanges(projectPath: "/repo", paths: ["bar.swift"])
+        let pathsParams = await log.params["git.discardChanges"]?.objectValue
+        #expect(pathsParams?["entries"] == nil)
+        #expect(pathsParams?["paths"] == .array([.string("bar.swift")]))
+    }
 }

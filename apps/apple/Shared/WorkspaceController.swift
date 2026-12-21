@@ -1127,11 +1127,52 @@ public final class WorkspaceController {
         return false
     }
 
+    public func discardChanges(files: [ChangedFileInfo]) async {
+        await discardChanges(entries: files.map(GitChangeSelection.init(file:)))
+    }
+
+    public func discardChanges(entries: [GitChangeSelection]) async {
+        guard !entries.isEmpty else { return }
+        if let host = hostSession {
+            do {
+                _ = try await host.gitDiscardChanges(projectPath: activeProjectPath, entries: entries)
+                gitNotice = l10n.tr("workbench.notice.discarded", entries.count)
+                await refreshGit()
+                return
+            } catch {
+                gitNotice = error.localizedDescription
+                return
+            }
+        }
+        let uniquePaths = Array(Set(entries.map(\.path)))
+        await discardChangesLocalFallback(paths: uniquePaths, count: entries.count)
+    }
+
     public func discardChanges(paths: [String]) async {
         guard !paths.isEmpty else { return }
         if let host = hostSession {
+            // Disambiguate with typed `(path, status)` entries when each path maps unambiguously.
+            var matchesByPath: [String: [ChangedFileInfo]] = [:]
+            for file in changedFiles {
+                matchesByPath[file.path, default: []].append(file)
+            }
+            let unambiguousEntries: [GitChangeSelection]? = {
+                var out: [GitChangeSelection] = []
+                out.reserveCapacity(paths.count)
+                for p in paths {
+                    guard let matches = matchesByPath[p], matches.count == 1, let only = matches.first else {
+                        return nil
+                    }
+                    out.append(GitChangeSelection(file: only))
+                }
+                return out
+            }()
             do {
-                _ = try await host.gitDiscardChanges(projectPath: activeProjectPath, paths: paths)
+                if let unambiguousEntries {
+                    _ = try await host.gitDiscardChanges(projectPath: activeProjectPath, entries: unambiguousEntries)
+                } else {
+                    _ = try await host.gitDiscardChanges(projectPath: activeProjectPath, paths: paths)
+                }
                 gitNotice = l10n.tr("workbench.notice.discarded", paths.count)
                 await refreshGit()
                 return
@@ -1140,6 +1181,10 @@ public final class WorkspaceController {
                 return
             }
         }
+        await discardChangesLocalFallback(paths: paths, count: paths.count)
+    }
+
+    private func discardChangesLocalFallback(paths: [String], count: Int) async {
         guard allowsLocalFallback else {
             gitNotice = notConnectedNote
             return
@@ -1150,7 +1195,7 @@ public final class WorkspaceController {
             let r = Self.runProcess("/usr/bin/git", args: ["checkout", "--"] + paths, cwd: cwd)
             return (r.code, r.stderr)
         }.value
-        gitNotice = res.0 == 0 ? l10n.tr("workbench.notice.discarded", paths.count) : res.1
+        gitNotice = res.0 == 0 ? l10n.tr("workbench.notice.discarded", count) : res.1
         await refreshGit()
     }
 
@@ -2347,7 +2392,7 @@ public final class WorkspaceController {
 
     private func rebuildWaitingPasswordTerminals() {
         let next = hostTerminalsByID.values
-            .filter { $0.isWaitingForPassword && $0.exitCode == nil }
+            .filter { $0.isAgentWaitingForPassword && $0.exitCode == nil }
             .sorted { lhs, rhs in
                 let lhsCurrent = lhs.sessionId != nil && lhs.sessionId == activeSessionID
                 let rhsCurrent = rhs.sessionId != nil && rhs.sessionId == activeSessionID
@@ -2390,7 +2435,8 @@ public final class WorkspaceController {
             control: old.control,
             waiting: old.waiting,
             waitingPrompt: old.waitingPrompt,
-            waitingContext: old.waitingContext
+            waitingContext: old.waitingContext,
+            waitingSource: old.waitingSource
         )
     }
 

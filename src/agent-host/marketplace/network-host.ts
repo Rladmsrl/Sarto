@@ -358,8 +358,17 @@ function classifyIpv6Groups(
     }
   }
 
-  // Multicast (ff00::/8) and deprecated site-local (fec0::/10).
-  if ((g0 & 0xff00) === 0xff00 || (g0 & 0xffc0) === 0xfec0) {
+  // Multicast (ff00::/8), deprecated site-local (fec0::/10), RFC 8215 local-use NAT64
+  // (64:ff9b:1::/48), RFC 3056 6to4 (2002::/16), RFC 6666 discard-only (100::/64), and
+  // RFC 3849 documentation (2001:db8::/32).
+  if (
+    (g0 & 0xff00) === 0xff00 ||
+    (g0 & 0xffc0) === 0xfec0 ||
+    (g0 === 0x0064 && g1 === 0xff9b && g2 === 0x0001) ||
+    g0 === 0x2002 ||
+    (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) ||
+    (g0 === 0x2001 && g1 === 0x0db8)
+  ) {
     return {
       kind: 'special',
       canonicalIp,

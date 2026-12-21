@@ -12,7 +12,7 @@ import {
   type ExecResult,
 } from './exec'
 import { createGitService, editRefreshDelayMs, statusFreshMs, watcherCooldownMs } from './service'
-import { createRepoCache, readStatus } from './status'
+import { createRepoCache, emptyStatus, readStatus } from './status'
 import { shouldIgnore, type WatchFn } from './watch'
 
 const OID_1 = '1'.repeat(40)
@@ -372,8 +372,10 @@ describe('readStatus untracked folder expansion (#7096)', () => {
 
     expect(lsFilesCalls).toBe(1)
     expect(result.status.changes.untracked).toBe(3)
+    expect(result.status.changes.untrackedExact).toBe(true)
     expect(result.untrackedExact).toBe(true)
     expect(result.changedCount).toBe(3)
+    expect(emptyStatus(REPO, 1_700_000_000_000).changes.untrackedExact).toBe(true)
   })
 
   it('marks untrackedExact false when ls-files fails or encounters an untracked nested repo directory', async () => {
@@ -405,6 +407,7 @@ describe('readStatus untracked folder expansion (#7096)', () => {
       lstat: async () => ({ size: 10, mtimeMs: 1_000 }),
     })
     expect(truncated.status.changes.untracked).toBe(1)
+    expect(truncated.status.changes.untrackedExact).toBe(false)
     expect(truncated.untrackedExact).toBe(false)
 
     const nestedRepo = await readStatus({
@@ -415,6 +418,7 @@ describe('readStatus untracked folder expansion (#7096)', () => {
       lstat: async () => ({ size: 10, mtimeMs: 1_000 }),
     })
     expect(nestedRepo.status.changes.untracked).toBe(3)
+    expect(nestedRepo.status.changes.untrackedExact).toBe(false)
     expect(nestedRepo.untrackedExact).toBe(false)
   })
 
@@ -445,6 +449,7 @@ describe('readStatus untracked folder expansion (#7096)', () => {
 
     expect(lsFilesCalls).toBe(0)
     expect(result.status.changes.untracked).toBe(3)
+    expect(result.status.changes.untrackedExact).toBe(true)
     expect(result.untrackedExact).toBe(true)
     expect(result.changedCount).toBe(3)
   })

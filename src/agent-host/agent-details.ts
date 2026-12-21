@@ -228,9 +228,6 @@ export function configLocations(
         { id: 'settings', candidates: [p.join(folder, 'settings.toml')], env: null },
       ]
     }
-    case 'agoragentic':
-      // It names no folder and no instructions file; its key comes from the environment.
-      return []
     case 'autohand': {
       const moved = variable('AUTOHAND_HOME')
       const folder = moved ?? p.join(home, '.autohand')
@@ -246,7 +243,6 @@ export function configLocations(
       ]
     }
     case 'bob':
-    case 'harn':
     case 'kimchi':
       // Their docs name no configuration folder.
       return []
@@ -547,6 +543,8 @@ export function configLocations(
         },
       ]
     }
+    case 'agoragentic':
+    case 'harn':
     case 'fast-agent':
     case 'minion':
     case 'fake-agent':

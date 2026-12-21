@@ -1184,7 +1184,7 @@ export class AgentManager {
   private readonly net: Fetch
   /** Cached async Linux musl probe result; populated on Linux hosts during detection. */
   private muslLinux: boolean | undefined = undefined
-  hooks: AgentSessionHooks = {
+  private static readonly DEFAULT_HOOKS: AgentSessionHooks = {
     liveSessions: () => 0,
     agentExited: () => {},
     signedIn: () => {},
@@ -1193,6 +1193,7 @@ export class AgentManager {
     optionsSeen: () => {},
     configChanged: () => {},
   }
+  hooks: AgentSessionHooks = AgentManager.DEFAULT_HOOKS
   /** Live session counts beside the session layer's hooks, which addLiveSessions adds. */
   private readonly liveSources = new Set<(agentId: AgentId) => number>()
 
@@ -2248,7 +2249,15 @@ export class AgentManager {
         this.deps.trees?.launched({ pid: launched.pid, startedAt: launched.startedAt })
       }
       this.emitProcesses()
-      return { launched, connection: driver.connect(launched.transport, context) }
+      return {
+        launched,
+        connection: driver.connect(launched.transport, {
+          ...context,
+          env: launchEnv,
+          platform: this.deps.platform,
+          process: { pid: launched.pid },
+        }),
+      }
     }
     const run = new HostedRun(this.deps.platform, this.hostedHooks(slot))
     slot.launched = run
@@ -6898,15 +6907,16 @@ export class AgentManager {
             }
             if (setup.config.length > 0) {
               const seenOptions = allowShrink ? { allowAgyShrink: true } : undefined
-              if (allowShrink && this.deps.options) {
-                this.deps.options.started(
+              if (this.hooks && this.hooks !== AgentManager.DEFAULT_HOOKS) {
+                this.hooks.optionsSeen(agentId, setup.config, dir, seenOptions)
+              } else {
+                this.deps.options?.started(
                   agentId,
                   setup.config,
                   pathKey(dir, this.deps.platform),
                   seenOptions,
                 )
               }
-              this.hooks.optionsSeen(agentId, setup.config, dir, seenOptions)
             }
           }
           if (!willRetry && !emptyDevinModels) this.signedIn(agentId)

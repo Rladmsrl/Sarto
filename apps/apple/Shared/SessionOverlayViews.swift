@@ -1187,6 +1187,8 @@ final class EditableMessageMemo {
         let count: Int
         let first: String?
         let last: String?
+        let noForkRewind: Bool?
+        let hasOlder: Bool
     }
 
     private var key: Key?
@@ -1198,7 +1200,9 @@ final class EditableMessageMemo {
             seq: replica.seq,
             count: replica.order.count,
             first: replica.order.first,
-            last: replica.order.last
+            last: replica.order.last,
+            noForkRewind: replica.session.noForkRewind,
+            hasOlder: replica.older != nil
         )
         if next != key {
             key = next

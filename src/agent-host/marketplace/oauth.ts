@@ -221,10 +221,16 @@ async function discoverSafeOAuthServerInfo(
       blocked ??= error
     },
   })
-  const info = await sdk.discoverOAuthServerInfo(url, {
-    ...(resourceMetadataUrl ? { resourceMetadataUrl } : {}),
-    fetchFn: guarded,
-  })
+  let info: Awaited<ReturnType<typeof sdk.discoverOAuthServerInfo>>
+  try {
+    info = await sdk.discoverOAuthServerInfo(url, {
+      ...(resourceMetadataUrl ? { resourceMetadataUrl } : {}),
+      fetchFn: guarded,
+    })
+  } catch (error) {
+    if (blocked) throw blocked
+    throw error
+  }
   if (blocked) throw blocked
   parseMcpUrl(info.authorizationServerUrl, allowLocalFetch, 'OAuth authorization server')
   if (info.authorizationServerMetadata) {

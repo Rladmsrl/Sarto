@@ -2555,11 +2555,25 @@ public actor SartoHostSession {
         ]), as: GitOperationResult.self)
     }
 
-    public func gitDiscardChanges(projectPath: String, paths: [String]) async throws -> GitOperationResult {
-        try await request("git.discardChanges", params: .object([
+    public func gitDiscardChanges(
+        projectPath: String,
+        paths: [String] = [],
+        entries: [GitChangeSelection]? = nil
+    ) async throws -> GitOperationResult {
+        var params: [String: JSONValue] = [
             "projectPath": .string(projectPath),
-            "paths": .array(paths.map(JSONValue.string)),
-        ]), as: GitOperationResult.self)
+        ]
+        if let entries, !entries.isEmpty {
+            params["entries"] = .array(entries.map { entry in
+                .object([
+                    "path": .string(entry.path),
+                    "status": .string(entry.status),
+                ])
+            })
+        } else {
+            params["paths"] = .array(paths.map(JSONValue.string))
+        }
+        return try await request("git.discardChanges", params: .object(params), as: GitOperationResult.self)
     }
 
     public func gitCommitMessage(projectPath: String, paths: [String]) async throws -> String {

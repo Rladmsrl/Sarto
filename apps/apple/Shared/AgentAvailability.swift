@@ -487,7 +487,12 @@ enum AgentAvailability {
             limit.resetsAt.map { $0 > nowMs } ?? true
         }
         func resets(_ limit: PlanLimitInfo) -> Double { limit.resetsAt ?? .infinity }
-        if let reached = current.filter({ $0.state == "reached" }).max(by: { resets($0) < resets($1) }) {
+        if let reached = current.filter({ $0.state == "reached" }).max(by: { lhs, rhs in
+            let lhsExtra = lhs.extraUsage == true
+            let rhsExtra = rhs.extraUsage == true
+            if lhsExtra != rhsExtra { return lhsExtra && !rhsExtra }
+            return resets(lhs) < resets(rhs)
+        }) {
             return (reached, true)
         }
         func used(_ limit: PlanLimitInfo) -> Int { Int((limit.usedPercent ?? -1).rounded()) }
@@ -541,6 +546,23 @@ enum AgentAvailability {
         }
         if limit.window.hasPrefix("five_hour_") {
             return l10n.tr("agents.window.fiveHourOf", scope(after: "5-hour · "))
+        }
+        if limit.window.hasSuffix("_usage") {
+            let trimmed: String = {
+                if limit.label.hasPrefix("Usage · ") {
+                    return scope(after: "Usage · ")
+                }
+                if limit.label.hasPrefix("Usage ") {
+                    return scope(after: "Usage ")
+                }
+                return scope(after: "Usage · ")
+            }()
+            if !trimmed.isEmpty { return trimmed }
+            let rawScope = String(limit.window.dropLast("_usage".count))
+            return rawScope
+                .split(separator: "_")
+                .map { $0.prefix(1).uppercased() + $0.dropFirst() }
+                .joined(separator: " ")
         }
         let parts = limit.window.split(separator: "_")
         if parts.count == 2, let count = Int(parts[0]) {

@@ -539,9 +539,13 @@ export function inspectSedScript(script: string): SedScriptInspection {
       break
     }
 
-    if (i >= n) break
+    if (i >= n) {
+      if (firstAddr) return { unsafe: true, readFiles }
+      break
+    }
     const cmd = script[i]!
     if (cmd === ';' || cmd === '\n' || cmd === '\r' || cmd === '}') {
+      if (firstAddr) return { unsafe: true, readFiles }
       i++
       continue
     }
@@ -550,6 +554,7 @@ export function inspectSedScript(script: string): SedScriptInspection {
       continue
     }
     if (cmd === '#') {
+      if (firstAddr) return { unsafe: true, readFiles }
       const nl = script.indexOf('\n', i)
       i = nl === -1 ? n : nl + 1
       continue
@@ -787,9 +792,11 @@ export function parseSedArgs(args: readonly string[]): ParsedSedArgs {
       if (flag === 'l') {
         if (j < arg.length - 1) {
           if (!/^\d+$/.test(arg.slice(j + 1))) unknownFlag = true
-          break
+        } else {
+          // BSD `-l` takes no argument while GNU `-l N` requires one; fail closed on the ambiguity.
+          unknownFlag = true
         }
-        continue
+        break
       }
       unknownFlag = true
       break
@@ -836,10 +843,12 @@ function unsafeArgs(words: readonly string[], open: boolean): boolean {
     case 'git':
       return unsafeGit(args, open)
     case 'find':
+    case 'gfind':
       return open || args.some((arg) => FIND_ACTIONS.has(arg))
     case 'rsync':
       return open || args.some((arg) => /^--(?:del|remove-|rsh|rsync-path)|^-[A-Za-z]*e/.test(arg))
     case 'tar':
+    case 'gtar':
       return open || unsafeTar(args)
     case 'awk':
     case 'gawk':
@@ -847,6 +856,7 @@ function unsafeArgs(words: readonly string[], open: boolean): boolean {
     case 'nawk':
       return open || args.some((arg) => /system|getline|[|>]/.test(arg))
     case 'sed':
+    case 'gsed':
       return open || unsafeSed(args)
     case 'npx':
     case 'pnpx':
@@ -1115,8 +1125,8 @@ function unsafeGit(args: readonly string[], open: boolean): boolean {
   const sub = args[i]
   if (sub === undefined) return open
   const rest = args.slice(i + 1)
-  if (!open && rest.some((arg) => GIT_FORCE.test(arg))) return true
-  if (GIT_OPEN.has(sub)) return !open && rest.some((arg) => arg.startsWith('--output'))
+  if (rest.some((arg) => GIT_FORCE.test(arg))) return true
+  if (GIT_OPEN.has(sub)) return rest.some((arg) => arg.startsWith('--output'))
   switch (sub) {
     case 'fetch':
       return open || rest.some((arg) => arg.startsWith('--upload-pack'))
@@ -1140,7 +1150,9 @@ function unsafeGit(args: readonly string[], open: boolean): boolean {
         )
       )
     case 'stash':
-      return rest[0] !== 'list' && rest[0] !== 'show'
+      if (rest[0] === 'list') return false
+      if (rest[0] === 'show') return rest.some((arg) => arg.startsWith('--output'))
+      return true
     case 'worktree':
       return rest[0] !== 'list'
     default:

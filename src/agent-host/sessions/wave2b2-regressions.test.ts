@@ -1,12 +1,18 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { PassThrough } from 'node:stream'
 import { agent, methods, RequestError } from '@agentclientprotocol/sdk/unstable'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { PlanLimit } from '@shared/agent-host'
+import type { Platform } from '@shared/platform'
+import { DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
 import type { AgentId, ConfigOption, StopReason, ThreadEntry } from '@shared/thread'
 import { AcpConnection, inProcessTransport } from '../acp/connection'
-import type { AgentManager, AgentRuntime, AgentSessionHooks } from '../agents'
+import { AgentOptionsStore, type AgentOptionsFile } from '../agent-options'
+import type { ExitInfo, SpawnedAgent } from '../agent-process'
+import { AgentManager, type AgentRuntime, type AgentSessionHooks } from '../agents'
+import { CODEX } from '../agents/codex'
 import { writeAgyTokenFile } from '../antigravity-token'
 import { CodexConnection } from '../codex/connection'
 import {
@@ -14,6 +20,8 @@ import {
   ForkSubagentUnsupportedError,
   RewindUnsupportedError,
   type AgentConnection,
+  type AgentInit,
+  type ConnectionHooks,
   type PromptBlock,
   type PromptResult,
   type SessionTarget,
@@ -29,7 +37,8 @@ import {
   type SessionManagerDeps,
   type SessionTimings,
 } from '../sessions'
-import { returnedFile, sessionsFile, type WorktreeRecord } from '../storage'
+import { EnvironmentService } from '../shell-env'
+import { returnedFile, sessionsFile, type JsonFile, type WorktreeRecord } from '../storage'
 import {
   FakeAppServer,
   FakeRpcError,
@@ -101,7 +110,8 @@ afterEach(async () => {
 })
 
 function buildManager(extra: {
-  agents: Record<string, unknown>
+  agents: Record<string, unknown> | AgentManager
+  options?: AgentOptionsStore
   threads?: Partial<ThreadStore>
   worktrees?: Partial<WorktreeManager>
   events?: Partial<SessionEvents>
@@ -113,25 +123,29 @@ function buildManager(extra: {
 }) {
   const file = sessionsFile(dir, () => {})
   const returned = returnedFile(dir, () => {})
-  const agents = {
-    has: () => true,
-    name: () => 'Agent',
-    isDisabled: () => false,
-    assertEnabled: () => {},
-    runningConfig: () => null,
-    sessionsChanged: () => {},
-    restoreConfig: (_agentId: string, config: unknown[]) => config,
-    status: () => ({ capabilities: null, limits: [] }),
-    whileOpening: (_agentId: string, start: Promise<unknown>) => start,
-    runtime: () => null,
-    signedIn: () => {},
-    authRequired: () => {},
-    ...extra.agents,
-  } as unknown as AgentManager
+  const agents =
+    extra.agents instanceof AgentManager
+      ? extra.agents
+      : ({
+          has: () => true,
+          name: () => 'Agent',
+          isDisabled: () => false,
+          assertEnabled: () => {},
+          runningConfig: () => null,
+          sessionsChanged: () => {},
+          restoreConfig: (_agentId: string, config: unknown[]) => config,
+          status: () => ({ capabilities: null, limits: [] }),
+          whileOpening: (_agentId: string, start: Promise<unknown>) => start,
+          runtime: () => null,
+          signedIn: () => {},
+          authRequired: () => {},
+          ...extra.agents,
+        } as unknown as AgentManager)
 
   const deps: SessionManagerDeps = {
     platform: 'darwin',
     agents,
+    ...(extra.options ? { options: extra.options } : {}),
     projects: {
       list: () => [],
       find: () => undefined,
@@ -1236,15 +1250,125 @@ describe('Wave 2B-2: Codex root title protection, archive/unarchive sync & delet
       db.close()
     }
   })
+
+  it('flushes uncheckpointed entries to disk when deleting a live Codex session whose upstream deleteSession rejects', async () => {
+    const server = new FakeAppServer()
+    const connection = new CodexConnection(server.transport, {
+      log: () => {},
+      traffic: () => {},
+      ignored: () => {},
+      account: () => {},
+    })
+    const init = await connection.initialize('1.0.0')
+    const db = ThreadDb.open(path.join(dir, 'threads-codex-delete-kept.db'), () => {})
+    const runtime = { agentId: 'codex' as const, init, connection }
+
+    try {
+      const { sessions } = buildManager({
+        threads: makeThreadStore(db),
+        timings: { checkpointMs: 60_000 },
+        agents: {
+          name: () => 'Codex',
+          status: () => ({ capabilities: init.capabilities, limits: [] }),
+          runtime: () => runtime,
+          ensureReady: async () => runtime,
+        },
+      })
+      await sessions.load()
+
+      const created = await sessions.create({
+        agentId: 'codex',
+        projectPath: '/repo',
+        prompt: [{ type: 'text', text: 'Persist my streamed reply' }],
+      })
+      const threadId = (await sessions.open(created.id)).session.acpSessionId!
+      await vi.waitFor(() => expect(server.sent('turn/start')).toHaveLength(1))
+      const turnId = 'turn-uncheckpointed'
+      server.notify('turn/started', { threadId, turn: codexTurn(turnId) })
+      server.notify('item/started', {
+        threadId,
+        turnId,
+        item: { type: 'agentMessage', id: 'msg-uncheckpointed', text: '', phase: 'final_answer' },
+      })
+      server.notify('item/agentMessage/delta', {
+        threadId,
+        turnId,
+        itemId: 'msg-uncheckpointed',
+        delta: 'Important uncheckpointed answer',
+      })
+      await vi.waitFor(async () => {
+        const snap = await sessions.snapshot(created.id)
+        expect(
+          snap.entries.some(
+            (entry) =>
+              entry.kind === 'agent' && entry.markdown.includes('Important uncheckpointed answer'),
+          ),
+        ).toBe(true)
+      })
+
+      // Before delete, the long checkpoint interval means this streamed text is not yet on disk.
+      const beforeDisk = db.load(created.id)
+      expect(
+        beforeDisk?.entries.some(
+          ({ entry }) =>
+            entry.kind === 'agent' && entry.markdown.includes('Important uncheckpointed answer'),
+        ),
+      ).not.toBe(true)
+
+      server.on('thread/delete', () => {
+        throw new FakeRpcError(-32600, `thread ${threadId} already has an active writer`)
+      })
+      await expect(sessions.delete(created.id)).rejects.toBeInstanceOf(HostError)
+      expect(sessions.has(created.id)).toBe(true)
+
+      // Closing with kept=true flushed the latest uncheckpointed entry before dropLive.
+      const afterDisk = db.load(created.id)
+      expect(
+        afterDisk?.entries.some(
+          ({ entry }) =>
+            entry.kind === 'agent' && entry.markdown.includes('Important uncheckpointed answer'),
+        ),
+      ).toBe(true)
+
+      // Reopening the session reads back the preserved entry from disk.
+      const reopened = await sessions.open(created.id)
+      expect(
+        reopened.entries.some(
+          (entry) =>
+            entry.kind === 'agent' && entry.markdown.includes('Important uncheckpointed answer'),
+        ),
+      ).toBe(true)
+
+      // Once upstream deletion succeeds, both index and stored thread are removed.
+      server.on('thread/delete', () => ({}))
+      await expect(sessions.delete(created.id)).resolves.toBeUndefined()
+      expect(sessions.has(created.id)).toBe(false)
+      await vi.waitFor(() => expect(db.load(created.id)).toBeNull())
+    } finally {
+      connection.close()
+      db.close()
+    }
+  })
 })
 
 describe('Wave 2B-2: Codex credit-covered turn feedback (pr-6862)', () => {
-  it('calls noteCodexTurnSucceeded on official Codex success and noteCodexLimitRejected before failedTurn on usageLimitExceeded', async () => {
+  it('calls noteCodexTurnSucceeded with a real ConfigOption on official Codex success and noteCodexLimitRejected before failedTurn on usageLimitExceeded', async () => {
     const repo = path.join(dir, 'repo-codex-credits')
     await mkdir(repo, { recursive: true })
     let clock = 1_800_000_000_000
     const targets = new Map<string, SessionTarget>()
     let behavior: 'reject_limit' | 'succeed' | 'network_error' = 'reject_limit'
+    const modelOption: ConfigOption = {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      value: 'gpt-5.4',
+      choices: [
+        { value: 'gpt-5.4', name: 'GPT-5.4' },
+        { value: 'gpt-5.3-codex-spark', name: 'GPT-5.3-Codex-Spark' },
+      ],
+    }
     let agentLimits: PlanLimit[] = [
       {
         window: 'seven_day',
@@ -1268,8 +1392,8 @@ describe('Wave 2B-2: Codex credit-covered turn feedback (pr-6862)', () => {
         register: (id: string, target: SessionTarget) => targets.set(id, target),
         unregister: (id: string) => targets.delete(id),
         reopen: () => {},
-        newSession: async () => ({ sessionId: 'acp-codex-1', config: [] }),
-        resumeSession: async () => ({ config: [] }),
+        newSession: async () => ({ sessionId: 'acp-codex-1', config: [modelOption] }),
+        resumeSession: async () => ({ config: [modelOption] }),
         cancel: async () => {},
         close: () => {},
         prompt: async (acpId: string) => {
@@ -1300,7 +1424,11 @@ describe('Wave 2B-2: Codex credit-covered turn feedback (pr-6862)', () => {
         },
       },
     }
-    const turnSucceededCalls: Array<{ turnStartedAt: number; now: number }> = []
+    const turnSucceededCalls: Array<{
+      model?: ConfigOption
+      turnStartedAt: number
+      now: number
+    }> = []
     const limitRejectedCalls: number[] = []
     const { sessions } = buildManager({
       now: () => clock,
@@ -1317,10 +1445,14 @@ describe('Wave 2B-2: Codex credit-covered turn feedback (pr-6862)', () => {
         ensureReady: async () => runtime,
         noteCodexTurnSucceeded: (
           _agentId: string,
-          details: { turnStartedAt: number; now?: number },
+          details: { model?: ConfigOption; turnStartedAt: number; now?: number },
         ) => {
           const now = details.now ?? clock
-          turnSucceededCalls.push({ turnStartedAt: details.turnStartedAt, now })
+          turnSucceededCalls.push({
+            model: details.model,
+            turnStartedAt: details.turnStartedAt,
+            now,
+          })
           agentLimits = agentLimits.map((l) => ({ ...l, extraUsage: true as const }))
         },
         noteCodexLimitRejected: (_agentId: string, now?: number) => {
@@ -1348,6 +1480,7 @@ describe('Wave 2B-2: Codex credit-covered turn feedback (pr-6862)', () => {
     await sessions.prompt(created.id, [{ type: 'text', text: 'With credits' }])
     await vi.waitFor(() => expect(sessions.summary(created.id).lastTurn?.reason).toBe('end_turn'))
     expect(turnSucceededCalls).toHaveLength(1)
+    expect(turnSucceededCalls[0]?.model).toEqual(modelOption)
     expect(agentLimits[0]?.extraUsage).toBe(true)
 
     clock += 10_000
@@ -1363,6 +1496,296 @@ describe('Wave 2B-2: Codex credit-covered turn feedback (pr-6862)', () => {
     await vi.waitFor(() => expect(sessions.summary(created.id).lastTurn?.reason).toBe('limit'))
     expect(limitRejectedCalls).toHaveLength(2)
     expect(agentLimits[0]?.extraUsage).toBeUndefined()
+  })
+
+  it('does not mark an exhausted secondary Codex pool extraUsage on a standard model turn through real AgentManager', async () => {
+    const repo = path.join(dir, 'repo-codex-real-manager')
+    await mkdir(repo, { recursive: true })
+    const platform: Platform =
+      process.platform === 'win32' ? 'win32' : process.platform === 'darwin' ? 'darwin' : 'linux'
+    let clock = 1_800_000_000_000
+    const targets = new Map<string, SessionTarget>()
+    let capturedHooks: ConnectionHooks | null = null
+    const modelOption: ConfigOption = {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      value: 'gpt-5.4',
+      choices: [
+        { value: 'gpt-5.4', name: 'GPT-5.4' },
+        { value: 'gpt-5.3-codex-spark', name: 'GPT-5.3-Codex-Spark' },
+      ],
+    }
+    const init: AgentInit = {
+      protocolVersion: 1,
+      name: 'codex',
+      version: '0.175.0',
+      capabilities: {
+        loadSession: false,
+        listSessions: false,
+        resumeSession: true,
+        closeSession: false,
+        deleteSession: false,
+        forkSession: false,
+        forkAtMessage: false,
+        ownTitles: null,
+        logout: true,
+        steering: false,
+        mcpHttp: false,
+        mcpSse: false,
+        mcpStdio: false,
+        prompt: { image: false, audio: false, embeddedContext: false },
+      },
+      authMethods: [],
+      raw: {},
+    }
+    const settings: HostSettings = {
+      locale: 'en',
+      initialSetupDone: true,
+      agents: { codex: { enabled: true } },
+      addedAgents: [],
+      disabledAgents: [],
+      proxy: DEFAULT_SETTINGS.proxy,
+      git: DEFAULT_SETTINGS.git,
+      mcp: DEFAULT_SETTINGS.mcp,
+      marketplace: DEFAULT_SETTINGS.marketplace,
+      startModes: DEFAULT_SETTINGS.startModes,
+      idleSessions: DEFAULT_SETTINGS.idleSessions,
+      usage: { fromComputer: false },
+      sessionTitles: true,
+      promptSuggestions: true,
+      continueAfterLimit: true,
+      agentPasswords: false,
+      lightModel: { mode: 'small' },
+      defaultAgent: null,
+      computerUse: DEFAULT_SETTINGS.computerUse,
+      downloadService: false,
+    }
+    const env = new EnvironmentService({
+      platform,
+      nodeRuntime: { command: process.execPath, env: {} },
+      baseEnv: { PATH: '/usr/bin', HOME: dir },
+      resolve: async ({ baseEnv }) => ({
+        env: { ...baseEnv },
+        source: 'inherited',
+        shell: null,
+        durationMs: 0,
+        warning: null,
+      }),
+      probe: async () => ({
+        nodeVersion: process.version,
+        npmPath: '/usr/bin/npm',
+        nodePath: process.execPath,
+      }),
+    })
+    const agents = new AgentManager({
+      catalog: [CODEX],
+      platform,
+      nodeRuntime: { command: process.execPath, env: {} },
+      appVersion: '0.1.87',
+      env,
+      diagnostics: new Diagnostics(),
+      launcher: {
+        launch: () => {
+          let exit!: () => void
+          const exited = new Promise<ExitInfo>((resolve) => {
+            exit = () => resolve({ code: 0, signal: null })
+          })
+          let stopped = false
+          return {
+            pid: 5151,
+            startedAt: clock,
+            transport: {
+              kind: 'stdio',
+              stdin: new PassThrough(),
+              stdout: new PassThrough(),
+            },
+            exited,
+            get hasExited() {
+              return stopped
+            },
+            stop: async () => {
+              stopped = true
+              exit()
+              return { code: 0, signal: null }
+            },
+            kill: async () => {
+              stopped = true
+              exit()
+            },
+          } as unknown as SpawnedAgent
+        },
+      },
+      drivers: {
+        'codex-app-server': {
+          kind: 'process',
+          reads: { limits: true },
+          connect: (_transport, ctx) => {
+            capturedHooks = ctx.hooks
+            return {
+              closed: new Promise<void>(() => {}),
+              isClosed: false,
+              initialize: async () => init,
+              readLimits: async () => [],
+              register: (id: string, target: SessionTarget) => targets.set(id, target),
+              unregister: (id: string) => targets.delete(id),
+              reopen: () => {},
+              newSession: async () => ({ sessionId: 'acp-codex-real-1', config: [modelOption] }),
+              resumeSession: async () => ({ config: [modelOption] }),
+              cancel: async () => {},
+              close: () => {},
+              prompt: async (acpId: string) => {
+                targets.get(acpId)?.apply({
+                  patches: [
+                    {
+                      op: 'entry.add',
+                      entry: {
+                        kind: 'agent',
+                        id: `a-real-${clock}`,
+                        markdown: 'Standard model succeeded.',
+                        attachments: [],
+                        streaming: false,
+                      },
+                    },
+                  ],
+                  effects: [],
+                })
+                return { stopReason: 'end_turn' as StopReason, tokens: null, models: [] }
+              },
+            } as unknown as AgentConnection
+          },
+        },
+      },
+      settings: () => settings,
+      reportsDir: path.join(dir, 'reports'),
+      adaptersDir: dir,
+      detect: async () => ({
+        state: 'available',
+        spec: {
+          command: '/usr/bin/codex',
+          args: ['app-server'],
+          env: {},
+          shell: false,
+          display: { command: '/usr/bin/codex', args: ['app-server'], env: {} },
+        },
+        adapter: null,
+        cli: { path: '/usr/bin/codex', version: '0.175.0', variable: null, problem: null },
+      }),
+      status: () => {},
+      processes: () => {},
+      authCommands: () => {},
+    })
+
+    const savedOptions: AgentOptionsFile = { version: 1, agents: {} }
+    const optionsStore = new AgentOptionsStore({
+      file: {
+        file: path.join(dir, 'agent-options.json'),
+        load: async () => savedOptions,
+        save: () => {},
+        flush: async () => {},
+      } as unknown as JsonFile<AgentOptionsFile>,
+      changed: () => {},
+    })
+    await optionsStore.load()
+
+    const { sessions } = buildManager({
+      agents,
+      options: optionsStore,
+      now: () => clock,
+    })
+
+    try {
+      await agents.list()
+      await agents.ensureReady('codex')
+      await sessions.load()
+      expect(capturedHooks).not.toBeNull()
+
+      capturedHooks!.account({ kind: 'account', label: 'ChatGPT Pro', email: 'pro@example.com' })
+      capturedHooks!.balances?.([{ label: 'Balance', amount: 120, currency: 'credits' }])
+      capturedHooks!.codexCredits?.('available', clock)
+
+      const resetsAt = clock + 5 * 24 * 60 * 60 * 1000
+      agents.setLimit('codex', {
+        window: 'seven_day',
+        label: 'Weekly',
+        usedPercent: 40,
+        resetsAt,
+        state: 'ok',
+        observedAt: clock,
+      })
+      agents.setLimit('codex', {
+        window: 'seven_day_spark',
+        label: 'Weekly · GPT-5.3-Codex-Spark',
+        usedPercent: 100,
+        resetsAt,
+        state: 'reached',
+        observedAt: clock,
+      })
+
+      clock += 5_000
+      const created = await sessions.create({
+        agentId: 'codex',
+        projectPath: repo,
+        prompt: [{ type: 'text', text: 'Run standard model' }],
+      })
+      await vi.waitFor(() => expect(sessions.summary(created.id).lastTurn?.reason).toBe('end_turn'))
+
+      // Secondary exhausted spark pool MUST NOT be marked extraUsage on a gpt-5.4 turn.
+      expect(
+        agents.status('codex').limits.find((limit) => limit.window === 'seven_day_spark')
+          ?.extraUsage,
+      ).toBeUndefined()
+
+      // When primary seven_day IS also reached, only seven_day gets extraUsage; seven_day_spark stays untouched.
+      agents.setLimit('codex', {
+        window: 'seven_day',
+        label: 'Weekly',
+        usedPercent: 100,
+        resetsAt,
+        state: 'reached',
+        observedAt: clock,
+      })
+      clock += 5_000
+      await sessions.prompt(created.id, [{ type: 'text', text: 'Run on primary credits' }])
+      await vi.waitFor(() => expect(sessions.summary(created.id).status).toBe('ready'))
+      expect(
+        agents.status('codex').limits.find((limit) => limit.window === 'seven_day')?.extraUsage,
+      ).toBe(true)
+      expect(
+        agents.status('codex').limits.find((limit) => limit.window === 'seven_day_spark')
+          ?.extraUsage,
+      ).toBeUndefined()
+
+      // Also verify SessionManager's optionsSeen hook forwards { allowAgyShrink: true } to AgentOptionsStore.started.
+      const fullAgy: ConfigOption = {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        value: 'claude-sonnet-4-6',
+        choices: [
+          { value: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6' },
+          { value: 'gemini-3-flash', name: 'Gemini 3 Flash' },
+        ],
+      }
+      const shrunkAgy: ConfigOption = {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        value: 'gemini-3-flash',
+        choices: [{ value: 'gemini-3-flash', name: 'Gemini 3 Flash' }],
+      }
+      optionsStore.started('antigravity', [fullAgy], repo)
+      agents.hooks.optionsSeen('antigravity', [shrunkAgy], repo, { allowAgyShrink: true })
+      expect(
+        optionsStore.get('antigravity')?.config.find((option) => option.category === 'model')
+          ?.choices,
+      ).toEqual([{ value: 'gemini-3-flash', name: 'Gemini 3 Flash' }])
+    } finally {
+      await agents.stopAll()
+    }
   })
 })
 

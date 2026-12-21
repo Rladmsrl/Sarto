@@ -22,7 +22,7 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import path from 'node:path'
-import { Readable } from 'node:stream'
+import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import type { ReadableStream as WebReadableStream } from 'node:stream/web'
 import { crc32, createGunzip, createInflateRaw } from 'node:zlib'
@@ -40,11 +40,16 @@ import {
 import type { Env } from './find-command'
 import { staleInstalls } from './harness-versions'
 import { t } from './i18n'
-import { proxyFetch } from './proxy-fetch'
+import { isPublicHost } from './marketplace/network-host'
+import { proxyFetch, type Fetch } from './proxy-fetch'
 
 const MIB = 1024 * 1024
 /** How many bytes a download grows between two progress lines. */
 const REPORT_BYTES = 4 * MIB
+/** Default upper bound on archive download size to guard against disk/memory exhaustion. */
+export const MAX_ARCHIVE_DOWNLOAD_BYTES = 512 * MIB
+const MAX_ARCHIVE_DOWNLOAD_REDIRECTS = 5
+const ARCHIVE_REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308])
 /** Default safety bounds against zip/tar bombs during archive extraction. */
 const DEFAULT_MAX_ARCHIVE_ENTRIES = 25_000
 const DEFAULT_MAX_ARCHIVE_BYTES = 1024 * MIB
@@ -87,6 +92,10 @@ export interface ArchiveInstallOptions {
   env: Env
   timeoutMs: number
   signal?: AbortSignal
+  /** Override for maximum download size in bytes (defaults to `MAX_ARCHIVE_DOWNLOAD_BYTES`). */
+  maxDownloadBytes?: number
+  /** Custom fetch override for tests; defaults to `proxyFetch`. */
+  fetch?: Fetch
   onOutput?(text: string): void
 }
 
@@ -1300,6 +1309,9 @@ async function extractZipFileSafely(
   output: string,
   limits: ResolvedLimits,
 ): Promise<void> {
+  if ((await stat(file)).size > limits.maxTotalBytes) {
+    throw new Error('Archive exceeds maximum total decompressed size limit.')
+  }
   const zipBuf = await readFile(file)
   const cdEntries = parseZipCentralDirectory(zipBuf, limits)
   if (cdEntries === null) {
@@ -1367,6 +1379,9 @@ async function extractTarBz2Safely(
   output: string,
   limits: ResolvedLimits,
 ): Promise<void> {
+  if ((await stat(file)).size > limits.maxTotalBytes) {
+    throw new Error('Archive exceeds maximum total decompressed size limit.')
+  }
   const compressed = await readFile(file)
   const decompress = await loadDecompressInMemory()
   const rawEntries = await decompress(compressed)
@@ -1609,6 +1624,24 @@ interface Download {
   sha256: string
 }
 
+/** Validates an archive download URL (and redirect hops against downgrades, userinfo, and SSRF). */
+function validateArchiveUrl(url: URL, initialIsHttps: boolean, isRedirect: boolean): void {
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+    throw new Error(`Unsupported archive download protocol: ${url.protocol}`)
+  }
+  if (url.username || url.password) {
+    throw new Error('Archive download URL must not contain credentials.')
+  }
+  if (isRedirect && initialIsHttps) {
+    if (url.protocol !== 'https:') {
+      throw new Error('Refusing to downgrade archive download redirect from HTTPS to HTTP.')
+    }
+    if (!isPublicHost(url.hostname)) {
+      throw new Error(`Refusing to follow archive redirect to non-public host: ${url.hostname}`)
+    }
+  }
+}
+
 /** Streams the file to disk while hashing it, so a large archive costs no second read. */
 async function download(
   options: ArchiveInstallOptions,
@@ -1616,15 +1649,44 @@ async function download(
   timeout: AbortSignal,
 ): Promise<Download> {
   const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout
+  const maxDownloadBytes = options.maxDownloadBytes ?? MAX_ARCHIVE_DOWNLOAD_BYTES
+  const initialUrl = URL.parse(options.url)
+  if (!initialUrl) {
+    throw downloadFailure(options, timeout, new Error('Invalid archive download URL.'))
+  }
+  const initialIsHttps = initialUrl.protocol === 'https:'
+  try {
+    validateArchiveUrl(initialUrl, initialIsHttps, false)
+  } catch (error) {
+    throw downloadFailure(options, timeout, error)
+  }
   options.onOutput?.(
     `${t('agent.binaryInstall.downloadStart', { name: downloadName(options.url) })}\n`,
   )
+  const fetcher = options.fetch ?? proxyFetch(() => options.env, options.platform)
+  let currentUrl = initialUrl
   let response: Response
   try {
-    response = await proxyFetch(() => options.env, options.platform)(options.url, {
-      signal,
-      redirect: 'follow',
-    })
+    for (let redirects = 0; ; redirects++) {
+      response = await fetcher(currentUrl.href, {
+        signal,
+        redirect: 'manual',
+      })
+      const location = response.headers.get('location')
+      if (!ARCHIVE_REDIRECT_STATUSES.has(response.status) || location === null) break
+      void response.body?.cancel()
+      if (redirects >= MAX_ARCHIVE_DOWNLOAD_REDIRECTS) {
+        throw new Error(
+          `Archive download exceeded maximum redirects (${MAX_ARCHIVE_DOWNLOAD_REDIRECTS}).`,
+        )
+      }
+      const nextUrl = URL.parse(location, currentUrl.href)
+      if (!nextUrl) {
+        throw new Error('Archive download redirect target is not a valid URL.')
+      }
+      validateArchiveUrl(nextUrl, initialIsHttps, true)
+      currentUrl = nextUrl
+    }
   } catch (error) {
     throw downloadFailure(options, timeout, error)
   }
@@ -1637,19 +1699,40 @@ async function download(
       }),
     )
   }
+  const contentLength = response.headers.get('content-length')?.trim()
+  if (contentLength && /^\d+$/.test(contentLength) && Number(contentLength) > maxDownloadBytes) {
+    void response.body.cancel()
+    throw downloadFailure(
+      options,
+      timeout,
+      new Error(`Archive download exceeds maximum allowed size (${formatSize(maxDownloadBytes)}).`),
+    )
+  }
   const hash = createHash('sha256')
   let bytes = 0
   let reported = 0
   const source = Readable.fromWeb(response.body as WebReadableStream<Uint8Array>)
-  source.on('data', (chunk: Buffer) => {
-    hash.update(chunk)
-    bytes += chunk.length
-    if (bytes - reported < REPORT_BYTES) return
-    reported = bytes
-    options.onOutput?.(`${t('agent.binaryInstall.downloading', { size: formatSize(bytes) })}\n`)
+  const limiter = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      bytes += chunk.length
+      if (bytes > maxDownloadBytes) {
+        callback(
+          new Error(
+            `Archive download exceeds maximum allowed size (${formatSize(maxDownloadBytes)}).`,
+          ),
+        )
+        return
+      }
+      hash.update(chunk)
+      if (bytes - reported >= REPORT_BYTES) {
+        reported = bytes
+        options.onOutput?.(`${t('agent.binaryInstall.downloading', { size: formatSize(bytes) })}\n`)
+      }
+      callback(null, chunk)
+    },
   })
   try {
-    await pipeline(source, createWriteStream(file, { mode: 0o600 }))
+    await pipeline(source, limiter, createWriteStream(file, { mode: 0o600 }))
   } catch (error) {
     throw downloadFailure(options, timeout, error)
   }

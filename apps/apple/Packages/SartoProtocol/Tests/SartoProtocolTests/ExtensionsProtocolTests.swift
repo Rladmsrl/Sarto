@@ -248,4 +248,145 @@ final class ExtensionsProtocolTests: XCTestCase {
         XCTAssertEqual(plugins.installed.first?.pluginId, "frontend-design@official")
         XCTAssertEqual(plugins.marketplaces.first?.official, true)
     }
+
+    func testTerminalWaitingSourceAndIsAgentWaitingForPassword() throws {
+        // Explicit waitingSource == "user" must NOT hijack user sudo/SSH prompts even on agent-owned terminals.
+        let userSudoJson = """
+        {
+          "id": "term-user",
+          "projectPath": "/repo",
+          "title": "sudo",
+          "shell": "/bin/zsh",
+          "owner": { "agentId": "claude-code", "sessionId": "s-1" },
+          "control": { "kind": "agent", "acting": true },
+          "waiting": "password",
+          "waitingSource": "user",
+          "waitingPrompt": "Password:"
+        }
+        """
+        let userSudo = try JSONDecoder().decode(TerminalInfo.self, from: Data(userSudoJson.utf8))
+        XCTAssertEqual(userSudo.waitingSource, "user")
+        XCTAssertTrue(userSudo.isWaitingForPassword)
+        XCTAssertFalse(userSudo.isAgentWaitingForPassword)
+
+        // Explicit waitingSource == "agent" marks the terminal as agent-waiting even without owner/control.
+        let agentWaitJson = """
+        {
+          "id": "term-agent",
+          "projectPath": "/repo",
+          "title": "deploy",
+          "shell": "/bin/zsh",
+          "control": { "kind": "idle" },
+          "waiting": "password",
+          "waitingSource": "agent"
+        }
+        """
+        let agentWait = try JSONDecoder().decode(TerminalInfo.self, from: Data(agentWaitJson.utf8))
+        XCTAssertEqual(agentWait.waitingSource, "agent")
+        XCTAssertTrue(agentWait.isAgentWaitingForPassword)
+
+        // Compatibility fallback when waitingSource is absent (older daemon):
+        let legacyUserShell = TerminalInfo(
+            id: "t-legacy-user",
+            projectPath: "/repo",
+            owner: nil,
+            control: .idle,
+            waiting: "password"
+        )
+        XCTAssertTrue(legacyUserShell.isWaitingForPassword)
+        XCTAssertFalse(legacyUserShell.isAgentWaitingForPassword)
+
+        let legacyReplyRun = TerminalInfo(
+            id: "t-legacy-reply",
+            projectPath: "/repo",
+            owner: TerminalOwnerInfo(agentId: "claude-code", sessionId: "s-1", fromReply: true),
+            control: .idle,
+            waiting: "password"
+        )
+        XCTAssertFalse(legacyReplyRun.isAgentWaitingForPassword)
+
+        let legacyUserTakeover = TerminalInfo(
+            id: "t-legacy-you",
+            projectPath: "/repo",
+            owner: TerminalOwnerInfo(agentId: "claude-code", sessionId: "s-1"),
+            control: TerminalControlInfo(kind: "you"),
+            waiting: "password"
+        )
+        XCTAssertFalse(legacyUserTakeover.isAgentWaitingForPassword)
+
+        let legacyAgentOwned = TerminalInfo(
+            id: "t-legacy-owned",
+            projectPath: "/repo",
+            owner: TerminalOwnerInfo(agentId: "claude-code", sessionId: "s-1"),
+            control: .idle,
+            waiting: "password"
+        )
+        XCTAssertTrue(legacyAgentOwned.isAgentWaitingForPassword)
+
+        let legacyAgentControl = TerminalInfo(
+            id: "t-legacy-control",
+            projectPath: "/repo",
+            owner: nil,
+            control: TerminalControlInfo(kind: "agent"),
+            waiting: "password"
+        )
+        XCTAssertTrue(legacyAgentControl.isAgentWaitingForPassword)
+
+        let legacyAsksControl = TerminalInfo(
+            id: "t-legacy-asks",
+            projectPath: "/repo",
+            owner: nil,
+            control: TerminalControlInfo(kind: "asks"),
+            waiting: "password"
+        )
+        XCTAssertTrue(legacyAsksControl.isAgentWaitingForPassword)
+
+        let notWaiting = TerminalInfo(
+            id: "t-not-waiting",
+            projectPath: "/repo",
+            control: TerminalControlInfo(kind: "agent"),
+            waiting: nil,
+            waitingSource: "agent"
+        )
+        XCTAssertFalse(notWaiting.isAgentWaitingForPassword)
+    }
+
+    func testGitSamePathChangesAndAutoCompactWindowDecoding() throws {
+        // Same-path deleted + untracked entries get distinct IDs.
+        let deleted = ChangedFileInfo(path: "foo.swift", status: .deleted)
+        let untracked = ChangedFileInfo(path: "foo.swift", status: .untracked)
+        XCTAssertNotEqual(deleted.id, untracked.id)
+        XCTAssertEqual(deleted.id, "deleted\u{0}foo.swift")
+        XCTAssertEqual(untracked.id, "untracked\u{0}foo.swift")
+
+        let sel = GitChangeSelection(file: deleted)
+        XCTAssertEqual(sel, GitChangeSelection(path: "foo.swift", status: "deleted"))
+
+        // GitChangesSummary decodes untrackedExact cleanly (present and absent).
+        let exactSummary = try JSONDecoder().decode(
+            GitChangesSummary.self,
+            from: Data(#"{"staged":1,"unstaged":0,"untracked":2,"untrackedExact":true,"conflicted":0,"insertions":3,"deletions":1}"#.utf8)
+        )
+        XCTAssertEqual(exactSummary.untrackedExact, true)
+        let legacySummary = try JSONDecoder().decode(
+            GitChangesSummary.self,
+            from: Data(#"{"staged":1,"unstaged":0,"untracked":2,"conflicted":0,"insertions":3,"deletions":1}"#.utf8)
+        )
+        XCTAssertNil(legacySummary.untrackedExact)
+
+        // SessionUsage and ContextBreakdownInfo decode and preserve autoCompactWindow.
+        let usage = try JSONDecoder().decode(
+            SessionUsage.self,
+            from: Data(#"{"used":50000,"size":1000000,"autoCompactWindow":160000}"#.utf8)
+        )
+        XCTAssertEqual(usage.autoCompactWindow, 160000)
+        let usageRoundTrip = try JSONDecoder().decode(SessionUsage.self, from: try JSONEncoder().encode(usage))
+        XCTAssertEqual(usageRoundTrip.autoCompactWindow, 160000)
+
+        let breakdown = try JSONDecoder().decode(
+            ContextBreakdownInfo.self,
+            from: Data(#"{"model":"claude-opus-4-6","used":42000,"size":1000000,"autoCompactWindow":200000,"categories":[],"lists":[],"observedAt":1}"#.utf8)
+        )
+        XCTAssertEqual(breakdown.autoCompactWindow, 200000)
+    }
 }

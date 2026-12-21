@@ -1077,6 +1077,7 @@ public struct TokenTotals: Codable, Sendable, Equatable {
 public struct SessionUsage: Codable, Sendable, Equatable {
     public let used: Double
     public let size: Double
+    public let autoCompactWindow: Double?
     public let cost: SessionCost?
     public let tokens: TokenTotals?
     public let cache: PromptCacheInfo?
@@ -1088,10 +1089,12 @@ public struct SessionUsage: Codable, Sendable, Equatable {
         cost: SessionCost? = nil,
         tokens: TokenTotals? = nil,
         cache: PromptCacheInfo? = nil,
-        pending: Bool? = nil
+        pending: Bool? = nil,
+        autoCompactWindow: Double? = nil
     ) {
         self.used = used
         self.size = size
+        self.autoCompactWindow = autoCompactWindow
         self.cost = cost
         self.tokens = tokens
         self.cache = cache
@@ -1553,6 +1556,9 @@ public struct SessionView: Codable, Sendable, Equatable, Identifiable {
     public var rewound: RewoundView?
     /// The agent said this conversation cannot be cut, as a Codex thread of the older format.
     public var noRewind: Bool?
+    /// The agent cannot fork this conversation to rewind past its first prompt (for example, an
+    /// Antigravity session that has invoked subagents); only editing the first prompt remains valid.
+    public var noForkRewind: Bool?
     /// Ephemeral next-message suggestion shown as ghost text in an empty composer.
     public var suggestion: String?
     /// Set when this local session runs Claude Code on another computer of the same account.
@@ -1562,7 +1568,7 @@ public struct SessionView: Codable, Sendable, Equatable, Identifiable {
         case id, agentId, projectPath, status, title, config, commands, usage
         case speed, lastRequest, error, turnStartedAt, turnStartUsed, createdAt, updatedAt
         case parentId, origin, subagent, background, queue, queuePaused, heldOutside
-        case rewound, noRewind, suggestion, modelHost
+        case rewound, noRewind, noForkRewind, suggestion, modelHost
     }
 
     public init(
@@ -1591,7 +1597,8 @@ public struct SessionView: Codable, Sendable, Equatable, Identifiable {
         rewound: RewoundView? = nil,
         noRewind: Bool? = nil,
         suggestion: String? = nil,
-        modelHost: ModelHostRef? = nil
+        modelHost: ModelHostRef? = nil,
+        noForkRewind: Bool? = nil
     ) {
         self.id = id
         self.agentId = agentId
@@ -1617,6 +1624,7 @@ public struct SessionView: Codable, Sendable, Equatable, Identifiable {
         self.heldOutside = heldOutside
         self.rewound = rewound
         self.noRewind = noRewind
+        self.noForkRewind = noForkRewind
         self.suggestion = suggestion
         self.modelHost = modelHost
     }
@@ -1647,6 +1655,7 @@ public struct SessionView: Codable, Sendable, Equatable, Identifiable {
         self.heldOutside = try c.decodeIfPresent(Bool.self, forKey: .heldOutside)
         self.rewound = try? c.decodeIfPresent(RewoundView.self, forKey: .rewound)
         self.noRewind = try? c.decodeIfPresent(Bool.self, forKey: .noRewind)
+        self.noForkRewind = try? c.decodeIfPresent(Bool.self, forKey: .noForkRewind)
         self.suggestion = try? c.decodeIfPresent(String.self, forKey: .suggestion)
         self.modelHost = try? c.decodeIfPresent(ModelHostRef.self, forKey: .modelHost)
     }
