@@ -6408,7 +6408,7 @@ export class AgentManager {
    */
   private async readSignInMethod(slot: Slot): Promise<string | null> {
     if (slot.def.id !== 'antigravity') return null
-    const home = this.ownHome(slot) ?? os.homedir()
+    const { home } = this.antigravityHome(slot)
     const text = await readFile(antigravityAuthStateFile(home), 'utf8').catch(() => '')
     slot.signInFile = antigravitySignInMethod(text)
     return this.decideSignIn(slot)
